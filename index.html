@@ -1500,7 +1500,11 @@ async function renderDetail(name) {
   else if (lastEventId && maxId > lastEventId) $("tobottom").classList.add("new");   // arrived while you read further up
   first = false; lastEventId = maxId;
   syncToBottom();
-  if (ext.on.update.length) emit("update", structuredClone(s));
+  if (ext.on.update.length) {   // detail: the recent events and open requests, copied only for a hook that reads them
+    const ev = d.events, pm = d.permissions;
+    emit("update", structuredClone(s), Object.freeze({lastEventId: maxId, get events() { return structuredClone(ev); },
+                                                      get permissions() { return structuredClone(pm); }}));
+  }
 }
 let older = [], noMore = false, firstId = 0;
 // Steps (Step events: Claude's text between tool calls, and the calls). Output detail has three levels: "none"
@@ -3293,7 +3297,7 @@ window.grovy = Object.freeze({
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.
   sessionGroup(fn) { ext.groups.push(fnArg(fn, "grovy.sessionGroup")); },
-  on(name, fn) {   // render(node, event) · update(state) · route(session) · send(text) -> text | false
+  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
   },

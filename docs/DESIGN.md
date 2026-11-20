@@ -271,7 +271,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   box, see "Status info"), `git.js` (see "Git"), `doc.js` (see "Document notes"), `overleaf.js` (see "Overleaf"), `github.js` (see "GitHub"), `issues.js` (see "Issues"), `links.js` (http(s) links in replies get an icon and a tint; a bare address shows as
   its host and its path (faint), the middle of a long one cut, set like code and like git.js's links, the full address as the title; inline code that is
   exactly an address becomes a link, `target=_blank` and `rel=noopener noreferrer` like markdown's; the address is read
-  with `URL()` and only http(s) is touched), `math.js` (see "Math"), `swatch.js` (a dot of the colour in front of inline code that is exactly a hex colour,
+  with `URL()` and only http(s) is touched), `math.js` (see "Math"), `voice.js` (see "Voice mode"), `swatch.js` (a dot of the colour in front of inline code that is exactly a hex colour,
   `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`: the only thing put in its `style`, after that check; code blocks are left
   alone), `widgets.js` (the widget types, see "Widgets") and `help.js` (⚙ → Help: short reading-pane guides to grovy's
   features drawn from markdown with `grovy.md`, one entry per topic, starting with the issue loop). Each registers with `grovy.extension(name, setup, {about})`; the setups run at start-up,
@@ -329,7 +329,9 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     don't call it: the static ones get a title from the start-up loop, and Send renders its own from `comboLabel`.
   * `on(event, fn)`:
     * `render`: a message node was built and may be changed (the event is a copy).
-    * `update`: a copy of the open session's state.
+    * `update`: a copy of the open session's state, and a detail object: `lastEventId` (the newest event's id), and
+      `events` (its recent hook events, as the page has them) and `permissions` (the requests waiting on the user),
+      copied each time they are read, so a hook that doesn't need them costs nothing.
     * `route`.
     * `send`: may rewrite the text, or return `false` (or blank text) to keep it from being sent. It runs before the
       check that attachments don't go with a `/` or `!` command. An `async` hook stops the
@@ -1342,6 +1344,44 @@ the box. In the `/` picker the first command is highlighted; ↑/↓ move, Tab o
 when closed. With a mouse (`pointer: fine`), opening a session focuses the message box; never on a touch screen (it would
 pop the keyboard), and permission cards are never focused automatically, so a stray Enter can't answer one. Live
 re-renders keep keyboard focus on the same control (`paint()`, matching rebuilt rows by `data-fk`).
+
+**Voice mode.** `extensions/voice.js`, ⋯ → Voice mode in a session (its menu item runs inside the tap, which is
+where iPhone allows the microphone, speech and sound to start). A loop of listen → send → wait → read the reply →
+listen, in one session at a time (opening another ends it), shown in a bar in the composer slot with Send / Skip /
+Talk / Pause / End buttons. It uses the browser's Web Speech API only: `SpeechRecognition` (continuous, interim
+results; on Chrome the audio goes to Google, on Safari to Apple) and `speechSynthesis`, so it needs a secure context.
+* **Sending** is the word "send" (or "send it") at the end of what was said, then 1.2s with no more speech (interim
+  results restart the wait): a final result in that time takes it back, so a "send" mid-sentence becomes part of
+  the message. Anything else that stops listening in that time (a reply, a request, a pause) leaves the message
+  unsent, without the "send". Each final result is used once, and on Chrome for Android, which repeats the earlier
+  finals at the start of each new one, only the new words are added. It goes through `grovy.send`,
+  so send hooks apply. Spoken commands, said on their own: "more", "repeat", "scratch that", "voice off".
+* **Replies** are the `Stop`/`StopFailure` events newer than the newest event the page had seen when voice mode was
+  turned on (so nothing older is read). One that comes while paused is held, not read, and the mic stays off: Talk
+  ("Talk (hear the reply)") reads it, then listens. The markdown is turned into speech: code, tables, widgets and display math
+  are named ("There's code on screen"), links become their text, URLs their host, paths their file name,
+  `file:line` "file line N", commit hashes "a commit". Only the first 20,000 characters are read, and every pattern
+  is bounded, so hostile text can't make it slow (tested on 100KB inputs). Long replies are read in portions of
+  ~450 characters ("more" reads on), as utterances of at most ~200 characters (some browsers stall on long ones).
+  Only the current utterance's end moves on; one whose end never comes is cancelled after a timeout, so the mic is
+  never started while something is still being said.
+* **While Claude works** nothing listens (it would hear the speech); a few words about the current tool ("Running a
+  command") at most every 12s, starting 6s after sending. Talk listens anyway (a message then steers). Claude ready
+  with nothing queued 4s after sending means no reply is coming (a failed message, or a command that gives none):
+  it listens again.
+* **Requests are read out but never answered by voice**: a permission (the tool, a Bash command's description, an
+  edited file's name) or a question with its options, then "Tap ... on screen". A misheard "yes" must not approve
+  anything. A request that arrives while a reply is being read waits until it's done.
+* **Pauses** (until Talk is tapped): recognition blocked (`not-allowed`, `service-not-allowed`: with the settings to
+  check), ending within 1.5s three times in a row, the page hidden, or the session going `exited`, `error`,
+  `unknown` or to a terminal dialog (said aloud). Recognition that ends after a silence is restarted. A wake lock
+  keeps the screen on while voice mode is on.
+* **Limitations.** Only with grovy open on screen (a locked or backgrounded phone stops the browser's mic and
+  speech). Restarting recognition after speaking happens outside a tap; a browser that refuses that pauses, and
+  Talk resumes it. On iPhone, recognition needs Dictation turned on, and after recognition speech can come out
+  quieter. On Android, each restart of recognition (after every silence) may play the system's beep. An Esc in the
+  terminal sends no hook, so voice mode keeps waiting until Talk. Firefox has no speech recognition. Technical
+  words and names are often misheard.
 
 **Math.** Markdown rendering (`md()`/`inline()` in `index.html`, so replies and anything else drawn with `grovy.md`,
 such as commit messages) finds LaTeX: `$…$` and `\(…\)` inside a line, `$$…$$` and `\[…\]` either inside a line or

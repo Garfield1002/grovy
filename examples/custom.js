@@ -56,7 +56,10 @@
                                         command palette it otherwise opens. label names it in Settings → Keyboard
                                         shortcuts (optional).
      grovy.on("render", (node, event))  a message was drawn: add to it
-     grovy.on("update", state)          the open session changed (a copy of its state)
+     grovy.on("update", (state, detail)) the open session changed (a copy of its state); detail.lastEventId
+                                        is its newest event's id, detail.events its
+                                        recent hook events (a reply is a "Stop" event: data.last_assistant_message)
+                                        and detail.permissions the requests waiting on you
      grovy.on("route", session)         another session (or the home screen) was opened
      grovy.on("send", text)             return new text to send instead, or false to keep it from being sent
                                         (answer at once: an async hook stops the send)
