@@ -795,17 +795,23 @@ the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two co
   underneath meanwhile (Claude edited it, or an Overleaf pull landed), rather than silently clobbering it. Instead of a
   blind confirm, the page then re-reads the file and shows a **line diff of what overwriting would destroy** — the
   on-disk lines in red (lost), the user's lines in green — and offers three ways out: *Overwrite the file* (a save with
-  no `base_sha`), *Use the file* (drop the draft, load the on-disk version into the editor so it becomes the new base),
-  or *Back to editing* (keep the draft; *Save* will show the diff again). The diff trims common head and tail lines
-  cheaply and runs a real LCS over the differing middle, capped (600 lines/side) past which it shows the region as a
-  whole-block replacement. A document too large to send whole (truncated on read) is
-  not editable, so the unseen tail can't be lost. Writing never *creates* a file; the file must already exist.
+  no `base_sha`), *Use the file* (drop the draft, load the on-disk version into the editor so it becomes the new base —
+  since this discards unsaved edits, it confirms first unless the draft already equals the file), or *Back to editing*
+  (keep the draft and restore the caret/scroll from before the diff; *Save* will show the diff again). The diff is
+  bounded against an untrusted on-disk file: it normalises line endings (the textarea is LF, the file may be CRLF),
+  trims common head and tail lines cheaply, and past 3000 differing lines on either side it just summarises the counts;
+  within that it runs a real LCS (one flat typed array, so cost is the cell count, not one allocation per row) when the
+  product fits under 600², else shows the region as a whole-block replacement. A re-read that resolves after the user
+  has cancelled or left is dropped (a stale 409 can't resurrect a closed editor). A document too large to send whole
+  (truncated on read) is not editable, so the unseen tail can't be lost. Writing never *creates* a file; it must exist.
 * **Concurrent-change banner (while editing).** The live read-refresh is suppressed during an edit (it would clobber the
   draft), so without this a concurrent write would only surface at *Save*. Instead, on each session `update` event (the
   same debounced signal the read view uses — no new polling) the editor re-reads *only to compare hashes*; when the file
-  changed on disk it raises a non-destructive amber banner above the editor ("changed on disk… Saving will show what
-  you'd overwrite") with a *Review changes* link that opens the same diff. It never touches the textarea, so the draft
-  and caret are untouched; the banner clears when the hashes match again.
+  changed on disk it raises a non-destructive amber banner above the editor ("changed on disk… Saving will show the
+  differences first") with a *Review changes* link that opens the same diff. It never touches the textarea, so the draft
+  and caret are untouched; the banner clears when the hashes match again. Like the live refresh, it rides session
+  events, so a change made with *no* session activity (an out-of-band edit, or a pull from another machine) raises no
+  proactive banner — but *Save*'s `base_sha` check still catches it and shows the diff before anything is clobbered.
 * **Notes are ephemeral.** There is no "resolved" state: *Resolve* on a note deletes it (addressed, or not wanted) —
   the UI's one clear-it action is a `remove`. So nothing accumulates, and the sidecar is kept out of `git status`: the
   first time grovy writes one in a repo, it adds `*.notes.json` to the repo's local, never-committed `.git/info/exclude`

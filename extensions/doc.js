@@ -200,6 +200,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
   let session = null, path = null, state = null, compose = null;   // compose: {quote,prefix} to add, or {reply:id}, or null
   let editing = false, editDraft = null;   // editing a .tex in place; editDraft holds the textarea's text across renders
   let diskState = null, editBanner = null; // while editing: the re-read state when the file changed on disk, and the banner node
+  let editSel = null;                      // caret/scroll to restore when the editor re-renders (e.g. back from the diff)
 
   function scroller() { return document.getElementById("sheetbody") || null; }
 
@@ -360,7 +361,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     sig = signature(state);
   }
 
-  function startEdit() { editing = true; editDraft = state.text || ""; diskState = null; editBanner = null; render(); }
+  function startEdit() { editing = true; editDraft = state.text || ""; diskState = null; editBanner = null; editSel = null; render(); }
 
   // ---- saving, concurrent-change detection and the overwrite diff
   // `write` is optimistic-concurrency guarded: the page echoes the hash it opened (`state.sha`); the daemon refuses
@@ -371,21 +372,33 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     if (base_sha) body.base_sha = base_sha;
     return call("write", body);
   }
-  function endEdit() { editing = false; editDraft = null; diskState = null; editBanner = null; }
+  function endEdit() { editing = false; editDraft = null; diskState = null; editBanner = null; editSel = null; }
+  // Still editing the same open document? Checked after every await before touching the editor, so a save or disk-read
+  // that resolves after the user has cancelled or navigated away can't resurrect the editor (which liveRefresh would
+  // then clobber) or render a diff over a closed sheet.
+  const stillEditing = () => editing && docOpen() && session === grovy.session;
+  function captureSel(ta) { if (ta) editSel = {s: ta.selectionStart, e: ta.selectionEnd, top: ta.scrollTop}; }
 
   // A line diff of old→new, used to show what overwriting would lose. Common head and tail lines are trimmed cheaply
-  // (O(n)); the differing middle gets a real LCS diff when it's small, else it's shown as a whole-region replacement
-  // (the LCS table is O(n·m), so it's capped). Returns ops [{t:" "|"-"|"+", line}] plus where the change starts.
-  const DIFF_CAP = 600;   // max lines per side of the changed middle before falling back to a block replacement
+  // (O(n)); the differing middle gets a real LCS diff when it's small, else it's shown as a whole-region replacement.
+  // Two caps keep it bounded regardless of the (untrusted) on-disk file: `DIFF_LINES` is the most differing lines on
+  // either side we'll build ops for at all (past it we only summarise — a thousands-of-lines diff is unreadable on a
+  // phone anyway), and within that, `DIFF_CAP²` bounds the LCS table so the precise path never does more than ~360k
+  // cell-ops. The table is one flat typed array, so cost is O(rows·cols), not one allocation per row — the earlier
+  // array-of-arrays blew up (90 MB / 190 ms) on a lopsided middle (many rows × one column) whose product still fit
+  // under the cap. Returns {ops [{t:" "|"-"|"+", line}] | null, start, removed, added}; ops===null means "too big".
+  const DIFF_CAP = 600;      // max lines per side for a precise LCS (product ≤ DIFF_CAP² bounds the table)
+  const DIFF_LINES = 3000;   // max differing lines per side we build any ops for; past it we summarise
+  const DIFF_SHOW = 1500;    // diff lines rendered before truncating
   function lcsDiff(a, b) {
-    const n = a.length, m = b.length;
-    const dp = Array.from({length: n + 1}, () => new Uint32Array(m + 1));
+    const n = a.length, m = b.length, w = m + 1;
+    const dp = new Uint32Array((n + 1) * w);   // flat: one allocation, O(n·m) cells (both are ≤ DIFF_CAP here)
     for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      dp[i * w + j] = a[i] === b[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
     const out = []; let i = 0, j = 0;
     while (i < n && j < m) {
       if (a[i] === b[j]) { out.push({t: " ", line: a[i]}); i++; j++; }
-      else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push({t: "-", line: a[i]}); i++; }
+      else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) { out.push({t: "-", line: a[i]}); i++; }
       else { out.push({t: "+", line: b[j]}); j++; }
     }
     while (i < n) out.push({t: "-", line: a[i++]});
@@ -393,22 +406,26 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     return out;
   }
   function lineDiff(oldText, newText) {
-    const a = oldText.split("\n"), b = newText.split("\n");
+    // The editor's textarea normalises CRLF→LF, so a CRLF-on-disk file would otherwise diff as every line changed;
+    // split on either so a line-ending-only difference is correctly seen as no change.
+    const a = oldText.split(/\r?\n/), b = newText.split(/\r?\n/);
     let p = 0;
     while (p < a.length && p < b.length && a[p] === b[p]) p++;
     let ea = a.length, eb = b.length;
     while (ea > p && eb > p && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
     const ma = a.slice(p, ea), mb = b.slice(p, eb);
-    const precise = ma.length * mb.length <= DIFF_CAP * DIFF_CAP;
-    const ops = !ma.length && !mb.length ? []
-      : precise ? lcsDiff(ma, mb)
+    const r = {start: p, removed: ma.length, added: mb.length};
+    if (ma.length > DIFF_LINES || mb.length > DIFF_LINES) return {...r, ops: null};   // too large to diff line-by-line
+    r.ops = !ma.length && !mb.length ? []
+      : ma.length * mb.length <= DIFF_CAP * DIFF_CAP ? lcsDiff(ma, mb)
       : [...ma.map(l => ({t: "-", line: l})), ...mb.map(l => ({t: "+", line: l}))];
-    return {ops, start: p, precise,
-      added: ops.reduce((k, o) => k + (o.t === "+"), 0), removed: ops.reduce((k, o) => k + (o.t === "-"), 0)};
+    return r;
   }
-  const DIFF_SHOW = 1500;   // diff lines rendered before truncating (the file is already capped at 512 KB)
   function diffView(theirs, mine) {
     const d = lineDiff(theirs, mine);
+    if (d.ops === null) return h("div", {class: "doc-code"}, h("pre", {class: "doc-diff"},
+      h("span", {class: "d ctx"}, "  " + d.removed + " lines on disk and " + d.added + " in your version differ —\n"
+        + "  too much to show here. Overwriting replaces the whole file.")));
     const rows = d.ops.slice(0, DIFF_SHOW).map(o =>
       h("span", {class: "d " + (o.t === "+" ? "add" : o.t === "-" ? "del" : "ctx")},
         h("span", {class: "mk"}, o.t === " " ? "  " : o.t + " "), o.line));
@@ -416,27 +433,33 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     return h("div", {class: "doc-code"}, h("pre", {class: "doc-diff"},
       d.start ? h("span", {class: "d ctx"}, "  … " + d.start + " unchanged line" + (d.start > 1 ? "s" : "") + " above") : null,
       ...rows,
-      d.ops.length ? null : h("span", {class: "d ctx"}, "  (no textual difference — only a trailing-newline or encoding change)")));
+      d.ops.length ? null : h("span", {class: "d ctx"}, "  (the files decode to the same text — an encoding or byte-order-mark difference)")));
   }
   // The overwrite/merge decision, shown instead of a blind confirm. `fresh` is the file as it is on disk now
   // (re-read); `mine` is the user's current text. The user picks: overwrite the file with their version, drop their
   // version for the file's, or go back to editing (their draft is kept in editDraft either way).
   function openConflict(fresh, mine) {
+    if (!stillEditing()) return;   // the editor was closed while we re-read: don't render a diff over it
     const theirs = fresh.text || "";
-    diskState = fresh;   // the known on-disk divergence; kept so "Back to editing" re-shows the banner
+    diskState = fresh;    // the known on-disk divergence; kept so "Back to editing" re-shows the banner
+    editBanner = null;    // the editor's banner node is detached now: stop a late editDiskCheck writing into it
     const overwrite = async () => {
       try { await writeText(mine, null); }         // no base hash: unconditional, the user chose to clobber
       catch (e) { return grovy.say(e.message); }
       endEdit(); await reload(true);
     };
-    const useTheirs = () => { state = fresh; editDraft = theirs; diskState = null; renderEdit(); };
-    const back = () => { editDraft = mine; renderEdit(); };
+    const useTheirs = async () => {   // drops the draft: confirm when it isn't already the file's text (symmetric to Cancel)
+      if (theirs !== mine && !(await grovy.ask("Discard your edits and load the file's version instead?"))) return;
+      if (!stillEditing()) return;
+      state = fresh; editDraft = theirs; diskState = null; editSel = null; renderEdit();
+    };
+    const back = () => { editDraft = mine; renderEdit(); };   // editSel kept: restores the caret/scroll from before the diff
     grovy.sheet(h("div", {class: "doc-view"},
       head(null, true),
       h("p", {class: "doc-warn"}, "The file changed on disk since you opened it — Claude or an Overleaf pull edited it."),
-      h("div", {class: "doc-difflegend"},
-        h("span", {class: "del"}, h("b", {}, "−"), " on disk now, lost if you overwrite"),
-        h("span", {class: "add"}, h("b", {}, "+"), " your version")),
+      h("div", {class: "doc-difflegend"},   // neutral: three choices share this legend, so it isn't framed for one
+        h("span", {class: "del"}, h("b", {}, "−"), " on disk now"),
+        h("span", {class: "add"}, h("b", {}, "+"), " in your version")),
       diffView(theirs, mine),
       h("div", {class: "doc-head"},
         h("button", {class: "doc-btn pri", onclick: overwrite, title: "Write your version, discarding the on-disk changes"}, "Overwrite the file"),
@@ -451,11 +474,12 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     if (!editBanner) return;
     if (diskState) {
       editBanner.replaceChildren(
-        "This file changed on disk since you opened it (Claude or an Overleaf pull). Saving will show what you'd overwrite. ",
+        "This file changed on disk since you opened it (Claude or an Overleaf pull). Saving will show the differences first. ",
         h("button", {class: "doc-link", onclick: () => {
           const ta = document.querySelector(".doc-editor");
           const mine = ta ? ta.value : (editDraft || "");
           editDraft = mine;
+          captureSel(ta);   // remember the caret for "Back to editing"
           if (diskState) openConflict(diskState, mine);
         }}, "Review changes"));
       editBanner.hidden = false;
@@ -503,15 +527,18 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
       const mine = ta.value;
       try { await writeText(mine, state.sha); }
       catch (e) {
+        if (!stillEditing()) return;                // user cancelled/left while the save was in flight
         if (/changed on disk/i.test(e.message)) {   // concurrent write: show the diff and let the user decide
           editDraft = mine;
           let fresh;
           try { fresh = await get("read", {session, path, _: Date.now()}); } catch (_) { return grovy.say(e.message); }
-          clearTimeout(hlTimer);
+          if (!stillEditing()) return;
+          captureSel(ta); clearTimeout(hlTimer);     // remember where the caret was for "Back to editing"
           return openConflict(fresh, mine);
         }
         return grovy.say(e.message);
       }
+      if (!stillEditing()) return;
       leave(); await reload(true);   // re-read: fresh hash, and notes re-anchored against the saved text
     };
     const cancel = async () => {
@@ -527,10 +554,14 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
       h("p", {class: "doc-editing"}, "Save writes it to disk. Push it to Overleaf from ⋯ → Overleaf."),
       editor));
     updateEditBanner();   // re-rendering the editor (e.g. back from the diff) keeps a still-current banner showing
-    setTimeout(() => { ta.focus(); sync(); }, 0);
+    setTimeout(() => {
+      ta.focus();
+      if (editSel) { try { ta.setSelectionRange(editSel.s, editSel.e); } catch (_) {} ta.scrollTop = editSel.top; editSel = null; }
+      sync();
+    }, 0);
   }
 
-  function openDoc(s, p) { session = s; path = p; state = null; compose = null; editing = false; editDraft = null; diskState = null; editBanner = null; reload(false); }
+  function openDoc(s, p) { session = s; path = p; state = null; compose = null; editing = false; editDraft = null; diskState = null; editBanner = null; editSel = null; reload(false); }
 
   // ---- live refresh (Claude -> me): Claude writing the sidecar is a tool call, which already fires an event on the
   // stream the page listens to; on that event we re-read and show the new notes. No background polling — it reacts to
