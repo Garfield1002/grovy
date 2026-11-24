@@ -857,6 +857,10 @@ git; `extensions/overleaf.js` is the UI.
   own message rather than start a merge the phone can't finish — nothing is left half-done. *Push* (`POST push`) stages
   everything (`git add -A`), commits (a default message, or one from the page) when there is something to commit, then
   `git push`; the page confirms it first because it commits the whole working tree.
+* The sheet also lists the folder's `.tex` files (with note counts, from the doc plugin's `list`); tapping one opens it
+  in the document pane to edit/comment/review. The two extensions stay decoupled: `overleaf.js` dispatches a window
+  `grovy:open-doc` `CustomEvent` that `doc.js` listens for (there is no cross-extension call), and it only makes the
+  list tappable when the doc extension is actually on (`grovy.extensions`); otherwise it points to ⋯ → Document notes.
 * **Why this plugin talks to the network and the read-only Git plugin (`plugins/git.py`) doesn't.** Git display runs
   against any repo the user browses to, so it strips everything a hostile `.git/config` could run and never fetches.
   Overleaf runs only in the session's own folder — a directory the user trusted when they started the session, the same

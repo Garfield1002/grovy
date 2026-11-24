@@ -321,6 +321,13 @@ pre.doc-body.doc-tex { white-space:pre-wrap; font-family:ui-monospace,monospace;
     liveTimer = setTimeout(() => { liveTimer = 0; liveRefresh(); }, 1200);
   });
 
+  // Open a document straight in this pane when another built-in extension asks (⋯ → Overleaf's file list dispatches
+  // this). A plain window CustomEvent keeps the two extensions decoupled — no shared handle. Ignored if doc is off.
+  window.addEventListener("grovy:open-doc", e => {
+    const d = (e && e.detail) || {};
+    if (typeof d.path === "string" && d.path) openDoc(d.session || grovy.session, d.path);
+  });
+
   // ---- entry: ⋯ → Document notes
   async function open() {
     const s = grovy.session;

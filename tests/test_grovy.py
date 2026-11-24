@@ -7522,3 +7522,14 @@ class TestExtensionRouteMethods(unittest.TestCase):
 
     def test_doc(self):
         self.check("doc.py", "doc.js")
+
+    def test_overleaf_open_doc_event_matches_doc_listener(self):
+        # overleaf.js opens a file in the document pane by dispatching a window CustomEvent that doc.js listens for.
+        # The event name is a contract between the two files; if it drifts in one, "tap a file to open it" breaks.
+        import re
+        with open(os.path.join(ROOT, "extensions", "overleaf.js")) as f:
+            dispatched = set(re.findall(r'new CustomEvent\("([^"]+)"', f.read()))
+        with open(os.path.join(ROOT, "extensions", "doc.js")) as f:
+            listened = set(re.findall(r'addEventListener\("([^"]+)"', f.read()))
+        self.assertIn("grovy:open-doc", dispatched & listened,
+                      f"open-doc event contract mismatch: overleaf dispatches {dispatched}, doc listens {listened}")

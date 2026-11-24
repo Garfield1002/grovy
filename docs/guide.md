@@ -86,8 +86,8 @@ normal question in the terminal is still there.
   `git status` by default. Best on a wide screen, where the notes sit beside the text.
 - **Overleaf:** ⋯ → Overleaf syncs the session's folder with an Overleaf project over git. Clone your project once (its
   git URL is under Overleaf → Menu → Git) into the folder you start the session in, then Pull to bring down edits made
-  in the browser and Push to send yours up. Edit and comment on the `.tex` files in Document notes, then Push. grovy
-  never sees your Overleaf token — it uses the login you already set up.
+  in the browser and Push to send yours up. The sheet lists the project's `.tex` files — tap one to edit, comment on or
+  review it in the document pane — then Push. grovy never sees your Overleaf token; it uses the login you already set up.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour
   codes such as `#3e5482` show a dot of the colour.
 

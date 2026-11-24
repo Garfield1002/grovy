@@ -1,11 +1,12 @@
 // Overleaf: ⋯ → Overleaf pulls and pushes the git repository the session works in. Overleaf projects can be shared as
 // a git remote (https://git.overleaf.com/<project>), so a project you've cloned into the session's folder syncs with
 // one tap here — Pull brings Overleaf's edits down, Push sends yours up. grovy never sees your Overleaf token: it runs
-// git over the authentication you already set up (your clone, a credential helper or keychain). Review the project's
-// .tex files with ⋯ → Document notes (the same notes flow, now extended to LaTeX).
+// git over the authentication you already set up (your clone, a credential helper or keychain). The sheet also lists
+// the project's .tex files; tapping one opens it in the document pane (extensions/doc.js) to edit, comment on, or have
+// Claude review — grovy asks doc.js to open it via a window "grovy:open-doc" event, so the two stay decoupled.
 //
 // A built-in extension that uses only window.grovy (see context-bar.js). Its data comes from the built-in overleaf
-// plugin (plugins/overleaf.py in the grovy folder), which only ever runs git in the folder the session runs in.
+// plugin (plugins/overleaf.py), and the .tex listing from the doc plugin; it only ever runs git in the session folder.
 // Without that plugin (GROVY_PLUGINS=0, or a daemon started before it existed), ⋯ → Overleaf says why.
 // To turn it off: grovy.disable("overleaf").
 grovy.extension("overleaf", grovy => {
@@ -42,7 +43,14 @@ grovy.extension("overleaf", grovy => {
   border-radius:8px; padding:8px 10px; overflow-wrap:anywhere; max-height:40vh; overflow-y:auto; }
 .ol-out.bad { border:1px solid var(--bad); }
 .ol-dim { color:var(--mut); font-size:13px; margin:0; }
-.ol-warn { color:var(--warn); font-size:13px; margin:0; overflow-wrap:anywhere; }`);
+.ol-warn { color:var(--warn); font-size:13px; margin:0; overflow-wrap:anywhere; }
+.ol-files { display:flex; flex-direction:column; gap:4px; }
+.ol-file { display:flex; align-items:center; gap:8px; text-align:left; width:100%; border:1px solid var(--line);
+  background:var(--card); border-radius:8px; padding:8px 10px; font-size:13px; color:var(--fg); min-height:38px; }
+.ol-file:active { background:var(--code); }
+.ol-file .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  font-family:ui-monospace,monospace; }
+.ol-file .cnt { flex:none; font-size:11.5px; color:var(--acc); }`);
 
   let pluginOff = 0;   // the plugin said it isn't there: wait a minute before asking again (it may be loading)
   async function call(path, body) {
@@ -54,7 +62,34 @@ grovy.extension("overleaf", grovy => {
   const get = (path, args) => call(path + "?" + new URLSearchParams(args));
 
   const note = (msg, cls = "ol-dim") => h("p", {class: cls}, msg);
-  let session = null, st = null, lastOut = null;   // lastOut: {text, bad} from the most recent pull/push
+  let session = null, st = null, lastOut = null, files = [];   // lastOut: {text, bad} from the last pull/push; files: .tex list
+
+  const isTex = p => /\.(tex|latex)$/i.test(p || "");
+  const docOn = () => (grovy.extensions || []).some(e => e.name === "doc" && e.on);
+
+  async function loadFiles() {
+    // The .tex files come from the doc plugin's listing (it already walks the folder and counts notes). Best-effort:
+    // if the doc plugin isn't there, just show none.
+    try {
+      const r = await grovy.api("/api/x/doc/list?" + new URLSearchParams({session, _: Date.now()}));
+      files = (r.files || []).filter(f => isTex(f.path));
+    } catch (e) { files = []; }
+  }
+
+  function openInDoc(path) {
+    // Hand the file to the document pane (extensions/doc.js) via a decoupled window event; it opens it for editing.
+    window.dispatchEvent(new CustomEvent("grovy:open-doc", {detail: {session, path}}));
+  }
+
+  function filesBlock() {
+    if (!files.length) return note("No .tex files in this folder yet.");
+    if (!docOn()) return note("Edit and review these .tex files in ⋯ → Document notes.");
+    return h("div", {},
+      h("span", {class: "ol-label"}, "Edit & review (opens in the document pane)"),
+      h("div", {class: "ol-files"}, ...files.map(f => h("button", {class: "ol-file", onclick: () => openInDoc(f.path)},
+        h("span", {class: "name"}, f.path),
+        f.count ? h("span", {class: "cnt"}, f.count + (f.count > 1 ? " notes" : " note")) : null))));
+  }
 
   function remoteLine(r) {
     if (!r) return note("This repository has no remote — add one (or clone from Overleaf) to pull and push.", "ol-warn");
@@ -97,6 +132,7 @@ grovy.extension("overleaf", grovy => {
     inflight = false;
     if (r.status) st = r.status;
     lastOut = {text: r.output || (r.ok ? "Done." : "Failed."), bad: !r.ok};
+    await loadFiles();   // a pull may have brought new .tex files down
     render({});
   }
 
@@ -124,7 +160,8 @@ grovy.extension("overleaf", grovy => {
           "⬆ Push")),
       working ? note(working) : null,
       lastOut ? h("div", {class: "ol-out" + (lastOut.bad ? " bad" : "")}, lastOut.text) : null,
-      note("Edit and review the project's .tex files in ⋯ → Document notes — pick a file to read it, edit it in place, select a passage to leave a note, or ask Claude to review it. Save there, then Push here."));
+      filesBlock(),
+      files.length && docOn() ? note("Tap a file to read, edit or comment on it. Save there, then Push here.") : null);
     grovy.sheet(body);
   }
 
@@ -140,8 +177,9 @@ grovy.extension("overleaf", grovy => {
     if (r.repo === false) return grovy.sheet(h("h2", {}, "Overleaf"),
       note("This session's folder isn't a git repository. Clone your Overleaf project into it (its git URL is under Overleaf → Menu → Git), then reopen this."));
     session = s; st = r; lastOut = null;
+    await loadFiles();
     render({});
   }
 
   grovy.menu("Overleaf", open, {section: "Conversation", sub: "Pull, push and review LaTeX notes"});
-}, {about: "Pull and push the session's git repository (e.g. an Overleaf project) and review its .tex files (⋯ → Overleaf)."});
+}, {about: "Pull and push the session's git repository (e.g. an Overleaf project), and open its .tex files to edit and review (⋯ → Overleaf)."});
