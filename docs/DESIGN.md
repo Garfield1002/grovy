@@ -792,9 +792,20 @@ the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two co
 * **Editing (LaTeX only).** A `.tex`/`.latex` file has an *Edit* button: it opens in the editor, and *Save* writes it
   to disk (`POST /api/x/doc/write` — the one route that changes the document; Markdown has no *Edit*). The read returns
   a short content hash (`sha`); *Save* sends it back as `base_sha`, and the write is refused (409) when the file changed
-  underneath meanwhile (Claude edited it, or an Overleaf pull landed), rather than silently clobbering it — the page
-  then offers to overwrite anyway (a save with no `base_sha`). A document too large to send whole (truncated on read) is
+  underneath meanwhile (Claude edited it, or an Overleaf pull landed), rather than silently clobbering it. Instead of a
+  blind confirm, the page then re-reads the file and shows a **line diff of what overwriting would destroy** — the
+  on-disk lines in red (lost), the user's lines in green — and offers three ways out: *Overwrite the file* (a save with
+  no `base_sha`), *Use the file* (drop the draft, load the on-disk version into the editor so it becomes the new base),
+  or *Back to editing* (keep the draft; *Save* will show the diff again). The diff trims common head and tail lines
+  cheaply and runs a real LCS over the differing middle, capped (600 lines/side) past which it shows the region as a
+  whole-block replacement. A document too large to send whole (truncated on read) is
   not editable, so the unseen tail can't be lost. Writing never *creates* a file; the file must already exist.
+* **Concurrent-change banner (while editing).** The live read-refresh is suppressed during an edit (it would clobber the
+  draft), so without this a concurrent write would only surface at *Save*. Instead, on each session `update` event (the
+  same debounced signal the read view uses — no new polling) the editor re-reads *only to compare hashes*; when the file
+  changed on disk it raises a non-destructive amber banner above the editor ("changed on disk… Saving will show what
+  you'd overwrite") with a *Review changes* link that opens the same diff. It never touches the textarea, so the draft
+  and caret are untouched; the banner clears when the hashes match again.
 * **Notes are ephemeral.** There is no "resolved" state: *Resolve* on a note deletes it (addressed, or not wanted) —
   the UI's one clear-it action is a `remove`. So nothing accumulates, and the sidecar is kept out of `git status`: the
   first time grovy writes one in a repo, it adds `*.notes.json` to the repo's local, never-committed `.git/info/exclude`
@@ -849,8 +860,8 @@ Markdown punctuation (e.g. a bare URL inside a link) may show "unanchored". grov
 the sidecar; they don't lock against *each other* (only grovy's own writes serialize), so a note the user adds on the
 page in the same instant Claude is rewriting the file by hand could be lost — the window is one request wide, and *Re-read*
 shows the on-disk truth. Editing a `.tex` is guarded by the `base_sha` check (a concurrent edit by Claude or a pull
-makes *Save* refuse rather than clobber), but if the user chooses *overwrite anyway*, that intervening change is lost —
-by their choice. The guard also has a one-request-wide hole of its own: the doc-notes write lock and the Overleaf
+makes *Save* refuse rather than clobber, and the user sees a diff of what the overwrite would destroy before choosing);
+if the user then chooses *Overwrite the file*, that intervening change is lost — by their informed choice. The guard also has a one-request-wide hole of its own: the doc-notes write lock and the Overleaf
 plugin's lock are separate, so an Overleaf *Pull* that lands in the instant between the `base_sha` check and the
 `rename` is not serialized against the save and could be clobbered — the same narrow window as the Claude-edits-mid-save
 case above, and *Re-read* / another *Pull* shows the truth. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started

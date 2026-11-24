@@ -4,7 +4,9 @@
 // notes still anchor to the text you see; Markdown is rendered. LaTeX files are also editable in place: tap Edit to
 // open the same highlighted pane as an editor, change the source, Save (grovy writes the file — the one thing it writes). A
 // save is refused if the file changed on disk meanwhile, so you never silently clobber Claude's or an Overleaf pull's
-// edit. Push the saved file to Overleaf from ⋯ → Overleaf. Markdown stays read-only — you write it in your own editor.
+// edit: instead you see a line diff of what overwriting would destroy and choose to overwrite, take the file's version,
+// or keep editing. While you type, a change on disk raises a non-destructive banner (it never touches your draft).
+// Push the saved file to Overleaf from ⋯ → Overleaf. Markdown stays read-only — you write it in your own editor.
 // The session's Claude can read your notes and add its own (ask it to "review NAME.md and leave notes"); its notes
 // turn up here, and yours turn up for it. Best on a wide screen: the notes sit in a column beside the document.
 //
@@ -65,6 +67,22 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 :is(.doc-tex,.doc-paint) :is(.tag,.attr-name,.builtin,.class-name,.function,.property) { color:var(--warn); }
 :is(.doc-tex,.doc-paint) .deleted { color:var(--bad); } :is(.doc-tex,.doc-paint) .namespace { opacity:.7; }
 .doc-editing { font-size:12px; color:var(--mut); }
+/* A non-destructive banner shown in the editor when the file changes on disk while you type (Claude or an Overleaf
+   pull), and the diff view that Save's "overwrite?" and the banner's "Review changes" open so you see what you'd
+   lose before deciding. */
+.doc-conflict { border:1px solid var(--warn); background:color-mix(in srgb, var(--warn) 12%, var(--card));
+  border-radius:8px; padding:8px 10px; margin:0; }
+.doc-link { border:0; background:none; color:var(--acc); font:inherit; font-weight:700; padding:0; min-height:0;
+  text-decoration:underline; }
+.doc-diff { margin:0; border:1px solid var(--line); border-radius:8px; overflow:auto; background:var(--code);
+  font:12.5px/1.5 ui-monospace,monospace; max-height:58dvh; white-space:pre; -webkit-user-select:text; user-select:text; }
+.doc-diff .d { display:block; padding:0 10px; }
+.doc-diff .d .mk { color:var(--mut); user-select:none; -webkit-user-select:none; }
+.doc-diff .d.add { background:color-mix(in srgb, var(--ok) 16%, transparent); }
+.doc-diff .d.del { background:color-mix(in srgb, var(--bad) 16%, transparent); }
+.doc-diff .d.ctx { color:var(--mut); }
+.doc-difflegend { display:flex; gap:14px; font-size:12px; color:var(--mut); margin:0; flex-wrap:wrap; }
+.doc-difflegend b { font-weight:700; } .doc-difflegend .del b { color:var(--bad); } .doc-difflegend .add b { color:var(--ok); }
 .doc-body mark.doc-hl { background:color-mix(in srgb, var(--warn) 30%, transparent); border-radius:3px;
   padding:0 1px; cursor:pointer; }
 .doc-body mark.doc-hl.sel { background:color-mix(in srgb, var(--warn) 55%, transparent); }
@@ -181,6 +199,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
   // ---- the document view
   let session = null, path = null, state = null, compose = null;   // compose: {quote,prefix} to add, or {reply:id}, or null
   let editing = false, editDraft = null;   // editing a .tex in place; editDraft holds the textarea's text across renders
+  let diskState = null, editBanner = null; // while editing: the re-read state when the file changed on disk, and the banner node
 
   function scroller() { return document.getElementById("sheetbody") || null; }
 
@@ -341,7 +360,115 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     sig = signature(state);
   }
 
-  function startEdit() { editing = true; editDraft = state.text || ""; render(); }
+  function startEdit() { editing = true; editDraft = state.text || ""; diskState = null; editBanner = null; render(); }
+
+  // ---- saving, concurrent-change detection and the overwrite diff
+  // `write` is optimistic-concurrency guarded: the page echoes the hash it opened (`state.sha`); the daemon refuses
+  // (409) if the file changed underneath. Rather than a blind "overwrite?" we re-read the file and show a line diff of
+  // what the overwrite would destroy, so the choice is informed. A save that carries no base hash is unconditional.
+  async function writeText(text, base_sha) {
+    const body = {session, path, text};
+    if (base_sha) body.base_sha = base_sha;
+    return call("write", body);
+  }
+  function endEdit() { editing = false; editDraft = null; diskState = null; editBanner = null; }
+
+  // A line diff of old→new, used to show what overwriting would lose. Common head and tail lines are trimmed cheaply
+  // (O(n)); the differing middle gets a real LCS diff when it's small, else it's shown as a whole-region replacement
+  // (the LCS table is O(n·m), so it's capped). Returns ops [{t:" "|"-"|"+", line}] plus where the change starts.
+  const DIFF_CAP = 600;   // max lines per side of the changed middle before falling back to a block replacement
+  function lcsDiff(a, b) {
+    const n = a.length, m = b.length;
+    const dp = Array.from({length: n + 1}, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    const out = []; let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) { out.push({t: " ", line: a[i]}); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push({t: "-", line: a[i]}); i++; }
+      else { out.push({t: "+", line: b[j]}); j++; }
+    }
+    while (i < n) out.push({t: "-", line: a[i++]});
+    while (j < m) out.push({t: "+", line: b[j++]});
+    return out;
+  }
+  function lineDiff(oldText, newText) {
+    const a = oldText.split("\n"), b = newText.split("\n");
+    let p = 0;
+    while (p < a.length && p < b.length && a[p] === b[p]) p++;
+    let ea = a.length, eb = b.length;
+    while (ea > p && eb > p && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+    const ma = a.slice(p, ea), mb = b.slice(p, eb);
+    const precise = ma.length * mb.length <= DIFF_CAP * DIFF_CAP;
+    const ops = !ma.length && !mb.length ? []
+      : precise ? lcsDiff(ma, mb)
+      : [...ma.map(l => ({t: "-", line: l})), ...mb.map(l => ({t: "+", line: l}))];
+    return {ops, start: p, precise,
+      added: ops.reduce((k, o) => k + (o.t === "+"), 0), removed: ops.reduce((k, o) => k + (o.t === "-"), 0)};
+  }
+  const DIFF_SHOW = 1500;   // diff lines rendered before truncating (the file is already capped at 512 KB)
+  function diffView(theirs, mine) {
+    const d = lineDiff(theirs, mine);
+    const rows = d.ops.slice(0, DIFF_SHOW).map(o =>
+      h("span", {class: "d " + (o.t === "+" ? "add" : o.t === "-" ? "del" : "ctx")},
+        h("span", {class: "mk"}, o.t === " " ? "  " : o.t + " "), o.line));
+    if (d.ops.length > DIFF_SHOW) rows.push(h("span", {class: "d ctx"}, "  … " + (d.ops.length - DIFF_SHOW) + " more lines"));
+    return h("div", {class: "doc-code"}, h("pre", {class: "doc-diff"},
+      d.start ? h("span", {class: "d ctx"}, "  … " + d.start + " unchanged line" + (d.start > 1 ? "s" : "") + " above") : null,
+      ...rows,
+      d.ops.length ? null : h("span", {class: "d ctx"}, "  (no textual difference — only a trailing-newline or encoding change)")));
+  }
+  // The overwrite/merge decision, shown instead of a blind confirm. `fresh` is the file as it is on disk now
+  // (re-read); `mine` is the user's current text. The user picks: overwrite the file with their version, drop their
+  // version for the file's, or go back to editing (their draft is kept in editDraft either way).
+  function openConflict(fresh, mine) {
+    const theirs = fresh.text || "";
+    diskState = fresh;   // the known on-disk divergence; kept so "Back to editing" re-shows the banner
+    const overwrite = async () => {
+      try { await writeText(mine, null); }         // no base hash: unconditional, the user chose to clobber
+      catch (e) { return grovy.say(e.message); }
+      endEdit(); await reload(true);
+    };
+    const useTheirs = () => { state = fresh; editDraft = theirs; diskState = null; renderEdit(); };
+    const back = () => { editDraft = mine; renderEdit(); };
+    grovy.sheet(h("div", {class: "doc-view"},
+      head(null, true),
+      h("p", {class: "doc-warn"}, "The file changed on disk since you opened it — Claude or an Overleaf pull edited it."),
+      h("div", {class: "doc-difflegend"},
+        h("span", {class: "del"}, h("b", {}, "−"), " on disk now, lost if you overwrite"),
+        h("span", {class: "add"}, h("b", {}, "+"), " your version")),
+      diffView(theirs, mine),
+      h("div", {class: "doc-head"},
+        h("button", {class: "doc-btn pri", onclick: overwrite, title: "Write your version, discarding the on-disk changes"}, "Overwrite the file"),
+        h("button", {class: "doc-btn", onclick: useTheirs, title: "Load the file's version into the editor, dropping your edits"}, "Use the file"),
+        h("button", {class: "doc-btn", onclick: back, title: "Keep editing your version"}, "Back to editing"))));
+  }
+
+  // While editing, the read-view live refresh is suppressed (it would clobber the draft), so a concurrent write would
+  // otherwise only surface at Save. On each session event we re-read just to compare hashes and raise a banner — no
+  // new polling (it rides the existing `update` event), and it never touches the textarea.
+  function updateEditBanner() {
+    if (!editBanner) return;
+    if (diskState) {
+      editBanner.replaceChildren(
+        "This file changed on disk since you opened it (Claude or an Overleaf pull). Saving will show what you'd overwrite. ",
+        h("button", {class: "doc-link", onclick: () => {
+          const ta = document.querySelector(".doc-editor");
+          const mine = ta ? ta.value : (editDraft || "");
+          editDraft = mine;
+          if (diskState) openConflict(diskState, mine);
+        }}, "Review changes"));
+      editBanner.hidden = false;
+    } else { editBanner.replaceChildren(); editBanner.hidden = true; }
+  }
+  async function editDiskCheck() {
+    if (!editing || !docOpen() || session !== grovy.session || !state) return;
+    let fresh;
+    try { fresh = await get("read", {session, path, _: Date.now()}); } catch (e) { return; }
+    if (!editing || !docOpen() || session !== grovy.session) return;
+    diskState = fresh.sha && fresh.sha !== state.sha ? fresh : null;
+    updateEditBanner();
+  }
 
   function renderEdit() {
     // The caret and typing live in a transparent textarea; a highlighted, read-only copy sits exactly under it and a
@@ -371,15 +498,17 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     ta.onscroll = sync;
     recolor(); lines();                                                       // open already coloured
     const editor = h("div", {class: "doc-code doc-edit"}, gut, h("div", {class: "doc-ewrap"}, paint, ta));
-    const leave = () => { editing = false; editDraft = null; clearTimeout(hlTimer); };
-    const save = async (force) => {
-      const body = {session, path, text: ta.value};
-      if (!force) body.base_sha = state.sha;
-      try { await call("write", body); }
+    const leave = () => { clearTimeout(hlTimer); endEdit(); };
+    const save = async () => {
+      const mine = ta.value;
+      try { await writeText(mine, state.sha); }
       catch (e) {
-        if (!force && /changed on disk/i.test(e.message)) {
-          if (await grovy.ask("The file changed on disk since you opened it (Claude or an Overleaf pull edited it). Overwrite it with your version?")) return save(true);
-          return;
+        if (/changed on disk/i.test(e.message)) {   // concurrent write: show the diff and let the user decide
+          editDraft = mine;
+          let fresh;
+          try { fresh = await get("read", {session, path, _: Date.now()}); } catch (_) { return grovy.say(e.message); }
+          clearTimeout(hlTimer);
+          return openConflict(fresh, mine);
         }
         return grovy.say(e.message);
       }
@@ -389,16 +518,19 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
       if ((editDraft != null ? editDraft : "") !== (state.text || "") && !(await grovy.ask("Discard your edits?"))) return;
       leave(); render();
     };
+    editBanner = h("p", {class: "doc-warn doc-conflict", hidden: true});
     grovy.sheet(h("div", {class: "doc-view"},
       head(actions(
-        h("button", {class: "doc-btn pri", onclick: () => save(false), title: "Write your changes to the file"}, "Save"),
+        h("button", {class: "doc-btn pri", onclick: save, title: "Write your changes to the file"}, "Save"),
         h("button", {class: "doc-btn", onclick: cancel}, "Cancel")), true),
+      editBanner,
       h("p", {class: "doc-editing"}, "Save writes it to disk. Push it to Overleaf from ⋯ → Overleaf."),
       editor));
+    updateEditBanner();   // re-rendering the editor (e.g. back from the diff) keeps a still-current banner showing
     setTimeout(() => { ta.focus(); sync(); }, 0);
   }
 
-  function openDoc(s, p) { session = s; path = p; state = null; compose = null; editing = false; editDraft = null; reload(false); }
+  function openDoc(s, p) { session = s; path = p; state = null; compose = null; editing = false; editDraft = null; diskState = null; editBanner = null; reload(false); }
 
   // ---- live refresh (Claude -> me): Claude writing the sidecar is a tool call, which already fires an event on the
   // stream the page listens to; on that event we re-read and show the new notes. No background polling — it reacts to
@@ -424,7 +556,9 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
   }
   grovy.on("update", st => {   // st is the open session's state; debounce so a burst of tool calls refreshes once
     if (!st || st.name !== session || !docOpen() || liveTimer) return;
-    liveTimer = setTimeout(() => { liveTimer = 0; liveRefresh(); }, 1200);
+    // While editing we don't refresh (it would clobber the draft) — instead we check whether the file changed on disk
+    // and raise a non-destructive banner; otherwise the read view refreshes in place.
+    liveTimer = setTimeout(() => { liveTimer = 0; editing ? editDiskCheck() : liveRefresh(); }, 1200);
   });
 
   // Open a document straight in this pane when another built-in extension asks (⋯ → Overleaf's file list dispatches

@@ -82,7 +82,9 @@ normal question in the terminal is still there.
   a passage and leave a comment, reply, or clear it once it's handled. Ask Claude to "review NAME.tex and leave notes"
   and its notes appear beside the text as it writes them; your own notes just wait in the file until you ask Claude to
   look. LaTeX opens in a proper code pane — syntax highlighting and line numbers — and you can **edit** it right there:
-  tap Edit, change it, Save, handy for a quick fix on your phone. A Markdown file you keep writing in your own editor. The notes live in a small file next to the document, kept out of
+  tap Edit, change it, Save, handy for a quick fix on your phone. If Claude or an Overleaf pull changed the file while
+  you were editing, you're shown a diff of what saving would overwrite and choose what to keep — nothing is clobbered by
+  surprise. A Markdown file you keep writing in your own editor. The notes live in a small file next to the document, kept out of
   `git status` by default. Best on a wide screen, where the notes sit beside the text.
 - **Overleaf:** ⋯ → Overleaf syncs the session's folder with an Overleaf project over git. Clone your project once (its
   git URL is under Overleaf → Menu → Git) into the folder you start the session in, then Pull to bring down edits made
