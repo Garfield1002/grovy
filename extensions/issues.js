@@ -14,7 +14,10 @@ grovy.extension("issues", grovy => {
 .iss-meta b { color:var(--fg); font-family:ui-monospace,monospace; font-weight:600; }
 .iss-back { display:inline-flex; align-items:center; gap:2px; max-width:100%; margin:0 0 12px; padding:7px 14px 7px 10px;
   border:1px solid var(--line); border-radius:99px; background:var(--card); color:var(--fg); font:inherit; font-size:14px;
-  font-weight:600; min-height:40px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }`);
+  font-weight:600; min-height:40px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+/* title and back pill share a row (the ✕ lives in the top-right, so leave it room) */
+.iss-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0 40px 14px 0; }
+.iss-head h2 { margin:0; } .iss-head .iss-back { margin:0; min-width:0; }`);
   const base = p => p.replace(/\/+$/, "").split("/").pop() || p;
   const buttons = (...b) => h("div", {style: "display:flex;gap:10px;flex-wrap:wrap"}, ...b);
   const btn = (label, cls, run) => h("button", {class: "btn " + cls, onclick: run}, label);
@@ -76,9 +79,14 @@ grovy.extension("issues", grovy => {
     const projectStep = () => grovy.sheet(h("h2", {}, "New issue"), meta(),
       h("div", {class: "lbl"}, "Project"), list, h("div", {class: "row"}, next));
     function issueStep() {
-      // On a multi-project issue the chosen project rides along as a back pill: it names the pick and taps back to change it.
-      grovy.sheet(h("h2", {}, "New issue"),
-        several ? h("button", {class: "iss-back", onclick: projectStep}, "‹ ", base(picked.path)) : meta(),
+      // On a multi-project issue the chosen project rides along as a back pill, inlined with the title to save a
+      // row: it names the pick and taps back to change it. With one project there's no pill, so the title stands
+      // on its own above the explanatory line.
+      const head = several
+        ? h("div", {class: "iss-head"}, h("h2", {}, "New issue"),
+            h("button", {class: "iss-back", onclick: projectStep}, "‹ ", base(picked.path)))
+        : h("h2", {}, "New issue");
+      grovy.sheet(head, several ? null : meta(),
         h("div", {class: "lbl"}, "The issue"), box.el,
         h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, start));
       valid();

@@ -855,8 +855,9 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   sheet, with the on-screen keyboard eating half the viewport, pushed Start far below the fold): first pick the
   project (a **Next** button), then describe the issue (the text box, the Ask toggle and **Start**). With only one
   project there's nothing to pick, so the issue step opens straight away. On the issue step the chosen project rides
-  along as a back pill (`‹ <name>`) that names the pick and taps back to change it; the `grovy.picker` keeps its own
-  selection, so stepping back shows it still highlighted. Driven by `TestIssuesExtension` in node on a fake DOM.
+  along as a back pill (`‹ <name>`) inlined with the title to save a row; it names the pick and taps back to change
+  it; the `grovy.picker` keeps its own selection, so stepping back shows it still highlighted. Driven by
+  `TestIssuesExtension` in node on a fake DOM.
 * The New issue text box is the message box's own component (`grovy.promptBox`, see "Markdown as you type"): the same
   formatting, the ✕ clear, the 📎 attachments, and Ctrl/Cmd+Enter to start the issue (as it sends a message). Files
   are attached before the session exists, so they can't key by it: `POST /api/issues/attachments`
