@@ -812,6 +812,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._upload(m.group(1), urlsplit(self.path).path)
         if urlsplit(self.path).path == "/api/report/screenshot":   # Report's picture of the page (extensions/report.js)
             return self._report_shot()
+        if urlsplit(self.path).path == "/api/issues/attachments":   # a file for a New issue, before its session exists
+            return self._upload_issue()
         m = re.fullmatch(r"/api/sessions/([^/]+)/terminal", urlsplit(self.path).path)
         if m:   # `grovy attach pc:NAME` from the trunk (grovylib/terminal.py)
             return self._terminal(m.group(1))
@@ -943,6 +945,20 @@ class Http(http.server.BaseHTTPRequestHandler):
         except ValueError:
             return self._err(411, "Content-Length required")
         code, res = self.server.store.save_report_shot(self.rfile.read, n)
+        return self._send(code, res if code == 200 else {"error": res})
+
+    def _upload_issue(self):
+        """A New issue's attachment (no session yet): staged in the shared attachments folder, named by absolute
+        path in the issue's first message. Hub only; no peer proxy (New issue works on the hub)."""
+        self.close_connection = True   # an error leaves the body unread
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
+            return self._err(415, "Content-Type must be application/octet-stream")
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self._err(411, "Content-Length required")
+        code, res = self.server.store.save_issue_attachment(unquote(self.headers.get("X-Filename", "")),
+                                                            self.rfile.read, n)
         return self._send(code, res if code == 200 else {"error": res})
 
     def _route_post(self, path, body):

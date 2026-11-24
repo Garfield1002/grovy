@@ -26,20 +26,31 @@ grovy.extension("issues", grovy => {
     try { projects = (await grovy.api("/api/issues/projects")).projects; } catch (e) { return grovy.say(e.message); }
     if (!projects.length) return grovy.say("No project to start an issue in: an issue needs a git repository Claude " +
       "already trusts (run claude once in it on the computer, and accept its trust prompt).");
-    let picked = projects.length === 1 ? projects[0] : null;
-    const text = h("textarea", {class: "field", rows: 4, placeholder: "What to fix, e.g. “the time shown twice above my messages”"});
+    let picked = projects.length === 1 ? projects[0] : null, busy = false;   // one issue per tap, even if the text or project changes
     const ask = h("input", {type: "checkbox"});
     const note = h("div", {class: "note"});
     const start = h("button", {class: "btn allow", disabled: ""}, "Start");
-    let busy = false;   // one issue per tap, even if the text or project changes while it starts
-    const valid = () => { start.disabled = busy || !(picked && text.value.trim()); };
+    // The message box, as its own component: same formatting, 📎 attachments and ✕; Ctrl/Cmd+Enter starts the issue,
+    // like it sends a message. Attachments upload before the session exists (staging), and the first message names them.
+    const box = grovy.promptBox({
+      placeholder: "What to fix, e.g. “the time shown twice above my messages”",
+      upload: async f => {
+        const r = await fetch("/api/issues/attachments", {method: "POST", body: f,
+          headers: {"Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name)}});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || r.statusText);
+        return {path: j.path, size: j.size};
+      },
+      onInput: () => valid(), onAttachments: () => valid(),
+      onSubmit: () => { if (!start.disabled) start.click(); },
+    });
+    const valid = () => { start.disabled = busy || box.hasBusy() || !(picked && (box.input.value.trim() || box.attachments().length)); };
     const list = grovy.picker({
       items: projects, title: p => base(p.path), sub: p => `from ${p.base} · ${p.path}`, recent: p => p.recent,
       selected: picked, placeholder: "Search projects…", onPick: p => { picked = p; valid(); }});
-    text.oninput = valid;
     start.onclick = async () => {
       busy = true; valid(); note.className = "note"; note.textContent = "Making the worktree, starting Claude…";
-      const words = text.value;
+      const words = box.outgoingText();   // the words plus any "Attached: <path>" lines, as the message box composes them
       try {
         const r = await grovy.api("/api/issues", {path: picked.path, text: words, ask: ask.checked});
         grovy.closeSheet();
@@ -55,9 +66,9 @@ grovy.extension("issues", grovy => {
     grovy.sheet(h("h2", {}, "New issue"),
       h("p", {class: "iss-meta", style: "margin-top:0"}, "A branch in a worktree of its own, a session for it. When " +
         "Claude has committed the fix, ⋯ → Finish issue merges it and cleans up."),
-      h("div", {class: "lbl"}, "Project"), list, h("div", {class: "lbl"}, "The issue"), text,
+      h("div", {class: "lbl"}, "Project"), list, h("div", {class: "lbl"}, "The issue"), box.el,
       h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, start));
-    text.focus();
+    box.focus();
   }, {where: "new", sub: "A quick fix in a worktree of its own"});
 
   const draftRebase = base => `Rebase this branch onto ${base}, run the tests, and fix anything that breaks.`;

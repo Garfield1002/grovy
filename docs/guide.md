@@ -67,7 +67,8 @@ normal question in the terminal is still there.
 ## Projects and git
 
 - **Issues:** ＋ → New issue starts Claude on one small fix in a copy of the project of its own (a git worktree, on
-  a new branch). Pick the project from a searchable, sortable list, then say what to fix. When it has committed,
+  a new branch). Pick the project from a searchable, sortable list, then say what to fix in the same box as the
+  message box — same formatting, you can attach files, and Ctrl/Cmd+Enter starts it. When it has committed,
   ⋯ → Finish issue shows the commits; one tap merges them into your main branch and cleans everything up.
 - **Report (for grovy itself):** press **Alt+R**, or hold two fingers on the screen for a moment, to paint over
   anything in grovy's own UI you don't like, add a line about what's wrong, and file it as an issue in your grovy

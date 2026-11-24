@@ -78,6 +78,22 @@ document.addEventListener("DOMContentLoaded",()=>{
  const pu=new Event("paste",{cancelable:true,bubbles:true}); Object.defineProperty(pu,"clipboardData",{value:{getData:t=>t==="text/uri-list"?"# c\r\nhttps://a.b/\r\n":""}});
  el.value=""; el.focus(); el.dispatchEvent(pu); ok("uri-list without comments", el.value==="https://a.b/", JSON.stringify(el.value));
  el.placeholder="Steer Claude…"; ok("placeholder prop", el.dataset.placeholder==="Steer Claude…");
+ // grovy.promptBox: the shared prompt-input component (the composer and the New issue form both build on it)
+ let pbText=null;
+ const pb=promptBox({placeholder:"P", upload:f=>Promise.resolve({path:"/t/a/pic.png",size:3}), onSubmit:t=>{pbText=t;}});
+ document.body.append(pb.el);
+ ok("pbox is a richBox", pb.input.classList.contains("rtbox"));
+ pb.input.value="do **it**"; ok("pbox value", pb.input.value==="do **it**", JSON.stringify(pb.input.value));
+ ok("pbox formats as you type", !!pb.el.querySelector(".rt-b"), pb.el.innerHTML.slice(0,120));
+ pb.input.focus();
+ pb.input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}));
+ ok("pbox plain Enter: no submit", pbText===null, String(pbText));
+ pb.input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",ctrlKey:true,bubbles:true,cancelable:true}));
+ ok("pbox Ctrl+Enter submits outgoing text", pbText==="do **it**", String(pbText));
+ pb.setAttachments([{path:"/t/a/z.txt",name:"z.txt",size:5}]);
+ ok("pbox chip drawn", pb.el.querySelectorAll(".attc").length===1, pb.el.querySelectorAll(".attc").length);
+ ok("pbox outgoing composes attachment", pb.outgoingText()==="do **it**\n\nAttached: /t/a/z.txt", JSON.stringify(pb.outgoingText()));
+ pb.clearAll(); ok("pbox clear empties text and files", pb.input.value==="" && pb.attachments().length===0, JSON.stringify(pb.input.value)+" "+pb.attachments().length);
  const bad=R.filter(r=>!r.startsWith("PASS"));
  const v=document.createElement("pre"); v.id="verdict";
  v.style.cssText="position:fixed;inset:0;z-index:2147483647;margin:0;padding:8px;font-size:12px;background:"+(bad.length?"#ff0000":"#00ff00");

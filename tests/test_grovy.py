@@ -5359,6 +5359,28 @@ class TestHttp(unittest.TestCase):
                 self.assertEqual(shot(png)[0], 401)
         self.assertEqual(os.listdir(os.path.join(top, ".report")), [os.path.basename(path)])
 
+    def test_issue_attachment_upload(self):
+        """A New issue's attachment uploads before any session exists (the composer's upload needs one; this one
+        doesn't): it lands in a staging bucket of its own, its absolute path is readable (the issue session's Claude
+        opens it like any attachment), and it serves back as a thumbnail for the chip on the sheet."""
+        top = os.path.join(tempfile.mkdtemp(dir=TMP), "grovy-i", "attachments")
+        with mock.patch.object(core, "attachments_dir", lambda: top):
+            code, body, _ = self.req("/api/issues/attachments", raw=b"\x89PNG data",
+                                     headers={"Content-Type": "application/octet-stream", "X-Filename": urllib.parse.quote("My photo.png")})
+            self.assertEqual(code, 200, body)
+            res = json.loads(body)
+            bucket = os.path.basename(os.path.dirname(res["path"]))
+            self.assertTrue(bucket.startswith("issue-") and core.valid_name(bucket), bucket)   # a valid, staged bucket name
+            self.assertEqual(os.path.dirname(res["path"]), os.path.join(top, bucket))
+            self.assertTrue(os.path.basename(res["path"]).endswith("-My_photo.png"))
+            with open(res["path"], "rb") as f:
+                self.assertEqual(f.read(), b"\x89PNG data")
+            self.assertEqual(os.stat(res["path"]).st_mode & 0o777, 0o600)
+            code, served, _ = self.req("/api/attachments/%s/%s" % (bucket, os.path.basename(res["path"])))
+            self.assertEqual((code, served), (200, b"\x89PNG data"))   # the chip thumbnail
+            self.assertEqual(self.req("/api/issues/attachments", raw=b"x", headers={"Content-Type": "application/json"})[0], 415)
+            self.assertEqual(self.req("/api/issues/attachments", raw=b"", headers={"Content-Type": "application/octet-stream"})[0], 400)
+
     def test_attachment_thumbnails(self):
         top = os.path.join(tempfile.mkdtemp(dir=TMP), "grovy-t", "attachments")
         with mock.patch.object(core, "attachments_dir", lambda: top):
@@ -6531,6 +6553,73 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(r["https://fr.wikipedia.org/wiki/%C3%89t%C3%A9"], "fr.wikipedia.org/wiki/Été")
         self.assertEqual(r["https://www.com/"], "www.com")          # only a "www." before a real domain goes
         self.assertEqual(r["https://good.com@evil.com/"], "evil.com")   # the host it really goes to
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestIssuesExtension(unittest.TestCase):
+    """extensions/issues.js, run in node on a minimal DOM: the New issue form builds on the shared prompt-input
+    component (grovy.promptBox) and starts the issue from it. The component itself is exercised in a real browser
+    by TestRichBoxBrowser; here a stub stands in for it, so this checks only the form's wiring to the contract."""
+    HARNESS = r"""
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.value = ""; }
+  append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
+  replaceChildren(...ks) { this.kids = []; this.append(...ks); }
+  focus() {} click() { if (this.onclick) this.onclick(); }
+  querySelectorAll(sel) { const out = [], walk = e => { for (const k of e.kids) if (k instanceof El) {
+      if (k.tag === sel) out.push(k); walk(k); } }; walk(this); return out; } }
+const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t)};
+const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
+globalThis.location = {hash: ""};
+globalThis.addEventListener = () => {};
+globalThis.fetch = () => Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})});
+let newIssue = null, pbOpts = null, pb = null;
+const apiCalls = [];
+const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async () => true,
+  menu(label, fn) { if (label === "New issue") newIssue = fn; },
+  sheet() {},
+  api(path, body) { apiCalls.push([path, body]);
+    return Promise.resolve(path === "/api/issues/projects"
+      ? {projects: [{path: "/repo", base: "main"}]} : {queued: true, name: "issue-x"}); },
+  promptBox(opts) {   // the real component (index.html) is browser-tested; this stub honours the same contract
+    pbOpts = opts; pb = {el: new El("div"), input: {value: ""}, _atts: [], _busy: false,
+      hasBusy() { return pb._busy; }, attachments() { return pb._atts; },
+      outgoingText() { return [pb.input.value.trim(), pb._atts.map(a => "Attached: " + a.path).join("\n")].filter(Boolean).join("\n\n"); },
+      setAttachments(l) { pb._atts = l || []; }, clearAll() { pb.input.value = ""; pb._atts = []; }, focus() {}};
+    return pb; },
+  extension(name, setup) { setup(grovy); }};
+"""
+
+    def run_issues(self, body):
+        with open(os.path.join(ROOT, "extensions", "issues.js"), encoding="utf-8") as f:
+            src = f.read()
+        out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_new_issue_starts_from_the_prompt_box(self):
+        """The form uses grovy.promptBox, Start is gated on it, Ctrl/Cmd+Enter (the box's onSubmit) starts the issue,
+        and the issue text is the box's outgoingText — so attachments ride along as "Attached:" lines, exactly as a
+        sent message composes them. Regression: the form was a bare <textarea> with none of this."""
+        r = self.run_issues(r"""
+(async () => {
+  await newIssue();
+  const post = () => apiCalls.filter(c => c[0] === "/api/issues").map(c => c[1].text);
+  const usesBox = !!(pbOpts && pb);
+  // empty: Start disabled; Ctrl+Enter (onSubmit) does nothing
+  pbOpts.onSubmit();
+  const startedEmpty = post().length;
+  // type: onInput re-validates and enables Start
+  pb.input.value = "fix the thing"; pbOpts.onInput();
+  // attach a file: it rides along in the composed text
+  pb.setAttachments([{path: "/tmp/at/z.txt", name: "z.txt", size: 5}]); pbOpts.onAttachments();
+  pbOpts.onSubmit();   // Ctrl/Cmd+Enter
+  await new Promise(r => setTimeout(r, 0));
+  console.log(JSON.stringify({usesBox, startedEmpty, texts: post()}));
+})();""")
+        self.assertTrue(r["usesBox"], "the New issue form doesn't use grovy.promptBox")
+        self.assertEqual(r["startedEmpty"], 0)                     # nothing typed: Ctrl+Enter must not start
+        self.assertEqual(len(r["texts"]), 1)                       # typed then Ctrl+Enter: one issue
+        self.assertEqual(r["texts"][0], "fix the thing\n\nAttached: /tmp/at/z.txt")   # words + attachment, like a message
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

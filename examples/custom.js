@@ -22,6 +22,12 @@
      grovy.session, grovy.state         the open session's name (null on the home screen) / a copy of its state
      grovy.draft(text)                  put text in the message box for you to send
      grovy.send(text)                   send now, like the Send button (send hooks apply; false if one stopped it)
+     grovy.promptBox(opts)              the message box as a component: markdown-as-you-type, a 📎 attach button
+                                        (upload + file chips), a ✕ clear button, Ctrl/Cmd+Enter to submit. opts:
+                                        placeholder, label, upload(file)->Promise<{path,name,size}>, onSubmit(text,
+                                        atts), onInput(), onAttachments(). Returns {el, input, focus(), clearAll(),
+                                        attachments(), outgoingText(), setAttachments(list), hasBusy()}; put .el in
+                                        your UI (e.g. a sheet). The New issue form is built with it.
 
      grovy.widget(type, render)         a ```widget type Claude can draw: render(spec) returns nodes, and throws an
                                         Error with a readable message for bad input. Tell Claude about it in

@@ -92,6 +92,13 @@ class Attachments:
                 return 404, "no such session"
         return save_file(name, filename, read, size)
 
+    def save_issue_attachment(self, filename, read, size):
+        """A file attached to a New issue before its session exists (there is none to key it by). It lands in a
+        staging bucket of its own ("issue-<hex>", a valid name that serves back from /api/attachments/) in the same
+        shared attachments folder; the issue's first message names its absolute path, which the new session's Claude
+        reads like any other attachment. Pruned by TTL as usual."""
+        return save_file("issue-" + secrets.token_hex(8), filename, read, size)
+
     def save_report_shot(self, read, size):
         """The screenshot Report takes of the page (extensions/report.js), saved before its issue session exists, in
         the attachments folder every session may read. ".report" can't be a session's name, so never clashes."""
@@ -102,7 +109,6 @@ class Attachments:
             return 400, "not a PNG"
         first = [head]
         return save_file(".report", "screenshot.png", lambda n: first.pop() if first else read(n), size)
-
 
     def read_attachment(self, name, filename, images=False):
         """An image the phone sent (thumbnails), or with images=True one Claude kept with `grovy image` (image

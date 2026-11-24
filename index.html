@@ -361,12 +361,13 @@ mark { background:color-mix(in srgb, var(--warn) 35%, transparent); color:inheri
 textarea, #input { flex:1; font:inherit; font-size:16px; padding:11px 14px; border-radius:22px; border:1px solid var(--line);
   background:var(--card); color:var(--fg); min-height:46px; max-height:40vh; resize:none; outline:none; }
 textarea:focus, #input:focus { border-color:var(--mut); }
-/* the message box: markdown shown as you type, the markers kept (richBox) */
-#input { overflow-y:auto; white-space:pre-wrap; overflow-wrap:anywhere; cursor:text; line-height:1.4; }
-#input:empty::before { content:attr(data-placeholder); content:attr(data-placeholder) / ""; color:var(--mut); pointer-events:none; }
-#input .rt-mk { color:var(--mut); } #input .rt-b, #input .rt-h { font-weight:700; } #input .rt-i { font-style:italic; }
-#input .rt-s { text-decoration:line-through; } #input .rt-q { color:var(--mut); } #input .rt-l { color:var(--acc); }
-#input :is(.rt-c, .rt-cb) { font:.88em/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--code); border-radius:4px; }
+/* the message box: markdown shown as you type, the markers kept (richBox); .rtbox is shared by every richBox */
+#input { overflow-y:auto; }
+.rtbox { white-space:pre-wrap; overflow-wrap:anywhere; cursor:text; line-height:1.4; }
+.rtbox:empty::before { content:attr(data-placeholder); content:attr(data-placeholder) / ""; color:var(--mut); pointer-events:none; }
+.rtbox .rt-mk { color:var(--mut); } .rtbox .rt-b, .rtbox .rt-h { font-weight:700; } .rtbox .rt-i { font-style:italic; }
+.rtbox .rt-s { text-decoration:line-through; } .rtbox .rt-q { color:var(--mut); } .rtbox .rt-l { color:var(--acc); }
+.rtbox :is(.rt-c, .rt-cb) { font:.88em/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--code); border-radius:4px; }
 #send { width:46px; height:46px; border-radius:50%; border:0; background:var(--acc); color:#fff; flex:none;
   display:grid; place-items:center; }
 #send:disabled { opacity:.35; }
@@ -400,6 +401,13 @@ body.fulledit { overflow:hidden; }
   border:1px solid var(--line); border-radius:99px; padding:2px 2px 2px 10px; }
 .attc span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .attc.busy { opacity:.6; padding-right:10px; }
 .attc button { border:0; background:none; color:var(--mut); min-width:30px; min-height:30px; flex:none; }
+.attc img { width:28px; height:28px; border-radius:6px; object-fit:cover; }
+/* grovy.promptBox outside the composer (e.g. the New issue sheet): the same box, standing on its own */
+.pbox { display:flex; flex-direction:column; }
+.pbox .attrow { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 8px; } .pbox .attrow:empty { display:none; }
+.pbox-input { flex:1; font:inherit; font-size:16px; padding:11px 44px 11px 14px; border-radius:16px; border:1px solid var(--line);
+  background:var(--card); color:var(--fg); min-height:72px; max-height:40vh; overflow-y:auto; outline:none; }
+.pbox-input:focus { border-color:var(--mut); }
 .attl { display:flex; width:fit-content; max-width:100%; margin:4px 0; font-size:13.5px; padding:3px 10px; border-radius:8px;
   background:color-mix(in srgb, var(--fg) 7%, transparent); overflow-wrap:anywhere; }
 /* one button, three jobs: send; steer (Claude is working and you typed something: blue, it gets it at its next step);
@@ -1575,6 +1583,7 @@ function richSegs(text) {
 // Enter, paste and undo are its own: what a browser would insert there (divs, rich HTML, an undo stack that points
 // at nodes a re-render replaced) isn't text.
 function richBox(el) {
+  el.classList.add("rtbox");   // the shared formatting styles (markers, code, placeholder), wherever the box is used
   try { el.contentEditable = "plaintext-only"; } catch (e) { el.contentEditable = "true"; }   // older browsers
   // A <br> that ends the box or a line a browser added (<div>…<br></div>) is its padding, there so an empty last line
   // shows: no newline of the user's (ours, after a real last newline, is marked data-end).
@@ -1766,8 +1775,92 @@ function richBox(el) {
   return el;
 }
 
+// A prompt input: the richBox formatting box, a 📎 attach button (upload + file chips), a ✕ clear button, and
+// Ctrl/Cmd+Enter to submit. The message box below and the New issue form (extensions/issues.js, via grovy.promptBox)
+// are the same component; only the chrome around it differs (the composer adds send/steer/stop, slash commands and
+// per-session drafts). opts: placeholder, label, upload(file)->Promise<{path,name,size}>, onSubmit(text, atts),
+// onInput(), onAttachments(), thumb(path)->url. With opts.els ({input, attach, clear, file, atts}) it wires those
+// elements (the composer's, already in the page); without, it builds its own subtree, returned as .el.
+function promptBox(opts = {}) {
+  const thumb = opts.thumb || attUrl;
+  const icon = (w, ...d) => sv("svg", {viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": w,
+    "stroke-linecap": "round", "stroke-linejoin": "round"}, ...d.map(p => sv("path", {d: p})));
+  let input, attachBtn, clearBtn, fileInput, attsEl, el = null;
+  if (opts.els) {
+    ({input, attach: attachBtn, clear: clearBtn, file: fileInput, atts: attsEl} = opts.els);
+  } else {
+    input = h("div", {contenteditable: "true", role: "textbox", "aria-multiline": "true",
+      "aria-label": opts.label || "Message", class: "pbox-input", "data-placeholder": opts.placeholder || ""});
+    attachBtn = h("button", {type: "button", class: "tbtn", "aria-label": "Attach files"},
+      icon(2, "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"));
+    clearBtn = h("button", {type: "button", class: "tbtn hidden", "aria-label": "Clear"}, icon(2.2, "M18 6L6 18M6 6l12 12"));
+    fileInput = h("input", {type: "file", multiple: "", class: "hidden"});
+    attsEl = h("div", {class: "attrow"});
+    el = h("div", {class: "pbox"}, attsEl, h("div", {class: "tbox"}, input, attachBtn, clearBtn), fileInput);
+  }
+  input = richBox(input);
+  if (opts.placeholder != null) input.placeholder = opts.placeholder;
+  let atts = [], gen = 0;
+  const uploaded = () => atts.filter(a => a.path);
+  const outgoingText = () => [input.value.trim(), uploaded().map(a => "Attached: " + a.path).join("\n")].filter(Boolean).join("\n\n");
+  const toggle = () => {   // the paperclip shows while the box is empty (files go before the words), a cross once there's text
+    attachBtn.classList.toggle("hidden", input.value !== "");
+    clearBtn.classList.toggle("hidden", input.value === "");
+  };
+  const draw = () => {
+    attsEl.replaceChildren(...atts.map(a => h("span", {class: "attc" + (a.busy ? " busy" : "")},
+      ...(a.path && IMAGE.test(a.path) ? [h("img", {src: thumb(a.path), alt: ""})] : []),
+      h("span", {}, (a.path && IMAGE.test(a.path) ? "" : "📎 ") + a.name + (a.busy ? " · uploading…" : " · " + fmtSize(a.size))),
+      ...(a.busy ? [] : [h("button", {type: "button", "aria-label": "Remove " + a.name,
+        onclick: () => { atts = atts.filter(x => x !== a); changed(); }}, "✕")]))));
+    toggle();
+  };
+  const changed = () => { draw(); if (opts.onAttachments) opts.onAttachments(); };
+  // replacing the list (the composer switching session) bumps gen, so an upload that lands after the switch is dropped
+  const setAttachments = list => { gen++; atts = Array.isArray(list) ? list.filter(a => a && a.path).map(a => ({...a})) : []; changed(); };
+  const add = files => {
+    for (const f of [...files]) {
+      const a = {name: f.name, busy: true}, g = gen;
+      atts.push(a); draw();
+      Promise.resolve(opts.upload ? opts.upload(f) : Promise.reject(new Error("attachments aren't accepted here")))
+        .then(r => { if (g === gen) Object.assign(a, {busy: false, path: r.path, size: r.size}); })
+        .catch(e => { if (g === gen) { atts = atts.filter(x => x !== a); say(`${f.name} not attached: ${e.message}`); } })
+        .finally(() => { if (g === gen) changed(); });
+    }
+  };
+  attachBtn.onclick = () => { if (!input.value) fileInput.click(); };   // attachments come before the message
+  clearBtn.onclick = () => { input.value = ""; gen++; atts = []; draw(); if (opts.onInput) opts.onInput(); if (opts.onAttachments) opts.onAttachments(); input.focus(); };
+  fileInput.onchange = () => { const fs = [...fileInput.files]; fileInput.value = ""; add(fs); };
+  input.addEventListener("input", () => { toggle(); if (opts.onInput) opts.onInput(); });
+  input.addEventListener("keydown", e => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+      e.preventDefault();
+      if (opts.onSubmit) opts.onSubmit(outgoingText(), uploaded());
+    }
+  });
+  toggle();
+  return {el, input, attach: attachBtn, clear: clearBtn,
+    attachments: uploaded, hasBusy: () => atts.some(a => a.busy),
+    setAttachments, outgoingText, sync: toggle,
+    clearAll: () => { input.value = ""; gen++; atts = []; changed(); },
+    focus: o => input.focus(o)};
+}
+
 // ---------------------------------------------------------------- composer
-const input = richBox($("input"));
+const box = promptBox({
+  els: {input: $("input"), attach: $("attach"), clear: $("clear"), file: $("file"), atts: $("atts")},
+  upload: async f => {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(view)}/attachments`, {method: "POST", body: f,
+      headers: {"Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name)}});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    return {path: j.path, size: j.size};
+  },
+  onInput: () => { try { localStorage.setItem(draftKey(), input.value); } catch (e) {} autosize(true); picker(); syncSend(); $("quick").classList.toggle("hold", !!input.value.trim()); },
+  onAttachments: () => { saveAtts(); syncSend(); },
+  onSubmit: () => { if (!$("send").disabled) sendNow(); },
+});
+const input = box.input;
 const draftKey = () => "grovy-draft:" + view;
 // A long message gets the whole screen: by itself once it outgrows the box (unless shrunk back for this draft), or
 // with the ⤢ button that shows from a few lines on. It goes back to the small box when sent, cleared or left.
@@ -1809,22 +1902,17 @@ function autosize(grow) {   // also swaps the text box's paperclip (empty) for i
     if (grow && input.value && input.scrollHeight + 2 > max && !shrunk) setFull(true);
   }
   $("expand").classList.toggle("hidden", !isFull() && input.scrollHeight <= 90);   // from about three lines
-  $("attach").classList.toggle("hidden", input.value !== "");
-  $("clear").classList.toggle("hidden", input.value === "");
+  box.sync();   // the box's own paperclip/cross swap
 }
 $("expand").onclick = () => {
   const on = !isFull();
   shrunk = !on; setFull(on); autosize();
   if (on) input.focus({preventScroll: true});   // shrinking mustn't pop the keyboard
 };
-$("clear").onclick = () => {
-  input.value = ""; try { localStorage.removeItem(draftKey()); } catch (e) {}
-  autosize(); picker(); input.focus();
-};
-input.addEventListener("input", () => { try { localStorage.setItem(draftKey(), input.value); } catch (e) {} autosize(true); });
+// the box's ✕ (box.clearAll via onInput below) also drops this session's saved draft
 let canStop = false;   // Claude is working with no dialog pending: an empty box turns Send into Stop
 function syncSend() {
-  const typed = !!input.value.trim() || atts.some(a => a.path);
+  const typed = !!input.value.trim() || box.attachments().length;
   const mode = canStop && !typed ? "stop" : cur && cur.state === "working" ? "steer" : "send";
   const b = $("send");
   b.classList.toggle("stop", mode === "stop"); b.classList.toggle("steer", mode === "steer");
@@ -1832,13 +1920,12 @@ function syncSend() {
   const lbl = b.getAttribute("aria-label");   // the shortcut sends (not stop/interrupt), and only a keyboard has it
   b.title = mode !== "stop" && finePointer.matches ? lbl + " (" + comboLabel("Ctrl+Enter") + ")" : lbl;
 }
-input.addEventListener("input", syncSend);
 $("send").onclick = () => $("send").classList.contains("stop") ? interrupt() : sendNow();
 async function sendNow() {
-  if (atts.some(a => a.busy)) return say("Wait for the attachments to finish uploading.");
-  const files = atts.filter(a => a.path), typed = input.value;
+  if (box.hasBusy()) return say("Wait for the attachments to finish uploading.");
+  const files = box.attachments(), typed = input.value;
   if ((!typed.trim() && !files.length) || !view) return;
-  let text = [typed.trim(), files.map(a => "Attached: " + a.path).join("\n")].filter(Boolean).join("\n\n");
+  let text = box.outgoingText();
   text = sendHooks(text);   // extensions may change the text, or keep it from being sent
   if (text == null) return;
   if (files.length && /^[/!]/.test(text.trimStart()))   // checked on what is sent, after the extensions
@@ -1857,8 +1944,7 @@ async function sendNow() {
   $("send").disabled = true;
   try {
     await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text, force});
-    input.value = ""; try { localStorage.removeItem(draftKey()); } catch (e) {} autosize(); $("picker").replaceChildren();
-    atts = []; saveAtts(); drawAtts();
+    box.clearAll(); try { localStorage.removeItem(draftKey()); } catch (e) {} autosize(); $("picker").replaceChildren();
     first = true;   // jump to the bottom to show the outgoing message
   } catch (e) { say("Not sent: " + e.message); }
   $("send").disabled = false;
@@ -1899,43 +1985,18 @@ addEventListener("resize", syncToBottom);
 $("tobottom").onclick = () => scrollTo({top: document.documentElement.scrollHeight, behavior: "smooth"});
 
 // ---------------------------------------------------------------- attachments
-// Each file is uploaded as soon as it's picked, into a private temp folder every session may read; the message
-// then names their paths ("Attached: /path"), and Claude opens them with its own tools.
-let atts = [];   // {name, path, size} once uploaded, {name, busy: true} while uploading; per session, kept with the draft
+// The box (promptBox, above) owns the paperclip, the upload, the chips and the ✕; the composer only keeps this
+// session's uploaded files with its draft (localStorage) and restores them on the next visit. Each file is uploaded
+// as soon as it's picked, into a private temp folder every session may read; the sent message names their paths
+// ("Attached: /path"), and Claude opens them with its own tools.
 const attKey = () => "grovy-att:" + view;
-function saveAtts() { try { localStorage.setItem(attKey(), JSON.stringify(atts.filter(a => a.path))); } catch (e) {} }
+function saveAtts() { try { localStorage.setItem(attKey(), JSON.stringify(box.attachments())); } catch (e) {} }
 function loadAtts() {
-  try { atts = JSON.parse(localStorage.getItem(attKey()) || "[]"); } catch (e) { atts = []; }
-  if (!Array.isArray(atts)) atts = [];
-  drawAtts();
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(attKey()) || "[]"); } catch (e) { saved = []; }
+  box.setAttachments(Array.isArray(saved) ? saved : []);
 }
 const fmtSize = n => n < 1048576 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / 1048576).toFixed(1) + " MB";
-function drawAtts() {
-  syncSend();
-  $("atts").replaceChildren(...atts.map(a => h("span", {class: "attc" + (a.busy ? " busy" : "")},
-    ...(a.path && IMAGE.test(a.path) ? [h("img", {src: attUrl(a.path), alt: ""})] : []),
-    h("span", {}, (a.path && IMAGE.test(a.path) ? "" : "📎 ") + a.name + (a.busy ? " · uploading…" : " · " + fmtSize(a.size))),
-    ...(a.busy ? [] : [h("button", {"aria-label": "Remove " + a.name,
-      onclick: () => { atts = atts.filter(x => x !== a); saveAtts(); drawAtts(); }}, "✕")]))));
-}
-$("attach").onclick = () => { if (!input.value) $("file").click(); };   // attachments come before the message
-$("file").onchange = () => {
-  const files = [...$("file").files], target = view;
-  $("file").value = "";
-  for (const f of files) {
-    const a = {name: f.name, busy: true};
-    atts.push(a); drawAtts();
-    fetch(`/api/sessions/${encodeURIComponent(target)}/attachments`, {method: "POST", body: f,
-      headers: {"Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name)}})
-      .then(async r => {
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(j.error || r.statusText);
-        Object.assign(a, {busy: false, path: j.path, size: j.size});
-      })
-      .catch(e => { atts = atts.filter(x => x !== a); say(`${f.name} not attached: ${e.message}`); })
-      .finally(() => { if (view === target) { saveAtts(); drawAtts(); } });
-  }
-};
 
 // ---------------------------------------------------------------- slash commands
 // The picker offers only commands that are safe from the phone (skills, custom commands, /clear, /compact).
@@ -1955,8 +2016,7 @@ function picker() {
     }}, h("b", {}, "/" + c.name), c.description ? h("span", {}, c.description) : null))
     : [h("div", {class: "sys"}, "No phone-safe command matches. Menus like /model need the terminal.")]));
 }
-input.addEventListener("input", picker);
-input.addEventListener("input", () => $("quick").classList.toggle("hold", !!input.value.trim()));
+// (the box's onInput runs picker() and the quick-reply hold; see `const box = promptBox` above)
 
 // ---------------------------------------------------------------- quoting a selection
 // Selecting conversation text shows a Quote button docked above the message box. Copy is left to the system's
@@ -2761,7 +2821,7 @@ input.addEventListener("keydown", e => {
     e.preventDefault(); (hits[i < 0 ? 0 : i]).click();   // Tab or Enter completes the highlighted command (the first by default)
     return;
   }
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (!$("send").disabled) sendNow(); return; }
+  // Ctrl/Cmd+Enter to send is the box's own (promptBox, onSubmit); here we only drive the slash-command picker and Esc
   if (e.key === "Escape" && !sheetOpen() && !viewing) {
     if ($("picker").childElementCount) $("picker").replaceChildren();
     else if (isFull()) $("expand").click();
@@ -2992,6 +3052,17 @@ window.grovy = Object.freeze({
   slot(name) {   // a place in the page to put your own things: "composer" (above the message box, below the replies)
     if (!SLOTS[name]) throw new Error(`grovy.slot: unknown slot "${name}" (${Object.keys(SLOTS).join(", ")})`);
     return $(SLOTS[name]);
+  },
+  // the message box as a reusable component (the same one grovy uses): the markdown-as-you-type box, a 📎 attach
+  // button with upload + file chips, a ✕ clear button, and Ctrl/Cmd+Enter to submit. Returns {el, input, focus(),
+  // clearAll(), attachments(), outgoingText(), setAttachments(list), hasBusy(), sync()}; put .el in your own UI.
+  // opts: placeholder, label, upload(file)->Promise<{path,name,size}>, onSubmit(text, atts), onInput(),
+  // onAttachments(), thumb(path)->url. See extensions/issues.js and examples/custom.js.
+  promptBox(opts = {}) {
+    if (opts == null || typeof opts !== "object") throw new Error("grovy.promptBox: opts must be an object");
+    for (const k of ["upload", "onSubmit", "onInput", "onAttachments", "thumb"]) if (opts[k] != null) fnArg(opts[k], "grovy.promptBox " + k);
+    return promptBox({placeholder: opts.placeholder, label: opts.label, upload: opts.upload, thumb: opts.thumb,
+      onSubmit: opts.onSubmit, onInput: opts.onInput, onAttachments: opts.onAttachments});   // no els: builds its own box
   },
   get session() { return view; },                                    // the open session's name, or null on the home screen
   get state() { return cur ? structuredClone(cur) : null; },          // a copy of its state, as grovyd sent it
