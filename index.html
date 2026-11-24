@@ -237,8 +237,10 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 @keyframes popin { from { opacity:0; transform:scale(.97) } to { opacity:1; transform:none } }
 /* a tall reading pane (grovy.sheet({pane:true}, …)): near-full-height on a phone, a full-height column pinned to
    the right on a wide screen — room to read long content such as a file's text. */
-#sheet.pane { align-items:stretch; }
-#sheet.pane .panel { max-height:100%; }
+/* On a phone the pane is a bottom sheet taller than the rest (the grab handle at its top cues it), but it must not
+   fill the whole height: a strip of backdrop has to stay above it, since tapping that strip is how a phone closes a
+   sheet (there is no ✕ or Esc). A wide screen overrides this to a full-height side panel below. */
+#sheet.pane .panel { max-height:90vh; }
 /* On a wide screen the reading pane is a side panel, not a modal dialog: it sits to the right while the conversation
    reflows into the space on its left (body.paneopen padding) and stays lit and usable. The sheet's backdrop is
    transparent and lets clicks through (pointer-events:none), so clicking the conversation doesn't close the pane —

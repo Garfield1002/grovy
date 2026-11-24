@@ -688,8 +688,9 @@ The built-in extension `extensions/git.js` uses it:
   `index.html`), with room for long files. On a wide screen that pane is a *side panel*, not a modal: the conversation
   reflows into the space to its left (`body.paneopen` padding) and stays lit and usable — you can scroll, select and
   quote it while the file is open — and the pane's backdrop lets clicks through, so only ✕ or Esc close it. On a phone
-  it is a near-full-height modal sheet. The file's text is selectable (the line-number gutter is not, so a copy skips
-  it); selecting it offers Quote and Copy (the floating bar with a mouse), and a quote is attributed to the file's
+  it is a near-full-height modal sheet, closed like any other sheet by tapping the strip of backdrop that stays above
+  it (there is no ✕ or Esc there, so the pane must never fill the whole height). The file's text is selectable (the
+  line-number gutter is not, so a copy skips it); selecting it offers Quote and Copy (the floating bar with a mouse), and a quote is attributed to the file's
   path. The text is syntax-highlighted by Prism (vendored as `extensions/prism.js`, a plain library — not a
   `grovy.extension` — inlined like grovy's own scripts and loaded before any file opens; see `CLAUDE.md` for how it
   is vendored). `git.js` maps the file extension to a Prism language, calls `Prism.tokenize`, and builds the spans
