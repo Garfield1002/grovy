@@ -49,6 +49,9 @@ grovy.extension("overleaf", grovy => {
     try { const r = await grovy.api("/api/x/overleaf/" + path, body); pluginOff = 0; return r; }
     catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
   }
+  // status is a GET route: its args go in the query string. A body would make grovy.api send a POST, which 404s (the
+  // same bug the doc extension had); pull/push are POST and keep using call() with a body.
+  const get = (path, args) => call(path + "?" + new URLSearchParams(args));
 
   const note = (msg, cls = "ol-dim") => h("p", {class: cls}, msg);
   let session = null, st = null, lastOut = null;   // lastOut: {text, bad} from the most recent pull/push
@@ -80,13 +83,18 @@ grovy.extension("overleaf", grovy => {
       h("ul", {}, ...st.dirty.map(f => h("li", {}, h("span", {class: "st"}, (f.status || "").replace(/ /g, "·")), f.path))));
   }
 
+  let inflight = false;   // one pull/push at a time: guards a double-tap before the confirm dialog disables the buttons
   async function act(kind, body, confirmMsg) {
+    if (inflight) return;
     if (confirmMsg && !(await grovy.ask(confirmMsg))) return;
+    if (inflight) return;
+    inflight = true;
     lastOut = null;
     render({working: kind === "pull" ? "Pulling from Overleaf…" : "Pushing to Overleaf…"});
     let r;
     try { r = await call(kind, body); }
-    catch (e) { lastOut = {text: e.message, bad: true}; return render({}); }
+    catch (e) { lastOut = {text: e.message, bad: true}; inflight = false; return render({}); }
+    inflight = false;
     if (r.status) st = r.status;
     lastOut = {text: r.output || (r.ok ? "Done." : "Failed."), bad: !r.ok};
     render({});
@@ -126,7 +134,7 @@ grovy.extension("overleaf", grovy => {
     if (Date.now() < pluginOff) return grovy.sheet(h("h2", {}, "Overleaf"), note("The Overleaf plugin isn't available."));
     grovy.sheet(h("h2", {}, "Overleaf"), note("Loading…"));
     let r;
-    try { r = await call("status", {session: s, _: Date.now()}); }
+    try { r = await get("status", {session: s, _: Date.now()}); }
     catch (e) { return grovy.sheet(h("h2", {}, "Overleaf"), note(/not found/i.test(e.message) ? "The Overleaf plugin isn't loaded." : e.message, "ol-warn")); }
     if (r.repo === null) return grovy.sheet(h("h2", {}, "Overleaf"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
     if (r.repo === false) return grovy.sheet(h("h2", {}, "Overleaf"),

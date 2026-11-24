@@ -406,10 +406,17 @@ def setup(grovy):
         if cut:
             text = text.rstrip("�")
         obj, err = load_notes(cwd, rel)
-        # Editable only when it's a .tex/.latex file and we have all of it: saving a truncated document would drop the
-        # tail that was never sent to the page. `sha` is the fingerprint the page echoes back on save (see `write`).
+        # Editable only when it's a .tex/.latex file, we have all of it (saving a truncated document would drop the
+        # unseen tail), and it is valid UTF-8 (the editor is UTF-8, so saving a latin-1/binary file back would replace
+        # its bytes with U+FFFD and lose data). `sha` is the fingerprint the page echoes back on save (see `write`).
+        editable = is_editable(rel) and not cut
+        if editable:
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                editable = False
         return {"path": rel, "text": text, "truncated": cut, "comments": comments_list(obj), "notes_error": err,
-                "editable": is_editable(rel) and not cut, "sha": content_sha(text)}
+                "editable": editable, "sha": content_sha(text)}
 
     @grovy.route("POST", "write")
     @answer

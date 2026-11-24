@@ -834,8 +834,11 @@ the sidecar; they don't lock against *each other* (only grovy's own writes seria
 page in the same instant Claude is rewriting the file by hand could be lost — the window is one request wide, and *Re-read*
 shows the on-disk truth. Editing a `.tex` is guarded by the `base_sha` check (a concurrent edit by Claude or a pull
 makes *Save* refuse rather than clobber), but if the user chooses *overwrite anyway*, that intervening change is lost —
-by their choice. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started before it existed) ⋯ → Document
-notes says so.
+by their choice. The guard also has a one-request-wide hole of its own: the doc-notes write lock and the Overleaf
+plugin's lock are separate, so an Overleaf *Pull* that lands in the instant between the `base_sha` check and the
+`rename` is not serialized against the save and could be clobbered — the same narrow window as the Claude-edits-mid-save
+case above, and *Re-read* / another *Pull* shows the truth. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started
+before it existed) ⋯ → Document notes says so.
 
 **Overleaf.** Pull and push the git repository a session works in, for syncing an Overleaf project (⋯ → Overleaf).
 Overleaf projects can be shared as a git remote (`https://git.overleaf.com/<project>`), so a project cloned into the

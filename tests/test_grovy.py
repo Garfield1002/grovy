@@ -7150,6 +7150,17 @@ class TestDocPlugin(unittest.TestCase):
         with open(os.path.join(outside, "target.tex"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "outside\n")   # the symlink target is untouched
 
+    def test_non_utf8_tex_is_not_editable(self):
+        # A latin-1/binary .tex read with errors="replace" would, if saved back by the UTF-8 editor, have its bytes
+        # turned into U+FFFD and lost — so it is reported not editable (no Edit button).
+        with open(os.path.join(self.dir, "bad.tex"), "wb") as f:
+            f.write(b"\\section{caf\xe9}\n")   # 0xe9 is not valid UTF-8
+        r = self.ok(self.call("GET", "read", path="bad.tex"))
+        self.assertFalse(r["editable"])
+        with open(os.path.join(self.dir, "ok.tex"), "wb") as f:
+            f.write("\\section{café}\n".encode("utf-8"))
+        self.assertTrue(self.ok(self.call("GET", "read", path="ok.tex"))["editable"])
+
     def test_claude_authored_sidecar_is_read(self):
         self.write("plan.md", "# Plan\n")
         self.write("plan.notes.json", json.dumps({"doc": "plan.md", "comments": [
@@ -7414,6 +7425,18 @@ class TestOverleafPlugin(StoreCase):
         self.git(self.work, "pull", "-q", "origin", "main")
         self.assertTrue(os.path.exists(os.path.join(self.work, "committed.tex")))
 
+    def test_status_reports_a_worktree_only_modification(self):
+        # Regression: a tracked file modified but not staged starts its porcelain entry with a space (" M path").
+        # Stripping git's output ate that leading space, shifting the columns so the entry was dropped — the sheet
+        # then said "working tree clean" while the file was in fact modified (grovy must never claim a clean tree
+        # it can't confirm). main.tex is the only tracked file, so it is the first (and would-be-lost) entry.
+        with open(os.path.join(self.repo, "main.tex"), "a") as f:
+            f.write("edited in the working tree\n")
+        r = self.ok("GET", "status")
+        self.assertEqual(r["dirty_count"], 1)
+        self.assertEqual(r["dirty"][0]["path"], "main.tex")
+        self.assertEqual(r["dirty"][0]["status"], " M")
+
     def test_remote_overleaf_detected_and_token_hidden(self):
         self.git(self.repo, "remote", "set-url", "origin", "https://git:SEKRET@git.overleaf.com/656abc.git")
         rem = self.ok("GET", "status")["remote"]
@@ -7422,9 +7445,80 @@ class TestOverleafPlugin(StoreCase):
         self.assertEqual(rem["url"], "git.overleaf.com/656abc.git")   # scheme and user:token dropped
         self.assertNotIn("SEKRET", json.dumps(rem))                   # the token never reaches the page
 
+    def test_remote_token_hidden_even_when_password_contains_the_host(self):
+        # A split-on-host display builder would leak the tail of a password that contains the host substring.
+        self.git(self.repo, "remote", "set-url", "origin",
+                 "https://x:git.overleaf.comLEAK@git.overleaf.com/p42.git")
+        rem = self.ok("GET", "status")["remote"]
+        self.assertEqual(rem["url"], "git.overleaf.com/p42.git")
+        self.assertNotIn("LEAK", json.dumps(rem))
+
     def test_not_a_repo_unknown_and_before_any_hook(self):
         self.assertEqual(self.call("GET", "status", {"session": "b"}), (200, {"repo": False}))
         self.assertEqual(self.call("GET", "status", {"session": "zz"})[0], 404)
         with self.store.lock:
             self.store.sessions["a"]["cwd"] = None
         self.assertEqual(self.call("GET", "status", {"session": "a"}), (200, {"repo": None}))
+
+
+def load_overleaf_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("grovy_overleaf_test", os.path.join(ROOT, "plugins", "overleaf.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestOverleafHelpers(unittest.TestCase):
+    """overleaf.py's pure URL helpers: the token a user embeds in a remote URL must never surface, in the status
+    display or in git's echoed output."""
+
+    def setUp(self):
+        self.mod = load_overleaf_module()
+
+    def test_strip_userinfo_drops_scheme_and_token(self):
+        f = self.mod.strip_userinfo
+        self.assertEqual(f("https://git:TOKEN@git.overleaf.com/p.git"), "git.overleaf.com/p.git")
+        self.assertEqual(f("https://TOKEN@host.example/x"), "host.example/x")
+        self.assertEqual(f("ssh://git@host:22/p.git"), "host:22/p.git")
+        self.assertEqual(f("git@github.com:user/repo.git"), "github.com:user/repo.git")   # scp style
+        # a password that contains the host substring must not leak its tail
+        self.assertEqual(f("https://x:git.overleaf.comLEAK@git.overleaf.com/p"), "git.overleaf.com/p")
+        self.assertEqual(f("/srv/local/bare.git"), "/srv/local/bare.git")                 # local path untouched
+        self.assertNotIn("@", f("https://u:p@h/x"))
+
+    def test_scrub_urls_removes_userinfo_from_git_output(self):
+        s = self.mod.scrub_urls
+        self.assertEqual(s("fatal: unable to access 'https://git:TOK@git.overleaf.com/p/': 403"),
+                         "fatal: unable to access 'https://git.overleaf.com/p/': 403")
+        self.assertNotIn("TOK", s("remote: https://user:TOK@host/x\nDone"))
+        self.assertEqual(s("no url here"), "no url here")   # unchanged when there's nothing to strip
+
+    def test_host_of_and_is_overleaf(self):
+        self.assertTrue(self.mod.is_overleaf(self.mod.host_of("https://git.overleaf.com/p")))
+        self.assertTrue(self.mod.is_overleaf(self.mod.host_of("git@git.overleaf.com:p")))
+        self.assertFalse(self.mod.is_overleaf(self.mod.host_of("https://github.com/u/r")))
+        self.assertIsNone(self.mod.host_of("/srv/local/bare.git"))
+
+
+class TestExtensionRouteMethods(unittest.TestCase):
+    """Every route a built-in extension calls must use the HTTP method the plugin registers — the bug that made the
+    doc, and then the overleaf, panes 404 with 'plugin isn't loaded'. `get(...)` is GET, `call("name", ...)` is POST."""
+
+    def check(self, plugin, ext):
+        import re
+        with open(os.path.join(ROOT, "plugins", plugin)) as f:
+            routes = dict((p, m) for m, p in re.findall(r'@grovy\.route\("(GET|POST)", "(\w+)"\)', f.read()))
+        with open(os.path.join(ROOT, "extensions", ext)) as f:
+            js = f.read()
+        used = [("GET", p) for p in re.findall(r'\bget\("(\w+)"', js)] + \
+               [("POST", p) for p in re.findall(r'\bcall\("(\w+)"', js)]
+        self.assertTrue(used, f"{ext} calls no routes?")
+        for method, path in used:
+            self.assertEqual(routes.get(path), method, f"{ext} calls {path} with {method}, plugin registers {routes.get(path)}")
+
+    def test_overleaf(self):
+        self.check("overleaf.py", "overleaf.js")
+
+    def test_doc(self):
+        self.check("doc.py", "doc.js")

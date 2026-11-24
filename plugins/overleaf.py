@@ -36,7 +36,9 @@ import time
 # session's folder is trusted (see the module docstring). core.hooksPath=/dev/null disables repo hooks (pre-push, etc.).
 GIT = ["git", "--no-pager", "--no-optional-locks", "-c", "color.ui=false", "-c", "core.fsmonitor=false",
        "-c", "log.showSignature=false", "-c", "core.hooksPath=/dev/null"]
-NET_TIMEOUT = 45             # seconds for a command that may touch the network (pull, push)
+# NET_TIMEOUT stays below the daemon's route deadline (grovylib/plugins.py ROUTE_TIMEOUT, 30s) so a hung network
+# command is killed — freeing the write lock and the git slot — before the route gives the page a 504.
+NET_TIMEOUT = 25             # seconds for a command that may touch the network (pull, push)
 LOCAL_TIMEOUT = 10           # seconds for a local-only command (status)
 OUT_MAX = 256 * 1024         # bytes read from one git command
 DIRTY_MAX = 200              # changed files listed in a status
@@ -46,6 +48,23 @@ BUSY_MAX = 4                 # status/pull/push running at once across all sessi
 
 SCP_RE = re.compile(r"(?:[\w.-]+@)?([A-Za-z0-9][\w.-]*):(?!//)")          # user@host:path (scp style)
 URL_RE = re.compile(r"(?:https?|ssh|git)://(?:[^@/\s]*@)?([A-Za-z0-9][\w.-]*)", re.I)
+# Strip the `user:token@` userinfo from any URL in text git prints (an error, a push summary), so a token the user
+# embedded in the remote URL can't reach the page. Modern git already redacts it, but old git may not, and nothing
+# else sanitizes git's raw output. Matches a scheme://…@ up to the host.
+USERINFO_RE = re.compile(r"\b([a-z][a-z0-9+.-]*://)[^\s/@]*@", re.I)
+
+
+def scrub_urls(text):
+    """Remove `user:token@` from any `scheme://…@host` in `text` (git output may echo the remote URL)."""
+    return USERINFO_RE.sub(r"\1", text)
+
+
+def strip_userinfo(url):
+    """A remote URL with its scheme and any `user:token@` removed, leaving host[:port]/path (or the string as-is for a
+    local path). Used for display: never show a token someone put in the URL. Robust where a password contains the
+    host substring (a plain `url.split(host)` isn't)."""
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", url, flags=re.I)   # drop scheme
+    return re.sub(r"^[^@/]*@", "", s)                           # drop userinfo before the first '/'
 
 
 class OverleafError(Exception):
@@ -73,10 +92,12 @@ def _env():
     return env
 
 
-def git(cwd, *args, timeout=LOCAL_TIMEOUT, ok=(0,)):
+def git(cwd, *args, timeout=LOCAL_TIMEOUT, ok=(0,), strip=True):
     """Run git in cwd and return (code, text). git runs in its own process group and the deadline kills the whole
     group, so anything it started (ssh, an askpass, a credential helper) can't hold the output pipe open past it.
-    stderr is merged into stdout (the page shows git's own message on a failure). Output is capped at OUT_MAX."""
+    stderr is merged into stdout (the page shows git's own message on a failure). Output is capped at OUT_MAX, and any
+    `user:token@` in a URL it echoes is scrubbed. `strip=False` keeps leading/trailing bytes (porcelain -z: the first
+    entry may start with a significant space)."""
     env = _env()
     try:
         p = subprocess.Popen(GIT + list(args), cwd=cwd, env=env, start_new_session=True,
@@ -104,15 +125,17 @@ def git(cwd, *args, timeout=LOCAL_TIMEOUT, ok=(0,)):
         p.stdout.close()
     if timed_out:
         raise OverleafError(f"git {args[0]} took longer than {timeout}s and was stopped")
-    text = out.decode("utf-8", "replace").strip()
+    text = scrub_urls(out.decode("utf-8", "replace"))
+    if strip:
+        text = text.strip()
     if code not in ok and not cut:
-        raise OverleafError(text[:400] or f"git {args[0]} failed")
+        raise OverleafError(text.strip()[:400] or f"git {args[0]} failed")
     return code, text
 
 
-def one(cwd, *args, ok=(0,), timeout=LOCAL_TIMEOUT):
-    """git that returns just the (stripped) text, raising on a non-ok exit."""
-    return git(cwd, *args, ok=ok, timeout=timeout)[1]
+def one(cwd, *args, ok=(0,), timeout=LOCAL_TIMEOUT, strip=True):
+    """git that returns just the text (stripped unless strip=False), raising on a non-ok exit."""
+    return git(cwd, *args, ok=ok, timeout=timeout, strip=strip)[1]
 
 
 def host_of(url):
@@ -131,16 +154,15 @@ def remote_info(cwd, branch):
     try:
         names = [n for n in one(cwd, "remote").split("\n") if n]
         tracked = (one(cwd, "config", "--get", f"branch.{branch}.remote", ok=(0, 1)).strip() if branch else "")
-        name = next((n for n in (tracked, "origin") if n in names), None) or (names[0] if len(names) == 1 else None)
+        name = next((n for n in (tracked, "origin") if n in names), None) or (names[0] if names else None)
         if not name:
             return None
         url = one(cwd, "remote", "get-url", "--", name).strip()   # applies url.<base>.insteadOf and the push URL's base
     except OverleafError:
         return None
     host = host_of(url)
-    # Never hand the raw URL (it may carry a token someone embedded) to the page: just the host and the project path.
-    display = f"{host}{url.split(host, 1)[1]}" if host and host in url else (host or url)
-    return {"name": name, "host": host, "url": display[:200], "overleaf": is_overleaf(host)}
+    # Never hand the raw URL (it may carry a token someone embedded) to the page: scheme and userinfo stripped off.
+    return {"name": name, "host": host, "url": strip_userinfo(url)[:200], "overleaf": is_overleaf(host)}
 
 
 def ahead_behind(cwd, upstream):
@@ -161,7 +183,9 @@ def ahead_behind(cwd, upstream):
 def dirty_files(cwd):
     """[{path, status}] of the working tree (untracked included), capped, and the total count. `status` is the two-
     letter porcelain code (e.g. ' M', '??', 'A ')."""
-    out = one(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=all")
+    # strip=False: a worktree-only change starts its porcelain entry with a space (" M path"); stripping the output
+    # would eat that leading space and shift the first entry's columns, dropping it (and under-counting dirtiness).
+    out = one(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=all", strip=False)
     entries, files, i = out.split("\0"), [], 0
     while i < len(entries):
         e = entries[i]
