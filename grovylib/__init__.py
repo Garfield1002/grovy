@@ -53,5 +53,6 @@ Daemon state (Store, in store.py, is assembled from one class per feature; all s
 
 Other machines:
   peers.py       peers: another machine's grovyd shown here (pc:NAME) over an SSH reverse tunnel's Unix socket;
-                 peers.json, proxying, the per-peer event stream; `grovy peer add/rm/ls/token/tunnel`
+                 peers.json, proxying, the per-peer event stream (the hub side)
+  tunnel.py      the peer side: `grovy peer add/rm/ls/token/tunnel` and the SSH reverse tunnel that keeps it reachable
 """

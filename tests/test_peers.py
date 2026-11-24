@@ -26,7 +26,7 @@ from unittest import mock
 import test_grovy as base   # its environment setup (private state, config and tmux) applies here too
 
 import grovyd  # noqa: E402
-from grovylib import core, graft, pages, peers, remote, sessions, store, terminal, tmuxctl  # noqa: E402
+from grovylib import core, graft, pages, peers, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
 
 TMP = base.TMP
 PEER_TOKEN = "peer-token-0123456789"
@@ -1014,14 +1014,14 @@ class TestConfig(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GROVY_CONFIG_DIR": cfg}), \
                 mock.patch("sys.stdin", io.StringIO("tok-from-stdin-123\n")), \
                 mock.patch("sys.stdout", io.StringIO()):
-            self.assertEqual(peers.cmd_add(types.SimpleNamespace(name="pc", socket=None, tls=False)), 0)
+            self.assertEqual(tunnel.cmd_add(types.SimpleNamespace(name="pc", socket=None, tls=False)), 0)
             conf, _ = peers.read_config()
             self.assertEqual(conf["pc"]["token"], "tok-from-stdin-123")
             self.assertEqual(conf["pc"]["socket"], peers.default_socket("pc"))
-            self.assertEqual(peers.cmd_rm(types.SimpleNamespace(name="pc")), 0)
+            self.assertEqual(tunnel.cmd_rm(types.SimpleNamespace(name="pc")), 0)
             self.assertEqual(peers.read_config()[0], {})
         with self.assertRaises(SystemExit):
-            peers.cmd_add(types.SimpleNamespace(socket=None, tls=False, name="PC Two"))
+            tunnel.cmd_add(types.SimpleNamespace(socket=None, tls=False, name="PC Two"))
 
     def test_ids_are_whole_matches(self):
         hx = "a" * 32
@@ -1122,7 +1122,7 @@ class TestPage(unittest.TestCase):
 
 class TestTunnel(unittest.TestCase):
     def test_argv(self):
-        argv = peers.tunnel_argv("me@hub", "/home/me/.local/state/grovy/peers/pc.sock", 7333)
+        argv = tunnel.tunnel_argv("me@hub", "/home/me/.local/state/grovy/peers/pc.sock", 7333)
         self.assertEqual(argv[0], "ssh")
         self.assertIn("ExitOnForwardFailure=yes", argv)
         self.assertIn("ServerAliveInterval=30", argv)
@@ -1137,21 +1137,21 @@ class TestTunnel(unittest.TestCase):
 
     def test_prepare_default_and_custom(self):
         home = tempfile.mkdtemp(dir=TMP)
-        argv = peers.prepare_argv("hub", "pc")
+        argv = tunnel.prepare_argv("hub", "pc")
         self.assertEqual(argv[-2], "hub")
         self.assertTrue(argv[-1].startswith("sh -c "))
         stale = os.path.join(home, ".local/state/grovy/peers/pc.sock")
         os.makedirs(os.path.dirname(stale))
         open(stale, "w").close()
-        out = self.run_script(peers.prepare_script("pc"), home)
+        out = self.run_script(tunnel.prepare_script("pc"), home)
         self.assertEqual(out, stale)
         self.assertFalse(os.path.exists(stale))   # a stale socket would make the forward fail
         self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(stale)).st_mode), 0o700)
-        out = self.run_script(peers.prepare_script("pc", "~/s d/$(touch pwned).sock"), home)
+        out = self.run_script(tunnel.prepare_script("pc", "~/s d/$(touch pwned).sock"), home)
         self.assertEqual(out, os.path.join(home, "s d/$(touch pwned).sock"))   # quoted, never run
         self.assertFalse(os.path.exists(os.path.join(home, "pwned")))
         # the remote login shell parses ssh's command: check the whole line the way a shell would
-        line = peers.prepare_argv("hub", "pc", "~/x.sock")[-1]
+        line = tunnel.prepare_argv("hub", "pc", "~/x.sock")[-1]
         self.assertEqual(subprocess.run(["sh", "-c", line], env={"HOME": home, "PATH": os.environ["PATH"]},
                                         capture_output=True, text=True).stdout.strip(), os.path.join(home, "x.sock"))
 
@@ -1168,7 +1168,7 @@ class TestTunnel(unittest.TestCase):
             return proc
         out = io.StringIO()
         clock = iter(range(0, 1000, 1))
-        code = peers.run_tunnel("hub", "pc", 7333, run=lambda *a, **k: next(runs), popen=popen,
+        code = tunnel.run_tunnel("hub", "pc", 7333, run=lambda *a, **k: next(runs), popen=popen,
                                 sleep=sleeps.append, clock=lambda: next(clock), rounds=3, out=out,
                                 config=lambda *a: None)
         self.assertEqual(code, 0)
@@ -1182,7 +1182,7 @@ class TestTunnel(unittest.TestCase):
         proc = mock.Mock()
         proc.wait.return_value = 0
         run = mock.Mock()
-        code = peers.run_tunnel("hub", "pc", 7333, remote="/h/s/pc.sock", run=run,
+        code = tunnel.run_tunnel("hub", "pc", 7333, remote="/h/s/pc.sock", run=run,
                                 popen=lambda argv, **k: calls.append(argv) or proc, sleep=lambda s: None,
                                 rounds=1, out=io.StringIO(), prepare=False, config=lambda *a: None)
         self.assertEqual(code, 0)
@@ -1191,13 +1191,13 @@ class TestTunnel(unittest.TestCase):
         self.assertNotIn("sh -c", " ".join(calls[0]))
         for bad in (None, "~/s.sock"):   # without a remote shell nothing expands ~
             with self.assertRaises(SystemExit):
-                peers.cmd_tunnel(types.SimpleNamespace(host="hub", remote_socket=bad, port=7333, name="pc",
+                tunnel.cmd_tunnel(types.SimpleNamespace(host="hub", remote_socket=bad, port=7333, name="pc",
                                                        local_host="127.0.0.1", no_prepare=True))
 
     def test_bad_remote_path_stops(self):
         bad = mock.Mock(returncode=0, stdout="/" + "x" * 150 + "\n", stderr="")
         out = io.StringIO()
-        self.assertEqual(peers.run_tunnel("hub", "pc", 7333, run=lambda *a, **k: bad, popen=mock.Mock(),
+        self.assertEqual(tunnel.run_tunnel("hub", "pc", 7333, run=lambda *a, **k: bad, popen=mock.Mock(),
                                           sleep=lambda s: None, rounds=3, out=out), 2)
         self.assertIn("--remote-socket", out.getvalue())
 
@@ -1247,11 +1247,11 @@ class TestTunnel(unittest.TestCase):
         ssh, d = self.user_ssh()
         key = os.path.join(d, "grovy_tunnel")
         open(key, "w").close()   # ssh leaves out a -i file that doesn't exist
-        text = peers.tunnel_config("hub", ssh, identity=key)
+        text = tunnel.tunnel_config("hub", ssh, identity=key)
         path = os.path.join(d, "tunnel.conf")
         with open(path, "w") as f:
             f.write(text)
-        conf = self.resolved(peers.tunnel_argv("hub", "/h/pc.sock", 7333, ssh, identity=key, config=path))
+        conf = self.resolved(tunnel.tunnel_argv("hub", "/h/pc.sock", 7333, ssh, identity=key, config=path))
         self.assertEqual(conf["remoteforward"], ["/h/pc.sock [127.0.0.1]:7333"])   # only the tunnel's own
         for k in ("localforward", "dynamicforward", "remotecommand", "controlpath"):
             self.assertNotIn(k, conf)
@@ -1268,14 +1268,14 @@ class TestTunnel(unittest.TestCase):
         cmd = conf["proxycommand"][0]
         self.assertEqual(shlex.split(cmd), [ssh, *peers.COMMAND_OPTS, "-J", "alice@jump:2200", "-W", "[%h]:%p",
                                             "--", "other"])
-        jump = peers.jump_command("ssh", "alice@jump:2200")
+        jump = tunnel.jump_command("ssh", "alice@jump:2200")
         self.assertEqual(shlex.split(jump)[-1], "ssh://alice@jump:2200")
-        self.assertEqual(shlex.split(peers.jump_command("ssh", "[::1]"))[-1], "[::1]")
+        self.assertEqual(shlex.split(tunnel.jump_command("ssh", "[::1]"))[-1], "[::1]")
 
     @unittest.skipUnless(shutil.which("ssh"), "needs ssh")
     def test_logins_that_run_a_command_ignore_forwards_and_remote_command(self):
         ssh, _ = self.user_ssh()
-        conf = self.resolved([ssh, *peers.prepare_argv("hub", "pc")[1:-1]])
+        conf = self.resolved([ssh, *tunnel.prepare_argv("hub", "pc")[1:-1]])
         for k in ("remoteforward", "localforward", "dynamicforward", "remotecommand"):
             self.assertNotIn(k, conf)
         self.assertIn("ClearAllForwardings=yes", graft_ssh_argv())
@@ -1292,18 +1292,18 @@ class TestTunnel(unittest.TestCase):
             seen.append(path)
             return proc
         proc.wait.return_value = 0
-        peers.run_tunnel("hub", "pc", 7333, remote="/h/s/pc.sock", popen=popen, sleep=lambda s: None, rounds=1,
+        tunnel.run_tunnel("hub", "pc", 7333, remote="/h/s/pc.sock", popen=popen, sleep=lambda s: None, rounds=1,
                          out=io.StringIO(), prepare=False, config=lambda *a: "hostname 10.0.0.1\n")
         self.assertEqual(seen[0], "hostname 10.0.0.1\n")
         self.assertFalse(os.path.exists(seen[1]))
         calls = []
-        peers.run_tunnel("hub", "pc", 7333, remote="/h/s/pc.sock", popen=lambda argv, **k: calls.append(argv) or proc,
+        tunnel.run_tunnel("hub", "pc", 7333, remote="/h/s/pc.sock", popen=lambda argv, **k: calls.append(argv) or proc,
                          sleep=lambda s: None, rounds=1, out=io.StringIO(), prepare=False, config=lambda *a: None)
         self.assertNotIn("-F", calls[0])   # ssh -G failed: your config as it is
 
     def test_cli_refuses_option_like_host(self):
         with self.assertRaises(SystemExit):
-            peers.cmd_tunnel(types.SimpleNamespace(host="-oProxyCommand=x", remote_socket=None, port=7333, name="pc",
+            tunnel.cmd_tunnel(types.SimpleNamespace(host="-oProxyCommand=x", remote_socket=None, port=7333, name="pc",
                                                    local_host="127.0.0.1"))
 
 

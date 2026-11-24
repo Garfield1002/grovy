@@ -1286,7 +1286,8 @@ runs the forced command instead, `-L` is refused, and the tunnel comes up over a
 
 
 One grovy (the **hub**) can show and command the sessions of grovy daemons on other machines (**peers**, e.g. a PC
-with no public address) next to its own. All of it is `grovylib/peers.py`. Its state (each link, the peer's last
+with no public address) next to its own. The hub side is `grovylib/peers.py`; the peer-side CLI and the SSH reverse
+tunnel (`grovy peer add/rm/ls/token/tunnel`) are `grovylib/tunnel.py`. Its state (each link, the peer's last
 session and page lists) is not `Store` state: it lives in `Peers`/`Peer` under their own locks, and they call
 `store.publish` / `store._notify` only without holding them, never under `Store.lock`.
 

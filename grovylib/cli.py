@@ -470,8 +470,8 @@ def build_parser():
     update.add_parser(sub)
     sub.add_parser("doctor", help="check dependencies and connectivity").set_defaults(fn=install.cmd_doctor)
     sub.add_parser("url", help="print the web UI link(s), including the login token").set_defaults(fn=install.cmd_url)
-    from . import peers   # imported here: hooks never load it
-    peers.add_parser(sub)
+    from . import tunnel   # imported here: hooks never load it
+    tunnel.add_parser(sub)
     completion.add_parser(sub)
     return p
 
