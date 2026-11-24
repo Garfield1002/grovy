@@ -1,7 +1,8 @@
 // Document notes: ⋯ → Document notes lets you read a Markdown or LaTeX file the session works in and leave comments on
 // it, anchored to the passage you select. You write the document yourself in your own editor; grovy never changes it.
-// A `.tex` file is shown as its raw source (so notes anchor to the text you see); Markdown is rendered. LaTeX files
-// are also editable in place: tap Edit, change the source, Save (grovy writes the file — the one thing it writes). A
+// A `.tex` file is shown as its raw source — in a code pane with syntax highlighting and a line-number gutter, so
+// notes still anchor to the text you see; Markdown is rendered. LaTeX files are also editable in place: tap Edit to
+// open the same highlighted pane as an editor, change the source, Save (grovy writes the file — the one thing it writes). A
 // save is refused if the file changed on disk meanwhile, so you never silently clobber Claude's or an Overleaf pull's
 // edit. Push the saved file to Overleaf from ⋯ → Overleaf. Markdown stays read-only — you write it in your own editor.
 // The session's Claude can read your notes and add its own (ask it to "review NAME.md and leave notes"); its notes
@@ -30,11 +31,35 @@ grovy.extension("doc", grovy => {
 .doc-cols { display:flex; flex-direction:column; gap:14px; }
 .doc-body { -webkit-user-select:text; user-select:text; overflow-wrap:anywhere; min-width:0; }
 .doc-body :is(h1,h2,h3,h4) { margin:.8em 0 .3em; } .doc-body > :first-child { margin-top:0; }
-pre.doc-body.doc-tex { white-space:pre-wrap; font-family:ui-monospace,monospace; font-size:13px; line-height:1.5;
-  margin:0; tab-size:2; }
-.doc-editor { width:100%; min-height:55vh; resize:vertical; font:13px/1.5 ui-monospace,monospace; color:inherit;
-  background:var(--bg); border:1px solid var(--acc); border-radius:8px; padding:8px 10px; tab-size:2;
+/* A code pane with a line-number gutter, shared by the read-only .tex view and the editor (mirrors git.js's file
+   pane). The gutter sticks to the left so the numbers stay put while the code scrolls sideways under them; both
+   panes share the font and line-height, so the numbers line up with the lines. */
+.doc-code { display:flex; background:var(--code); border:1px solid var(--line); border-radius:8px; overflow-x:auto;
+  tab-size:2; }
+.doc-gutter { position:sticky; left:0; z-index:1; flex:none; margin:0; padding:10px 8px 10px 12px;
+  font:13px/1.5 ui-monospace,monospace; color:var(--mut); opacity:.7; text-align:right; white-space:pre;
+  user-select:none; -webkit-user-select:none; background:var(--code); border-right:1px solid var(--line); }
+pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-monospace,monospace;
+  white-space:pre; tab-size:2; min-width:0; }
+/* Editor: a transparent textarea over a highlighted, read-only copy of the same text; they scroll as one (the
+   textarea is the scroller, the copy and gutter follow it). The textarea's own text is transparent so only the
+   coloured copy shows, with the caret on top. */
+.doc-code.doc-edit { border-color:var(--acc); height:min(62vh,640px); min-height:220px; resize:vertical;
+  overflow:hidden; }
+.doc-code.doc-edit .doc-gutter { overflow:hidden; }
+.doc-ewrap { position:relative; flex:1 1 auto; min-width:0; overflow:hidden; }
+.doc-paint, .doc-code.doc-edit .doc-editor { margin:0; padding:10px 12px; font:13px/1.5 ui-monospace,monospace;
+  white-space:pre; tab-size:2; border:0; }
+.doc-paint { position:absolute; inset:0; overflow:hidden; color:var(--fg); pointer-events:none; }
+.doc-code.doc-edit .doc-editor { position:absolute; inset:0; width:100%; height:100%; resize:none;
+  background:transparent; color:transparent; caret-color:var(--fg); overflow:auto; outline:none;
   -webkit-user-select:text; user-select:text; }
+/* LaTeX token colours, mapped to grovy's theme tokens so highlighting follows light/dark and themes. */
+:is(.doc-tex,.doc-paint) .token.tex-comment { color:var(--mut); font-style:italic; }
+:is(.doc-tex,.doc-paint) .token.tex-cmd { color:var(--acc); }
+:is(.doc-tex,.doc-paint) .token.tex-math { color:var(--busy); }
+:is(.doc-tex,.doc-paint) .token.tex-punct { color:var(--mut); }
+:is(.doc-tex,.doc-paint) .token.tex-special { color:var(--warn); }
 .doc-editing { font-size:12px; color:var(--mut); }
 .doc-body mark.doc-hl { background:color-mix(in srgb, var(--warn) 30%, transparent); border-radius:3px;
   padding:0 1px; cursor:pointer; }
@@ -68,7 +93,7 @@ pre.doc-body.doc-tex { white-space:pre-wrap; font-family:ui-monospace,monospace;
 @media (min-width:860px) {
   #sheet .panel:has(.doc-view) { max-width:min(1040px, 100%); }
   .doc-cols { flex-direction:row; align-items:flex-start; }
-  .doc-cols .doc-body { flex:1 1 58%; }
+  .doc-cols > .doc-body, .doc-cols > .doc-code { flex:1 1 58%; }
   .doc-cols .doc-rail { flex:1 1 42%; position:sticky; top:0; max-height:72vh; overflow-y:auto; }
 }`);
 
@@ -231,14 +256,61 @@ pre.doc-body.doc-tex { white-space:pre-wrap; font-family:ui-monospace,monospace;
 
   const isTex = p => /\.(tex|latex)$/i.test(p || "");
 
+  // ---- LaTeX syntax highlighting. A small, linear tokeniser — comments, commands, math delimiters, grouping and a
+  // few specials — enough to read and edit .tex by; it never parses math contents, so it stays fast and can't loop.
+  // It returns an array of text strings and <span> nodes built with h(), so the file's (untrusted) text only ever
+  // becomes text. Like git.js's Prism pass it caps size and line length and falls back to plain text past them, so a
+  // pathological file is still shown (selectable, with line numbers), just uncoloured.
+  const MAX_HL = 256 * 1024, MAX_LINE = 5000;
+  function longestLine(t) {
+    let max = 0, last = -1;
+    for (let i = 0; i < t.length; i++) if (t[i] === "\n") { if (i - last - 1 > max) max = i - last - 1; last = i; }
+    return Math.max(max, t.length - last - 1);
+  }
+  // Each alternative matches a bounded run with no overlap, so the global scan is linear (no backtracking): a line
+  // comment, a command (`\` + letters with an optional `*`, or `\` + one other char), a `$`/`$$` math delimiter, one
+  // grouping bracket, or one of a few active characters.
+  const TEX_RE = /%[^\n]*|\\(?:[a-zA-Z@]+\*?|[^a-zA-Z@\n])|\$\$?|[{}[\]]|[&#~]/g;
+  function texClass(m) {
+    if (m[0] === "%") return "tex-comment";
+    if (m[0] === "\\") return "tex-cmd";
+    if (m[0] === "$") return "tex-math";
+    if (m[0] === "{" || m[0] === "}" || m[0] === "[" || m[0] === "]") return "tex-punct";
+    return "tex-special";
+  }
+  function highlightTex(text) {
+    if (!text) return [];
+    if (text.length > MAX_HL || longestLine(text) > MAX_LINE) return [text];   // too big / too long a line: plain
+    const out = [];
+    let last = 0, m;
+    TEX_RE.lastIndex = 0;
+    while ((m = TEX_RE.exec(text))) {
+      if (m.index > last) out.push(text.slice(last, m.index));
+      out.push(h("span", {class: "token " + texClass(m[0])}, m[0]));
+      last = TEX_RE.lastIndex;
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
+  }
+  // A line-number gutter (aria-hidden; not part of the document text, so note anchoring never scans it).
+  const gutterText = n => Array.from({length: Math.max(1, n)}, (_, i) => i + 1).join("\n");
+  const gutter = n => h("pre", {class: "doc-gutter", "aria-hidden": "true"}, gutterText(n));
+
   const actions = (...btns) => h("span", {style: "display:contents"}, ...btns.filter(Boolean));
 
   function render() {
     if (editing) return renderEdit();
-    // LaTeX is shown verbatim (a note's quote then anchors to the source you see); Markdown is rendered.
-    const body = isTex(path)
-      ? h("pre", {class: "doc-body doc-tex"}, state.text || "")
-      : h("div", {class: "doc-body"}, md(state.text || "", {widgets: false}));
+    // LaTeX is shown verbatim, highlighted, beside a line-number gutter (a note's quote anchors to the source you
+    // see — the gutter is aria-hidden and not part of .doc-body, so anchoring never scans the numbers). Markdown is
+    // rendered. A trailing newline is dropped so the line count (and gutter) matches the visible lines.
+    let body, bodyEl;
+    if (isTex(path)) {
+      const shown = (state.text || "").replace(/\n$/, "");
+      body = h("pre", {class: "doc-body doc-tex"}, ...highlightTex(shown));
+      bodyEl = h("div", {class: "doc-code"}, gutter(shown === "" ? 1 : shown.split("\n").length), body);
+    } else {
+      body = bodyEl = h("div", {class: "doc-body"}, md(state.text || "", {widgets: false}));
+    }
     const comments = state.comments || [];
     const scrollToMark = id => { const m = document.querySelector(`.doc-body mark.doc-hl[data-id="${id}"]`); if (m) flash(m); };
     const marks = anchor(body, comments, id => {
@@ -255,16 +327,31 @@ pre.doc-body.doc-tex { white-space:pre-wrap; font-family:ui-monospace,monospace;
       head(actions(
         state.editable ? h("button", {class: "doc-btn", onclick: startEdit, title: "Edit this file and save it to disk"}, "✎ Edit") : null,
         h("button", {class: "doc-btn pri", onclick: addNote, title: "Comment on the selected passage"}, "＋ Add note"))),
-      h("div", {class: "doc-cols"}, body, rail)));
+      h("div", {class: "doc-cols"}, bodyEl, rail)));
     sig = signature(state);
   }
 
   function startEdit() { editing = true; editDraft = state.text || ""; render(); }
 
   function renderEdit() {
-    const ta = h("textarea", {class: "doc-editor", spellcheck: "false"});
+    // The caret and typing live in a transparent textarea; a highlighted, read-only copy sits exactly under it and a
+    // line-number gutter beside it. The textarea is the only scroller — on input we repaint the copy and gutter, and
+    // on scroll we move them to match. All three share the font, line-height, padding and `white-space:pre` (the
+    // textarea is `wrap=off`) so characters and line numbers line up.
+    const paint = h("pre", {class: "doc-paint", "aria-hidden": "true"});
+    const gut = h("pre", {class: "doc-gutter", "aria-hidden": "true"});
+    const ta = h("textarea", {class: "doc-editor", spellcheck: "false", wrap: "off", autocapitalize: "off",
+      autocorrect: "off", autocomplete: "off"});
     ta.value = editDraft != null ? editDraft : (state.text || "");
-    ta.oninput = () => { editDraft = ta.value; };
+    const repaint = () => {   // trailing space keeps a final newline's empty line from collapsing in the copy
+      paint.replaceChildren(...highlightTex(ta.value), " ");
+      gut.textContent = gutterText(ta.value.split("\n").length);
+    };
+    const sync = () => { paint.scrollTop = ta.scrollTop; paint.scrollLeft = ta.scrollLeft; gut.scrollTop = ta.scrollTop; };
+    ta.oninput = () => { editDraft = ta.value; repaint(); sync(); };
+    ta.onscroll = sync;
+    repaint();
+    const editor = h("div", {class: "doc-code doc-edit"}, gut, h("div", {class: "doc-ewrap"}, paint, ta));
     const leave = () => { editing = false; editDraft = null; };
     const save = async (force) => {
       const body = {session, path, text: ta.value};
@@ -288,8 +375,8 @@ pre.doc-body.doc-tex { white-space:pre-wrap; font-family:ui-monospace,monospace;
         h("button", {class: "doc-btn pri", onclick: () => save(false), title: "Write your changes to the file"}, "Save"),
         h("button", {class: "doc-btn", onclick: cancel}, "Cancel")), true),
       h("p", {class: "doc-editing"}, "Save writes it to disk. Push it to Overleaf from ⋯ → Overleaf."),
-      ta));
-    setTimeout(() => ta.focus(), 0);
+      editor));
+    setTimeout(() => { ta.focus(); sync(); }, 0);
   }
 
   function openDoc(s, p) { session = s; path = p; state = null; compose = null; editing = false; editDraft = null; reload(false); }
