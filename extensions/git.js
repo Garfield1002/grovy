@@ -383,12 +383,16 @@ button.gref { cursor:pointer; background:none; }
     // one character at a time through text, and the `attr` rule's lookahead would re-scan the rest of each run at
     // every position — O(n²), freezing the tab on a long token run (a crafted or minified .svg/.xml/.html).
     markup: [{c: "com", re: new RegExp("<!" + "--[\\s\\S]*?(?:--" + ">|$)", "y")}, {c: "kw", re: /<[!/?]?[A-Za-z][\w:.-]*|\/?>/y}, {c: "attr", re: /[A-Za-z_:][\w:.-]*(?=\s*=)/y}, DQ, SQ, {c: null, re: /[\w:.-]+/y}],
-    // Markdown: line-anchored block rules (fence, heading, list, quote — a fixed-width newline lookbehind, cheap),
-    // then inline ones, then a word-run catch-all so prose scans linearly (see the markup O(n²) note above).
-    md: [{c: "com", re: /(?:^|(?<=\n))\s{0,3}(?:```|~~~).*/y}, {c: "kw", re: /(?:^|(?<=\n))\s{0,3}#{1,6} .*/y},
-      {c: "num", re: /(?:^|(?<=\n))\s{0,3}(?:[-*+]|\d+[.)])(?=\s)/y}, {c: "com", re: /(?:^|(?<=\n))\s{0,3}>.*/y},
+    // Markdown: line-anchored block rules (fence, heading, list, quote — a fixed-width newline lookbehind, cheap;
+    // the indent is [ \t] not \s, so it can't eat a preceding blank line), then inline ones, then a catch-all.
+    // The link rule's inner scans are BOUNDED ({0,200}/{0,400}, not *): an unbounded forward scan that fails is
+    // O(n), and since `[` starts a link at every position it would be retried O(n) times — O(n²), the same trap the
+    // markup rules were fixed for (a 256 KB run of `[` froze the tab for ~70s). The catch-all also consumes runs of
+    // brackets/`!` so those collapse in bulk instead of being stepped over one char at a time. Keeps it linear.
+    md: [{c: "com", re: /(?:^|(?<=\n))[ \t]{0,3}(?:```|~~~).*/y}, {c: "kw", re: /(?:^|(?<=\n))[ \t]{0,3}#{1,6} .*/y},
+      {c: "num", re: /(?:^|(?<=\n))[ \t]{0,3}(?:[-*+]|\d+[.)])(?=\s)/y}, {c: "com", re: /(?:^|(?<=\n))[ \t]{0,3}>.*/y},
       {c: "str", re: /`[^`\n]*`?/y}, {c: "attr", re: /\*\*[^*\n]+\*\*|__[^_\n]+__/y},
-      {c: "kw", re: /!?\[[^\]\n]*\]\([^)\n]*\)/y}, {c: null, re: /[A-Za-z0-9]+/y}],
+      {c: "kw", re: /!?\[[^\]\n]{0,200}\]\([^)\n]{0,400}\)/y}, {c: null, re: /[A-Za-z0-9]+|[\[\]()!]+/y}],
   };
   const EXT = {
     js: "c", mjs: "c", cjs: "c", jsx: "c", ts: "c", tsx: "c", json: "c", java: "c", c: "c", h: "c", cc: "c", cpp: "c",
