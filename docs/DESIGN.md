@@ -958,6 +958,11 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   `--- Filed from the grovy phone UI…` header, show the user's note and the screenshot inline (the `.report` folder is
   served as a thumbnail like any attachment — `read_attachment` allows that one fixed, non-session name), and tuck the
   captured context behind a *"Context sent to the agent"* toggle (still sent to Claude verbatim, just collapsed).
+  `reportParts` also reads the captured `Viewport: W×H` line and `attNode(shot, shape)` stamps it on the `<img>` as
+  `width`/`height` (CSS keeps them `auto` so they only fix the aspect ratio), so the screenshot's box is reserved
+  before the pixels load: the bubble doesn't grow when the image arrives — a reflow that would slide a Report paint
+  stroke (anchored in page coordinates) off what it pointed at. Note the daemon only serves `.report` once restarted
+  after this landed (it's a `grovylib` change), so on a daemon older than the commit the thumbnail 404s to a chip.
 
 **New projects.** ＋ → New project (home screen) makes a project and starts a session in it (`grovylib/newproject.py`,
 the `NewProjects` part of `Store`; the page side is `extensions/projects.js`).

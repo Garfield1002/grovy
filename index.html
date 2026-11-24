@@ -115,7 +115,7 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 .uq b { display:block; font-size:12.5px; color:var(--busy); } .uq.claude, .uq.you { cursor:pointer; }
 .found { animation:found 1.6s ease-out; }
 @keyframes found { from { box-shadow:0 0 0 4px color-mix(in srgb, var(--busy) 45%, transparent); } to { box-shadow:0 0 0 4px transparent; } }
-.attimg { display:block; width:fit-content; margin:4px 0; } .attimg img { display:block; max-width:100%; max-height:260px; border-radius:12px; }
+.attimg { display:block; width:fit-content; margin:4px 0; } .attimg img { display:block; width:auto; height:auto; max-width:100%; max-height:260px; border-radius:12px; }
 .attc img { width:22px; height:22px; object-fit:cover; border-radius:5px; margin-right:4px; flex:none; }
 .acts .ar { margin-left:auto; display:flex; gap:2px; }
 .acts { display:flex; flex-wrap:wrap; gap:2px; margin:2px -8px 0 -8px; -webkit-user-select:none; user-select:none; }
@@ -970,13 +970,17 @@ const attName = p => p.split("/").pop().replace(/^\d{8}-\d{6}-[0-9a-f]{4}-/, "")
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 const attUrl = p => { const [s, f] = p.split("/").slice(-2); const m = machineOf(view);   // a peer's files are on the peer
   return `/api/attachments/${encodeURIComponent(m ? m + ":" + s : s)}/${encodeURIComponent(f)}`; };
-function attNode(path) {   // a picture shows as a thumbnail (tap: full size); anything else, or a gone file, as a chip
+function attNode(path, shape) {   // a picture shows as a thumbnail (tap: full size); anything else, or a gone file, as a chip
   const ctx = () => [...(IMAGE.test(path) ? [{label: "Open", run: () => window.open(attUrl(path), "_blank", "noopener")}] : []),
     {label: "Copy path", sub: path, run: () => copyQuiet(path)}];
   const chip = () => h("span", {class: "attl", title: path, ctx}, "📎 " + attName(path));
   if (!IMAGE.test(path)) return chip();
   const a = h("a", {class: "attimg", href: attUrl(path), target: "_blank", rel: "noopener", ctx});
-  a.append(h("img", {src: attUrl(path), alt: attName(path), loading: "lazy", onerror: () => a.replaceWith(chip())}));
+  const img = h("img", {src: attUrl(path), alt: attName(path), loading: "lazy", onerror: () => a.replaceWith(chip())});
+  // A known shape (the report screenshot carries its capture viewport) sizes the box before the pixels arrive, so
+  // the message doesn't grow when the image loads — a reflow that would slide anything painted over it out of place.
+  if (shape && shape.w > 0 && shape.h > 0) { img.width = shape.w; img.height = shape.h; }
+  a.append(img);
   return a;
 }
 const QUOTE_WHO = /^(Claude|You):$/;   // first line of a quote made by Quote: whose words follow
@@ -1027,17 +1031,19 @@ function userText(t, stamp) {   // a user message, in markdown; its "> " lines (
 // the note and the screenshot; tuck the rest (still sent to Claude) behind a toggle, so the bubble reads like a message.
 const REPORT_HEAD = "Filed from the grovy phone UI: I painted over part of the screen to point at what I mean.";
 const REPORT_SHOT = /\n *Screenshot of the screen[^\n]*?: (\/\S[^\n]*)/;   // the captured screenshot's path, if any
-function reportParts(text) {   // → {note, details, shot}, or null if this isn't a report-filed first message
+const REPORT_VIEW = /\bViewport: (\d+)×(\d+)/;   // the viewport it was shot at; the screenshot is that shape, so its box can be reserved
+function reportParts(text) {   // → {note, details, shot, shape}, or null if this isn't a report-filed first message
   const sep = "\n\n---\n" + REPORT_HEAD;
   const i = String(text).indexOf(sep);
   if (i < 0) return null;
   const details = text.slice(i).replace(/^\n\n---\n/, "");   // the "Filed from…" block, without the rule above it
-  const m = details.match(REPORT_SHOT);
-  return {note: text.slice(0, i), details, shot: m ? m[1].trim() : ""};
+  const m = details.match(REPORT_SHOT), v = details.match(REPORT_VIEW);
+  return {note: text.slice(0, i), details, shot: m ? m[1].trim() : "",
+          shape: v ? {w: +v[1], h: +v[2]} : null};
 }
 function reportNode(parts, stamp, raw) {
   const el = h("div", {class: "u", ctx: () => userCtx(raw)}, ...userText(parts.note, stamp));
-  if (parts.shot) el.append(attNode(parts.shot));
+  if (parts.shot) el.append(attNode(parts.shot, parts.shape));   // reserve the screenshot's box: no reflow when it loads
   const det = h("div", {class: "rdet hidden"}, parts.details);   // what grovy added for the agent, verbatim
   const btn = h("button", {class: "more", "aria-expanded": "false"}, "Context sent to the agent");
   btn.onclick = () => { const open = det.classList.toggle("hidden") === false;

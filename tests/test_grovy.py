@@ -6472,6 +6472,36 @@ window.EventSource = function () { this.close = () => {}; };
         self.assertTrue(g > 200 and r < 60, f"checks failed (pixel {r},{g},{b}): open {html} in a browser to see which")
 
 
+@unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
+class TestReportBrowser(unittest.TestCase):
+    """The filed-issue message (tests/report_check.js) in a real browser: reportParts splits the note, the screenshot
+    path and the capture viewport out of a Report-filed first message, and the inline screenshot's box is reserved
+    from that viewport so loading it doesn't reflow the bubble (which would slide paint off what it pointed at)."""
+    STUB = """<script>
+window.fetch = async () => { const d = {sessions: [], machines: [], pages: [], events: [], commands: []};
+  return {ok: true, status: 200, headers: new Headers({"content-type": "application/json"}), json: async () => d,
+          text: async () => JSON.stringify(d)}; };
+window.EventSource = function () { this.close = () => {}; };
+</script>"""
+
+    def test_report_message(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        page = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        check = open(os.path.join(ROOT, "tests", "report_check.js"), encoding="utf-8").read()
+        page = page.replace("<head>", "<head>" + self.STUB, 1).replace("</style>", "*{animation:none!important}</style>", 1)
+        page = page.replace("</body>", "<script>" + check + "</script></body>")
+        html, png = os.path.join(d, "report.html"), os.path.join(d, "report.png")
+        with open(html, "w", encoding="utf-8") as f:
+            f.write(page)
+        os.makedirs(os.path.join(d, "profile"))
+        subprocess.run(["firefox", "--headless", "--no-remote", "--profile", os.path.join(d, "profile"),
+                        "--window-size=390,844", "--screenshot", png, "file://" + html],
+                       capture_output=True, timeout=120)
+        self.assertTrue(os.path.exists(png), "firefox made no screenshot")
+        r, g, b = _png_first_pixel(png)
+        self.assertTrue(g > 200 and r < 60, f"checks failed (pixel {r},{g},{b}): open {html} in a browser to see which")
+
+
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestPaletteScore(unittest.TestCase):
     """index.html's palScore(), run in node: a substring match beats a loose subsequence, an earlier hit beats a
