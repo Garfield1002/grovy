@@ -103,7 +103,12 @@ grovy.extension("doc", grovy => {
     const hits = [];
     for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + 1)) hits.push(i);
     if (!hits.length) return -1;
-    if (prefix) { const m = hits.find(i => hay.slice(Math.max(0, i - prefix.length), i).endsWith(prefix)); if (m >= 0 || m === 0) return m; }
+    if (prefix) {
+      // `prefix` is collapsed+trimmed, so it never ends in a space; the haystack keeps the single space collapse put
+      // between the prefix and the passage, so drop one trailing space from the window before comparing.
+      const m = hits.find(i => { let b = hay.slice(0, i); if (b.endsWith(" ")) b = b.slice(0, -1); return b.endsWith(prefix); });
+      if (m !== undefined) return m;
+    }
     return hits[0];
   }
   function anchor(body, comments, onClick) {   // wrap each unresolved note's passage; returns Map(id -> [marks])
@@ -142,7 +147,8 @@ grovy.extension("doc", grovy => {
     const sc = keepScroll && scroller() ? scroller().scrollTop : 0;
     try { state = await call("read", {session, path, _: Date.now()}); }
     catch (e) { return grovy.sheet(head(), note(e.message)); }
-    render();
+    try { render(); }
+    catch (e) { return grovy.sheet(head(), note("Couldn't show the document: " + e.message, "doc-warn")); }
     if (keepScroll && scroller()) scroller().scrollTop = sc;
   }
 

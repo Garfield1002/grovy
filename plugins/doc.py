@@ -179,7 +179,8 @@ def clean_comment(c):
     if not isinstance(body, str) or not body.strip():
         return None
     replies = []
-    for r in (c.get("replies") or [])[:REPLIES_MAX]:
+    raw_replies = c.get("replies")   # a hand-edited sidecar may put anything here; a non-list is simply ignored
+    for r in (raw_replies if isinstance(raw_replies, list) else [])[:REPLIES_MAX]:
         if isinstance(r, dict) and isinstance(r.get("body"), str) and r["body"].strip():
             replies.append({"author": author_of(r.get("author")), "body": r["body"][:BODY_MAX],
                             "created": num(r.get("created"))})
@@ -245,14 +246,16 @@ def setup(grovy):
         found, scanned, cut = [], 0, False
         for root, dirs, files in os.walk(base_real, followlinks=False):
             dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
-            scanned += len(dirs) + len(files)
+            scanned += len(dirs)
             for f in files:
+                scanned += 1
+                if len(found) > FILES_MAX or scanned > WALK_ENTRIES_MAX:
+                    cut = True   # stop here, before statting every file in one huge directory
+                    break
                 if is_md(f) and not f.startswith("."):
                     rel = os.path.relpath(os.path.join(root, f), base_real)
-                    has = os.path.exists(os.path.join(base_real, notes_path_of(rel)))
-                    found.append({"path": rel, "notes": has})
-            if len(found) > FILES_MAX or scanned > WALK_ENTRIES_MAX:
-                cut = True
+                    found.append({"path": rel, "notes": os.path.exists(os.path.join(base_real, notes_path_of(rel)))})
+            if cut:
                 break
         found.sort(key=lambda e: e["path"].lower())
         return {"files": found[:FILES_MAX], "truncated": cut or len(found) > FILES_MAX}
@@ -302,14 +305,14 @@ def setup(grovy):
         tmp = full + f".tmp.{secrets.token_hex(6)}"
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(data)
-            except BaseException:
-                os.unlink(tmp)
-                raise
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
             os.replace(tmp, full)   # rename replaces any symlink sitting at the sidecar name with the real file
         except OSError as e:
+            try:   # a failed open, write or rename must not leave the temp file behind
+                os.unlink(tmp)
+            except OSError:
+                pass
             raise DocError(f"can't write the notes: {e}")
 
     def find(comments, cid):

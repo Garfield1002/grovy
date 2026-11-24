@@ -780,8 +780,11 @@ the request; before the first hook event it is unknown and the page says so. A d
 (`realpath` leaves it unchanged, `O_NOFOLLOW` on the open, a regular-file check on the fd), the same gate Git's file
 view uses — so a link can't redirect the read outside the tree. The sidecar is the only thing grovy **writes**, always
 beside the document inside that folder, and atomically (a temp file in the same directory, then `rename`, which
-replaces any symlink left at the sidecar's name with the real file). Writes serialize under a lock, so two taps from
-the page don't lose each other's change. Caps: 512 KB of document sent to the page, 4 MB sidecar, 2000 notes, 200
+replaces any symlink left at the sidecar's name with the real file). As with Git's file view, the check guards the
+final component and any symlink present when it runs; a *directory* component swapped for a symlink in the race
+between the check and the open/rename is not caught — but the only racer with write access is the session's own
+Claude, which already has the user's rights and could write outside the tree directly, so the gate buys nothing more
+there. Writes serialize under a lock, so two taps from the page don't lose each other's change. Caps: 512 KB of document sent to the page, 4 MB sidecar, 2000 notes, 200
 replies, 16 KB per note or reply, 4 KB per quoted passage.
 
 Limitations: a note's anchor is resolved in the browser against the rendered text, so a quote that only appears as

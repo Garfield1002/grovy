@@ -6936,6 +6936,16 @@ class TestDocPlugin(unittest.TestCase):
         c = self.ok(self.call("GET", "read", path="plan.md"))["comments"]
         self.assertEqual([x["body"] for x in c], ["good"])
 
+    def test_malformed_replies_never_crash(self):
+        # A sidecar whose `replies` is a truthy non-list (dict/int/True) must not make a route raise (500); it is
+        # ignored. Also exercises a mutation, which re-cleans the comment after writing — a crash there would 500
+        # *after* the on-disk change.
+        self.write("plan.md", "# Plan\n")
+        self.write("plan.notes.json", json.dumps({"doc": "plan.md", "comments": [
+            {"id": "abcdef", "author": "you", "body": "x", "replies": {"oops": 1}}]}))
+        self.assertEqual(self.ok(self.call("GET", "read", path="plan.md"))["comments"][0]["replies"], [])
+        self.ok(self.call("POST", "resolve", path="plan.md", id="abcdef", resolved=True))
+
     # ---- path safety
     def test_paths_outside_the_folder_and_non_markdown_are_refused(self):
         self.write("plan.md", "# Plan\n")
@@ -6957,3 +6967,37 @@ class TestDocPlugin(unittest.TestCase):
 
     def test_comment_on_missing_document_is_refused(self):
         self.assertEqual(self.bad(self.call("POST", "comment", path="ghost.md", quote="q", prefix="", body="n"))[0], 404)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestDocAnchoring(unittest.TestCase):
+    """extensions/doc.js pure anchoring helpers. Regression: the prefix window was misaligned by the single space
+    collapse puts between the prefix and the passage, so a repeated passage always anchored to the first occurrence."""
+
+    SCRIPT = r'''
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+function cut(from, to){ const a = src.indexOf(from); const b = src.indexOf(to, a + 1);
+  if (a < 0 || b < 0) throw new Error('markers not found: ' + from); return src.slice(a, b); }
+eval(cut('function collapse(', 'function scan(') + '\n' + cut('function occurrence(', 'function anchor('));
+function eq(a, b, msg){ if (a !== b){ console.error('FAIL ' + msg + ': got ' + a + ', want ' + b); process.exit(1); } }
+const doc = "The lazy brown fox. Then the quick brown fox ran.";
+const H = collapse(doc).t;
+const first = H.indexOf("fox"), second = H.indexOf("fox", H.indexOf("fox") + 1);
+const q = collapse("fox").t;
+eq(occurrence(H, q, collapse(doc.slice(0, second)).t.slice(-120)), second, "prefix -> second occurrence");
+eq(occurrence(H, q, collapse(doc.slice(0, first)).t.slice(-120)), first, "prefix -> first occurrence");
+eq(occurrence(H, q, ""), first, "empty prefix -> first");
+eq(occurrence(H, collapse("nope").t, ""), -1, "missing -> -1");
+eq(occurrence(collapse("a   b   c").t, collapse("b c").t, ""), 2, "collapsed-whitespace span");
+console.log("OK");
+'''
+
+    def test_prefix_picks_the_right_occurrence(self):
+        p = os.path.join(TMP, "doc_anchor_test.js")
+        with open(p, "w") as f:
+            f.write(self.SCRIPT)
+        out = subprocess.run(["node", p, os.path.join(ROOT, "extensions", "doc.js")],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
+        self.assertIn("OK", out.stdout)
