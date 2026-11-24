@@ -9,8 +9,9 @@
      grovy.md(text)                     markdown -> DOM, the way replies are drawn
      grovy.api(path, body?)             call grovy's API (GET, or POST with a JSON body), plugins' routes included
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
-     grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall
-                                        reading pane — full-height on the right on a wide screen — for long content)
+     grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
+                                        pane for long content — on a wide screen a side panel on the right that the
+                                        conversation sits beside, rather than a modal; near-full-height on a phone)
      grovy.picker({items, title, …})    a searchable, sortable list for picking one item, to drop in a sheet;
                                         returns the node. title(x) is the main line, sub(x) the dimmed one (both
                                         strings); recent(x) a number (bigger = newer) adds a Recent ⇄ A–Z toggle

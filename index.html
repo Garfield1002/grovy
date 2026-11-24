@@ -26,7 +26,8 @@ body { min-height:100vh; min-height:100dvh; display:flex; flex-direction:column;
 button { font:inherit; color:inherit; cursor:pointer; }
 /* tap targets aren't text: only what you'd copy or quote is selectable (long-pressing a card mustn't start a selection) */
 body { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
-.u, .a, .err, .perm pre, .diff, .path, .rc, .q .qt, .wg, .link, .hit .s, .kv2 span:last-child, input, textarea, #input, .field {
+.u, .a, .err, .perm pre, .diff, .path, .rc, .q .qt, .wg, .link, .hit .s, .kv2 span:last-child, input, textarea, #input, .field,
+#sheet.pane #sheetbody {
   -webkit-user-select:text; user-select:text; -webkit-touch-callout:default; }
 button, .u .st, .wg .lf { -webkit-user-select:none; user-select:none; }
 #quotesel { display:block; width:100%; margin:0 0 8px; min-height:42px; border-radius:12px; border:1px solid var(--busy);
@@ -238,10 +239,18 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
    the right on a wide screen — room to read long content such as a file's text. */
 #sheet.pane { align-items:stretch; }
 #sheet.pane .panel { max-height:100%; }
+/* On a wide screen the reading pane is a side panel, not a modal dialog: it sits to the right while the conversation
+   reflows into the space on its left (body.paneopen padding) and stays lit and usable. The sheet's backdrop is
+   transparent and lets clicks through (pointer-events:none), so clicking the conversation doesn't close the pane —
+   only ✕ or Esc do; the panel itself stays interactive. On a phone it is still a near-full-height modal sheet. */
 @media (min-width: 1000px) {
-  #sheet.pane { padding:0; justify-content:flex-end; }
-  #sheet.pane .panel { width:min(920px, 100%); max-width:none; height:100%; max-height:100%; margin:0;
+  :root { --pane-w:clamp(420px, 42vw, 900px); }
+  #sheet.pane { padding:0; justify-content:flex-end; background:none; pointer-events:none; animation:none; }
+  #sheet.pane .panel { pointer-events:auto; width:var(--pane-w); max-width:none; height:100%; max-height:100%; margin:0;
     border-radius:0; border-width:0 0 0 1px; box-shadow:-18px 0 50px rgba(0,0,0,.28); animation:slidein .2s ease-out; }
+  body.paneopen { padding-right:var(--pane-w); }
+  body.paneopen header { right:var(--pane-w); }
+  body.paneopen #err { right:calc(var(--pane-w) + 12px); }
 }
 @keyframes slidein { from { opacity:0; transform:translateX(28px) } to { opacity:1; transform:none } }
 .item { display:flex; align-items:center; gap:12px; width:100%; text-align:left; border:0; background:none;
@@ -1956,12 +1965,23 @@ const quoteBtn = h("button", {id: "quotesel", class: "hidden"}, "❝ Quote selec
 $("hint").before(quoteBtn);
 let selText = "", selWho = "Claude", selHide = null;
 const QUOTABLE = ".u, .a, .agent, .wg, .err, .perm";
+const paneSheetOpen = () => sheetOpen() && $("sheet").classList.contains("pane");
+// What you can quote: text inside a conversation message, or — when a file is open in the reading pane — the file's
+// own text (a normal modal sheet sits outside #main, so selecting in it still yields nothing, as before).
 function selectedText() {
   const sel = getSelection();
-  if (!sel || sel.isCollapsed || !sel.rangeCount || !view) return "";
-  const inMsg = n => { const el = n && (n.nodeType === 1 ? n : n.parentElement); return el && $("main").contains(el) && el.closest(QUOTABLE); };
-  const box = inMsg(sel.anchorNode);
-  if (!box || !inMsg(sel.focusNode)) return "";
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return "";
+  const elOf = n => n && (n.nodeType === 1 ? n : n.parentElement);
+  const a = elOf(sel.anchorNode), f = elOf(sel.focusNode);
+  if (!a || !f) return "";
+  if (paneSheetOpen() && $("sheetbody").contains(a) && $("sheetbody").contains(f)) {
+    const t = $("sheetbody").querySelector("[data-quote], h2");   // the pane's title names what is being quoted
+    selWho = t ? (t.getAttribute("data-quote") || t.textContent.trim()) : "File";
+    return sel.toString().trim();
+  }
+  if (!view) return "";
+  const box = a.closest(QUOTABLE);
+  if (!box || !$("main").contains(a) || !$("main").contains(f) || !f.closest(QUOTABLE)) return "";
   selWho = box.closest(".u") ? "You" : "Claude";
   return sel.toString().trim();
 }
@@ -1988,7 +2008,7 @@ function quoteInto(text, who) {   // add "> Who:" and the quoted lines to the dr
 // With a mouse on a wide screen, letting go of a selection in a message shows Quote and Copy right above it.
 function closeSelbar() { $("selbar").classList.add("hidden"); $("selbar").replaceChildren(); }
 document.addEventListener("pointerup", e => {
-  if (e.pointerType !== "mouse" || e.button !== 0 || !wide.matches || sheetOpen() || viewing) return;
+  if (e.pointerType !== "mouse" || e.button !== 0 || !wide.matches || (sheetOpen() && !paneSheetOpen()) || viewing) return;
   setTimeout(() => {   // after the browser has settled the selection (a click inside it clears it)
     const text = selectedText(), who = selWho, sel = getSelection();
     if (!text || !sel.rangeCount) return closeSelbar();
@@ -2028,8 +2048,9 @@ function openSheet(...kids) { let opts = {};
   if (!sheetOpen()) sheetReturn = document.activeElement;
   $("sheetbody").replaceChildren(...kids.flat().filter(k => k != null && k !== false));
   $("sheet").classList.toggle("pane", !!opts.pane); $("sheet").classList.remove("hidden");
+  document.body.classList.toggle("paneopen", !!opts.pane);
   focusSheet(); }
-function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane"); $("sheetbody").replaceChildren();
+function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane"); document.body.classList.remove("paneopen"); $("sheetbody").replaceChildren();
   if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (was && sheetReturn && sheetReturn.isConnected && sheetReturn !== document.body) sheetReturn.focus({preventScroll: true});
   sheetReturn = null; }

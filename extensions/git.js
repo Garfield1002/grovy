@@ -46,7 +46,8 @@ button.gref { cursor:pointer; background:none; }
   white-space:pre; margin:6px 0 0; }
 .gc-diff .a { color:var(--ok); } .gc-diff .d { color:var(--bad); } .gc-diff .h { color:var(--busy); }
 .gc-diff .f { color:var(--fg); font-weight:700; }
-.gc-fmeta { font-size:13px; color:var(--mut); margin:4px 0 10px; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; }
+.gc-fmeta { font-size:13px; color:var(--mut); margin:4px 0 10px; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:baseline; }
+.gc-fmeta .gc-fpath { font-family:ui-monospace,monospace; overflow-wrap:anywhere; min-width:0; }
 /* file text with a line-number gutter: a flex row that scrolls sideways as one; the gutter sticks to the left
    (position:sticky) so the numbers stay put while the code scrolls under them. Both panes share the font and
    line-height, so the numbers line up with the lines. */
@@ -382,6 +383,12 @@ button.gref { cursor:pointer; background:none; }
     // one character at a time through text, and the `attr` rule's lookahead would re-scan the rest of each run at
     // every position — O(n²), freezing the tab on a long token run (a crafted or minified .svg/.xml/.html).
     markup: [{c: "com", re: new RegExp("<!" + "--[\\s\\S]*?(?:--" + ">|$)", "y")}, {c: "kw", re: /<[!/?]?[A-Za-z][\w:.-]*|\/?>/y}, {c: "attr", re: /[A-Za-z_:][\w:.-]*(?=\s*=)/y}, DQ, SQ, {c: null, re: /[\w:.-]+/y}],
+    // Markdown: line-anchored block rules (fence, heading, list, quote — a fixed-width newline lookbehind, cheap),
+    // then inline ones, then a word-run catch-all so prose scans linearly (see the markup O(n²) note above).
+    md: [{c: "com", re: /(?:^|(?<=\n))\s{0,3}(?:```|~~~).*/y}, {c: "kw", re: /(?:^|(?<=\n))\s{0,3}#{1,6} .*/y},
+      {c: "num", re: /(?:^|(?<=\n))\s{0,3}(?:[-*+]|\d+[.)])(?=\s)/y}, {c: "com", re: /(?:^|(?<=\n))\s{0,3}>.*/y},
+      {c: "str", re: /`[^`\n]*`?/y}, {c: "attr", re: /\*\*[^*\n]+\*\*|__[^_\n]+__/y},
+      {c: "kw", re: /!?\[[^\]\n]*\]\([^)\n]*\)/y}, {c: null, re: /[A-Za-z0-9]+/y}],
   };
   const EXT = {
     js: "c", mjs: "c", cjs: "c", jsx: "c", ts: "c", tsx: "c", json: "c", java: "c", c: "c", h: "c", cc: "c", cpp: "c",
@@ -390,6 +397,7 @@ button.gref { cursor:pointer; background:none; }
     sql: "sql",
     yaml: "hash", yml: "hash", toml: "hash", ini: "hash", cfg: "hash", conf: "hash", env: "hash", properties: "hash",
     css: "css", scss: "css", sass: "css", less: "css",
+    md: "md", markdown: "md", mdx: "md", mkd: "md",
     html: "markup", htm: "markup", xml: "markup", svg: "markup", vue: "markup", xhtml: "markup", plist: "markup",
   };
   const BY_NAME = {dockerfile: "sh", makefile: "sh", ".bashrc": "sh", ".zshrc": "sh", ".gitignore": "hash", ".env": "hash"};
@@ -429,7 +437,10 @@ button.gref { cursor:pointer; background:none; }
     : (n / 1048576).toFixed(1) + " MB";
   async function showFile(session, path) {
     if (!session) return;
-    const title = () => h("h2", {style: "overflow-wrap:anywhere"}, path);
+    // the title is the file name; the full path sits in the meta line, below, beside the size. data-quote tells the
+    // page what a selection in this pane is quoting (the full path), so a quote is attributed to the file.
+    const name = path.split("/").pop() || path;
+    const title = () => h("h2", {style: "overflow-wrap:anywhere", "data-quote": path}, name);
     const loading = h("p", {class: "gg-note"}, "Loading…");
     grovy.sheet({pane: true}, title(), loading);   // a full-height reading pane: room for a file's text
     let d;
@@ -438,7 +449,7 @@ button.gref { cursor:pointer; background:none; }
     if (grovy.session !== session || !loading.isConnected) return;
     if (!d.repo) return grovy.sheet({pane: true}, title(), h("p", {class: "gg-note"}, noRepo(d)));
     const n = d.binary || !d.text ? 0 : d.text.split("\n").length - (d.text.endsWith("\n") ? 1 : 0);
-    const meta = h("div", {class: "gc-fmeta"}, h("span", {}, bytes(d.size)),
+    const meta = h("div", {class: "gc-fmeta"}, h("span", {class: "gc-fpath"}, path), h("span", {}, bytes(d.size)),
       d.binary ? h("span", {}, "binary") : h("span", {}, n === 1 ? "1 line" : n + " lines"),
       d.truncated ? h("span", {}, "shown up to here (too long)") : null);
     const body = d.binary ? h("p", {class: "gg-note"}, "A binary file — not shown.")
