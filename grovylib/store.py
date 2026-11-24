@@ -314,6 +314,9 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 self._steps_end(s)
             if src == "compact" and not ours and s["state"] == "working":
                 s["last_event"] = core.now()  # automatic compaction mid-turn: Claude is still working
+                s["injecting"] = None   # ...but the context just changed under any in-flight delivery: this path
+                #                         skips _set (which is what clears it elsewhere), so clear it here too, or
+                #                         _still_safe keeps typing/pressing Enter into a compacting turn.
             else:
                 self._set(name, "idle", f"session {src or 'start'}")
         elif ev == "UserPromptSubmit":

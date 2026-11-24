@@ -454,6 +454,9 @@ Longer prompts take the literal bracketed-paste path, with control characters st
 * Prompts are typed only when hook-derived state is `idle`/`error`, no permission is pending, the pane still
   belongs to that session (re-checked just before pasting), and no other web prompt is in flight.
   Otherwise they **queue**, survive daemon restarts (`prompts.json`), and are typed on the next `Stop`.
+  While typing, each chunk and the final Enter re-check `_still_safe`: a per-delivery `injecting` token (the
+  prompt's id, set when typing starts and cleared by **any** state change — a new turn, a restart, even a
+  mid-turn compaction) must still be ours, or typing aborts with Enter unsent.
 * Lifecycle: `queued` → `injected` (typed) → `submitted` (only when a matching `UserPromptSubmit` hook arrives).
   With no confirmation within 30s the prompt becomes `unconfirmed`. `/clear` and `/compact` emit no
   `UserPromptSubmit`; their receipt is `SessionStart` once they finish, so they get 10 minutes (compaction can

@@ -280,6 +280,27 @@ class TestSecondPassRegressions(StoreCase):
         self.assertEqual(self.store.prompts[0]["status"], "submitted")
         self.assertEqual(self.store.sessions["a"]["state"], "idle")
 
+    def test_mid_turn_compaction_during_delivery_stops_typing(self):
+        """A context compaction firing mid-turn, while we're still typing a delivery, must abort the paste. That
+        SessionStart path updates last_event without going through _set, so it has to clear `injecting` itself —
+        otherwise the hardened gate keeps reading "still us typing" and presses Enter into a compacting turn."""
+        self.store.ingest("a", ev("SessionStart"))
+        got = {}
+        def paste(n, t, command=False, abort=None):
+            got["before"] = abort()                                        # injecting == our id: safe so far
+            self.store.ingest("a", ev("SessionStart", source="compact"))   # automatic, mid-turn
+            got["after"] = abort()
+            raise tmuxctl.PasteAborted("stop")
+        self.store.paste = paste
+        self.store.enqueue("a", "hello")
+        for _ in range(100):
+            if self.store.prompts[0]["status"] != "injected":
+                break
+            time.sleep(0.01)
+        self.assertIsNone(got["before"])
+        self.assertIsNotNone(got["after"])            # the compaction aborted the in-flight delivery
+        self.assertIn("something else", got["after"])
+
     def test_stale_phone_compact_does_not_end_a_turn(self):
         self.store.ingest("a", ev("SessionStart"))
         self.store.prompts.append({"id": "c" * 32, "session": "a", "text": "/compact", "command": "compact",
