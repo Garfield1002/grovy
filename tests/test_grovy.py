@@ -6799,6 +6799,20 @@ class TestDocPlugin(unittest.TestCase):
     """plugins/doc.py: comments on a Markdown file live in a sidecar next to it; grovy never touches the .md, only
     ever reads/writes inside the session's folder, and tolerates a Claude- or hand-edited sidecar."""
 
+    def test_page_uses_each_routes_method(self):
+        # Regression: doc.js sent list/read as POST (api() with a body) to GET routes, so the daemon answered
+        # 404 and the page said "the doc plugin isn't loaded" though it was.
+        import re
+        with open(os.path.join(ROOT, "plugins", "doc.py")) as f:
+            routes = dict((p, m) for m, p in re.findall(r'@grovy\.route\("(GET|POST)", "(\w+)"\)', f.read()))
+        with open(os.path.join(ROOT, "extensions", "doc.js")) as f:
+            js = f.read()
+        used = [("GET", p) for p in re.findall(r'\bget\("(\w+)"', js)] + \
+               [("POST", p) for p in re.findall(r'\bcall\("(\w+)"', js)]
+        self.assertTrue(used)
+        for method, path in used:
+            self.assertEqual(routes.get(path), method, f"doc.js calls {path} with {method}")
+
     def setUp(self):
         self.mod = load_doc_module()
         self.dir = tempfile.mkdtemp(dir=TMP)

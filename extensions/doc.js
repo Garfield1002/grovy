@@ -68,6 +68,8 @@ grovy.extension("doc", grovy => {
     try { const r = await grovy.api("/api/x/doc/" + path, body); pluginOff = 0; return r; }
     catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
   }
+  // list and read are GET routes: their arguments go in the query string (a body would make it a POST, which 404s)
+  const get = (path, args) => call(path + "?" + new URLSearchParams(args));
   function age(t) {
     const s = Math.max(0, Date.now() / 1000 - (t || 0));
     if (!t) return "";
@@ -144,7 +146,7 @@ grovy.extension("doc", grovy => {
 
   async function reload(keepScroll) {
     const sc = keepScroll && scroller() ? scroller().scrollTop : 0;
-    try { state = await call("read", {session, path, _: Date.now()}); }
+    try { state = await get("read", {session, path, _: Date.now()}); }
     catch (e) { return grovy.sheet(head(), note(e.message)); }
     try { render(); }
     catch (e) { return grovy.sheet(head(), note("Couldn't show the document: " + e.message, "doc-warn")); }
@@ -252,7 +254,7 @@ grovy.extension("doc", grovy => {
   async function liveRefresh() {
     if (!docOpen() || session !== grovy.session || busy()) return;
     let fresh;
-    try { fresh = await call("read", {session, path, _: Date.now()}); } catch (e) { return; }
+    try { fresh = await get("read", {session, path, _: Date.now()}); } catch (e) { return; }
     if (!docOpen() || session !== grovy.session || busy() || signature(fresh) === sig) return;
     const sc = scroller() ? scroller().scrollTop : 0;
     state = fresh;
@@ -271,7 +273,7 @@ grovy.extension("doc", grovy => {
     if (Date.now() < pluginOff) return grovy.sheet(h("h2", {}, "Document notes"), note("The doc plugin isn't available."));
     grovy.sheet(h("h2", {}, "Document notes"), note("Loading…"));
     let r;
-    try { r = await call("list", {session: s}); }
+    try { r = await get("list", {session: s}); }
     catch (e) { return grovy.sheet(h("h2", {}, "Document notes"), note(/not found/i.test(e.message) ? "The doc plugin isn't loaded." : e.message, "doc-warn")); }
     if (r.dir === null) return grovy.sheet(h("h2", {}, "Document notes"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
     if (!r.files.length) return grovy.sheet(h("h2", {}, "Document notes"), note("No Markdown (.md) files under this session's folder."));
