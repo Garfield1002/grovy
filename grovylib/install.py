@@ -190,6 +190,33 @@ def service_unit(bind, port, path=None, tls_off=False, terminal=False):
                                ("Environment=GROVY_TERMINAL=on\n" if terminal else ""), dirs=dirs)
 
 
+def systemctl(*args, timeout=60, check=False):
+    """`systemctl --user ...`, returning the CompletedProcess. With check=True it raises RuntimeError on a non-zero
+    exit (what setup wants); without it the caller inspects the result (what cleanup wants). Shared by setupflow and
+    cleanup so the two never drift."""
+    r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode:
+        raise RuntimeError(f"systemctl --user {' '.join(args)}: {r.stderr.strip() or 'failed'}")
+    return r
+
+
+def have_systemd():
+    """True if a user systemd is reachable (systemctl --user works). False — never an error — when it isn't."""
+    try:
+        return bool(shutil.which("systemctl")) and systemctl("show-environment", timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def linger_on():
+    """True if lingering is enabled for this user (the daemon keeps running while logged out)."""
+    try:
+        return subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger"],
+                              capture_output=True, text=True, timeout=10).stdout.strip() == "Linger=yes"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _port_busy(bind, port):
     """True if something already holds (bind, port). http.server sets SO_REUSEADDR, so we do too: a socket in
     TIME_WAIT doesn't count as busy, only a live listener does — the same condition the daemon would hit."""

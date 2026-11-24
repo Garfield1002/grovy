@@ -57,7 +57,7 @@ def save_file(dirname, filename, read, size):
         os.makedirs(d, mode=0o700, exist_ok=True)
     except OSError as e:
         return 500, f"can't use the attachments folder: {e}"
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(filename or "")).strip("._-")[:80] or "file"
+    safe = core.safe_filename(filename, 80)
     path = os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}-{safe}")
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

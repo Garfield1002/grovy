@@ -27,17 +27,6 @@ def _unit_path(name):
     return os.path.expanduser(f"~/.config/systemd/user/{name}.service")
 
 
-def _systemctl(*args, timeout=30):
-    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=timeout)
-
-
-def _have_systemd():
-    try:
-        return bool(shutil.which("systemctl")) and _systemctl("show-environment", timeout=10).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def safe_to_remove(path):
     """A folder cleanup may delete: an existing directory (not a symlink, trailing slash or not), not / or your home
     or one of its parents, not holding the grovy code, and named for grovy (a GROVY_STATE_DIR=~ typo must never wipe
@@ -111,7 +100,7 @@ def plan(record, systemd, state_existed=True):
         if os.path.exists(_unit_path(name)) or (systemd and name in record.get("services", [])):
             if systemd and name == "grovy":
                 try:
-                    service_pid = int(_systemctl("show", "-p", "MainPID", "--value", name, timeout=10).stdout) or None
+                    service_pid = int(install.systemctl("show", "-p", "MainPID", "--value", name, timeout=10).stdout) or None
                 except (ValueError, OSError, subprocess.SubprocessError):
                     pass
             steps.append((f"stop and remove the {name} service ({tui.short(_unit_path(name))})",
@@ -127,7 +116,7 @@ def plan(record, systemd, state_existed=True):
         return None, ("a grovy daemon is running and doesn't say which process it is (it predates cleanup): stop it "
                       "yourself (e.g. tmux kill-session -t grovyd), then run grovy cleanup again")
     if systemd and any(os.path.exists(_unit_path(n) + ext) for n in UNITS for ext in ("", ".bak")):
-        steps.append(("reload systemd", lambda: _systemctl("daemon-reload")))
+        steps.append(("reload systemd", lambda: install.systemctl("daemon-reload")))
     # the graft's entry on its trunk (over your usual ssh), and the tunnel key setup made
     g = record.get("graft") if isinstance(record.get("graft"), dict) else {}
     olds = [o for o in record.get("old_grafts", []) if isinstance(o, dict)]   # trunks setup couldn't reach to leave
@@ -175,7 +164,7 @@ def plan(record, systemd, state_existed=True):
 
 def _remove_service(name, systemd):
     if systemd:
-        r = _systemctl("disable", "--now", name, timeout=60)
+        r = install.systemctl("disable", "--now", name, timeout=60)
         if r.returncode and "not loaded" not in r.stderr and "does not exist" not in r.stderr:
             raise RuntimeError(f"systemctl --user disable --now {name}: {r.stderr.strip() or 'failed'}")
     wants = os.path.expanduser(f"~/.config/systemd/user/default.target.wants/{name}.service")
@@ -208,14 +197,6 @@ def _stop_pid(pid):
     raise RuntimeError(f"the daemon (pid {pid}) didn't stop")
 
 
-def _linger_on():
-    try:
-        return subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger"], capture_output=True,
-                              text=True, timeout=10).stdout.strip() == "Linger=yes"
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def _linger_off():
     r = subprocess.run(["loginctl", "disable-linger"], capture_output=True, text=True, timeout=30)
     if r.returncode:
@@ -229,7 +210,7 @@ def cmd_cleanup(a):
     sd = install.state_path()
     existed = os.path.isdir(sd)   # before anything below (the daemon socket, tmux) makes it
     record = install.read_record()
-    systemd = _have_systemd()
+    systemd = install.have_systemd()
     try:
         steps, why = plan(record, systemd, existed)
         if steps is None:
@@ -266,7 +247,7 @@ def _run(a, interactive, record, steps):
             steps.append((f"remove {tui.short(home)} (your grovy home)", lambda: shutil.rmtree(home)))
         else:
             tui.warn(f"{home} doesn't look like a folder of grovy's own: remove it yourself")
-    if not record.get("linger") and _linger_on():
+    if not record.get("linger") and install.linger_on():
         tui.note("Linger stays on (setup didn't turn it on); loginctl disable-linger turns it off.")
     steps = [x for x in steps if not getattr(x[1], "final", False)] + \
         [x for x in steps if getattr(x[1], "final", False)]   # what a rerun needs goes last, after everything else

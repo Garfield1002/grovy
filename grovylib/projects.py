@@ -25,35 +25,35 @@ def _git_root(path):
         p = parent
 
 
-def folder_trusted(path):
-    """Would Claude start in `path` without stopping at the workspace-trust dialog? (rule: trusted_projects)"""
-    path = os.path.realpath(path)
-    explicit = {os.path.realpath(k) for k, v in _claude_projects().items()
-                if isinstance(v, dict) and v.get("hasTrustDialogAccepted")}
+def _trusted_roots():
+    """The realpaths of the folders the user has accepted Claude's workspace-trust dialog for."""
+    return {os.path.realpath(k) for k, v in _claude_projects().items()
+            if isinstance(v, dict) and v.get("hasTrustDialogAccepted")}
+
+
+def _trusted(path, explicit):
+    """The workspace-trust rule, verified with Claude Code 2.1.325: inside a git repo only the repo root being
+    explicitly trusted counts (a trusted parent does not); outside any repo, the folder or any trusted ancestor is
+    enough. `explicit` is the set from _trusted_roots(); `path` must already be a realpath."""
     g = _git_root(path)
     if g is not None:
         return g in explicit
     return any(path == r or path.startswith(r.rstrip("/") + "/") for r in explicit)
 
 
+def folder_trusted(path):
+    """Would Claude start in `path` without stopping at the workspace-trust dialog? (rule: _trusted)"""
+    return _trusted(os.path.realpath(path), _trusted_roots())
+
+
 def trusted_projects():
-    """Folders a phone may start a session in: ones Claude won't stop at the workspace-trust dialog
-    (which would hold back every hook). Verified with Claude Code 2.1.325:
-      * inside a git repo, only an explicitly trusted repo root counts (a trusted parent does not);
-      * outside any repo, the folder or any ancestor being trusted is enough.
-    Candidates are Claude's known projects plus git repos directly inside a trusted folder."""
+    """Folders a phone may start a session in: ones Claude won't stop at the workspace-trust dialog (which would hold
+    back every hook), per the _trusted rule. Candidates are Claude's known projects plus git repos directly inside a
+    trusted folder."""
     projects = _claude_projects()
-    explicit = {os.path.realpath(k) for k, v in projects.items() if isinstance(v, dict) and v.get("hasTrustDialogAccepted")}
-    roots = list(explicit)
-
-    def trusted(path):
-        g = _git_root(path)
-        if g is not None:
-            return g in explicit
-        return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
-
+    explicit = _trusted_roots()
     cands = {os.path.realpath(k) for k in projects}
-    for r in roots:
+    for r in explicit:
         try:
             for e in os.scandir(r):
                 if e.is_dir() and not e.name.startswith(".") and os.path.isdir(os.path.join(e.path, ".git")):
@@ -61,7 +61,7 @@ def trusted_projects():
         except OSError:
             pass
     tmp = os.path.realpath(os.environ.get("TMPDIR", "/tmp"))
-    return sorted(p for p in cands if os.path.isdir(p) and trusted(p)
+    return sorted(p for p in cands if os.path.isdir(p) and _trusted(p, explicit)
                   and not (p == tmp or p.startswith(tmp + "/")) and p != os.path.expanduser("~"))
 
 

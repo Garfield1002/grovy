@@ -106,7 +106,7 @@ class Api:
         self._alive("download")
         if not isinstance(path, str) or not os.path.isabs(path):
             raise ValueError("grovy.download: path must be an absolute path")
-        fname = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(name or path)).strip("._-")[:120] or "file"
+        fname = core.safe_filename(name or path)
         token = secrets.token_hex(16)
         with self._host.dl_lock:
             self._host.downloads[token] = {"path": path, "name": fname, "plugin": self.name,

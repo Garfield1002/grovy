@@ -152,6 +152,12 @@ def norm(text):
     return "\n".join(l.rstrip() for l in str(text).replace("\r\n", "\n").replace("\r", "\n").strip().split("\n"))
 
 
+def safe_filename(name, limit=120):
+    """A Content-Disposition filename from untrusted text: basename only, path/quote/control chars folded to '_',
+    bounded, never empty. Used wherever the daemon or a plugin streams a file back to the phone."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(name or "")).strip("._-")[:limit] or "file"
+
+
 PASTE_TAG = re.compile(r"</?pasted_content[^>]*>")
 
 

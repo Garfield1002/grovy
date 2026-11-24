@@ -53,29 +53,6 @@ def daemon_status():
         return {}
 
 
-def have_systemd():
-    try:
-        return bool(shutil.which("systemctl")) and subprocess.run(
-            ["systemctl", "--user", "show-environment"], capture_output=True, timeout=10).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def _systemctl(*args):
-    r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60)
-    if r.returncode:
-        raise RuntimeError(f"systemctl --user {' '.join(args)}: {r.stderr.strip() or 'failed'}")
-    return r.stdout
-
-
-def _linger_on():
-    try:
-        return subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger"],
-                              capture_output=True, text=True, timeout=10).stdout.strip() == "Linger=yes"
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def current(rec):
     """The answers to preselect: the record, or for an install older than the record (or a unit edited by hand), what
     its service file says. Without either, nothing: the defaults apply."""
@@ -264,13 +241,14 @@ def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False):
                                 timeout=10).stdout.strip() == "active"
         if st and not active:
             steps.append(("enable the service for the next boot (a grovy daemon runs outside it now: stop it, then "
-                          "systemctl --user start grovy)", lambda: (_systemctl("daemon-reload"),
-                                                                     _systemctl("enable", "grovy"))))
+                          "systemctl --user start grovy)", lambda: (install.systemctl("daemon-reload", check=True),
+                                                                     install.systemctl("enable", "grovy", check=True))))
         elif current != unit or not active:
             steps.append(("start grovy (running Claude sessions are not touched)",
-                          lambda: (_systemctl("daemon-reload"), _systemctl("enable", "grovy"),
-                                   _systemctl("restart", "grovy"))))
-        if not _linger_on():
+                          lambda: (install.systemctl("daemon-reload", check=True),
+                                   install.systemctl("enable", "grovy", check=True),
+                                   install.systemctl("restart", "grovy", check=True))))
+        if not install.linger_on():
             def do_linger():
                 r = subprocess.run(["loginctl", "enable-linger"], capture_output=True, text=True, timeout=30)
                 if r.returncode:   # not worth stopping for: grovy then starts when you log in
@@ -439,7 +417,7 @@ def _setup(a):
         core.die(f"{bind!r} is not an IP address")
     port = a.port if a.port is not None else ask_port(bind, rec, _own_port())
     https = a.https if a.https is not None else ask_https(bind, rec)
-    systemd = not a.no_service and have_systemd()
+    systemd = not a.no_service and install.have_systemd()
     tui.step(4, total, "Review")
     steps = plan_trunk(bind, port, https, systemd, rec)
     if not review_and_apply("Ready to set up a trunk:", steps, a.dry_run):
@@ -466,7 +444,7 @@ def _setup_graft(a, rec, total):
         {"label": "Yes", "value": True, "hint": f"a full terminal: whoever controls {trunk} can then run commands here"},
         {"label": "No", "value": False, "hint": "the trunk can still list, start, stop and message them"},
     ], default=0 if rec.get("terminal", True) else 1)
-    systemd = not a.no_service and have_systemd()
+    systemd = not a.no_service and install.have_systemd()
     tui.step(4, total, "Review")
     steps = plan_trunk("127.0.0.1", port, False, systemd, rec, role="graft", terminal=term) + \
         graft.plan(trunk, name, port, systemd, rec)

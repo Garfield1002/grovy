@@ -452,7 +452,7 @@ class Http(http.server.BaseHTTPRequestHandler):
                 fd = -1   # so a broken pipe while sending the 404 can't close this fd a second time
                 return self._err(404, "not found")
             size = st.st_size
-            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(filename or "")).strip("._-")[:120] or "file"
+            safe = core.safe_filename(filename)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(size))
@@ -878,7 +878,7 @@ class Http(http.server.BaseHTTPRequestHandler):
         _send_file: never rendered here, whatever type the peer claims."""
         try:
             m = re.search(r'filename="([^"]*)"', resp.getheader("Content-Disposition") or "")
-            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", m.group(1) if m else "").strip("._-")[:120] or "file"
+            safe = core.safe_filename(m.group(1) if m else "")
             try:
                 size = int(resp.getheader("Content-Length") or "")
             except ValueError:
