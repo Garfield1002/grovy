@@ -50,6 +50,9 @@ Daemon state (Store, in store.py, is assembled from one class per feature; all s
   newproject.py  new projects: a blank repo or a clone in ~/dev, and Claude's trust question answered on your say
   notify.py      GROVY_NOTIFY_CMD
   plugins.py     daemon plugins: the built-in ones (plugins/) and the user's (~/.config/grovy/plugins/*.py)
+  appearance.py  the theme and the page extensions the user turns on/off in ⚙, and the vetted reader for the page's
+                 CSS/JS files: persistent per-device state with its own file I/O and locks, not Store.lock (grovyd's
+                 load_index reads it; the HTTP API's set_theme/set_extension mutate it)
 
 Other machines:
   peers.py       peers: another machine's grovyd shown here (pc:NAME) over an SSH reverse tunnel's Unix socket;

@@ -28,7 +28,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import claude, client, commands, core, newproject, notify, oom, pages, peers, plugins, projects, terminal, tls, tmuxctl, update
+from grovylib import appearance, claude, client, commands, core, newproject, notify, oom, pages, peers, plugins, projects, terminal, tls, tmuxctl, update
 from grovylib.store import Store
 
 
@@ -137,11 +137,6 @@ class SockServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 INDEX_PATH = os.path.join(core.HERE, "index.html")
 
 
-CUSTOM_MAX = 256 * 1024
-# What is added to the page: grovy's built-in extensions (extensions/*.js in the grovy folder), then the user's own
-# files from their config folder (never overwritten by updates): custom.css after the built-in styles, custom.js after
-# every script. Text that would end its block early is refused, so a file can't change the page around it.
-CUSTOM = {"custom.css": (b"</style",), "custom.js": (b"</script", b"<!--")}
 EXTENSIONS_DIR = os.path.join(core.HERE, "extensions")
 
 
@@ -157,38 +152,9 @@ def builtin_extensions():
         return []
 
 
-def page_file(path, forbidden):
-    """A file to add to the page, as UTF-8 bytes with LF line endings, or b"" (missing, not a regular file, too big,
-    not UTF-8, or containing text that would end its block). Line endings matter: the browser turns CR LF into LF
-    before checking the script's CSP hash, so the hash must be of the LF text."""
-    try:   # opened without blocking, then checked: a FIFO (even one swapped in at the last moment) can't hang us
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        with open(fd, "rb") as f:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError("not a regular file")
-            data = f.read(CUSTOM_MAX + 1)
-        if len(data) > CUSTOM_MAX:
-            raise ValueError(f"over {CUSTOM_MAX // 1024} KB")
-        data.decode("utf-8")
-        if b"\0" in data:
-            raise ValueError("contains a NUL byte")
-    except FileNotFoundError:
-        return b""
-    except (OSError, ValueError) as e:   # UnicodeDecodeError is a ValueError
-        print(f"grovyd: ignoring {path}: {'not UTF-8' if isinstance(e, UnicodeDecodeError) else e}", file=sys.stderr,
-              flush=True)
-        return b""
-    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    bad = [t.decode() for t in forbidden if t in data.lower()]
-    if bad:
-        print(f"grovyd: ignoring {path}: contains {bad[0]}", file=sys.stderr, flush=True)
-        return b""
-    return data
-
-
 def custom_file(name):
-    """The user's custom.css or custom.js (see page_file)."""
-    return page_file(custom_path(name), CUSTOM[name])
+    """The user's custom.css or custom.js (see appearance.page_file)."""
+    return appearance.page_file(custom_path(name), appearance.CUSTOM[name])
 
 
 ASSETS_DIR = os.path.join(core.HERE, "assets")
@@ -208,139 +174,24 @@ MANIFEST = json.dumps({
               {"src": "/assets/icon-512.png", "sizes": "512x512", "type": "image/png"}]}).encode()
 
 
-EXT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-ext_lock = threading.Lock()
-
-
-def extensions_off_path():
-    return os.path.join(core.state_dir(), "extensions-off.json")
-
-
-def extensions_off():
-    """The page extensions turned off in ⚙ → Extensions: one list for every device, kept in the state dir."""
-    try:
-        with open(extensions_off_path(), encoding="utf-8") as f:
-            names = json.load(f)
-    except (OSError, ValueError):
-        return []
-    if not isinstance(names, list):
-        return []
-    return sorted({n for n in names if isinstance(n, str) and EXT_NAME.fullmatch(n)})[:200]
-
-
-def set_extension(name, on):
-    """⚙ → Extensions: turn one on or off. It applies when a page next loads (an extension can't be undone live)."""
-    if not isinstance(name, str) or not EXT_NAME.fullmatch(name):
-        return 400, {"error": "bad extension name"}
-    if not isinstance(on, bool):
-        return 400, {"error": "on must be true or false"}
-    with ext_lock:
-        off = set(extensions_off())
-        if on:
-            off.discard(name)
-        elif len(off) >= 200:
-            return 400, {"error": "too many extensions turned off"}
-        else:
-            off.add(name)
-        try:
-            core.atomic_write_json(extensions_off_path(), sorted(off))
-        except OSError as e:
-            return 500, {"error": f"couldn't save it: {e}"}
-    return 200, {"off": sorted(off)}
-
-
-# Themes (⚙ → Theme): a CSS file added after grovy's own styles, before custom.css. Built-in ones are in themes/ in
-# the grovy folder; the user's own in ~/.config/grovy/themes/, where one with the same name replaces a built-in. The
-# choice is kept in the state dir, for every device; none (or a theme that is gone) means grovy's default look.
-THEMES_DIR = os.path.join(core.HERE, "themes")
-THEME_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-theme_lock = threading.Lock()   # atomic_write_json's temp file is per process, not per thread
-
-
-def theme_dirs():
-    return [os.path.join(core.config_dir(), "themes"), THEMES_DIR]   # the user's first: theirs wins
-
-
-def themes():
-    """The names of the themes there are, sorted."""
-    names = set()
-    for d in theme_dirs():
-        try:
-            names.update(f[:-4] for f in os.listdir(d) if f.endswith(".css") and THEME_NAME.fullmatch(f[:-4]))
-        except OSError:
-            pass
-    return sorted(names)[:100]
-
-
-def theme_files():
-    """Every theme folder and the files in them, for the page's reload check (a theme added, edited or removed)."""
-    out = []
-    for d in theme_dirs():
-        out.append(d)
-        try:
-            out += [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(".css")][:100]
-        except OSError:
-            pass
-    return out
-
-
-def theme_css(name):
-    """The CSS of theme `name`: the user's file if there is a usable one, else the built-in, else b"" (see
-    page_file; a user's file that is refused, or a dangling link, falls back to the built-in of that name)."""
-    if not name or not THEME_NAME.fullmatch(name):
-        return b""
-    for d in theme_dirs():
-        path = os.path.join(d, name + ".css")
-        if os.path.lexists(path):
-            css = page_file(path, CUSTOM["custom.css"])
-            if css or (os.path.isfile(path) and os.path.getsize(path) == 0):   # an empty file blanks the theme on purpose
-                return css
-    return b""
-
-
-def theme_path():
-    return os.path.join(core.state_dir(), "theme.json")
-
-
-def current_theme():
-    try:
-        with open(theme_path(), encoding="utf-8") as f:
-            name = json.load(f).get("theme")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return name if isinstance(name, str) and THEME_NAME.fullmatch(name) else None
-
-
-def set_theme(name):
-    """⚙ → Theme: name, or None for grovy's default look. It applies when a page next loads."""
-    if name is not None and (not isinstance(name, str) or name not in themes()):
-        return 400, {"error": "no such theme"}
-    try:
-        with theme_lock:
-            core.atomic_write_json(theme_path(), {"theme": name})
-    except OSError as e:
-        return 500, {"error": f"couldn't save it: {e}"}
-    return 200, {"theme": name}
-
-
 def load_index():
     with open(INDEX_PATH, "rb") as f:   # LF, as the browser sees it (a CR LF checkout would break the hash)
         html = f.read().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     scripts = re.findall(rb"<script>(.*?)</script>", html, re.S)   # grovy's own script (taken before anything is added)
     # what ⚙ → Extensions turned off, read by the page before its extensions start
-    off = html_escape(json.dumps(extensions_off())).encode()
+    off = html_escape(json.dumps(appearance.extensions_off())).encode()
     html = html.replace(b"</head>", b'<meta name="grovy-off" content="' + off + b'">\n</head>', 1)
-    theme = current_theme()
+    theme = appearance.current_theme()
     html = html.replace(b"</head>", b'<meta name="grovy-theme" content="'
-                        + html_escape(json.dumps({"theme": theme, "themes": themes()})).encode() + b'">\n</head>', 1)
+                        + html_escape(json.dumps({"theme": theme, "themes": appearance.themes()})).encode() + b'">\n</head>', 1)
     css = custom_file("custom.css")
     if css:   # after the built-in styles, so the same selectors and tokens override them
         html = html.replace(b"</style>", b"</style>\n<style id=\"custom-css\">\n" + css + b"\n</style>", 1)
-    css = theme_css(theme)
+    css = appearance.theme_css(theme)
     if css:   # right after the built-in styles too, so before custom.css, which keeps the last word
         html = html.replace(b"</style>", b"</style>\n<style id=\"theme-css\">\n" + css + b"\n</style>", 1)
     # After grovy's script, which starts the page only once it is all parsed: built-in extensions, then custom.js.
-    added = [b"\n" + js + b"\n" for js in [page_file(p, CUSTOM["custom.js"]) for p in builtin_extensions()]
+    added = [b"\n" + js + b"\n" for js in [appearance.page_file(p, appearance.CUSTOM["custom.js"]) for p in builtin_extensions()]
              + [custom_file("custom.js")] if js]
     if added:
         i = html.rindex(b"</script>") + len(b"</script>")
@@ -995,9 +846,9 @@ class Http(http.server.BaseHTTPRequestHandler):
             return wrap(*store.create(body.get("name"), body.get("path"), body.get("ask"),
                                       body.get("resume"), body.get("fork")))
         if path == "/api/extensions":   # ⚙ → Extensions
-            return set_extension(body.get("name"), body.get("on"))
+            return appearance.set_extension(body.get("name"), body.get("on"))
         if path == "/api/theme":   # ⚙ → Theme
-            return set_theme(body.get("theme"))
+            return appearance.set_theme(body.get("theme"))
         if path == "/api/update":   # "Check now" in the Settings sheet: ask GitHub right away, then report
             update.check_for_update(force=True)
             return 200, update.update_status()
@@ -1277,8 +1128,8 @@ class HttpServer(http.server.ThreadingHTTPServer):
             m = [(c.st_mtime_ns, c.st_size, c.st_ino)]
         except OSError:
             return
-        for path in ([custom_path(name) for name in CUSTOM] + builtin_extensions() + [extensions_off_path(), theme_path()]
-                     + theme_files()):
+        for path in ([custom_path(name) for name in appearance.CUSTOM] + builtin_extensions()
+                     + [appearance.extensions_off_path(), appearance.theme_path()] + appearance.theme_files()):
             try:
                 c = os.stat(path)   # the inode too: a save replaces the file, maybe within one mtime tick, same size
                 m.append((path, c.st_mtime_ns, c.st_size, c.st_ino))
