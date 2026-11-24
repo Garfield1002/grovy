@@ -54,9 +54,9 @@ button.gref { cursor:pointer; background:none; }
    line-height, so the numbers line up with the lines. */
 .gc-code { display:flex; background:var(--code); border-radius:8px; margin:6px 0 0; overflow-x:auto; tab-size:4; }
 .gc-gutter { position:sticky; left:0; z-index:1; flex:none; margin:0; padding:10px 8px 10px 12px;
-  font:12.5px/1.5 ui-monospace,monospace; color:var(--mut); opacity:.7; text-align:right; white-space:pre;
+  font:11.5px/1.5 ui-monospace,monospace; color:var(--mut); opacity:.7; text-align:right; white-space:pre;
   user-select:none; -webkit-user-select:none; background:var(--code); border-right:1px solid var(--line); }
-.gc-file { flex:none; margin:0; padding:10px 12px; font:12.5px/1.5 ui-monospace,monospace; white-space:pre; }
+.gc-file { flex:none; margin:0; padding:10px 12px; font:11.5px/1.5 ui-monospace,monospace; white-space:pre; }
 /* Prism's token classes, mapped to grovy's theme colours (so highlighting follows light/dark and themes). */
 .gc-file .token { color:var(--fg); }
 .gc-file :is(.comment,.prolog,.doctype,.cdata) { color:var(--mut); font-style:italic; }
