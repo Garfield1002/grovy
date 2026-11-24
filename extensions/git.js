@@ -1,7 +1,8 @@
 // Git: ⋯ → Git shows the session's repository as a graph (branches, recent commits; tap one for its files and diff),
 // and branch names, tags and commit hashes Claude writes as `code` become links to them.
 //
-// A built-in extension that uses only window.grovy (see context-bar.js). Its data comes from the built-in git plugin
+// A built-in extension that uses only window.grovy (see context-bar.js) plus window.Prism (the vendored Prism in
+// extensions/prism.js) to highlight the file reading pane. Its data comes from the built-in git plugin
 // (plugins/git.py in the grovy folder), which answers only about the folder the session runs in. Without that plugin
 // (GROVY_PLUGINS=0, or a daemon started before it existed), the links never appear and ⋯ → Git says why.
 // To turn it off: grovy.disable("git") in custom.js.
@@ -56,8 +57,16 @@ button.gref { cursor:pointer; background:none; }
   font:12.5px/1.5 ui-monospace,monospace; color:var(--mut); opacity:.7; text-align:right; white-space:pre;
   user-select:none; -webkit-user-select:none; background:var(--code); border-right:1px solid var(--line); }
 .gc-file { flex:none; margin:0; padding:10px 12px; font:12.5px/1.5 ui-monospace,monospace; white-space:pre; }
-.gc-file .com { color:var(--mut); font-style:italic; } .gc-file .str { color:var(--ok); }
-.gc-file .num { color:var(--busy); } .gc-file .kw { color:var(--acc); } .gc-file .attr { color:var(--warn); }
+/* Prism's token classes, mapped to grovy's theme colours (so highlighting follows light/dark and themes). */
+.gc-file .token { color:var(--fg); }
+.gc-file :is(.comment,.prolog,.doctype,.cdata) { color:var(--mut); font-style:italic; }
+.gc-file :is(.punctuation,.operator,.entity,.url,.variable) { color:var(--mut); }
+.gc-file :is(.string,.char,.attr-value,.regex,.inserted) { color:var(--ok); }
+.gc-file :is(.number,.boolean,.constant,.symbol) { color:var(--busy); }
+.gc-file :is(.keyword,.atrule,.rule,.important,.selector) { color:var(--acc); }
+.gc-file :is(.tag,.attr-name,.builtin,.class-name,.function,.property) { color:var(--warn); }
+.gc-file .deleted { color:var(--bad); } .gc-file .namespace { opacity:.7; }
+.gc-file .bold { font-weight:600; } .gc-file .italic { font-style:italic; }
 /* in a reading pane on a wide screen the file runs edge to edge (the body's 20px padding is cancelled) */
 @media (min-width: 1000px) { #sheet.pane .gc-code { border-radius:0; margin:6px -20px 0; } }
 .gg-note { color:var(--mut); font-size:13px; margin:10px 0; }`);
@@ -354,86 +363,64 @@ button.gref { cursor:pointer; background:none; }
         "Ask Claude about it"));
   }
 
-  // ---- syntax highlighting (lightweight, self-contained: no library)
-  // Each language is an ordered list of rules {c, re}: at each position the first rule whose sticky regex matches
-  // there wins and its match becomes a <span class=c> (c null is kept as plain text — e.g. identifiers, so a
-  // keyword inside a longer word isn't recoloured). Unknown languages fall through to plain text. It never throws:
-  // worst case the file shows unhighlighted.
-  const KW = {   // keyword sets (a broad union per family is fine for colouring)
-    c: "abstract as async await break case catch class const continue debugger default defer delete do else enum export extends false final finally fn for func function go goto if impl implements import in instanceof interface let match mut namespace new null package private protected public pub return static struct super switch this throw throws trait true try type typeof union unsafe use var void while with yield".split(" "),
-    py: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return self True try while with yield match case".split(" "),
-    sh: "if then elif else fi for while until do done case esac function in select return local export readonly declare set unset source echo".split(" "),
-    sql: "select from where insert update delete into values set create table drop alter add column index view join inner left right outer on group by order having limit offset union all as distinct and or not null is in like between primary key foreign references default null".split(" "),
+  // ---- syntax highlighting, by Prism (vendored as extensions/prism.js, a plain library loaded before any file is
+  // opened). We call Prism.tokenize and build the spans ourselves with h() — never innerHTML — so the file's
+  // (untrusted) text only ever becomes text nodes. Unknown types, or Prism somehow missing, fall through to plain
+  // text, and it never throws: worst case the file shows unhighlighted. Token classes are Prism's own; the CSS above
+  // maps the common ones to grovy's theme colours.
+  const EXT = {   // file extension -> Prism language id (the ones bundled in prism.js)
+    js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript",
+    json: "json", java: "java", c: "c", h: "c", cc: "cpp", cpp: "cpp", hpp: "cpp", cxx: "cpp", hxx: "cpp", cs: "csharp",
+    go: "go", rs: "rust", py: "python", pyw: "python", rb: "ruby", sh: "bash", bash: "bash", zsh: "bash", sql: "sql",
+    yaml: "yaml", yml: "yaml", toml: "toml", ini: "ini", cfg: "ini", conf: "ini", properties: "ini",
+    css: "css", scss: "css", sass: "css", less: "css", md: "markdown", markdown: "markdown", mdx: "markdown",
+    mkd: "markdown", html: "markup", htm: "markup", xml: "markup", svg: "markup", vue: "markup", xhtml: "markup",
+    plist: "markup",
+    // families Prism doesn't bundle a full grammar for: clike (in core) still colours comments/strings/keywords
+    swift: "clike", kt: "clike", kts: "clike", scala: "clike", php: "clike", dart: "clike", m: "clike", pl: "clike",
   };
-  const kwRe = words => new RegExp("(?:" + words.join("|") + ")(?![\\w$])", words === KW.sql ? "iy" : "y");
-  const ID = {c: null, re: /[A-Za-z_$][\w$]*/y};
-  const NUM = {c: "num", re: /0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*\.?\d*(?:[eE][+-]?\d+)?/y};
-  const DQ = {c: "str", re: /"(?:\\.|[^"\\])*"?/y}, SQ = {c: "str", re: /'(?:\\.|[^'\\])*'?/y};
-  const SH_SQ = {c: "str", re: /'[^']*'?/y};   // shell: single quotes don't take escapes
-  const LANGS = {
-    c: [{c: "com", re: /\/\/[^\n]*/y}, {c: "com", re: /\/\*[\s\S]*?(?:\*\/|$)/y}, DQ, SQ, {c: "str", re: /`(?:\\.|[^`\\])*`?/y}, NUM, {c: "kw", re: kwRe(KW.c)}, ID],
-    py: [{c: "com", re: /#[^\n]*/y}, {c: "str", re: /(['"])\1\1[\s\S]*?(?:\1\1\1|$)/y}, DQ, SQ, NUM, {c: "kw", re: kwRe(KW.py)}, ID],
-    sh: [{c: "com", re: /#[^\n]*/y}, DQ, SH_SQ, NUM, {c: "kw", re: kwRe(KW.sh)}, ID],
-    sql: [{c: "com", re: /--[^\n]*/y}, {c: "com", re: /\/\*[\s\S]*?(?:\*\/|$)/y}, SQ, DQ, NUM, {c: "kw", re: kwRe(KW.sql)}, ID],
-    hash: [{c: "com", re: /#[^\n]*/y}, DQ, SQ, NUM],   // yaml, toml, ini, conf
-    css: [{c: "com", re: /\/\*[\s\S]*?(?:\*\/|$)/y}, DQ, SQ, {c: "num", re: /#[0-9a-fA-F]{3,8}\b|\d*\.?\d+(?:px|em|rem|ex|ch|%|vh|vw|vmin|vmax|fr|s|ms|deg|turn|dpi)?/y}, {c: "kw", re: /@[\w-]+|![\w-]+/y}],
-    // the HTML-comment delimiter is built from pieces, not written out: the page loader refuses to serve an
-    // extension whose source holds that four-byte opener literally (it could end the inline script early).
-    // the trailing catch-all consumes a run of word/name characters in one step. Without it the scanner advances
-    // one character at a time through text, and the `attr` rule's lookahead would re-scan the rest of each run at
-    // every position — O(n²), freezing the tab on a long token run (a crafted or minified .svg/.xml/.html).
-    markup: [{c: "com", re: new RegExp("<!" + "--[\\s\\S]*?(?:--" + ">|$)", "y")}, {c: "kw", re: /<[!/?]?[A-Za-z][\w:.-]*|\/?>/y}, {c: "attr", re: /[A-Za-z_:][\w:.-]*(?=\s*=)/y}, DQ, SQ, {c: null, re: /[\w:.-]+/y}],
-    // Markdown: line-anchored block rules (fence, heading, list, quote — a fixed-width newline lookbehind, cheap;
-    // the indent is [ \t] not \s, so it can't eat a preceding blank line), then inline ones, then a catch-all.
-    // The link rule's inner scans are BOUNDED ({0,200}/{0,400}, not *): an unbounded forward scan that fails is
-    // O(n), and since `[` starts a link at every position it would be retried O(n) times — O(n²), the same trap the
-    // markup rules were fixed for (a 256 KB run of `[` froze the tab for ~70s). The catch-all also consumes runs of
-    // brackets/`!` so those collapse in bulk instead of being stepped over one char at a time. Keeps it linear.
-    md: [{c: "com", re: /(?:^|(?<=\n))[ \t]{0,3}(?:```|~~~).*/y}, {c: "kw", re: /(?:^|(?<=\n))[ \t]{0,3}#{1,6} .*/y},
-      {c: "num", re: /(?:^|(?<=\n))[ \t]{0,3}(?:[-*+]|\d+[.)])(?=\s)/y}, {c: "com", re: /(?:^|(?<=\n))[ \t]{0,3}>.*/y},
-      {c: "str", re: /`[^`\n]*`?/y}, {c: "attr", re: /\*\*[^*\n]+\*\*|__[^_\n]+__/y},
-      {c: "kw", re: /!?\[[^\]\n]{0,200}\]\([^)\n]{0,400}\)/y}, {c: null, re: /[A-Za-z0-9]+|[\[\]()!]+/y}],
-  };
-  const EXT = {
-    js: "c", mjs: "c", cjs: "c", jsx: "c", ts: "c", tsx: "c", json: "c", java: "c", c: "c", h: "c", cc: "c", cpp: "c",
-    hpp: "c", cxx: "c", cs: "c", go: "c", rs: "c", swift: "c", kt: "c", kts: "c", scala: "c", php: "c", dart: "c", m: "c",
-    py: "py", pyw: "py", rb: "sh", pl: "sh", sh: "sh", bash: "sh", zsh: "sh", fish: "sh",
-    sql: "sql",
-    yaml: "hash", yml: "hash", toml: "hash", ini: "hash", cfg: "hash", conf: "hash", env: "hash", properties: "hash",
-    css: "css", scss: "css", sass: "css", less: "css",
-    md: "md", markdown: "md", mdx: "md", mkd: "md",
-    html: "markup", htm: "markup", xml: "markup", svg: "markup", vue: "markup", xhtml: "markup", plist: "markup",
-  };
-  const BY_NAME = {dockerfile: "sh", makefile: "sh", ".bashrc": "sh", ".zshrc": "sh", ".gitignore": "hash", ".env": "hash"};
-  function langFor(path) {
+  const BY_NAME = {dockerfile: "bash", makefile: "bash", ".bashrc": "bash", ".zshrc": "bash", ".gitignore": "ini",
+    ".env": "ini"};
+  function langFor(path) {   // the Prism grammar for this file, or null (plain text)
+    const P = window.Prism;
+    if (!P) return null;
     const base = path.split("/").pop().toLowerCase();
-    if (BY_NAME[base]) return LANGS[BY_NAME[base]];
-    const dot = base.lastIndexOf(".");
-    return dot > 0 ? LANGS[EXT[base.slice(dot + 1)]] || null : null;
+    let id = BY_NAME[base];
+    if (!id) { const dot = base.lastIndexOf("."); id = dot > 0 ? EXT[base.slice(dot + 1)] : null; }
+    return id ? P.languages[id] || null : null;
   }
-  function highlight(text, rules) {
-    if (!rules) return [text];   // unknown language: plain text
-    const out = [];
-    let plain = "", i = 0;
-    const n = text.length;
-    while (i < n) {
-      let hit = null;
-      for (const r of rules) { r.re.lastIndex = i; const m = r.re.exec(text); if (m && m[0]) { hit = {c: r.c, s: m[0]}; break; } }
-      if (hit && hit.c) { if (plain) { out.push(plain); plain = ""; } out.push(h("span", {class: hit.c}, hit.s)); i += hit.s.length; }
-      else if (hit) { plain += hit.s; i += hit.s.length; }   // matched but kept plain (an identifier): skip past it whole
-      else { plain += text[i++]; }
-    }
-    if (plain) out.push(plain);
-    return out;
+  // Prism.tokenize returns a tree of strings and {type, content, alias} tokens; turn it into spans with h().
+  function toNodes(x) {
+    if (typeof x === "string") return [x];
+    if (Array.isArray(x)) return x.flatMap(toNodes);
+    const alias = x.alias ? (Array.isArray(x.alias) ? x.alias.join(" ") : x.alias) : "";
+    return [h("span", {class: "token " + x.type + (alias ? " " + alias : "")}, ...toNodes(x.content))];
+  }
+  // Prism is ~O(line-length²) per line and quadratic in some token counts, so a huge file or a very long line (a
+  // minified bundle, a data-URI/base64 blob) can be slow to tokenise on the main thread. Cap both and fall back to
+  // plain text past them — the file is still shown, selectable, with line numbers, just uncoloured. (A deliberately
+  // pathological file within the caps can still be slow; the pane only shows the user's own repo, so that is
+  // accepted — see docs/DESIGN.md.) Editors cap highlighting the same way.
+  const MAX_HL = 192 * 1024, MAX_LINE = 5000;
+  function longestLine(t) {
+    let max = 0, last = -1;
+    for (let i = 0; i < t.length; i++) if (t[i] === "\n") { if (i - last - 1 > max) max = i - last - 1; last = i; }
+    return Math.max(max, t.length - last - 1);
+  }
+  function highlight(text, grammar) {
+    if (!grammar || !window.Prism) return [text];                          // unknown language or Prism missing
+    if (text.length > MAX_HL || longestLine(text) > MAX_LINE) return [text];   // too big / too long a line: plain
+    try { return toNodes(window.Prism.tokenize(text, grammar)); }
+    catch (e) { return [text]; }                                          // never throw: worst case unhighlighted
   }
   // The highlighted text beside a line-number gutter. A trailing newline is dropped so the visible line count
   // matches `n` (and the gutter) instead of showing an extra blank line.
-  function fileBody(text, n, rules) {
+  function fileBody(text, n, grammar) {
     const shown = text.endsWith("\n") ? text.slice(0, -1) : text;
     const gutter = Array.from({length: n}, (_, i) => i + 1).join("\n");
     return h("div", {class: "gc-code"},
       h("pre", {class: "gc-gutter", "aria-hidden": "true"}, gutter),
-      h("pre", {class: "gc-file"}, ...highlight(shown, rules)));
+      h("pre", {class: "gc-file"}, ...highlight(shown, grammar)));
   }
 
   // ---- one file (its current contents on disk, in the folder Claude works in)

@@ -689,9 +689,15 @@ The built-in extension `extensions/git.js` uses it:
   quote it while the file is open — and the pane's backdrop lets clicks through, so only ✕ or Esc close it. On a phone
   it is a near-full-height modal sheet. The file's text is selectable (the line-number gutter is not, so a copy skips
   it); selecting it offers Quote and Copy (the floating bar with a mouse), and a quote is attributed to the file's
-  path. The text is syntax-highlighted by a small self-contained tokeniser in `git.js` (no library): comments,
-  strings, numbers and keywords, by file extension (C-like, Python, shell, SQL, CSS, markup, Markdown and
-  `#`-comment config), coloured with theme tokens; an unrecognised type shows as plain text. A ref of the same name wins
+  path. The text is syntax-highlighted by Prism (vendored as `extensions/prism.js`, a plain library — not a
+  `grovy.extension` — inlined like grovy's own scripts and loaded before any file opens; see `CLAUDE.md` for how it
+  is vendored). `git.js` maps the file extension to a Prism language, calls `Prism.tokenize`, and builds the spans
+  itself with `h()` (never `innerHTML`, so the untrusted file text stays text); Prism's token classes are mapped to
+  the theme's colours in CSS. An unrecognised type, or Prism missing, shows as plain text, and it never throws.
+  Because Prism is roughly O(line²) and quadratic in some token counts, highlighting is capped: a file over 192 KB,
+  or with a line over 5000 characters (a minified bundle or data blob), is shown as plain text — still selectable,
+  with line numbers (editors cap the same way). A deliberately pathological file within those caps can still be slow
+  to tokenise on the main thread; the pane only shows the user's own repository, so that is accepted. A ref of the same name wins
   (a branch `b.txt` stays a branch link). Names are looked up in
   batches (`POST /api/x/git/resolve`) after a message is drawn, and remembered per session; a miss is retried after a
   minute, and a session's answers are forgotten when its turn ends, since Claude may have made or moved a branch or

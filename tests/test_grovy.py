@@ -2520,7 +2520,10 @@ class TestSetupAndCustomCss(unittest.TestCase):
     def test_every_builtin_extension_says_what_it_is(self):
         for f in grovyd.builtin_extensions():
             with open(f, encoding="utf-8") as fh:
-                self.assertRegex(fh.read(), r'\}, \{about: "[^"]+"\}\);\s*$', f)
+                src = fh.read()
+            if "grovy.extension(" not in src:
+                continue   # a vendored library inlined like the rest (e.g. prism.js), not a grovy.extension
+            self.assertRegex(src, r'\}, \{about: "[^"]+"\}\);\s*$', f)
 
     def test_builtin_widgets_cover_the_guide(self):
         # Every type Claude is told about is drawn by extensions/widgets.js, which the page loads.
