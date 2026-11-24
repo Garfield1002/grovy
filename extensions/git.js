@@ -378,7 +378,10 @@ button.gref { cursor:pointer; background:none; }
     css: [{c: "com", re: /\/\*[\s\S]*?(?:\*\/|$)/y}, DQ, SQ, {c: "num", re: /#[0-9a-fA-F]{3,8}\b|\d*\.?\d+(?:px|em|rem|ex|ch|%|vh|vw|vmin|vmax|fr|s|ms|deg|turn|dpi)?/y}, {c: "kw", re: /@[\w-]+|![\w-]+/y}],
     // the HTML-comment delimiter is built from pieces, not written out: the page loader refuses to serve an
     // extension whose source holds that four-byte opener literally (it could end the inline script early).
-    markup: [{c: "com", re: new RegExp("<!" + "--[\\s\\S]*?(?:--" + ">|$)", "y")}, {c: "kw", re: /<[!/?]?[A-Za-z][\w:.-]*|\/?>/y}, {c: "attr", re: /[A-Za-z_:][\w:.-]*(?=\s*=)/y}, DQ, SQ],
+    // the trailing catch-all consumes a run of word/name characters in one step. Without it the scanner advances
+    // one character at a time through text, and the `attr` rule's lookahead would re-scan the rest of each run at
+    // every position — O(n²), freezing the tab on a long token run (a crafted or minified .svg/.xml/.html).
+    markup: [{c: "com", re: new RegExp("<!" + "--[\\s\\S]*?(?:--" + ">|$)", "y")}, {c: "kw", re: /<[!/?]?[A-Za-z][\w:.-]*|\/?>/y}, {c: "attr", re: /[A-Za-z_:][\w:.-]*(?=\s*=)/y}, DQ, SQ, {c: null, re: /[\w:.-]+/y}],
   };
   const EXT = {
     js: "c", mjs: "c", cjs: "c", jsx: "c", ts: "c", tsx: "c", json: "c", java: "c", c: "c", h: "c", cc: "c", cpp: "c",
