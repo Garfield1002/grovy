@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from unittest import mock
 
-import test_grovy as base   # its environment setup (private state, config and tmux) applies here too
+import _base as base   # shared bootstrap (private state, config, tmux) + slow
 
 import grovyd  # noqa: E402
 from grovylib import core, graft, pages, peers, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402

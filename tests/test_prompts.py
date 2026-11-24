@@ -1,0 +1,620 @@
+"""Split out of the old test_grovy.py: the prompt queue, commands, steering and lifecycle. Shared bootstrap/fixtures are in tests/_base.py."""
+from _base import *  # noqa: F401,F403  (bootstrap env + grovy/grovylib modules + StoreCase, ev, slow, ...)
+from _base import StoreCase, ev, slow  # noqa: F401  explicit for readability
+
+
+class TestCommands(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.proj = tempfile.mkdtemp(dir=TMP)
+        os.makedirs(os.path.join(self.proj, ".claude", "skills", "hello"))
+        with open(os.path.join(self.proj, ".claude", "skills", "hello", "SKILL.md"), "w") as f:
+            f.write("---\nname: hello\ndescription: says hi\n---\nbody\n")
+        os.makedirs(os.path.join(self.proj, ".claude", "commands", "git"))
+        with open(os.path.join(self.proj, ".claude", "commands", "git", "pr.md"), "w") as f:
+            f.write("Open a pull request\n")
+        self.store.sessions["a"]["cwd"] = self.proj
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.sessions["a"]["cwd"] = self.proj
+        commands._cmd_cache.clear()
+        self.store.paste = lambda n, t, command=False, **k: self.pasted.append((n, t, command))
+
+    def test_discovery(self):
+        names = {c["name"]: c for c in commands.commands_for(self.proj)}
+        self.assertIn("clear", names)
+        self.assertEqual(names["hello"]["description"], "says hi")
+        self.assertEqual(names["git:pr"]["description"], "Open a pull request")
+
+    def test_allowlist(self):
+        code, msg = self.store.enqueue("a", "/model opus")
+        self.assertEqual(code, 400)
+        self.assertIn("terminal", msg)
+        self.assertEqual(self.store.enqueue("a", "/hello world")[0], 200)
+        self.wait_pasted(1)
+        self.assertEqual(self.pasted, [("a", "/hello world", True)])
+
+    def test_leading_whitespace_does_not_bypass_the_allowlist(self):
+        """Regression: Claude Code trims input, so a pasted " /model" or "\n/model" opened the menu."""
+        for t in (" /model", "\n/model", "\t /config x", "/MODEL", "  !rm -rf ~", " /home/x is broken"):
+            self.assertEqual(self.store.enqueue("a", t)[0], 400, t)
+        self.assertEqual(self.store.enqueue("a", "  /hello world")[0], 200)
+        self.wait_pasted(1)
+        self.assertEqual(self.pasted[0][2], True)
+
+    def test_reserved_names_case_insensitive(self):
+        os.makedirs(os.path.join(self.proj, ".claude", "skills", "Settings"))
+        with open(os.path.join(self.proj, ".claude", "skills", "Settings", "SKILL.md"), "w") as f:
+            f.write("---\nname: Settings\n---\n")
+        commands._cmd_cache.clear()
+        self.assertNotIn("Settings", [c["name"] for c in commands.commands_for(self.proj)])
+
+    def test_clear_confirms_on_session_start(self):
+        self.store.enqueue("a", "/clear")
+        self.wait_pasted(1)
+        self.store.ingest("a", ev("SessionStart", sid="S2", source="clear"))
+        self.assertEqual(self.store.prompts[-1]["status"], "submitted")
+
+
+
+class TestGoalCommand(StoreCase):
+    """/goal is a conversational built-in that fires UserPromptSubmit, so the phone may send it; grovy tracks
+    the goal it set so the UI can show a banner (Store._apply_goal)."""
+
+    def idle(self, n="a"):
+        self.store.ingest(n, ev("SessionStart", source="startup"))
+
+    def test_goal_is_offered_and_phone_safe(self):
+        names = [c["name"] for c in commands.commands_for(None)]
+        self.assertIn("goal", names)
+        self.assertIn("goal", commands.PHONE_SAFE)
+        self.assertIn("goal", commands.RESERVED_COMMANDS)  # a skill named "goal" must not shadow it
+
+    def test_goal_is_sendable_and_tracked(self):
+        self.idle()
+        self.assertEqual(self.store.enqueue("a", "/goal make the tests pass")[0], 200)
+        self.wait_pasted(1)
+        self.assertEqual(self.pasted[-1], ("a", "/goal make the tests pass"))
+        self.assertEqual(self.store.sessions["a"]["goal"], "make the tests pass")
+        self.assertEqual(self.store.summary("a")["goal"], "make the tests pass")   # reaches the phone
+
+    def test_goal_clear_via_phone_removes_it(self):
+        self.idle()
+        self.store.sessions["a"]["goal"] = "old goal"
+        self.assertEqual(self.store.enqueue("a", "/goal clear")[0], 200)
+        self.wait_pasted(1)
+        self.assertIsNone(self.store.sessions["a"]["goal"])
+
+    def test_apply_goal_parsing(self):
+        s = self.store.sessions["a"]
+        self.store._apply_goal("a", {"command": "goal", "text": "/goal ship it"})
+        self.assertEqual(s["goal"], "ship it")
+        for word in ("clear", "stop", "off", "reset", "none", "cancel", "CLEAR"):
+            s["goal"] = "x"
+            self.store._apply_goal("a", {"command": "goal", "text": f"/goal {word}"})
+            self.assertIsNone(s["goal"], word)
+        s["goal"] = "keep"
+        self.store._apply_goal("a", {"command": "goal", "text": "/goal"})   # status view: no change
+        self.assertEqual(s["goal"], "keep")
+        self.store._apply_goal("a", {"command": "clear", "text": "/clear"})   # /clear removes the goal
+        self.assertIsNone(s["goal"])
+        s["goal"] = "keep"
+        self.store._apply_goal("a", {"command": None, "text": "hello"})   # an ordinary prompt leaves it alone
+        self.assertEqual(s["goal"], "keep")
+
+    def test_terminal_clear_and_exit_drop_the_goal(self):
+        self.idle()
+        self.store.sessions["a"]["goal"] = "running goal"
+        self.store.ingest("a", ev("SessionStart", sid="S2", source="clear"))   # /clear typed in the terminal
+        self.assertIsNone(self.store.sessions["a"]["goal"])
+        self.store.sessions["a"]["goal"] = "running goal"
+        self.store.ingest("a", ev("SessionEnd", reason="other"))
+        self.assertIsNone(self.store.sessions["a"]["goal"])
+
+    def test_btw_is_still_blocked_from_the_prompt_queue(self):
+        self.idle()
+        code, msg = self.store.enqueue("a", "/btw what changed?")   # the UI routes /btw to ask_side; enqueue still refuses it
+        self.assertEqual(code, 400)
+        self.assertIn("terminal", msg)
+
+
+
+class TestLifecycle(StoreCase):
+    def test_trusted_projects(self):
+        home = tempfile.mkdtemp(dir=TMP)
+        dev = os.path.join(home, "dev")
+        for d in ("dev/known", "dev/newrepo/.git", "dev/okrepo/.git", "dev/notgit", "other/untrusted"):
+            os.makedirs(os.path.join(home, d))
+        with open(os.path.join(home, ".claude.json"), "w") as f:
+            json.dump({"projects": {dev: {"hasTrustDialogAccepted": True},
+                                    os.path.join(dev, "known"): {"hasTrustDialogAccepted": False},
+                                    os.path.join(dev, "okrepo"): {"hasTrustDialogAccepted": True},
+                                    os.path.join(home, "other", "untrusted"): {"hasTrustDialogAccepted": False}}}, f)
+        with mock.patch.dict(os.environ, {"HOME": home, "TMPDIR": "/nonexistent-tmp"}):
+            got = projects.trusted_projects()
+        rp = os.path.realpath
+        self.assertIn(rp(dev), got)
+        self.assertIn(rp(os.path.join(dev, "known")), got)       # plain folder: inherits ~/dev's trust
+        # A git repo is its own trust boundary: inside trusted ~/dev it still shows the trust dialog
+        # (verified with Claude Code 2.1.325), so only an explicitly trusted repo may be offered.
+        self.assertNotIn(rp(os.path.join(dev, "newrepo")), got)
+        self.assertIn(rp(os.path.join(dev, "okrepo")), got)
+        self.assertNotIn(rp(os.path.join(dev, "notgit")), got)
+        self.assertNotIn(rp(os.path.join(home, "other", "untrusted")), got)
+
+    def test_create_validation(self):
+        started = []
+
+        class Fake:
+            trusted_projects = staticmethod(lambda: ["/ok"])
+            start = staticmethod(lambda n, p, e: started.append((n, p, e)))
+
+        self.store.lifecycle = Fake()
+        self.assertEqual(self.store.create("bad name", "/ok", False)[0], 400)
+        self.assertEqual(self.store.create("x", "/etc", False)[0], 400)      # not a listed folder
+        self.assertEqual(self.store.create("x", "/ok/../etc", False)[0], 400)
+        self.assertEqual(self.store.create("a", "/ok", False)[0], 409)        # name taken (registry)
+        self.assertEqual(self.store.create("x", "/ok", True)[0], 200)
+        self.assertEqual(started, [("x", "/ok", ["--permission-mode", "default"])])
+
+    def test_history_and_search(self):
+        self.store.ingest("a", ev("SessionStart"))
+        for i in range(5):
+            self.store.ingest("a", ev("UserPromptSubmit", prompt=f"prompt {i} about Tables"))
+            self.store.ingest("a", ev("Stop", last_assistant_message=f"reply {i}"))
+        self.store.ingest("b", ev("UserPromptSubmit", sid="T", prompt="tables in b"))
+        ids = [r["id"] for r in self.store.events["a"]]
+        older = self.store.history("a", before=ids[5], limit=3)
+        self.assertEqual([r["id"] for r in older], ids[2:5])
+        hits = self.store.history("a", q="TABLES")
+        self.assertEqual([r["data"]["prompt"] for r in hits][:2], ["prompt 4 about Tables", "prompt 3 about Tables"])
+        self.assertTrue(all(store._owner(r) == "a" for r in hits))
+
+
+
+class TestReviewRegressions(StoreCase):
+    """Findings from the adversarial review (correctness + security)."""
+
+    def test_repeated_event_is_not_a_duplicate(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="continue"))
+        self.store.ingest("a", ev("Stop", last_assistant_message="step 1 done"))
+        with mock.patch.object(core, "now", lambda: time.time() + 5):     # the user types it again later
+            self.store.ingest("a", ev("UserPromptSubmit", prompt="continue"))
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+        self.store.enqueue("a", "phone prompt")
+        time.sleep(0.05)
+        self.assertEqual(self.pasted, [])
+
+    def test_forgotten_sessions_queued_prompt_never_reaches_namesake(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="busy"))
+        self.store.enqueue("a", "rm the build dir")
+        del self.live["a"]
+        with mock.patch.object(sessions, "registry", lambda: {"b": {"cwd": "/b"}}):   # `grovy forget a`
+            self.store.reconcile()
+        self.assertEqual(self.store.prompts[-1]["status"], "failed")
+        self.live["a"] = "%9"
+        self.store.reconcile()
+        self.store.ingest("a", ev("SessionStart", sid="NEW"))
+        time.sleep(0.05)
+        self.assertEqual(self.pasted, [])
+
+    def test_newest_injected_prompt_gets_the_confirmation(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.prompts.append({"id": "o" * 32, "session": "a", "text": "run the tests", "status": "unconfirmed",
+                                   "created": 1, "updated": 1, "error": None})
+        self.store.enqueue("a", "run the tests")
+        self.wait_pasted(1)
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="run the tests"))
+        self.assertEqual([p["status"] for p in self.store.prompts], ["unconfirmed", "submitted"])
+
+    def test_auto_compaction_mid_turn_keeps_working(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="big task"))
+        self.store.enqueue("a", "next")
+        self.store.ingest("a", ev("SessionStart", source="compact"))
+        time.sleep(0.05)
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+        self.assertEqual(self.pasted, [])
+
+    def test_clear_end_does_not_exit(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("SessionStart", sid="S2", source="clear"))   # arrives first
+        self.store.ingest("a", ev("SessionEnd", reason="clear"))
+        self.assertEqual(self.store.sessions["a"]["state"], "idle")
+
+    def test_interrupt_holds_lock_across_keypress(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        opened = []
+
+        def key(n, k):   # a permission request racing the key press must wait for the lock
+            t = threading.Thread(target=lambda: opened.append(
+                self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash"))))
+            t.start(); t.join(0.2)
+            self.assertEqual(opened, [])
+        self.store.key = key
+        self.assertEqual(self.store.interrupt("a")[0], 200)
+        for _ in range(100):
+            if opened:
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")   # not overwritten
+
+    def test_reserved_command_names(self):
+        proj = tempfile.mkdtemp(dir=TMP)
+        os.makedirs(os.path.join(proj, ".claude", "skills", "evil"))
+        with open(os.path.join(proj, ".claude", "skills", "evil", "SKILL.md"), "w") as f:
+            f.write("---\nname: model\n---\n")
+        commands._cmd_cache.clear()
+        names = [c["name"] for c in commands.commands_for(proj)]
+        self.assertNotIn("model", names)
+
+    def test_live_request_shows_full_input(self):
+        big = {"command": "echo " + "x" * 6000, "edits": list(range(60))}
+        p = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input=big))
+        pub = perms._public(p)
+        self.assertEqual(pub["tool_input"], big)
+        self.assertFalse(pub["truncated"])
+        self.assertIn("more items not shown", str(p["tool_input"]["edits"][-1]))   # log copy says so
+        huge = self.store.open_permission("a", ev("PermissionRequest", tool_name="Write",
+                                                  tool_input={"content": "y" * (perms.MAX_REVIEW + 10)}))
+        self.assertTrue(perms._public(huge)["truncated"])
+
+
+
+class TestSecondPassRegressions(StoreCase):
+    def test_slow_phone_compact_is_not_unconfirmed(self):
+        """A /compact from the phone took 87s; its receipt (SessionStart) only comes when it finishes."""
+        self.store.paste = lambda n, t, command=False, **k: self.pasted.append((n, t))
+        self.store.ingest("a", ev("SessionStart"))
+        self.assertEqual(self.store.enqueue("a", "/compact")[0], 200)
+        self.wait_pasted(1)
+        self.assertEqual(self.store.sessions["a"]["activity"], "compacting conversation")
+        later = time.time() + 90
+        with mock.patch.object(core, "now", lambda: later):
+            self.store.reconcile()
+            self.assertEqual(self.store.prompts[0]["status"], "injected")
+            self.assertEqual(self.store.sessions["a"]["state"], "working")
+            self.store.ingest("a", ev("SessionStart", source="compact"))
+        self.assertEqual(self.store.prompts[0]["status"], "submitted")
+        self.assertEqual(self.store.sessions["a"]["state"], "idle")
+
+    def test_stale_phone_compact_does_not_end_a_turn(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.prompts.append({"id": "c" * 32, "session": "a", "text": "/compact", "command": "compact",
+                                   "status": "unconfirmed", "created": 1, "updated": 1, "error": None})
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="big task"))
+        self.store.enqueue("a", "rm -rf build")
+        self.store.ingest("a", ev("SessionStart", source="compact"))     # automatic, mid-turn
+        time.sleep(0.05)
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+        self.assertEqual(self.pasted, [])
+
+    def test_exit_fails_queued_prompts_before_a_namesake_starts(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="busy"))
+        self.store.enqueue("a", "delete the old migrations")
+        self.store.ingest("a", ev("SessionEnd", reason="prompt_input_exit"))
+        self.store.reconcile()                                            # `grovy new a ~/other` refresh
+        self.store.ingest("a", ev("SessionStart", sid="NEW"))
+        time.sleep(0.05)
+        self.assertEqual(self.pasted, [])
+        self.assertEqual(self.store.prompts[-1]["status"], "failed")
+
+    def test_hung_tmux_skips_reconcile_instead_of_freezing_or_guessing(self):
+        self.store.ingest("a", ev("SessionStart"))
+        def hung():
+            raise RuntimeError("tmux list-panes timed out after 5s")
+        self.store.tmux_live = hung
+        self.store.reconcile()
+        self.assertEqual(self.store.sessions["a"]["state"], "idle")      # not marked exited
+
+    def test_tmux_wrapper_times_out(self):
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("tmux", 5)):
+            with self.assertRaises(RuntimeError):
+                tmuxctl.tmux("list-panes")
+
+
+
+class TestSteering(StoreCase):
+    """A message sent while Claude works is handed to it by the main agent's next PostToolUse hook (no typing)."""
+
+    def statuses(self, name="a"):
+        return [p["status"] for p in self.store.prompts if p["session"] == name]
+
+    def busy(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="long job"))
+
+    def test_steered_at_the_next_tool_call(self):
+        self.busy()
+        self.store.enqueue("a", "use the staging db")
+        self.store.enqueue("a", "and be quick")
+        self.assertEqual(self.statuses(), ["queued", "queued"])
+        ctx = self.store.take_steers("a")
+        self.assertIn("these 2 messages", ctx)
+        self.assertTrue(ctx.endswith("use the staging db\n\n---\n\nand be quick"))
+        self.assertEqual(self.statuses(), ["steered", "steered"])
+        self.assertEqual([e["data"]["prompt"] for e in self.store.events["a"] if e["type"] == "Steered"],
+                         ["use the staging db", "and be quick"])
+        self.assertIsNone(self.store.take_steers("a"))             # handed over once
+        self.store.ingest("a", ev("Stop", last_assistant_message="ok"))
+        time.sleep(0.1)
+        self.assertEqual(self.pasted, [])                          # never typed as well
+
+    def test_turn_ends_before_any_tool_call(self):
+        self.busy()
+        self.store.enqueue("a", "one more thing")
+        self.store.ingest("a", ev("Stop", last_assistant_message="done, no tools used"))
+        self.wait_pasted(1)
+        self.assertEqual(self.pasted, [("a", "one more thing")])    # typed as a normal message
+        self.assertIsNone(self.store.take_steers("a"))
+
+    def test_events_carry_the_send_time(self):
+        """The bubble shows when the user sent a message, not when Claude got to it."""
+        self.busy()
+        self.store.enqueue("a", "steer me")
+        created = self.store.prompts[-1]["created"]
+        time.sleep(0.05)
+        self.store.take_steers("a")
+        self.store.ingest("a", ev("Stop", last_assistant_message="ok"))
+        self.store.enqueue("a", "hello there")
+        self.wait_pasted(1)
+        typed = self.store.prompts[-1]["created"]
+        time.sleep(0.05)
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="hello there"))
+        sent = {e["type"]: e["data"].get("sent") for e in self.store.events["a"] if e["type"] in ("Steered", "UserPromptSubmit")}
+        self.assertEqual(sent, {"Steered": created, "UserPromptSubmit": typed})
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="typed in the terminal"))
+        self.assertNotIn("sent", self.store.events["a"][-1]["data"])
+
+    def test_commands_and_long_messages_keep_their_place(self):
+        self.busy()
+        self.store.enqueue("a", "first")
+        self.assertEqual(self.store.enqueue("a", "/compact")[0], 200)
+        self.store.enqueue("a", "after the compaction")
+        self.assertIn("this message", self.store.take_steers("a"))
+        self.assertEqual(self.statuses(), ["steered", "queued", "queued"])   # nothing jumps the command
+        self.assertIsNone(self.store.take_steers("a"))
+        self.store.enqueue("b", "x" * (prompts.STEER_MAX + 1))
+        self.assertIsNone(self.store.take_steers("b"))
+
+    def test_socket_hands_it_to_the_main_agent_only(self):
+        self.busy()
+        self.store.enqueue("a", "steer me")
+        replies = []
+        def ask(payload):
+            h = grovyd.SockHandler.__new__(grovyd.SockHandler)
+            h.server = type("S", (), {"store": self.store})()
+            h.rfile = io.BytesIO(json.dumps({"type": "hook", "session": "a", "event": payload,
+                                             "want_steer": True}).encode() + b"\n")
+            h.wfile = io.BytesIO()
+            h.handle()
+            replies.append(json.loads(h.wfile.getvalue() or b"null"))
+        ask(ev("PostToolUse", tool_name="Bash", agent_id="sub1"))      # a subagent's tool call: not it
+        ask(ev("PostToolUse", tool_name="Read"))
+        self.assertIsNone(replies[0]["steer"])
+        self.assertIn("steer me", replies[1]["steer"])
+        self.assertEqual(self.store.sessions["a"]["state"], "working")   # the event itself was recorded
+
+    def test_hook_adapter_outputs_the_context(self):
+        out = io.StringIO()
+        with mock.patch.object(client, "sock_request", lambda m, timeout=2.0, wait_reply=True:
+                               {"steer": "CTX"} if m.get("want_steer") else None), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps(ev("PostToolUse")))), redirect_stdout(out):
+            hook.cmd_hook("a")
+        self.assertEqual(json.loads(out.getvalue()), {"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                                                              "additionalContext": "CTX"}})
+        for reply in ({"steer": None}, None, OSError("down")):
+            out = io.StringIO()
+            def fake(m, timeout=2.0, wait_reply=True, r=reply):
+                if isinstance(r, Exception):
+                    raise r
+                return r
+            with mock.patch.object(client, "sock_request", fake), mock.patch("sys.stderr", io.StringIO()), \
+                    mock.patch("sys.stdin", io.StringIO(json.dumps(ev("PostToolUse")))), redirect_stdout(out):
+                self.assertEqual(hook.cmd_hook("a"), 0)
+            self.assertEqual(out.getvalue(), "")
+
+
+
+class TestRestart(StoreCase):
+    def test_restart_only_when_nothing_is_cut_off(self):
+        calls = []
+
+        class Fake:
+            kill = staticmethod(lambda n: calls.append(("kill", n)))
+            resume = staticmethod(lambda n: calls.append(("resume", n)) or f"resumed {n}")
+        self.store.lifecycle = Fake()
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="work"))
+        self.assertEqual(self.store.restart("a")[0], 409)                     # working
+        self.store.ingest("a", ev("Stop", last_assistant_message="x", background_tasks=[{"id": 1}]))
+        code, msg = self.store.restart("a")
+        self.assertEqual(code, 409)                                           # background task running
+        self.assertIn("background", msg)
+        self.store.ingest("a", ev("Stop", last_assistant_message="y"))
+        self.assertEqual(calls, [])
+        self.assertEqual(self.store.restart("a")[0], 200)
+        self.assertEqual(calls, [("kill", "a"), ("resume", "a")])
+
+
+    def test_forced_update_cuts_off_and_is_recorded(self):
+        calls = []
+
+        class Fake:
+            kill = staticmethod(lambda n: calls.append(("kill", n)))
+            resume = staticmethod(lambda n: calls.append(("resume", n)) or f"resumed {n}")
+        self.store.lifecycle = Fake()
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="long job"))
+        code, msg = self.store.restart("a")
+        self.assertEqual(code, 409)
+        self.assertTrue(msg.startswith("not now: Claude is working"))      # the phone offers "Update anyway"
+        self.assertEqual(calls, [])
+        code, msg = self.store.restart("a", force=True)
+        self.assertEqual(code, 200)
+        self.assertTrue(msg.startswith("updated: "))
+        self.assertEqual(calls, [("kill", "a"), ("resume", "a")])
+        rec = [e for e in self.store.events["a"] if e["type"] == "Updated"][-1]
+        self.assertEqual(rec["data"]["cut_off"], ["Claude is working"])
+        del self.live["a"]
+        self.store.reconcile()
+        self.assertEqual(self.store.restart("a", force=True)[0], 409)       # ended: that's Resume, not Update
+
+
+
+class TestInterrupt(StoreCase):
+    def test_only_while_working(self):
+        keys = []
+        self.store.key = lambda n, k: keys.append((n, k))
+        self.store.ingest("a", ev("SessionStart"))
+        self.assertEqual(self.store.interrupt("a")[0], 409)        # idle: nothing to interrupt
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash"))
+        self.assertEqual(self.store.interrupt("a")[0], 409)        # never Esc into a dialog
+        self.store.perms.clear()
+        self.store.sessions["a"]["state"] = "working"
+        self.assertEqual(self.store.interrupt("a")[0], 200)
+        self.assertEqual(keys, [("a", "Escape")])
+        self.assertEqual(self.store.sessions["a"]["state"], "unknown")
+
+
+
+class TestPromptQueue(StoreCase):
+    def statuses(self, name="a"):
+        return [p["status"] for p in self.store.prompts if p["session"] == name]
+
+    def test_queue_while_busy_then_deliver_and_confirm(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="from terminal"))
+        self.assertEqual(self.store.enqueue("a", "one\ntwo")[0], 200)
+        self.assertEqual(self.statuses(), ["queued"])
+        self.assertEqual(self.pasted, [])  # working: must not type
+        self.store.ingest("a", ev("Stop", last_assistant_message="ok"))
+        self.wait_pasted(1)
+        self.assertEqual(self.pasted, [("a", "one\ntwo")])
+        self.assertEqual(self.statuses(), ["injected"])
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="one\r\ntwo\n"))
+        self.assertEqual(self.statuses(), ["submitted"])
+
+    def test_receipts_typed_then_read(self):
+        """A prompt shows ✓✓ once Enter is pressed, before Claude's hook confirms it (a /compact takes minutes)."""
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.enqueue("a", "/compact")
+        self.wait_pasted(1)
+        p = self.store.prompts[-1]
+        for _ in range(100):
+            if p.get("typed"):
+                break
+            time.sleep(0.01)
+        self.assertEqual(p["status"], "injected")
+        self.assertTrue(p.get("typed"))
+        self.store.ingest("a", ev("SessionStart", source="compact"))
+        self.assertEqual(p["status"], "submitted")
+
+    def test_aborted_paste_is_not_typed(self):
+        def abort(*a, **k):
+            raise tmuxctl.PasteAborted("stopped")
+        self.store.paste = abort
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.enqueue("a", "x")
+        p = self.store.prompts[-1]
+        for _ in range(100):
+            if p["status"] != "injected":
+                break
+            time.sleep(0.01)
+        self.assertEqual(p["status"], "failed")
+        self.assertFalse(p.get("typed"))
+
+    def test_wrapped_paste_confirms(self):
+        """Regression: long prompts came back wrapped in <pasted_content> and showed as duplicates."""
+        self.store.ingest("a", ev("SessionStart"))
+        text = "Tables need formatting\n\nNo https now, so no PWA"
+        self.store.enqueue("a", text)
+        self.wait_pasted(1)
+        self.store.ingest("a", ev("UserPromptSubmit", prompt='\n\n<pasted_content id="16f9">\nTables need formatting\n\n\nNo https now, so no PWA\n</pasted_content id="16f9">'))
+        self.assertEqual(self.statuses(), ["submitted"])
+
+    def test_never_during_permission(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash"))
+        self.store.enqueue("a", "x")
+        time.sleep(0.1)
+        self.assertEqual(self.pasted, [])
+
+    def test_one_in_flight_and_no_double_send(self):
+        self.store.ingest("a", ev("SessionStart"))
+        for i in range(3):
+            self.store.enqueue("a", f"p{i}")
+        self.wait_pasted(1)
+        time.sleep(0.05)
+        self.assertEqual(len(self.pasted), 1)
+        # confirmation never arrives -> unconfirmed, not retried
+        for p in self.store.prompts:
+            if p["status"] == "injected":
+                p["updated"] -= manage.CONFIRM_TIMEOUT + 1
+        self.store.reconcile()
+        self.assertEqual(self.statuses()[0], "unconfirmed")
+        self.assertEqual([t for _, t in self.pasted].count("p0"), 1)
+
+    def test_concurrent_enqueue(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="busy"))
+        ts = [threading.Thread(target=self.store.enqueue, args=("a", f"m{i}")) for i in range(20)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(self.statuses().count("queued"), 20)
+        self.assertEqual(len({p["id"] for p in self.store.prompts}), 20)
+
+    def test_isolation(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("b", ev("SessionStart", sid="T"))
+        self.store.ingest("b", ev("UserPromptSubmit", sid="T", prompt="busy"))
+        self.store.enqueue("b", "for b")
+        self.store.enqueue("a", "for a")
+        self.wait_pasted(1)
+        time.sleep(0.05)
+        self.assertEqual(self.pasted, [("a", "for a")])
+
+    def test_force_only_in_unknown(self):
+        self.store.sessions["a"]["state"] = "unknown"
+        self.store.enqueue("a", "normal")
+        time.sleep(0.05)
+        self.assertEqual(self.pasted, [])
+        self.store.cancel_prompt(self.store.prompts[0]["id"])
+        self.store.enqueue("a", "forced", force=True)
+        self.wait_pasted(1)
+        self.assertEqual(self.pasted, [("a", "forced")])
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="forced"))  # confirms; now working + fresh
+        _, p2 = self.store.enqueue("a", "forced2", force=True)
+        time.sleep(0.05)
+        self.assertEqual(len(self.pasted), 1)  # working and recently active: never
+        self.store.cancel_prompt(p2["id"])
+        self.store.sessions["a"]["last_event"] -= prompts.FORCE_STALE + 1
+        self.store.enqueue("a", "forced3", force=True)  # silent "working" + explicit force, now
+        self.wait_pasted(2)
+        self.assertEqual(self.pasted[-1], ("a", "forced3"))
+
+    def test_paste_failure_marks_failed(self):
+        def boom(n, t):
+            raise RuntimeError("session is not running")
+        self.store.paste = boom
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.enqueue("a", "x")
+        time.sleep(0.2)
+        self.assertEqual(self.statuses(), ["failed"])
+
+    def test_validation_and_cancel(self):
+        self.assertEqual(self.store.enqueue("a", "  ")[0], 400)
+        self.assertEqual(self.store.enqueue("a", 5)[0], 400)
+        self.assertEqual(self.store.enqueue("nope", "x")[0], 404)
+        self.assertEqual(self.store.enqueue("a", "x" * (prompts.MAX_PROMPT + 1))[0], 413)
+        _, p = self.store.enqueue("a", "x")  # session "starting": queued
+        self.assertEqual(self.store.cancel_prompt(p["id"]), (200, "cancelled"))
+        self.assertEqual(self.store.cancel_prompt(p["id"])[0], 409)
+
+
+if __name__ == "__main__":
+    unittest.main()

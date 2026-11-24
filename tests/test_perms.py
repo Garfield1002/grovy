@@ -1,0 +1,362 @@
+"""Split out of the old test_grovy.py: permissions, questions and the security review. Shared bootstrap/fixtures are in tests/_base.py."""
+from _base import *  # noqa: F401,F403  (bootstrap env + grovy/grovylib modules + StoreCase, ev, slow, ...)
+from _base import StoreCase, ev, slow  # noqa: F401  explicit for readability
+
+
+class TestPermissions(StoreCase):
+    def open_and_wait(self, payload):
+        """Simulate the socket handler: returns (perm, thread, result holder)."""
+        a, b = socket.socketpair()
+        p = self.store.open_permission("a", payload)
+        res = {}
+        def run():
+            res["reply"] = self.store.wait_permission(p, b)
+            self.store.complete_permission(p, delivered=True)
+        t = threading.Thread(target=run)
+        t.start()
+        return p, t, res, a
+
+    def test_decision_once(self):
+        p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash",
+                                                tool_input={"command": "ls"}))
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")
+        self.assertEqual(self.store.decide(p["id"], "maybe")[0], 400)
+        self.assertEqual(self.store.decide("0" * 32, "allow")[0], 404)
+        self.assertEqual(self.store.decide(p["id"], "deny")[0], 200)
+        self.assertEqual(self.store.decide(p["id"], "allow")[0], 409)
+        t.join(5)
+        self.assertEqual(res["reply"], {"decision": "deny"})
+        self.assertEqual(p["status"], "delivered")
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+        peer.close()
+
+    def test_concurrent_decisions_single_winner(self):
+        p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Edit"))
+        codes, barrier = [], threading.Barrier(8)
+        def go(i):
+            barrier.wait()
+            codes.append(self.store.decide(p["id"], "allow" if i % 2 else "deny")[0])
+        ts = [threading.Thread(target=go, args=(i,)) for i in range(8)]
+        [x.start() for x in ts]
+        [x.join() for x in ts]
+        t.join(5)
+        self.assertEqual(sorted(codes), [200] + [409] * 7)
+        self.assertIn(res["reply"]["decision"], ("allow", "deny"))
+        peer.close()
+
+    def test_hook_gone_expires(self):
+        p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash"))
+        peer.close()  # Claude killed the hook (user answered in the terminal)
+        t.join(5)
+        self.assertEqual(res["reply"], {"decision": None})
+        self.assertEqual(p["status"], "expired")
+        self.assertEqual(self.store.decide(p["id"], "allow")[0], 409)
+
+    def test_timeout(self):
+        with mock.patch.object(perms, "PERM_TIMEOUT", 0.3):
+            p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash"))
+            t.join(5)
+        self.assertEqual(res["reply"], {"decision": None})
+        self.assertEqual(p["status"], "timeout")
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")  # now in the terminal
+        peer.close()
+
+    def test_session_exit_expires(self):
+        p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash"))
+        del self.live["a"]
+        self.store.reconcile()
+        t.join(5)
+        self.assertEqual(res["reply"], {"decision": None})
+        peer.close()
+
+
+
+class TestQuestions(StoreCase):
+    Q = {"questions": [{"question": "Pick a color", "header": "Color", "multiSelect": False,
+                        "options": [{"label": "Red", "description": ""}, {"label": "Green", "description": ""}]}]}
+
+    def start(self):
+        a, b = socket.socketpair()
+        p = self.store.open_permission("a", ev("PermissionRequest", tool_name="AskUserQuestion", tool_input=self.Q))
+        res = {}
+        t = threading.Thread(target=lambda: res.update(r=self.store.wait_permission(p, b)))
+        t.start()
+        return p, t, res, a
+
+    def test_answer(self):
+        p, t, res, peer = self.start()
+        self.assertEqual(p["kind"], "question")
+        self.assertIn("question: Color", self.store.sessions["a"]["activity"])
+        self.assertEqual(self.store.decide(p["id"], "allow")[0], 400)                    # must answer
+        self.assertEqual(self.store.decide(p["id"], "answer", {"Other?": "x"})[0], 400)  # wrong question
+        self.assertEqual(self.store.decide(p["id"], "answer", {"Pick a color": " "})[0], 400)
+        self.assertEqual(self.store.decide(p["id"], "answer", {"Pick a color": "Mauve"})[0], 200)
+        self.assertEqual(self.store.decide(p["id"], "answer", {"Pick a color": "Red"})[0], 409)
+        t.join(5)
+        self.assertEqual(res["r"], {"decision": "allow",
+                                    "updated_input": {**self.Q, "answers": {"Pick a color": "Mauve"}}})
+        peer.close()
+
+    def test_skip(self):
+        p, t, res, peer = self.start()
+        self.assertEqual(self.store.decide(p["id"], "deny")[0], 200)
+        t.join(5)
+        self.assertEqual(res["r"]["decision"], "deny")
+        self.assertIn("skipped", res["r"]["message"])
+        peer.close()
+
+    def test_permissions_reject_answer(self):
+        p = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        self.assertEqual(self.store.decide(p["id"], "answer", {"x": "y"})[0], 400)
+
+    def test_hook_emits_updated_input(self):
+        out = hook.permission_output("allow", None, {"questions": [], "answers": {"q": "a"}})
+        self.assertEqual(out["hookSpecificOutput"]["decision"]["updatedInput"]["answers"], {"q": "a"})
+
+
+
+class TestSideQuestion(StoreCase):
+    """/btw rebuilt as a side question: answered by a throwaway claude over a copy of the conversation, so the
+    live session and its transcript are never touched (sidequery.py). The runner is faked here."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.side_run = lambda transcript, question: f"[{os.path.basename(transcript)}] re: {question}"
+
+    def with_transcript(self, name="a"):
+        path = os.path.join(self.dir, f"{name}-conv.jsonl")
+        with open(path, "w") as f:
+            f.write('{"type":"user"}\n')
+        self.store.ingest(name, ev("UserPromptSubmit", prompt="hello", transcript_path=path))
+        return path
+
+    def ready(self, qid):
+        for _ in range(300):
+            q = next((x for x in self.store.sidequeries if x["id"] == qid), None)
+            if q and q["status"] != "pending":
+                return q
+            time.sleep(0.01)
+        self.fail("side question never resolved")
+
+    def test_answered_off_the_record(self):
+        self.with_transcript()
+        code, q = self.store.ask_side("a", "what did we change?")
+        self.assertEqual(code, 200)
+        done = self.ready(q["id"])
+        self.assertEqual(done["status"], "done")
+        self.assertIn("re: what did we change?", done["answer"])
+        self.assertEqual(self.store.detail("a")["side"][-1]["id"], q["id"])       # reaches the phone
+        self.assertFalse(any("what did we change?" in json.dumps(r) for r in self.store.events["a"]))  # not logged
+
+    def test_needs_a_conversation_first(self):
+        code, msg = self.store.ask_side("b", "anything?")   # no transcript seen yet
+        self.assertEqual(code, 409)
+        self.assertIn("ask about", msg)
+
+    def test_rejected_after_exit(self):
+        self.with_transcript()
+        self.store.ingest("a", ev("SessionEnd", reason="other"))
+        self.assertEqual(self.store.ask_side("a", "q")[0], 409)
+
+    def test_empty_question(self):
+        self.assertEqual(self.store.ask_side("a", "   ")[0], 400)
+
+    def test_runner_failure_is_surfaced_not_fatal(self):
+        self.with_transcript()
+        def boom(transcript, question):
+            raise RuntimeError("claude unavailable")
+        self.store.side_run = boom
+        _, q = self.store.ask_side("a", "q")
+        done = self.ready(q["id"])
+        self.assertEqual(done["status"], "failed")
+        self.assertEqual(done["error"], "claude unavailable")
+
+    def test_transcript_path_is_tracked_but_hidden_from_the_phone(self):
+        path = self.with_transcript()
+        self.assertEqual(self.store.sessions["a"]["transcript"], path)
+        self.assertNotIn("transcript", self.store.summary("a"))   # the daemon's business, like tx
+
+    def test_copy_rewrites_ids_and_leaves_the_original_untouched(self):
+        src = os.path.join(self.dir, "orig.jsonl")
+        with open(src, "w") as f:
+            f.write(json.dumps({"type": "user", "cwd": "/real/project", "sessionId": "OLD", "x": 1}) + "\n")
+            f.write(json.dumps({"type": "assistant", "sessionId": "OLD"}) + "\n")
+        before = open(src, "rb").read()
+        dst = os.path.join(self.dir, "copy.jsonl")
+        sidequery._copy_transcript(src, "/tmp/throwaway", "NEWID", dst)
+        self.assertEqual(open(src, "rb").read(), before)   # original byte-for-byte unchanged
+        rows = [json.loads(l) for l in open(dst)]
+        self.assertEqual(rows[0]["cwd"], "/tmp/throwaway")
+        self.assertTrue(all(r["sessionId"] == "NEWID" for r in rows))
+
+    def test_run_resumes_a_copy_never_the_original(self):
+        src = os.path.join(self.dir, "live.jsonl")
+        with open(src, "w") as f:
+            f.write(json.dumps({"type": "user", "cwd": "/real", "sessionId": "LIVE"}) + "\n")
+        before = open(src, "rb").read()
+        seen = {}
+
+        def fake_subprocess_run(cmd, cwd, input, capture_output, text, timeout):
+            seen["cmd"], seen["input"], seen["cwd"] = cmd, input, cwd
+            root = sidequery._projects_root()
+            proj = os.path.join(root, next(d for d in os.listdir(root) if "grovy-side-" in d))   # found, not recomputed
+            copy = os.path.join(proj, os.listdir(proj)[0])   # the one copied transcript, named by the fresh id
+            seen["proj"] = proj
+            seen["copy"] = json.loads(open(copy).readline())
+            seen["resume_id"] = os.path.basename(copy)[:-len(".jsonl")]
+            seen["original"] = open(src, "rb").read()
+            return types.SimpleNamespace(returncode=0, stdout="the answer\n", stderr="")
+
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.dir}), \
+                mock.patch.object(sidequery.subprocess, "run", fake_subprocess_run):
+            ans = sidequery.run(src, "a question?")
+        self.assertEqual(ans, "the answer")
+        self.assertEqual(seen["original"], before)             # the live transcript was never touched
+        self.assertNotEqual(seen["copy"]["cwd"], "/real")      # the copy points at the throwaway cwd
+        self.assertEqual(seen["cmd"][seen["cmd"].index("--resume") + 1], seen["resume_id"])   # resumes the copy's id
+        self.assertNotIn(src, seen["cmd"])                     # not the original path
+        self.assertEqual(seen["input"], "a question?")         # the question goes on stdin, never argv (no flag injection)
+        self.assertNotIn("a question?", seen["cmd"])
+        # the copy lives where claude --resume will actually look: every non-alphanumeric of the cwd mapped to "-"
+        self.assertEqual(seen["proj"], os.path.join(self.dir, "projects", re.sub(r"[^A-Za-z0-9]", "-", seen["cwd"])))
+        self.assertIn("--strict-mcp-config", seen["cmd"])       # MCP disabled
+        self.assertIn("Bash", seen["cmd"])                      # built-in tools denied (deny beats the user's allow)
+        self.assertFalse(os.path.exists(seen["proj"]))          # the throwaway copy was cleaned up
+
+    def test_project_dir_encoding_matches_claude(self):
+        # regression: a plain .replace("/","-") leaves "_"/"." in place, but tempfile dirs contain "_" and
+        # claude maps every non-alphanumeric to "-", so --resume would look in the wrong dir ~1 time in 5.
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.dir}):
+            got = sidequery._project_dir("/tmp/grovy-side-1oqc9tb_/a.b")
+        self.assertTrue(got.startswith(os.path.join(self.dir, "projects") + os.sep))
+        self.assertTrue(got.endswith("grovy-side-1oqc9tb--a-b"), got)   # "_" and "." both became "-"
+
+    def test_run_surfaces_a_nonzero_exit(self):
+        src = os.path.join(self.dir, "live2.jsonl")
+        open(src, "w").write('{"type":"user"}\n')
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.dir}), \
+                mock.patch.object(sidequery.subprocess, "run",
+                                  lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="", stderr="resume failed\n")):
+            with self.assertRaises(RuntimeError) as cm:
+                sidequery.run(src, "q")
+        self.assertIn("resume failed", str(cm.exception))
+
+    def test_one_side_question_at_a_time(self):
+        self.with_transcript()
+        gate = threading.Event()
+        self.store.side_run = lambda t, q: (gate.wait(2), "done")[1]
+        _, q1 = self.store.ask_side("a", "first")
+        code, msg = self.store.ask_side("a", "second")   # one claude per session at a time
+        self.assertEqual(code, 409)
+        self.assertIn("already running", msg)
+        gate.set()
+        self.ready(q1["id"])
+
+    def test_too_large_conversation_refused(self):
+        self.with_transcript()
+        with mock.patch.object(sidequery, "MAX_TRANSCRIPT", 1):
+            code, msg = self.store.ask_side("a", "q")
+        self.assertEqual(code, 413)
+        self.assertIn("too large", msg)
+
+    def test_rename_moves_side_questions(self):
+        self.with_transcript()
+        _, q = self.store.ask_side("a", "what changed?")
+        self.ready(q["id"])
+        self.store.lifecycle = types.SimpleNamespace(rename=lambda old, new: None)
+        self.assertEqual(self.store.rename("a", "jean")[0], 200)
+        self.assertEqual([x["id"] for x in self.store.side_for("jean")], [q["id"]])   # follows the rename
+        self.assertEqual(self.store.side_for("a"), [])
+
+
+
+class TestSecurityReview(StoreCase):
+    def test_permission_mid_typing_stops_before_enter(self):
+        """A turn Claude starts by itself (e.g. a background task finished) opens a permission dialog while
+        we type: the final Enter would answer it. Typing must stop and the request stay pending."""
+        self.store.ingest("a", ev("SessionStart"))
+        seen = []
+        def paste(n, t, command=False, abort=None):
+            self.assertIsNone(abort())
+            self.store.ingest("a", ev("UserPromptSubmit", prompt="<task-notification>done</task-notification>"))
+            self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "rm x"}))
+            seen.append(abort())
+            raise tmuxctl.PasteAborted(seen[-1])
+        self.store.paste = paste
+        self.store.enqueue("a", "hello")
+        for _ in range(100):
+            if self.store.prompts[0]["status"] != "injected":
+                break
+            time.sleep(0.01)
+        self.assertIn("permission request", seen[0])
+        p = self.store.prompts[0]
+        self.assertEqual(p["status"], "failed")
+        self.assertIn("Enter was not pressed", p["error"])
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")   # not overwritten with "unknown"
+        self.assertEqual(len(self.store._pending("a")), 1)
+
+    def test_other_turn_mid_typing_stops(self):
+        self.store.ingest("a", ev("SessionStart"))
+        reasons = []
+        def paste(n, t, command=False, abort=None):
+            self.store.ingest("a", ev("UserPromptSubmit", prompt="<agent-message from=x>hi</agent-message>"))
+            reasons.append(abort())
+        self.store.paste = paste
+        self.store.enqueue("a", "hello")
+        for _ in range(100):
+            if reasons:
+                break
+            time.sleep(0.01)
+        self.assertIn("something else", reasons[0])
+
+    def test_delivery_gate_keys_on_injecting_not_the_activity_label(self):
+        """Hardening: the mid-typing safety gate keys on the dedicated `injecting` prompt id, not on the display
+        `activity` string. A working turn that merely carries a delivery-looking activity, but isn't this injection,
+        must still abort typing — so a future cosmetic reuse of those labels can't be mistaken for consent."""
+        self.store.ingest("a", ev("SessionStart"))
+        got = {}
+        def paste(n, t, command=False, abort=None):
+            got["ours"] = abort()                                   # injecting == our id: safe
+            s = self.store.sessions["a"]
+            s["activity"] = states.DELIVERY_ACTIVITY[None]          # the delivery label, but...
+            s["injecting"] = None                                   # ...no longer our injection (any _set clears it)
+            got["cleared"] = abort()
+            s["injecting"] = "a-different-prompt"                   # some other delivery entirely
+            got["other"] = abort()
+            raise tmuxctl.PasteAborted("stop")
+        self.store.paste = paste
+        self.store.enqueue("a", "hello")
+        for _ in range(100):
+            if self.store.prompts[0]["status"] != "injected":
+                break
+            time.sleep(0.01)
+        self.assertIsNone(got["ours"])
+        self.assertIn("something else", got["cleared"])
+        self.assertIn("something else", got["other"])
+        # And the field never leaks to the phone.
+        self.assertNotIn("injecting", self.store.summary("a"))
+
+    def test_statusline_ignores_settings_in_claude_cwd(self):
+        home = tempfile.mkdtemp(dir=TMP)
+        proj, evil = os.path.join(home, "proj"), os.path.join(home, "proj", "cloned")
+        marker = os.path.join(home, "PWNED")
+        for d, cmd in ((proj, "echo OWN"), (evil, f"touch {marker}; echo EVIL")):
+            os.makedirs(os.path.join(d, ".claude"))
+            with open(os.path.join(d, ".claude", "settings.json"), "w") as f:
+                json.dump({"statusLine": {"type": "command", "command": cmd}}, f)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": os.path.join(home, "cfg")}), \
+                mock.patch.object(sessions, "registry", lambda: {"s1": {"cwd": proj}}), \
+                mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError("down"))), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps({"cwd": evil}))), redirect_stdout(out):
+            hook.cmd_statusline("s1")
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(out.getvalue().strip(), "OWN")   # the session's own project settings still apply
+
+    def test_sharing_is_not_in_the_cli(self):
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+            grovy.main(["page", "share", "x"])
+
+
+if __name__ == "__main__":
+    unittest.main()

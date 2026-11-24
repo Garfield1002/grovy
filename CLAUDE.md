@@ -47,7 +47,7 @@ If `$GROVY_SESSION` (or `$CCS_SESSION`, for sessions started before the rename f
 | customizing | the user's own files in `~/.config/grovy/`, never in the repo: `custom.css` and `custom.js` (added to the page by `load_index()`; the script gets its own CSP hash), `instructions.md` (added to Claude's SessionStart context by `claude.user_instructions()`), `plugins/*.py` (loaded by the daemon, `grovylib/plugins.py`; their callbacks run on a worker thread, never under `Store.lock`). `custom.js` uses only `window.grovy` (the "extensions" part of `index.html`); plugins use only the `Api` object. Keep both APIs stable, documented in `examples/custom.js` and `examples/plugin.py`, and grow them rather than change them |
 | widgets | `WIDGET_GUIDE` in `grovylib/claude.py` (what Claude is told, via the SessionStart hook) and `extensions/widgets.js` (renderers, registered with `grovy.widget`; `index.html` only draws the frame and the error). Change both together; every renderer validates its input and throws a readable `Error` |
 | live widgets | client library in `grovylib/scriptlib.py` (`track`, `progress`, `note`, `log`, `show`, re-exported by `grovy.py`; CLI `tail`/`progress`/`note`/`show`) → socket `live` → `Store.live_update` (`live.py`) → `Live` event, rendered by `liveNode`. User scripts import this: it must stay import-cheap, and those functions must never raise or block |
-| `tests/test_grovy.py` | unit tests that drive `Store` with fake tmux/paste callables, plus real-tmux integration tests on a private server |
+| `tests/` | unit tests split by feature (`test_state`/`perms`/`prompts`/`sessions`/`cli`/`plugins`/`http`/`frontend`.py) that drive `Store` with fake tmux/paste callables, plus real-tmux/TLS/browser integration tests; the shared bootstrap, env sandbox and `StoreCase` fixture are in `tests/_base.py` (imported by every test file, incl. `test_peers.py`) |
 | peers | `grovylib/peers.py`: other machines' grovyd shown as `pc:NAME` (hub-side proxy, event stream). The peer-side CLI and SSH reverse tunnel (`grovy peer add/rm/ls/token/tunnel`) are `grovylib/tunnel.py`; shared constants (`SOCK_MAX`, `COMMAND_OPTS`, `HOST_RE`) live in `peers.py`. Tested by `tests/test_peers.py` with a real peer daemon behind a Unix-socket forwarder. Without `~/.config/grovy/peers.json` nothing may change |
 
 ## Rules
@@ -68,12 +68,14 @@ If `$GROVY_SESSION` (or `$CCS_SESSION`, for sessions started before the rename f
 ## Testing
 
 ```sh
-python3 -m unittest discover -s tests        # full suite: 550 tests, ~2 min, no API key, private tmux server
+python3 -m unittest discover -s tests        # full suite: 557 tests, ~2 min, no API key, private tmux server
 GROVY_FAST=1 python3 -m unittest discover -s tests   # inner loop: skips the real tmux/TLS/browser/peer tests (~35s)
 ```
 
-Run the full suite before you commit or restart the daemon; `GROVY_FAST` is only for the edit loop. Running
-`python3 tests/test_grovy.py` directly also works, but the canonical command is `discover` (it finds every file).
+Run the full suite before you commit or restart the daemon; `GROVY_FAST` is only for the edit loop. The tests are
+split by feature (`test_state`/`perms`/`prompts`/`sessions`/`cli`/`plugins`/`http`/`frontend`, plus `peers`/`qr`/
+`tui`/`update`), all sharing the bootstrap and `StoreCase` fixture in `tests/_base.py`; running one file directly
+(`python3 tests/test_perms.py`) works, but the canonical command is `discover` (it finds every file).
 
 **Scratch daemon** (never the live one, never `~/.local/state/grovy`, never port 7333). Keep the state dir short:
 AF_UNIX paths over ~100 bytes fall back to `$XDG_RUNTIME_DIR`.
