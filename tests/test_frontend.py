@@ -265,6 +265,36 @@ window.EventSource = function () { this.close = () => {}; };
 
 
 
+@unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
+class TestReportBrowser(unittest.TestCase):
+    """The filed-issue message (tests/report_check.js) in a real browser: reportParts splits the note, the screenshot
+    path and the capture viewport out of a Report-filed first message, and the inline screenshot's box is reserved
+    from that viewport so loading it doesn't reflow the bubble (which would slide paint off what it pointed at)."""
+    STUB = """<script>
+window.fetch = async () => { const d = {sessions: [], machines: [], pages: [], events: [], commands: []};
+  return {ok: true, status: 200, headers: new Headers({"content-type": "application/json"}), json: async () => d,
+          text: async () => JSON.stringify(d)}; };
+window.EventSource = function () { this.close = () => {}; };
+</script>"""
+
+    def test_report_message(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        page = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        check = open(os.path.join(ROOT, "tests", "report_check.js"), encoding="utf-8").read()
+        page = page.replace("<head>", "<head>" + self.STUB, 1).replace("</style>", "*{animation:none!important}</style>", 1)
+        page = page.replace("</body>", "<script>" + check + "</script></body>")
+        html, png = os.path.join(d, "report.html"), os.path.join(d, "report.png")
+        with open(html, "w", encoding="utf-8") as f:
+            f.write(page)
+        os.makedirs(os.path.join(d, "profile"))
+        subprocess.run(["firefox", "--headless", "--no-remote", "--profile", os.path.join(d, "profile"),
+                        "--window-size=390,844", "--screenshot", png, "file://" + html],
+                       capture_output=True, timeout=120)
+        self.assertTrue(os.path.exists(png), "firefox made no screenshot")
+        r, g, b = _png_first_pixel(png)
+        self.assertTrue(g > 200 and r < 60, f"checks failed (pixel {r},{g},{b}): open {html} in a browser to see which")
+
+
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestPaletteScore(unittest.TestCase):
     """index.html's palScore(), run in node: a substring match beats a loose subsequence, an earlier hit beats a
@@ -383,12 +413,15 @@ const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.appen
 globalThis.location = {hash: ""};
 globalThis.addEventListener = () => {};
 globalThis.fetch = () => Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})});
-let newIssue = null, pbOpts = null, pb = null;
-const apiCalls = [];
+let newIssue = null, pbOpts = null, pb = null, pickOpts = null;
+const apiCalls = [], sheets = [];   // sheets: each grovy.sheet(...) render, so a test can see which step is shown
+const btnLabels = kids => { const out = [], txt = e => e.kids.map(k => typeof k === "string" ? k : k instanceof El ? txt(k) : "").join("");
+  const walk = n => { if (!(n instanceof El)) return; if (n.tag === "button") out.push(txt(n)); n.kids.forEach(walk); };
+  kids.forEach(walk); return out; };
 const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async () => true,
   menu(label, fn) { if (label === "New issue") newIssue = fn; },
-  picker(opts) { return new El("div"); },   // main's searchable project list; the stub just needs to not throw
-  sheet() {},
+  picker(opts) { pickOpts = opts; return new El("div"); },   // main's searchable project list
+  sheet(...kids) { sheets.push(kids.flat().filter(k => k != null)); },
   api(path, body) { apiCalls.push([path, body]);
     return Promise.resolve(path === "/api/issues/projects"
       ? {projects: [{path: "/repo", base: "main"}]} : {queued: true, name: "issue-x"}); },
@@ -432,6 +465,37 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async ()
         self.assertEqual(r["startedEmpty"], 0)                     # nothing typed: Ctrl+Enter must not start
         self.assertEqual(len(r["texts"]), 1)                       # typed then Ctrl+Enter: one issue
         self.assertEqual(r["texts"][0], "fix the thing\n\nAttached: /tmp/at/z.txt")   # words + attachment, like a message
+
+    def test_new_issue_is_two_steps_when_there_is_a_choice_of_project(self):
+        """The form doesn't cram the project picker and the text box onto one screen (it overflowed a phone). With more
+        than one project it's two steps: first pick (a Next button, no text box), then describe (the box and Start).
+        With one project there's nothing to pick, so the issue step opens straight away. Regression: it was one sheet."""
+        r = self.run_issues(r"""
+(async () => {
+  // more than one project: the first screen is the project step — Next, and no Start / text box yet
+  grovy.api = () => Promise.resolve({projects: [{path: "/a/one", base: "main"}, {path: "/a/two", base: "main"}]});
+  await newIssue();
+  const step1 = sheets[sheets.length - 1], l1 = btnLabels(step1);
+  const hasBox1 = step1.some(k => k === pb.el);
+  // pick a project and tap Next: now the issue step — the text box and Start, not Next
+  pickOpts.onPick({path: "/a/two", base: "main"});
+  l1.includes("Next"); step1.forEach(function f(k){ if (k instanceof El && k.tag === "button" && btnLabels([k])[0] === "Next") k.click(); else if (k instanceof El) k.kids.forEach(f); });
+  const step2 = sheets[sheets.length - 1], l2 = btnLabels(step2);
+  const hasBox2 = step2.some(k => k === pb.el);
+  // one project: no pick step, the issue step is first
+  sheets.length = 0;
+  grovy.api = () => Promise.resolve({projects: [{path: "/solo", base: "main"}]});
+  await newIssue();
+  const solo = btnLabels(sheets[sheets.length - 1]);
+  console.log(JSON.stringify({l1, hasBox1, l2, hasBox2, solo}));
+})();""")
+        self.assertIn("Next", r["l1"])                 # step 1 advances with Next…
+        self.assertNotIn("Start", r["l1"])             # …and doesn't start the issue
+        self.assertFalse(r["hasBox1"])                 # the text box isn't on the project step
+        self.assertIn("Start", r["l2"])                # step 2 is the issue step: Start…
+        self.assertNotIn("Next", r["l2"])              # …no Next here
+        self.assertTrue(r["hasBox2"])                  # and the text box is on it
+        self.assertEqual(r["solo"], ["Start"])         # one project: straight to the issue step, no Next
 
 
 
