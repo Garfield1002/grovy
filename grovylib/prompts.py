@@ -154,6 +154,7 @@ class Prompts:
             # Persist "injected" BEFORE typing: a crash after this point can never cause a second send.
             p["status"], p["updated"] = "injected", core.now()
             self._set(name, "working", states.DELIVERY_ACTIVITY.get(p.get("command"), states.DELIVERY_ACTIVITY[None]))
+            s["injecting"] = p["id"]   # this exact prompt is being typed now; any later _set clears it (see _still_safe)
             self._apply_goal(name, p)
             self._save_prompts()
             self._save_state()
@@ -168,7 +169,9 @@ class Prompts:
                 return "the prompt was cancelled"
             if self._pending(p["session"]):
                 return "Claude opened a permission request while the prompt was being typed"
-            if not s or s["state"] != "working" or s["activity"] not in states.DELIVERY_ACTIVITY.values():
+            # We alone set `injecting` to this prompt's id (try_deliver), and any other state change clears it (_set).
+            # So this is an unambiguous "still us typing" token, not an inference from the display activity string.
+            if not s or s["state"] != "working" or s.get("injecting") != p["id"]:
                 return "Claude started something else while the prompt was being typed"
         return None
 

@@ -249,7 +249,7 @@ class SessionLifecycle:
                     p["error"] = "no UserPromptSubmit seen; check the terminal"
                     changed.add(p["session"])
                     s = self.sessions.get(p["session"])
-                    if s and s["state"] == "working" and s["activity"] in states.DELIVERY_ACTIVITY.values():
+                    if s and s["state"] == "working" and s.get("injecting") == p["id"]:
                         self._set(p["session"], "unknown", "prompt not confirmed")
                 elif p["status"] == "queued" and p["session"] not in live:  # incl. forgotten sessions: never
                     # deliver into a future session that merely reuses the name

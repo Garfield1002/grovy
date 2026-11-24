@@ -1110,8 +1110,8 @@ class TestCleanup(unittest.TestCase):
             env[k] = ""
         self.runs = []
         fake_run = lambda argv, **kw: (self.runs.append(argv), subprocess.CompletedProcess(argv, 0, "", ""))[1]  # noqa: E731
-        for p in (mock.patch.dict(os.environ, env), mock.patch.object(install, "have_systemd", lambda: False),
-                  mock.patch.object(install, "linger_on", lambda: False),
+        for p in (mock.patch.dict(os.environ, env), mock.patch.object(cleanup, "_have_systemd", lambda: False),
+                  mock.patch.object(cleanup, "_linger_on", lambda: False),
                   mock.patch.object(cleanup.subprocess, "run", fake_run),
                   mock.patch.object(tmuxctl, "tmux_managed", lambda: {}),
                   mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError))):
@@ -1639,7 +1639,6 @@ class TestSetupFlow(unittest.TestCase):
                                                "XDG_DATA_HOME": os.path.join(self.home, "data")}),
                   mock.patch.object(setupflow, "UNIT", os.path.join(self.home, "grovy.service")),
                   mock.patch.object(setupflow.subprocess, "run", fake_run),
-                  mock.patch.object(install.subprocess, "run", fake_run),   # systemctl/linger moved to install.py
                   mock.patch.object(setupflow, "addresses", lambda: [("vpn", "100.64.1.2"), ("lan", "192.168.1.9")]),
                   mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError)),
                   mock.patch("sys.stdout", io.StringIO())):

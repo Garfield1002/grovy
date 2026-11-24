@@ -111,6 +111,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         for name, s in (st.get("sessions") or {}).items():
             if core.valid_name(name) and isinstance(s, dict):
                 self.sessions[name] = s
+                s["injecting"] = None   # no prompt can be mid-delivery right after a restart (the paste thread is gone)
                 if s.get("state") == "needs_input":
                     # The waiting hook saw EOF and exited without output, so Claude is now showing its
                     # terminal dialog: still needs_input (and therefore never typed into).
@@ -196,7 +197,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         if s is None:
             s = self.sessions[name] = {"name": name, "state": "starting", "cwd": None,
                                        "claude_session_id": None, "last_event": None, "activity": "",
-                                       "last_error": None, "background": 0}
+                                       "last_error": None, "background": 0, "injecting": None}
         return s
 
     def _record(self, name, etype, data, sid=None):
@@ -215,6 +216,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             self.plugins.emit("state", name, old, state)
         if activity is not None:
             s["activity"] = activity[:200]
+        s["injecting"] = None   # a state change means this is no longer the prompt-delivery we set; try_deliver re-sets it
         s["last_event"] = core.now()
 
     def publish(self, name=None):
@@ -426,6 +428,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s = dict(self.sessions[name])
         s.pop("tx", None)   # where the transcript is read: the daemon's business
         s.pop("transcript", None)   # the conversation's path (for side questions): also the daemon's business
+        s.pop("injecting", None)   # which prompt is being typed right now: internal to the delivery gate
         mine = [p for p in self.prompts if p["session"] == name]
         s["pending_permissions"] = len(self._pending(name))
         s["queued_prompts"] = sum(p["status"] in ("queued", "injected") for p in mine)
