@@ -6778,3 +6778,182 @@ fire("touchstart", [[100, 100], [200, 100]]); fire("touchend", [[100, 100]]); ti
 fire("touchstart", [[100, 100], [200, 100]]); fire("touchcancel", []); tick();                     // browser took it
 fire("touchstart", [[100, 100]]); tick();                                                           // one finger
 console.log(opened);"""), 0)
+
+
+def load_doc_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("grovy_doc_test", os.path.join(ROOT, "plugins", "doc.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class DocReq:
+    def __init__(self, method, args):
+        self.method, self.path = method, ""
+        self.query = args if method == "GET" else {}
+        self.body = args if method == "POST" else {}
+
+
+class TestDocPlugin(unittest.TestCase):
+    """plugins/doc.py: comments on a Markdown file live in a sidecar next to it; grovy never touches the .md, only
+    ever reads/writes inside the session's folder, and tolerates a Claude- or hand-edited sidecar."""
+
+    def setUp(self):
+        self.mod = load_doc_module()
+        self.dir = tempfile.mkdtemp(dir=TMP)
+        self.cwd = self.dir
+        self.routes = {}
+        test = self
+
+        class G:
+            def route(self, method, path, fn=None):
+                if fn is None:
+                    return lambda f: self.route(method, path, f)
+                test.routes[(method, path)] = fn
+                return fn
+
+            def session(self, name):
+                return {"session": {"cwd": test.cwd}} if name == "s" else None
+
+            def log(self, msg):
+                pass
+
+        self.mod.setup(G())
+
+    def write(self, rel, text):
+        full = os.path.join(self.dir, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text)
+        return full
+
+    def call(self, method, route, **args):
+        args.setdefault("session", "s")
+        return self.routes[(method, route)](DocReq(method, args))
+
+    def ok(self, res):
+        self.assertIsInstance(res, dict, res)
+        self.assertNotIn("error", res, res)
+        return res
+
+    def bad(self, res):
+        self.assertIsInstance(res, tuple, res)
+        return res[0], res[1].get("error", "")
+
+    def sidecar(self, rel):
+        with open(os.path.join(self.dir, rel), encoding="utf-8") as f:
+            return json.load(f)
+
+    # ---- listing
+    def test_list_finds_markdown_and_skips_noise(self):
+        self.write("a.md", "# A")
+        self.write("sub/b.markdown", "# B")
+        self.write("a.notes.json", json.dumps({"doc": "a.md", "comments": []}))
+        self.write(".git/c.md", "hidden")
+        self.write(".secret/d.md", "hidden dir")
+        self.write("node_modules/e.md", "dep")
+        self.write("notes.txt", "not markdown")
+        r = self.ok(self.call("GET", "list"))
+        paths = {f["path"]: f["notes"] for f in r["files"]}
+        self.assertEqual(set(paths), {"a.md", "sub/b.markdown"})
+        self.assertTrue(paths["a.md"])            # has a sidecar
+        self.assertFalse(paths["sub/b.markdown"])
+
+    def test_list_unknown_folder_and_session(self):
+        self.cwd = None
+        self.assertIsNone(self.ok(self.call("GET", "list"))["dir"])
+        self.assertEqual(self.bad(self.call("GET", "list", session="zzz"))[0], 404)
+
+    # ---- reading + commenting
+    def test_comment_roundtrip_leaves_the_markdown_untouched(self):
+        src = "# Plan\n\nWe should ship the thing on Friday.\n"
+        self.write("plan.md", src)
+        r = self.ok(self.call("GET", "read", path="plan.md"))
+        self.assertEqual(r["text"], src)
+        self.assertEqual(r["comments"], [])
+        c = self.ok(self.call("POST", "comment", path="plan.md",
+                              quote="ship the thing on Friday", prefix="We should ", body="Is Friday realistic?"))["comment"]
+        self.assertEqual(c["author"], "you")
+        self.assertTrue(re.fullmatch(r"[0-9a-f]{6,32}", c["id"]))
+        # the sidecar sits next to the doc and is valid JSON; the .md itself is unchanged
+        side = self.sidecar("plan.notes.json")
+        self.assertEqual(side["doc"], "plan.md")
+        self.assertEqual(len(side["comments"]), 1)
+        with open(os.path.join(self.dir, "plan.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), src)
+        again = self.ok(self.call("GET", "read", path="plan.md"))
+        self.assertEqual(again["comments"][0]["body"], "Is Friday realistic?")
+        self.assertIsNone(again["notes_error"])
+
+    def test_reply_resolve_remove(self):
+        self.write("plan.md", "# Plan\n")
+        cid = self.ok(self.call("POST", "comment", path="plan.md", quote="Plan", prefix="", body="note"))["comment"]["id"]
+        rep = self.ok(self.call("POST", "reply", path="plan.md", id=cid, body="a reply"))["comment"]
+        self.assertEqual([(x["author"], x["body"]) for x in rep["replies"]], [("you", "a reply")])
+        res = self.ok(self.call("POST", "resolve", path="plan.md", id=cid, resolved=True))["comment"]
+        self.assertTrue(res["resolved"])
+        self.assertTrue(self.ok(self.call("GET", "read", path="plan.md"))["comments"][0]["resolved"])
+        self.ok(self.call("POST", "remove", path="plan.md", id=cid))
+        self.assertEqual(self.ok(self.call("GET", "read", path="plan.md"))["comments"], [])
+        self.assertEqual(self.bad(self.call("POST", "reply", path="plan.md", id=cid, body="x"))[0], 404)
+
+    def test_markdown_extension_uses_dot_notes_json(self):
+        self.write("a/plan.markdown", "# P\n")
+        self.ok(self.call("POST", "comment", path="a/plan.markdown", quote="P", prefix="", body="n"))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "a/plan.notes.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "a/plan.markdown.notes.json")))
+
+    def test_claude_authored_sidecar_is_read(self):
+        self.write("plan.md", "# Plan\n")
+        self.write("plan.notes.json", json.dumps({"doc": "plan.md", "comments": [
+            {"id": "abc123", "author": "claude", "quote": "Plan", "body": "reviewed this", "created": 1}]}))
+        c = self.ok(self.call("GET", "read", path="plan.md"))["comments"]
+        self.assertEqual((c[0]["author"], c[0]["body"]), ("claude", "reviewed this"))
+
+    def test_api_write_preserves_unknown_fields(self):
+        self.write("plan.md", "# Plan\n")
+        self.write("plan.notes.json", json.dumps({"doc": "plan.md", "keepme": 7, "comments": [
+            {"id": "abc123", "author": "claude", "body": "x", "mine": True}]}))
+        self.ok(self.call("POST", "comment", path="plan.md", quote="Plan", prefix="", body="y"))
+        side = self.sidecar("plan.notes.json")
+        self.assertEqual(side["keepme"], 7)
+        self.assertEqual(side["comments"][0].get("mine"), True)   # the pre-existing comment's extra field survives
+
+    def test_malformed_sidecar_is_tolerated_not_fatal(self):
+        self.write("plan.md", "# Plan\n")
+        self.write("plan.notes.json", "{ this is not json")
+        r = self.ok(self.call("GET", "read", path="plan.md"))
+        self.assertEqual(r["comments"], [])
+        self.assertIn("JSON", r["notes_error"])
+        # adding a note won't silently clobber a file we couldn't understand
+        self.assertEqual(self.bad(self.call("POST", "comment", path="plan.md", quote="Plan", prefix="", body="n"))[0], 400)
+
+    def test_bad_entries_in_sidecar_are_skipped(self):
+        self.write("plan.md", "# Plan\n")
+        self.write("plan.notes.json", json.dumps({"comments": [
+            "not a dict", {"id": "x"}, {"id": "abc123", "body": "  "}, {"id": "abc123", "author": "you", "body": "good"}]}))
+        c = self.ok(self.call("GET", "read", path="plan.md"))["comments"]
+        self.assertEqual([x["body"] for x in c], ["good"])
+
+    # ---- path safety
+    def test_paths_outside_the_folder_and_non_markdown_are_refused(self):
+        self.write("plan.md", "# Plan\n")
+        for p in ("../escape.md", "/etc/passwd", "a/../../x.md"):
+            self.assertEqual(self.bad(self.call("GET", "read", path=p))[0], 400, p)
+        self.assertIn("Markdown", self.bad(self.call("GET", "read", path="plan.txt"))[1])
+        self.assertEqual(self.bad(self.call("GET", "read", path="missing.md"))[0], 404)
+
+    def test_symlinks_cannot_redirect_the_read(self):
+        outside = tempfile.mkdtemp(dir=TMP)
+        with open(os.path.join(outside, "secret.md"), "w") as f:
+            f.write("secret")
+        os.symlink(os.path.join(outside, "secret.md"), os.path.join(self.dir, "link.md"))
+        os.symlink(outside, os.path.join(self.dir, "out"))        # a symlinked directory component
+        with open(os.path.join(outside, "deep.md"), "w") as f:
+            f.write("deep")
+        self.assertEqual(self.bad(self.call("GET", "read", path="link.md"))[0], 404)
+        self.assertEqual(self.bad(self.call("GET", "read", path="out/deep.md"))[0], 404)
+
+    def test_comment_on_missing_document_is_refused(self):
+        self.assertEqual(self.bad(self.call("POST", "comment", path="ghost.md", quote="q", prefix="", body="n"))[0], 404)

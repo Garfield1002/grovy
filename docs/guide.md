@@ -77,6 +77,10 @@ normal question in the terminal is still there.
 - **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
   and diff. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
   a link too — tap it to read that file's current contents.
+- **Document notes:** ⋯ → Document notes opens a Markdown file in the session's folder. You keep writing the file
+  yourself; here you highlight a passage and leave a comment, reply, or mark one resolved — and Claude can read your
+  notes and add its own (ask it to "review NAME.md and leave notes"). The notes are kept in a small file next to the
+  document, so they travel with it in git. Best on a wide screen, where the notes sit beside the text.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour
   codes such as `#3e5482` show a dot of the colour.
 

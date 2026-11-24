@@ -1,0 +1,261 @@
+// Document notes: ⋯ → Document notes lets you read a Markdown file the session works in and leave comments on it,
+// anchored to the passage you select. You write the Markdown yourself in your own editor; grovy never changes it.
+// The session's Claude can read your notes and add its own (ask it to "review NAME.md and leave notes"); its notes
+// turn up here, and yours turn up for it. Best on a wide screen: the notes sit in a column beside the document.
+//
+// A built-in extension that uses only window.grovy (see context-bar.js). Its data comes from the built-in doc plugin
+// (plugins/doc.py in the grovy folder), which keeps the notes in a sidecar file (NAME.notes.json) next to the
+// document, and only ever touches files inside the folder the session runs in. Without that plugin (GROVY_PLUGINS=0,
+// or a daemon started before it existed), ⋯ → Document notes says why. To turn it off: grovy.disable("doc").
+grovy.extension("doc", grovy => {
+  const {h, md} = grovy;
+  const enc = encodeURIComponent;
+  const PREFIX_MAX = 120;
+
+  grovy.css(`
+.doc-view { display:flex; flex-direction:column; gap:12px; }
+.doc-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.doc-head h2 { margin:0; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:17px; }
+.doc-head .path { font-family:ui-monospace,monospace; font-size:13px; }
+.doc-btn { border:1px solid var(--line); background:var(--card); border-radius:99px; padding:6px 12px; font-size:13px;
+  font-weight:600; color:var(--fg); min-height:34px; flex:none; }
+.doc-btn:active { background:var(--code); }
+.doc-btn.pri { border-color:var(--acc); color:var(--acc); }
+.doc-dim { color:var(--mut); font-size:13px; margin:0; }
+.doc-warn { color:var(--warn); font-size:13px; margin:0; overflow-wrap:anywhere; }
+.doc-cols { display:flex; flex-direction:column; gap:14px; }
+.doc-body { -webkit-user-select:text; user-select:text; overflow-wrap:anywhere; min-width:0; }
+.doc-body :is(h1,h2,h3,h4) { margin:.8em 0 .3em; } .doc-body > :first-child { margin-top:0; }
+.doc-body mark.doc-hl { background:color-mix(in srgb, var(--warn) 30%, transparent); border-radius:3px;
+  padding:0 1px; cursor:pointer; }
+.doc-body mark.doc-hl.sel { background:color-mix(in srgb, var(--warn) 55%, transparent); }
+.doc-rail { display:flex; flex-direction:column; gap:10px; min-width:0; }
+.doc-note { border:1px solid var(--line); border-left:3px solid var(--warn); border-radius:10px; padding:9px 11px;
+  background:var(--card); }
+.doc-note.you { border-left-color:var(--busy); } .doc-note.claude { border-left-color:var(--acc); }
+.doc-note.done { opacity:.6; border-left-color:var(--faint); }
+.doc-note.orphan { border-left-style:dashed; }
+.doc-note.flash { box-shadow:0 0 0 3px color-mix(in srgb, var(--warn) 55%, transparent); }
+.doc-meta { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--mut); margin-bottom:4px; }
+.doc-meta b { color:var(--fg); font-weight:650; }
+.doc-tag { font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:.03em; border-radius:99px;
+  padding:1px 7px; border:1px solid var(--faint); color:var(--mut); }
+.doc-quote { font-size:12.5px; color:var(--mut); border-left:2px solid var(--line); padding:1px 0 1px 8px;
+  margin:0 0 5px; cursor:pointer; overflow-wrap:anywhere; }
+.doc-quote:hover { color:var(--fg); }
+.doc-nbody { font-size:14.5px; overflow-wrap:anywhere; } .doc-nbody > :first-child { margin-top:0; }
+.doc-nbody > :last-child { margin-bottom:0; }
+.doc-reply { margin:7px 0 0 10px; padding-left:8px; border-left:2px solid var(--line); }
+.doc-reply .doc-meta { margin-bottom:2px; }
+.doc-acts { display:flex; gap:2px; flex-wrap:wrap; margin:5px -6px -2px; }
+.doc-acts button { border:0; background:none; color:var(--mut); font-size:12.5px; font-weight:600; padding:5px 7px;
+  min-height:30px; border-radius:7px; } .doc-acts button:active { background:var(--code); }
+.doc-acts button.danger { color:var(--bad); }
+.doc-compose { border:1px solid var(--acc); border-radius:10px; padding:9px 10px; background:var(--card); }
+.doc-compose textarea { width:100%; min-height:70px; resize:vertical; font:inherit; color:inherit;
+  background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:7px 8px; -webkit-user-select:text; user-select:text; }
+.doc-compose .row { display:flex; gap:8px; margin-top:8px; }
+.doc-empty { color:var(--mut); font-size:13px; padding:6px 0; }
+@media (min-width:860px) {
+  #sheet .panel:has(.doc-view) { max-width:min(1040px, 100%); }
+  .doc-cols { flex-direction:row; align-items:flex-start; }
+  .doc-cols .doc-body { flex:1 1 58%; }
+  .doc-cols .doc-rail { flex:1 1 42%; position:sticky; top:0; max-height:72vh; overflow-y:auto; }
+}`);
+
+  // ---- data
+  let pluginOff = 0;   // the doc plugin said it isn't there: wait a minute before asking again (it may be loading)
+  async function call(path, body) {
+    try { const r = await grovy.api("/api/x/doc/" + path, body); pluginOff = 0; return r; }
+    catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
+  }
+  function age(t) {
+    const s = Math.max(0, Date.now() / 1000 - (t || 0));
+    if (!t) return "";
+    if (s < 3600) return Math.max(1, Math.round(s / 60)) + "m ago";
+    if (s < 86400) return Math.round(s / 3600) + "h ago";
+    if (s < 86400 * 60) return Math.round(s / 86400) + "d ago";
+    return new Date(t * 1000).toISOString().slice(0, 10);
+  }
+  const who = a => a === "claude" ? "Claude" : "You";
+
+  // ---- anchoring: find a note's quoted passage in the rendered document and wrap it in <mark>. Matching collapses
+  // runs of whitespace (the Markdown source wraps lines; the render re-flows them), and a repeated passage is
+  // disambiguated by the little text stored before it. A passage that no longer appears is left "unanchored".
+  function collapse(s) {       // {t: whitespace-collapsed, trimmed; orig[i]: index in s of t[i]} (spaces: any index)
+    let t = "", space = false, started = false;
+    const orig = [];
+    for (let i = 0; i < s.length; i++) {
+      if (/\s/.test(s[i])) { space = true; continue; }
+      if (space && started) { t += " "; orig.push(i); }
+      t += s[i]; orig.push(i); started = true; space = false;
+    }
+    return {t, orig};
+  }
+  function scan(container) {   // text nodes with their start offset in the concatenated text, and that full text
+    const w = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    const nodes = []; let full = "";
+    for (let n = w.nextNode(); n; n = w.nextNode()) { nodes.push({node: n, start: full.length}); full += n.nodeValue; }
+    return {nodes, full};
+  }
+  function occurrence(hay, needle, prefix) {   // index of needle in hay, preferring one preceded by prefix; or -1
+    if (!needle) return -1;
+    const hits = [];
+    for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + 1)) hits.push(i);
+    if (!hits.length) return -1;
+    if (prefix) { const m = hits.find(i => hay.slice(Math.max(0, i - prefix.length), i).endsWith(prefix)); if (m >= 0 || m === 0) return m; }
+    return hits[0];
+  }
+  function anchor(body, comments, onClick) {   // wrap each unresolved note's passage; returns Map(id -> [marks])
+    const marks = new Map();
+    for (const c of comments) {
+      if (c.resolved || !c.quote) continue;
+      const {nodes, full} = scan(body);         // re-scanned per note: an earlier wrap changed the tree
+      const H = collapse(full), q = collapse(c.quote).t, pre = collapse(c.prefix || "").t.slice(-PREFIX_MAX);
+      const at = occurrence(H.t, q, pre);
+      if (at < 0 || !q) continue;
+      const fs = H.orig[at], fe = H.orig[at + q.length - 1] + 1;   // original span: first to last matched char
+      const made = [];
+      for (const seg of nodes) {
+        const ns = seg.start, ne = seg.start + seg.node.nodeValue.length;
+        const a = Math.max(fs, ns), b = Math.min(fe, ne);
+        if (a >= b) continue;
+        try {
+          const r = document.createRange(); r.setStart(seg.node, a - ns); r.setEnd(seg.node, b - ns);
+          const m = h("mark", {class: "doc-hl", "data-id": c.id, onclick: () => onClick(c.id)});
+          r.surroundContents(m); made.push(m);
+        } catch (e) { /* a boundary we can't wrap: skip this piece */ }
+      }
+      if (made.length) marks.set(c.id, (marks.get(c.id) || []).concat(made));
+    }
+    return marks;
+  }
+  function flash(el) { if (!el) return; el.scrollIntoView({block: "center", behavior: "smooth"});
+    el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1500); }
+
+  // ---- the document view
+  let session = null, path = null, state = null, compose = null;   // compose: {quote,prefix} to add, or {reply:id}, or null
+
+  function scroller() { return document.getElementById("sheetbody") || null; }
+
+  async function reload(keepScroll) {
+    const sc = keepScroll && scroller() ? scroller().scrollTop : 0;
+    try { state = await call("read", {session, path, _: Date.now()}); }
+    catch (e) { return grovy.sheet(head(), note(e.message)); }
+    render();
+    if (keepScroll && scroller()) scroller().scrollTop = sc;
+  }
+
+  const note = (msg, cls = "doc-dim") => h("p", {class: cls}, msg);
+  function head(extra) {
+    return h("div", {class: "doc-head"},
+      h("h2", {}, "Notes · ", h("span", {class: "path"}, path || "")),
+      extra || null,
+      h("button", {class: "doc-btn", onclick: open, title: "Back to the file list"}, "Files"),
+      h("button", {class: "doc-btn", onclick: () => reload(true), title: "Re-read the file and notes from disk"}, "Re-read"));
+  }
+
+  function composeBox() {
+    const ta = h("textarea", {placeholder: compose.reply ? "Reply…" : "Your note (Markdown)…"});
+    const save = async () => {
+      const body = ta.value.trim();
+      if (!body) return grovy.say("Write something first.");
+      try {
+        if (compose.reply) await call("reply", {session, path, id: compose.reply, body});
+        else await call("comment", {session, path, quote: compose.quote, prefix: compose.prefix, body});
+      } catch (e) { return grovy.say(e.message); }
+      compose = null; await reload(true);
+    };
+    const box = h("div", {class: "doc-compose"},
+      compose.quote ? h("div", {class: "doc-quote"}, "“", compose.quote.slice(0, 160), compose.quote.length > 160 ? "…" : "", "”") : null,
+      ta,
+      h("div", {class: "row"},
+        h("button", {class: "doc-btn pri", onclick: save}, compose.reply ? "Reply" : "Add note"),
+        h("button", {class: "doc-btn", onclick: () => { compose = null; render(); }}, "Cancel")));
+    setTimeout(() => ta.focus(), 0);
+    return box;
+  }
+
+  function noteCard(c, anchored, scrollToMark) {
+    const act = (label, fn, danger) => h("button", danger ? {class: "danger", onclick: fn} : {onclick: fn}, label);
+    const resolve = async () => { try { await call("resolve", {session, path, id: c.id, resolved: !c.resolved}); } catch (e) { return grovy.say(e.message); } reload(true); };
+    const remove = async () => {
+      if (!await grovy.ask("Delete this note?", "Delete", {danger: true})) return;
+      try { await call("remove", {session, path, id: c.id}); } catch (e) { return grovy.say(e.message); }
+      reload(true);
+    };
+    return h("div", {class: "doc-note " + c.author + (c.resolved ? " done" : "") + (anchored ? "" : " orphan"), "data-id": c.id},
+      h("div", {class: "doc-meta"}, h("b", {}, who(c.author)), h("span", {}, age(c.created)),
+        c.resolved ? h("span", {class: "doc-tag"}, "resolved") : null,
+        !anchored && !c.resolved && c.quote ? h("span", {class: "doc-tag", title: "Its passage isn't in the document any more"}, "unanchored") : null),
+      c.quote ? h("div", {class: "doc-quote", onclick: () => scrollToMark(c.id), title: anchored ? "Show in the document" : "This passage isn't in the document any more"},
+        "“", c.quote.slice(0, 200), c.quote.length > 200 ? "…" : "", "”") : null,
+      h("div", {class: "doc-nbody"}, md(c.body, {widgets: false})),
+      ...(c.replies || []).map(r => h("div", {class: "doc-reply"},
+        h("div", {class: "doc-meta"}, h("b", {}, who(r.author)), h("span", {}, age(r.created))),
+        h("div", {class: "doc-nbody"}, md(r.body, {widgets: false})))),
+      h("div", {class: "doc-acts"},
+        act("Reply", () => { compose = {reply: c.id}; render(); }),
+        act(c.resolved ? "Reopen" : "Resolve", resolve),
+        act("Delete", remove, true)));
+  }
+
+  function addNote() {
+    const sel = window.getSelection();
+    const body = document.querySelector(".doc-body");
+    if (!sel || !sel.rangeCount || !sel.toString().trim() || !body) return grovy.say("Select some text in the document first, then tap Add note.");
+    const r = sel.getRangeAt(0);
+    if (!body.contains(r.commonAncestorContainer)) return grovy.say("Select text inside the document first.");
+    const quote = sel.toString();
+    let prefix = "";
+    try { const pr = document.createRange(); pr.setStart(body, 0); pr.setEnd(r.startContainer, r.startOffset); prefix = pr.toString().slice(-PREFIX_MAX); }
+    catch (e) { /* prefix is only a disambiguator */ }
+    compose = {quote, prefix};
+    render();
+    const cb = document.querySelector(".doc-compose"); if (cb) cb.scrollIntoView({block: "center"});
+  }
+
+  function render() {
+    const body = h("div", {class: "doc-body"}, md(state.text || "", {widgets: false}));
+    const comments = state.comments || [];
+    const scrollToMark = id => { const m = document.querySelector(`.doc-body mark.doc-hl[data-id="${id}"]`); if (m) flash(m); };
+    const marks = anchor(body, comments, id => {
+      const card = document.querySelector(`.doc-rail .doc-note[data-id="${id}"]`); if (card) flash(card);
+    });
+    const live = comments.filter(c => !c.resolved), done = comments.filter(c => c.resolved);
+    const anchored = c => marks.has(c.id);
+    const rail = h("div", {class: "doc-rail"},
+      compose ? composeBox() : null,
+      state.notes_error ? note("Notes file problem: " + state.notes_error, "doc-warn") : null,
+      state.truncated ? note("The document was truncated (it's large).", "doc-warn") : null,
+      !comments.length && !compose ? h("div", {class: "doc-empty"}, "No notes yet. Select a passage and tap Add note, or ask Claude to review this file.") : null,
+      ...live.map(c => noteCard(c, anchored(c), scrollToMark)),
+      done.length ? h("div", {class: "doc-meta", style: "margin-top:6px"}, h("b", {}, "Resolved (" + done.length + ")")) : null,
+      ...done.map(c => noteCard(c, anchored(c), scrollToMark)));
+    grovy.sheet(h("div", {class: "doc-view"},
+      head(h("button", {class: "doc-btn pri", onclick: addNote, title: "Comment on the selected passage"}, "＋ Add note")),
+      h("div", {class: "doc-cols"}, body, rail)));
+  }
+
+  function openDoc(s, p) { session = s; path = p; state = null; compose = null; reload(false); }
+
+  // ---- entry: ⋯ → Document notes
+  async function open() {
+    const s = grovy.session;
+    if (!s) return;
+    if (Date.now() < pluginOff) return grovy.sheet(h("h2", {}, "Document notes"), note("The doc plugin isn't available."));
+    grovy.sheet(h("h2", {}, "Document notes"), note("Loading…"));
+    let r;
+    try { r = await call("list", {session: s}); }
+    catch (e) { return grovy.sheet(h("h2", {}, "Document notes"), note(/not found/i.test(e.message) ? "The doc plugin isn't loaded." : e.message, "doc-warn")); }
+    if (r.dir === null) return grovy.sheet(h("h2", {}, "Document notes"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
+    if (!r.files.length) return grovy.sheet(h("h2", {}, "Document notes"), note("No Markdown (.md) files under this session's folder."));
+    const picker = grovy.picker({items: r.files, title: f => f.path, search: f => f.path,
+      sub: f => f.notes ? "has notes" : "", onPick: f => openDoc(s, f.path)});
+    grovy.sheet(h("h2", {}, "Document notes"),
+      note("Pick a Markdown file to read and comment on." + (r.truncated ? " (Only the first files are listed.)" : "")),
+      picker);
+  }
+
+  grovy.menu("Document notes", open, {section: "Conversation", sub: "Read and comment on a Markdown file"});
+}, {about: "Read a Markdown file the session works in and leave notes anchored to the text (⋯ → Document notes)."});

@@ -255,7 +255,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
 
 * **Built-in extensions** are `extensions/*.js` in the grovy folder, loaded in file-name order right after grovy's own
   script. They are ordinary features written against `window.grovy` only: `context-bar.js` (the line above the message
-  box, see "Status info"), `git.js` (see "Git"), `issues.js` (see "Issues"), `links.js` (http(s) links in replies get an icon and a tint; a bare address shows as
+  box, see "Status info"), `git.js` (see "Git"), `doc.js` (see "Document notes"), `issues.js` (see "Issues"), `links.js` (http(s) links in replies get an icon and a tint; a bare address shows as
   its host and its path (faint), the middle of a long one cut, set like code and like git.js's links, the full address as the title; inline code that is
   exactly an address becomes a link, `target=_blank` and `rel=noopener noreferrer` like markdown's; the address is read
   with `URL()` and only http(s) is touched), `math.js` (see "Math"), `swatch.js` (a dot of the colour in front of inline code that is exactly a hex colour,
@@ -636,7 +636,7 @@ and reloads.
     Claude Code's own `~/.claude/sessions/<pid>.json` (undocumented; best effort, checked against `/proc` start
     times).
 * **Session page.** The ⋯ menu is grouped under headers: *Conversation* (*Search this conversation*, *Pages* when
-  Claude has published any, and extensions such as *Git*) and *Session* (*Pin session* / *Unpin session*, *Rename*,
+  Claude has published any, and extensions such as *Git* and *Document notes*) and *Session* (*Pin session* / *Unpin session*, *Rename*,
   *Update session*, *Stop session*
   — or *Resume session* and *Remove from list* once it has ended; ended sessions also get a *Remove* button in the
   list — and *Finish issue* for an issue). Items from `grovy.menu` fall under their `section`, or a trailing *More*
@@ -747,6 +747,49 @@ commit-graph file (`git maintenance` and `gc` write one): on a very large repo w
 deadline. Hashes in other forms (`abc1234^`, a URL) are not linked. A short hash that is also a branch or tag name
 is taken as that ref. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started before it existed) there are no
 links, and ⋯ → Git says so (asked again after a minute: plugins load just after the server starts).
+
+**Document notes.** Comments on a Markdown file a session works in, for reading and reviewing a document together with
+Claude. The user writes the Markdown themselves; grovy never changes it. The built-in plugin `plugins/doc.py` serves
+the data and the built-in extension `extensions/doc.js` is the UI (⋯ → Document notes). Best on a wide screen: the
+notes sit in a column beside the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two columns).
+
+* ⋯ → Document notes lists the Markdown files under the session's folder (`GET /api/x/doc/list`: a bounded walk that
+  skips hidden and heavy directories — `.git`, `node_modules`, … — capped at 500 files). Pick one and it opens rendered,
+  with its notes beside it (`GET /api/x/doc/read`). Select a passage and *Add note* to comment on it; each note can be
+  replied to, resolved/reopened or deleted (`POST comment|reply|resolve|remove`). *Re-read* reloads the file and notes
+  from disk (to pick up the user's own edits, or notes Claude just added).
+* The notes live in a **sidecar JSON file beside the document**: `plan.md` → `plan.notes.json` (a `.md`/`.markdown`
+  extension is replaced, so it is `plan.notes.json`, not `plan.md.notes.json`). Plain text, git-trackable, editable in
+  any editor. Shape: `{"doc": "plan.md", "comments": [{"id": "<6–32 hex>", "author": "you"|"claude", "quote": "...",
+  "prefix": "...", "body": "<Markdown>", "created": <unix seconds>, "resolved": false, "replies": [{"author", "body",
+  "created"}]}]}`. The session's Claude reads and writes it with its ordinary file tools — it is told the convention at
+  SessionStart (`WIDGET_GUIDE` in `grovylib/claude.py`): to review a document it adds notes to the sidecar and never
+  edits the `.md`. A malformed or hand-broken sidecar is tolerated on read (the page shows `notes_error` and no notes,
+  rather than failing), and a write refuses to clobber one it couldn't parse.
+* **Anchoring is by the quoted passage, not a line number**, so a note survives edits to the Markdown. The extension
+  finds the note's `quote` in the *rendered* document and wraps it in `<mark>`; matching collapses runs of whitespace
+  (the source wraps lines, the render reflows them), and a passage that appears more than once is disambiguated by the
+  short run of text stored before it (`prefix`). A passage that no longer appears is shown "unanchored" in the list
+  rather than moved to the wrong place. The wrap spans several text nodes when a passage crosses inline markup. Claude
+  is asked to quote the text *as it reads* (without Markdown punctuation) so its quotes anchor the same way. Resolved
+  notes are listed but not highlighted.
+
+Which folder, and safety: as for Git, the folder is the one Claude last reported working in (`cwd`), never a path from
+the request; before the first hook event it is unknown and the page says so. A document path must be a relative,
+`..`-free name ending in `.md`/`.markdown`; it is joined to that folder and read only if no component is a symlink
+(`realpath` leaves it unchanged, `O_NOFOLLOW` on the open, a regular-file check on the fd), the same gate Git's file
+view uses — so a link can't redirect the read outside the tree. The sidecar is the only thing grovy **writes**, always
+beside the document inside that folder, and atomically (a temp file in the same directory, then `rename`, which
+replaces any symlink left at the sidecar's name with the real file). Writes serialize under a lock, so two taps from
+the page don't lose each other's change. Caps: 512 KB of document sent to the page, 4 MB sidecar, 2000 notes, 200
+replies, 16 KB per note or reply, 4 KB per quoted passage.
+
+Limitations: a note's anchor is resolved in the browser against the rendered text, so a quote that only appears as
+Markdown punctuation (e.g. a bare URL inside a link) may show "unanchored". grovy and the session's Claude both write
+the sidecar; they don't lock against *each other* (only grovy's own writes serialize), so a note the user adds on the
+page in the same instant Claude is rewriting the file by hand could be lost — the window is one request wide, and *Re-read*
+shows the on-disk truth. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started before it existed) ⋯ → Document
+notes says so.
 
 **Issues.** One small change, in a session and a git worktree of its own, merged back in one tap (`grovylib/issues.py`,
 the `Issues` part of `Store`; the page side is the built-in extension `extensions/issues.js`).

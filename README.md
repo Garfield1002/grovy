@@ -21,6 +21,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **Rich answers:** tables, code, math, charts, checklists, and full HTML pages Claude publishes for you.
 - **Start, resume and stop** sessions in any trusted folder; continue or fork past conversations.
 - **Small fixes on the side:** an issue gets its own git worktree and branch, merged back in one tap.
+- **Review a document together:** open a Markdown file Claude's working on, highlight a passage and leave notes; Claude reads yours and adds its own.
 - **Several machines, one page:** your PC's sessions next to your server's, over SSH, no open port.
   [another computer →](docs/setup.md#another-computer)
 - **Notifications** when a session needs you, finishes or fails.

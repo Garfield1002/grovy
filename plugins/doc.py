@@ -1,0 +1,388 @@
+"""grovy's built-in document-notes plugin: comments and notes on a Markdown file a session works in, for
+extensions/doc.js (⋯ → Document notes). You write the Markdown yourself; grovy never changes it. The notes live in a
+sidecar JSON file next to the document, so they are plain text, git-trackable, and editable in any editor — and the
+session's Claude can read and add them with its ordinary file tools.
+
+A document `plan.md` keeps its notes in `plan.notes.json` beside it:
+
+    {"doc": "plan.md",
+     "comments": [
+       {"id": "7f3a1c", "author": "you"|"claude", "quote": "exact passage selected from the document",
+        "prefix": "a little of the text just before the quote (disambiguates a repeated passage; may be empty)",
+        "body": "the note (Markdown)", "created": 1764000000, "resolved": false,
+        "replies": [{"author": "claude", "body": "..", "created": 1764000100}]}]}
+
+A note is anchored to the quoted passage, not a line number, so it survives edits to the Markdown; a passage that no
+longer appears in the document is shown as "unanchored" rather than moved to the wrong place.
+
+Routes (behind grovy's login, called with grovy.api() from the page):
+    GET  /api/x/doc/list?session=S                     -> the Markdown files under the session's folder
+    GET  /api/x/doc/read?session=S&path=P              -> one document's text and its notes
+    POST /api/x/doc/comment {session, path, quote, prefix, body}  -> add a note (author "you")
+    POST /api/x/doc/reply   {session, path, id, body}             -> reply to a note (author "you")
+    POST /api/x/doc/resolve {session, path, id, resolved}         -> mark a note resolved or reopen it
+    POST /api/x/doc/remove  {session, path, id}                   -> delete a note
+
+Safety (docs/DESIGN.md, "Document notes", has the reasons): files are only ever read from, and the sidecar only ever
+written to, inside the folder Claude last reported working in — never a path from the request. A path is a relative,
+`..`-free name ending in .md/.markdown; it is joined to that folder and must resolve with no symlink component, so a
+link can't redirect the read or write outside the tree (the same gate extensions/git.js's file view uses). Reads use
+O_NOFOLLOW and the sidecar is written atomically (a temp file, then rename), replacing any symlink left in its place.
+A plugin of your own named doc.py (~/.config/grovy/plugins/) replaces this one.
+"""
+import json
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+
+MD_EXT = (".md", ".markdown")
+NOTES_SUFFIX = ".notes.json"
+FILES_MAX = 500              # Markdown files listed for one folder
+WALK_ENTRIES_MAX = 20000     # directory entries scanned before the walk gives up (a huge tree)
+DOC_MAX = 512 * 1024         # bytes of a document sent to the page
+NOTES_MAX = 4 * 1024 * 1024  # bytes of a sidecar read
+COMMENTS_MAX = 2000          # notes kept in one sidecar
+REPLIES_MAX = 200            # replies kept on one note
+QUOTE_MAX = 4000             # characters of an anchored passage
+PREFIX_MAX = 120             # characters of disambiguating text before the passage
+BODY_MAX = 16 * 1024         # characters of one note or reply
+ID_RE = re.compile(r"[0-9a-f]{6,32}")
+SKIP_DIRS = {".git", "node_modules", ".hg", ".svn", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache",
+             ".pytest_cache", "dist", "build", ".next", ".cache"}
+
+# Writes serialize: two taps from the page (or a reply racing a resolve) each do read-modify-write on the sidecar, so
+# without this the second could drop the first's change. Claude editing the file between turns is outside this and is
+# a documented limitation (DESIGN.md): the window is one request wide.
+WRITE_LOCK = threading.Lock()
+
+
+class DocError(Exception):
+    status = 502
+
+
+class NotFound(DocError):
+    status = 404
+
+
+class BadRequest(DocError):
+    status = 400
+
+
+class Unknown(LookupError):
+    """No hook has said where the session works yet."""
+
+
+def is_md(name):
+    return name.lower().endswith(MD_EXT)
+
+
+def notes_path_of(docrel):
+    """The sidecar path for a document path: plan.md -> plan.notes.json (plan.markdown -> plan.notes.json)."""
+    for ext in MD_EXT:
+        if docrel.lower().endswith(ext):
+            return docrel[: -len(ext)] + NOTES_SUFFIX
+    return docrel + NOTES_SUFFIX
+
+
+def safe_rel(path):
+    """A path from the request made safe to join to the working folder: a non-empty relative name with no `..`
+    segment and no control character (a NUL makes os functions raise; newlines don't belong in a name)."""
+    if not isinstance(path, str) or not path or path.startswith("/"):
+        raise BadRequest("bad path")
+    if ".." in path.split("/") or any(c < " " for c in path):
+        raise BadRequest("bad path")
+    return path
+
+
+def resolve_in(base, rel):
+    """Join rel (already `safe_rel`) to base and require no symlink component: realpath(full) == full means no part
+    of the path is a link, and (since full is base + rel) that it stays inside base. Returns the absolute path."""
+    base_real = os.path.realpath(base)
+    full = os.path.join(base_real, rel)
+    if os.path.realpath(full) != full:
+        raise NotFound("no such file here")
+    return full
+
+
+def read_file(full, limit):
+    """Read a regular file at an already-resolved path, never following a final symlink, up to `limit`+1 bytes.
+    Returns (bytes, cut) or raises NotFound (missing, a link, a directory, not a regular file)."""
+    try:
+        fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise NotFound("no such file here")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotFound("not a regular file")
+        chunks, remaining = [], limit + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError as e:
+        raise DocError(f"can't read the file: {e}")
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    return data[:limit], len(data) > limit
+
+
+def doc_rel(path):
+    """A document path from the request: `safe_rel`, and a Markdown name."""
+    rel = safe_rel(path)
+    if not is_md(rel):
+        raise BadRequest("not a Markdown (.md) file")
+    return rel
+
+
+def load_notes(base, docrel):
+    """The sidecar's parsed contents (a dict with a `comments` list), ('', error message) if it won't parse, or
+    (None, None) if there is none. Never raises for a bad sidecar: the page shows the error so it can be fixed."""
+    sidecar = notes_path_of(docrel)
+    try:
+        full = resolve_in(base, sidecar)
+    except NotFound:
+        return None, "the notes file is a symlink or its folder changed"
+    if not os.path.lexists(full):
+        return None, None
+    try:
+        data, cut = read_file(full, NOTES_MAX)
+    except NotFound:
+        return None, None
+    except DocError as e:
+        return None, str(e)
+    if cut:
+        return None, f"the notes file is larger than {NOTES_MAX // 1024} KB"
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        return None, f"the notes file isn't valid JSON ({e})"
+    if not isinstance(obj, dict) or not isinstance(obj.get("comments"), list):
+        return None, "the notes file isn't in the expected shape (a JSON object with a \"comments\" list)"
+    return obj, None
+
+
+def clean_comment(c):
+    """One stored comment, as the page should see it: tolerant of hand-edited or Claude-written entries. Returns
+    None for something that isn't a usable note (no id or no body)."""
+    if not isinstance(c, dict):
+        return None
+    cid = c.get("id")
+    if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
+        return None
+    body = c.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return None
+    replies = []
+    for r in (c.get("replies") or [])[:REPLIES_MAX]:
+        if isinstance(r, dict) and isinstance(r.get("body"), str) and r["body"].strip():
+            replies.append({"author": author_of(r.get("author")), "body": r["body"][:BODY_MAX],
+                            "created": num(r.get("created"))})
+    return {"id": cid, "author": author_of(c.get("author")),
+            "quote": c.get("quote")[:QUOTE_MAX] if isinstance(c.get("quote"), str) else "",
+            "prefix": c.get("prefix")[:PREFIX_MAX] if isinstance(c.get("prefix"), str) else "",
+            "body": body[:BODY_MAX], "created": num(c.get("created")),
+            "resolved": bool(c.get("resolved")), "replies": replies}
+
+
+def author_of(a):
+    return "claude" if a == "claude" else "you"
+
+
+def num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
+
+
+def comments_list(obj):
+    """The usable comments from a loaded sidecar (or [] for none), each cleaned for the page."""
+    if not obj:
+        return []
+    return [c for c in (clean_comment(x) for x in obj.get("comments", [])) if c][:COMMENTS_MAX]
+
+
+def setup(grovy):
+
+    def working_dir(session):
+        """The folder the session last reported working in, or raise. Mirrors extensions/git.js's gate."""
+        if not isinstance(session, str):
+            raise LookupError
+        d = grovy.session(session)
+        if not d:
+            raise LookupError
+        cwd = (d.get("session") or {}).get("cwd")
+        if not cwd:
+            raise Unknown
+        if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+            raise NotFound("the session's folder is gone")
+        return cwd
+
+    def answer(fn):
+        def run(request):
+            args = request.body if request.method == "POST" else request.query
+            if not isinstance(args, dict):
+                return 400, {"error": "expected a JSON object"}
+            try:
+                try:
+                    cwd = working_dir(args.get("session"))
+                except Unknown:
+                    return {"dir": None}
+                except LookupError:
+                    return 404, {"error": "no such session"}
+                return dict(fn(cwd, args), dir=cwd)
+            except DocError as e:
+                return e.status, {"error": f"doc: {e}"}
+        return run
+
+    @grovy.route("GET", "list")
+    @answer
+    def list_docs(cwd, args):
+        base_real = os.path.realpath(cwd)
+        found, scanned, cut = [], 0, False
+        for root, dirs, files in os.walk(base_real, followlinks=False):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
+            scanned += len(dirs) + len(files)
+            for f in files:
+                if is_md(f) and not f.startswith("."):
+                    rel = os.path.relpath(os.path.join(root, f), base_real)
+                    has = os.path.exists(os.path.join(base_real, notes_path_of(rel)))
+                    found.append({"path": rel, "notes": has})
+            if len(found) > FILES_MAX or scanned > WALK_ENTRIES_MAX:
+                cut = True
+                break
+        found.sort(key=lambda e: e["path"].lower())
+        return {"files": found[:FILES_MAX], "truncated": cut or len(found) > FILES_MAX}
+
+    @grovy.route("GET", "read")
+    @answer
+    def read_doc(cwd, args):
+        rel = doc_rel(args.get("path"))
+        full = resolve_in(cwd, rel)
+        data, cut = read_file(full, DOC_MAX)
+        if b"\0" in data:
+            raise BadRequest("that file isn't text")
+        text = data.decode("utf-8", "replace")
+        if cut:
+            text = text.rstrip("�")
+        obj, err = load_notes(cwd, rel)
+        return {"path": rel, "text": text, "truncated": cut, "comments": comments_list(obj), "notes_error": err}
+
+    def mutate(cwd, rel, change):
+        """Read-modify-write the sidecar under WRITE_LOCK: load it (fresh, so a concurrent change isn't lost),
+        hand `change` the comments list to edit, and write it back atomically. `change` returns a value to pass on."""
+        full = resolve_in(cwd, rel)   # the document itself must exist and sit safely inside the folder
+        if not os.path.exists(full):
+            raise NotFound(f"no such document: {rel[:100]}")
+        with WRITE_LOCK:
+            obj, err = load_notes(cwd, rel)
+            if err:
+                raise BadRequest(err + " — fix or remove it before adding notes")
+            obj = obj or {"doc": os.path.basename(rel), "comments": []}
+            obj.setdefault("comments", [])
+            if not isinstance(obj["comments"], list):
+                raise BadRequest("the notes file's \"comments\" isn't a list")
+            out = change(obj["comments"])
+            write_notes(cwd, rel, obj)
+            return out
+
+    def write_notes(cwd, rel, obj):
+        sidecar = notes_path_of(rel)
+        base_real = os.path.realpath(cwd)
+        full = os.path.join(base_real, sidecar)
+        parent = os.path.dirname(full)
+        if os.path.realpath(parent) != parent:   # a symlinked folder would place the write outside the tree
+            raise NotFound("can't write notes here")
+        data = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
+        if len(data) > NOTES_MAX:
+            raise BadRequest(f"the notes would be larger than {NOTES_MAX // 1024} KB")
+        tmp = full + f".tmp.{secrets.token_hex(6)}"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+            except BaseException:
+                os.unlink(tmp)
+                raise
+            os.replace(tmp, full)   # rename replaces any symlink sitting at the sidecar name with the real file
+        except OSError as e:
+            raise DocError(f"can't write the notes: {e}")
+
+    def find(comments, cid):
+        if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
+            raise BadRequest("bad note id")
+        for c in comments:
+            if isinstance(c, dict) and c.get("id") == cid:
+                return c
+        raise NotFound("no such note")
+
+    def text_arg(args, key, limit, what):
+        v = args.get(key)
+        if not isinstance(v, str) or not v.strip():
+            raise BadRequest(f"{what} is required")
+        if len(v) > limit:
+            raise BadRequest(f"{what} is too long (over {limit} characters)")
+        return v
+
+    @grovy.route("POST", "comment")
+    @answer
+    def add_comment(cwd, args):
+        rel = doc_rel(args.get("path"))
+        quote = args.get("quote") if isinstance(args.get("quote"), str) else ""
+        prefix = args.get("prefix") if isinstance(args.get("prefix"), str) else ""
+        body = text_arg(args, "body", BODY_MAX, "the note")
+
+        def change(comments):
+            if len(comments) >= COMMENTS_MAX:
+                raise BadRequest(f"this document already has {COMMENTS_MAX} notes")
+            c = {"id": secrets.token_hex(6), "author": "you", "quote": quote[:QUOTE_MAX],
+                 "prefix": prefix[:PREFIX_MAX], "body": body, "created": int(time.time()),
+                 "resolved": False, "replies": []}
+            comments.append(c)
+            return c
+        return {"comment": clean_comment(mutate(cwd, rel, change))}
+
+    @grovy.route("POST", "reply")
+    @answer
+    def add_reply(cwd, args):
+        rel = doc_rel(args.get("path"))
+        body = text_arg(args, "body", BODY_MAX, "the reply")
+
+        def change(comments):
+            c = find(comments, args.get("id"))
+            replies = c.setdefault("replies", [])
+            if not isinstance(replies, list):
+                raise BadRequest("that note's replies aren't a list")
+            if len(replies) >= REPLIES_MAX:
+                raise BadRequest(f"that note already has {REPLIES_MAX} replies")
+            replies.append({"author": "you", "body": body, "created": int(time.time())})
+            return c
+        return {"comment": clean_comment(mutate(cwd, rel, change))}
+
+    @grovy.route("POST", "resolve")
+    @answer
+    def set_resolved(cwd, args):
+        rel = doc_rel(args.get("path"))
+        resolved = bool(args.get("resolved"))
+
+        def change(comments):
+            c = find(comments, args.get("id"))
+            c["resolved"] = resolved
+            return c
+        return {"comment": clean_comment(mutate(cwd, rel, change))}
+
+    @grovy.route("POST", "remove")
+    @answer
+    def remove_comment(cwd, args):
+        rel = doc_rel(args.get("path"))
+
+        def change(comments):
+            c = find(comments, args.get("id"))
+            comments.remove(c)
+            return True
+        mutate(cwd, rel, change)
+        return {"ok": True}
