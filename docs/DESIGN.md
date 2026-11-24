@@ -773,11 +773,12 @@ the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two co
   files; only files that have a sidecar are parsed, to count them). Pick one and it opens — Markdown rendered, LaTeX as
   its raw source — with its notes beside it (`GET /api/x/doc/read`). Select a passage and *Add note* to comment on it;
   each note can be replied to, or cleared (`POST comment|reply|remove`). *Re-read* reloads the file and notes from disk.
-* **The .tex pane is a code editor.** LaTeX source is shown with a line-number gutter and syntax highlighting (like
-  `git.js`'s file pane), read and edited. Highlighting is a small, linear in-house LaTeX tokeniser in `doc.js`
-  (comments, commands, `$`/`$$` math delimiters, grouping, a few actives) — Prism doesn't bundle a LaTeX grammar — that
-  builds spans with `h()` (never `innerHTML`); it caps size and line length and falls back to plain text past them, like
-  the Prism pass. The gutter is `aria-hidden` and sits beside `.doc-body` (not inside it), so note anchoring, which
+* **The .tex pane is a code editor.** LaTeX source is shown with a line-number gutter and syntax highlighting, the same
+  way `git.js`'s file pane shows code, for reading and editing: the vendored Prism (`extensions/prism.js`, whose bundle
+  now includes the `latex` grammar) tokenises it and `doc.js` builds the spans with `h()` (never `innerHTML`), so the
+  untrusted source stays text; Prism's token classes map to the theme's colours in CSS. It caps size and line length and
+  falls back to plain text past them, like the file pane. The gutter is `aria-hidden` and sits beside `.doc-body` (not
+  inside it), so note anchoring, which
   scans `.doc-body`'s text nodes, never sees the numbers and still wraps marks across the highlight spans. The editor
   layers a transparent `textarea` (the caret and the only scroller; `wrap=off`) over a read-only highlighted copy and a
   gutter that follow its scroll; all three share font, line-height, padding and `white-space:pre`, so characters and

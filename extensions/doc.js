@@ -54,12 +54,16 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 .doc-code.doc-edit .doc-editor { position:absolute; inset:0; width:100%; height:100%; resize:none;
   background:transparent; color:transparent; caret-color:var(--fg); overflow:auto; outline:none;
   -webkit-user-select:text; user-select:text; }
-/* LaTeX token colours, mapped to grovy's theme tokens so highlighting follows light/dark and themes. */
-:is(.doc-tex,.doc-paint) .token.tex-comment { color:var(--mut); font-style:italic; }
-:is(.doc-tex,.doc-paint) .token.tex-cmd { color:var(--acc); }
-:is(.doc-tex,.doc-paint) .token.tex-math { color:var(--busy); }
-:is(.doc-tex,.doc-paint) .token.tex-punct { color:var(--mut); }
-:is(.doc-tex,.doc-paint) .token.tex-special { color:var(--warn); }
+/* Prism's token classes, mapped to grovy's theme colours (so highlighting follows light/dark and themes). Same
+   mapping as git.js's file pane; here it colours LaTeX (commands, maths, comments, environment names). */
+:is(.doc-tex,.doc-paint) .token { color:var(--fg); }
+:is(.doc-tex,.doc-paint) :is(.comment,.prolog,.doctype,.cdata) { color:var(--mut); font-style:italic; }
+:is(.doc-tex,.doc-paint) :is(.punctuation,.operator,.entity,.url,.variable) { color:var(--mut); }
+:is(.doc-tex,.doc-paint) :is(.string,.char,.attr-value,.regex,.inserted) { color:var(--ok); }
+:is(.doc-tex,.doc-paint) :is(.number,.boolean,.constant,.symbol) { color:var(--busy); }
+:is(.doc-tex,.doc-paint) :is(.keyword,.atrule,.rule,.important,.selector) { color:var(--acc); }
+:is(.doc-tex,.doc-paint) :is(.tag,.attr-name,.builtin,.class-name,.function,.property) { color:var(--warn); }
+:is(.doc-tex,.doc-paint) .deleted { color:var(--bad); } :is(.doc-tex,.doc-paint) .namespace { opacity:.7; }
 .doc-editing { font-size:12px; color:var(--mut); }
 .doc-body mark.doc-hl { background:color-mix(in srgb, var(--warn) 30%, transparent); border-radius:3px;
   padding:0 1px; cursor:pointer; }
@@ -256,41 +260,32 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 
   const isTex = p => /\.(tex|latex)$/i.test(p || "");
 
-  // ---- LaTeX syntax highlighting. A small, linear tokeniser — comments, commands, math delimiters, grouping and a
-  // few specials — enough to read and edit .tex by; it never parses math contents, so it stays fast and can't loop.
-  // It returns an array of text strings and <span> nodes built with h(), so the file's (untrusted) text only ever
-  // becomes text. Like git.js's Prism pass it caps size and line length and falls back to plain text past them, so a
-  // pathological file is still shown (selectable, with line numbers), just uncoloured.
+  // ---- LaTeX syntax highlighting, by the vendored Prism (window.Prism, extensions/prism.js — the same library the
+  // git file pane uses; its bundle includes the `latex` grammar). We call Prism.tokenize and build the spans ourselves
+  // with h() — never innerHTML — so the file's (untrusted) text only ever becomes text nodes; Prism's token classes
+  // map to the theme's colours in the CSS above. Like the file pane it caps size and line length and falls back to
+  // plain text past them (Prism is ~O(line²)), and it never throws: worst case the .tex shows unhighlighted, still
+  // selectable and with line numbers.
   const MAX_HL = 256 * 1024, MAX_LINE = 5000;
   function longestLine(t) {
     let max = 0, last = -1;
     for (let i = 0; i < t.length; i++) if (t[i] === "\n") { if (i - last - 1 > max) max = i - last - 1; last = i; }
     return Math.max(max, t.length - last - 1);
   }
-  // Each alternative matches a bounded run with no overlap, so the global scan is linear (no backtracking): a line
-  // comment, a command (`\` + letters with an optional `*`, or `\` + one other char), a `$`/`$$` math delimiter, one
-  // grouping bracket, or one of a few active characters.
-  const TEX_RE = /%[^\n]*|\\(?:[a-zA-Z@]+\*?|[^a-zA-Z@\n])|\$\$?|[{}[\]]|[&#~]/g;
-  function texClass(m) {
-    if (m[0] === "%") return "tex-comment";
-    if (m[0] === "\\") return "tex-cmd";
-    if (m[0] === "$") return "tex-math";
-    if (m[0] === "{" || m[0] === "}" || m[0] === "[" || m[0] === "]") return "tex-punct";
-    return "tex-special";
+  // Prism.tokenize returns a tree of strings and {type, content, alias} tokens; turn it into spans with h().
+  function toNodes(x) {
+    if (typeof x === "string") return [x];
+    if (Array.isArray(x)) return x.flatMap(toNodes);
+    const alias = x.alias ? (Array.isArray(x.alias) ? x.alias.join(" ") : x.alias) : "";
+    return [h("span", {class: "token " + x.type + (alias ? " " + alias : "")}, ...toNodes(x.content))];
   }
   function highlightTex(text) {
+    const P = window.Prism;
     if (!text) return [];
+    if (!P || !P.languages.latex) return [text];                               // Prism or its latex grammar missing
     if (text.length > MAX_HL || longestLine(text) > MAX_LINE) return [text];   // too big / too long a line: plain
-    const out = [];
-    let last = 0, m;
-    TEX_RE.lastIndex = 0;
-    while ((m = TEX_RE.exec(text))) {
-      if (m.index > last) out.push(text.slice(last, m.index));
-      out.push(h("span", {class: "token " + texClass(m[0])}, m[0]));
-      last = TEX_RE.lastIndex;
-    }
-    if (last < text.length) out.push(text.slice(last));
-    return out;
+    try { return toNodes(P.tokenize(text, P.languages.latex)); }
+    catch (e) { return [text]; }                                              // never throw: worst case unhighlighted
   }
   // A line-number gutter (aria-hidden; not part of the document text, so note anchoring never scans it).
   const gutterText = n => Array.from({length: Math.max(1, n)}, (_, i) => i + 1).join("\n");

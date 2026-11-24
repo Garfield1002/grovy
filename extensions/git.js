@@ -373,6 +373,7 @@ button.gref { cursor:pointer; background:none; }
     json: "json", java: "java", c: "c", h: "c", cc: "cpp", cpp: "cpp", hpp: "cpp", cxx: "cpp", hxx: "cpp", cs: "csharp",
     go: "go", rs: "rust", py: "python", pyw: "python", rb: "ruby", sh: "bash", bash: "bash", zsh: "bash", sql: "sql",
     yaml: "yaml", yml: "yaml", toml: "toml", ini: "ini", cfg: "ini", conf: "ini", properties: "ini",
+    tex: "latex", latex: "latex", sty: "latex", cls: "latex", bib: "latex",
     css: "css", scss: "css", sass: "css", less: "css", md: "markdown", markdown: "markdown", mdx: "markdown",
     mkd: "markdown", html: "markup", htm: "markup", xml: "markup", svg: "markup", vue: "markup", xhtml: "markup",
     plist: "markup",
