@@ -47,8 +47,12 @@ button.gref { cursor:pointer; background:none; }
 .gc-diff .a { color:var(--ok); } .gc-diff .d { color:var(--bad); } .gc-diff .h { color:var(--busy); }
 .gc-diff .f { color:var(--fg); font-weight:700; }
 .gc-fmeta { font-size:13px; color:var(--mut); margin:4px 0 10px; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; }
-.gc-file { font:12px/1.45 ui-monospace,monospace; background:var(--code); border-radius:8px; padding:8px; overflow-x:auto;
+.gc-file { font:12.5px/1.5 ui-monospace,monospace; background:var(--code); border-radius:8px; padding:10px 12px; overflow-x:auto;
   white-space:pre; margin:6px 0 0; tab-size:4; }
+.gc-file .com { color:var(--mut); font-style:italic; } .gc-file .str { color:var(--ok); }
+.gc-file .num { color:var(--busy); } .gc-file .kw { color:var(--acc); } .gc-file .attr { color:var(--warn); }
+/* in a reading pane on a wide screen the file runs edge to edge (the body's 20px padding is cancelled) */
+@media (min-width: 1000px) { #sheet.pane .gc-file { border-radius:0; margin:6px -20px 0; padding:10px 20px; } }
 .gg-note { color:var(--mut); font-size:13px; margin:10px 0; }`);
 
   // ---- data
@@ -343,6 +347,65 @@ button.gref { cursor:pointer; background:none; }
         "Ask Claude about it"));
   }
 
+  // ---- syntax highlighting (lightweight, self-contained: no library)
+  // Each language is an ordered list of rules {c, re}: at each position the first rule whose sticky regex matches
+  // there wins and its match becomes a <span class=c> (c null is kept as plain text — e.g. identifiers, so a
+  // keyword inside a longer word isn't recoloured). Unknown languages fall through to plain text. It never throws:
+  // worst case the file shows unhighlighted.
+  const KW = {   // keyword sets (a broad union per family is fine for colouring)
+    c: "abstract as async await break case catch class const continue debugger default defer delete do else enum export extends false final finally fn for func function go goto if impl implements import in instanceof interface let match mut namespace new null package private protected public pub return static struct super switch this throw throws trait true try type typeof union unsafe use var void while with yield".split(" "),
+    py: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return self True try while with yield match case".split(" "),
+    sh: "if then elif else fi for while until do done case esac function in select return local export readonly declare set unset source echo".split(" "),
+    sql: "select from where insert update delete into values set create table drop alter add column index view join inner left right outer on group by order having limit offset union all as distinct and or not null is in like between primary key foreign references default null".split(" "),
+  };
+  const kwRe = words => new RegExp("(?:" + words.join("|") + ")(?![\\w$])", words === KW.sql ? "iy" : "y");
+  const ID = {c: null, re: /[A-Za-z_$][\w$]*/y};
+  const NUM = {c: "num", re: /0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*\.?\d*(?:[eE][+-]?\d+)?/y};
+  const DQ = {c: "str", re: /"(?:\\.|[^"\\])*"?/y}, SQ = {c: "str", re: /'(?:\\.|[^'\\])*'?/y};
+  const SH_SQ = {c: "str", re: /'[^']*'?/y};   // shell: single quotes don't take escapes
+  const LANGS = {
+    c: [{c: "com", re: /\/\/[^\n]*/y}, {c: "com", re: /\/\*[\s\S]*?(?:\*\/|$)/y}, DQ, SQ, {c: "str", re: /`(?:\\.|[^`\\])*`?/y}, NUM, {c: "kw", re: kwRe(KW.c)}, ID],
+    py: [{c: "com", re: /#[^\n]*/y}, {c: "str", re: /(['"])\1\1[\s\S]*?(?:\1\1\1|$)/y}, DQ, SQ, NUM, {c: "kw", re: kwRe(KW.py)}, ID],
+    sh: [{c: "com", re: /#[^\n]*/y}, DQ, SH_SQ, NUM, {c: "kw", re: kwRe(KW.sh)}, ID],
+    sql: [{c: "com", re: /--[^\n]*/y}, {c: "com", re: /\/\*[\s\S]*?(?:\*\/|$)/y}, SQ, DQ, NUM, {c: "kw", re: kwRe(KW.sql)}, ID],
+    hash: [{c: "com", re: /#[^\n]*/y}, DQ, SQ, NUM],   // yaml, toml, ini, conf
+    css: [{c: "com", re: /\/\*[\s\S]*?(?:\*\/|$)/y}, DQ, SQ, {c: "num", re: /#[0-9a-fA-F]{3,8}\b|\d*\.?\d+(?:px|em|rem|ex|ch|%|vh|vw|vmin|vmax|fr|s|ms|deg|turn|dpi)?/y}, {c: "kw", re: /@[\w-]+|![\w-]+/y}],
+    // the HTML-comment delimiter is built from pieces, not written out: the page loader refuses to serve an
+    // extension whose source holds that four-byte opener literally (it could end the inline script early).
+    markup: [{c: "com", re: new RegExp("<!" + "--[\\s\\S]*?(?:--" + ">|$)", "y")}, {c: "kw", re: /<[!/?]?[A-Za-z][\w:.-]*|\/?>/y}, {c: "attr", re: /[A-Za-z_:][\w:.-]*(?=\s*=)/y}, DQ, SQ],
+  };
+  const EXT = {
+    js: "c", mjs: "c", cjs: "c", jsx: "c", ts: "c", tsx: "c", json: "c", java: "c", c: "c", h: "c", cc: "c", cpp: "c",
+    hpp: "c", cxx: "c", cs: "c", go: "c", rs: "c", swift: "c", kt: "c", kts: "c", scala: "c", php: "c", dart: "c", m: "c",
+    py: "py", pyw: "py", rb: "sh", pl: "sh", sh: "sh", bash: "sh", zsh: "sh", fish: "sh",
+    sql: "sql",
+    yaml: "hash", yml: "hash", toml: "hash", ini: "hash", cfg: "hash", conf: "hash", env: "hash", properties: "hash",
+    css: "css", scss: "css", sass: "css", less: "css",
+    html: "markup", htm: "markup", xml: "markup", svg: "markup", vue: "markup", xhtml: "markup", plist: "markup",
+  };
+  const BY_NAME = {dockerfile: "sh", makefile: "sh", ".bashrc": "sh", ".zshrc": "sh", ".gitignore": "hash", ".env": "hash"};
+  function langFor(path) {
+    const base = path.split("/").pop().toLowerCase();
+    if (BY_NAME[base]) return LANGS[BY_NAME[base]];
+    const dot = base.lastIndexOf(".");
+    return dot > 0 ? LANGS[EXT[base.slice(dot + 1)]] || null : null;
+  }
+  function highlight(text, rules) {
+    if (!rules) return [text];   // unknown language: plain text
+    const out = [];
+    let plain = "", i = 0;
+    const n = text.length;
+    while (i < n) {
+      let hit = null;
+      for (const r of rules) { r.re.lastIndex = i; const m = r.re.exec(text); if (m && m[0]) { hit = {c: r.c, s: m[0]}; break; } }
+      if (hit && hit.c) { if (plain) { out.push(plain); plain = ""; } out.push(h("span", {class: hit.c}, hit.s)); i += hit.s.length; }
+      else if (hit) { plain += hit.s; i += hit.s.length; }   // matched but kept plain (an identifier): skip past it whole
+      else { plain += text[i++]; }
+    }
+    if (plain) out.push(plain);
+    return out;
+  }
+
   // ---- one file (its current contents on disk, in the folder Claude works in)
   const bytes = n => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(n < 10240 ? 1 : 0) + " KB"
     : (n / 1048576).toFixed(1) + " MB";
@@ -350,20 +413,20 @@ button.gref { cursor:pointer; background:none; }
     if (!session) return;
     const title = () => h("h2", {style: "overflow-wrap:anywhere"}, path);
     const loading = h("p", {class: "gg-note"}, "Loading…");
-    grovy.sheet(title(), loading);
+    grovy.sheet({pane: true}, title(), loading);   // a full-height reading pane: room for a file's text
     let d;
     try { d = await call(`file?session=${enc(session)}&path=${enc(path)}`); }
-    catch (e) { return loading.isConnected && grovy.sheet(title(), h("p", {class: "gg-note"}, e.message)); }
+    catch (e) { return loading.isConnected && grovy.sheet({pane: true}, title(), h("p", {class: "gg-note"}, e.message)); }
     if (grovy.session !== session || !loading.isConnected) return;
-    if (!d.repo) return grovy.sheet(title(), h("p", {class: "gg-note"}, noRepo(d)));
+    if (!d.repo) return grovy.sheet({pane: true}, title(), h("p", {class: "gg-note"}, noRepo(d)));
     const n = d.binary || !d.text ? 0 : d.text.split("\n").length - (d.text.endsWith("\n") ? 1 : 0);
     const meta = h("div", {class: "gc-fmeta"}, h("span", {}, bytes(d.size)),
       d.binary ? h("span", {}, "binary") : h("span", {}, n === 1 ? "1 line" : n + " lines"),
       d.truncated ? h("span", {}, "shown up to here (too long)") : null);
     const body = d.binary ? h("p", {class: "gg-note"}, "A binary file — not shown.")
       : d.text === "" ? h("p", {class: "gg-note"}, "Empty file.")
-      : h("pre", {class: "gc-file"}, d.text);
-    grovy.sheet(title(), meta, body,
+      : h("pre", {class: "gc-file"}, ...highlight(d.text, langFor(path)));
+    grovy.sheet({pane: true}, title(), meta, body,
       h("button", {class: "chip", style: "margin-top:12px", onclick: () => { grovy.closeSheet(); grovy.draft(`In \`${path}\`: `); }},
         "Ask Claude about it"));
   }

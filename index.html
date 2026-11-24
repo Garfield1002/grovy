@@ -234,6 +234,16 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
   #sheet .sect { padding:0; }
 }
 @keyframes popin { from { opacity:0; transform:scale(.97) } to { opacity:1; transform:none } }
+/* a tall reading pane (grovy.sheet({pane:true}, …)): near-full-height on a phone, a full-height column pinned to
+   the right on a wide screen — room to read long content such as a file's text. */
+#sheet.pane { align-items:stretch; }
+#sheet.pane .panel { max-height:100%; }
+@media (min-width: 1000px) {
+  #sheet.pane { padding:0; justify-content:flex-end; }
+  #sheet.pane .panel { width:min(920px, 100%); max-width:none; height:100%; max-height:100%; margin:0;
+    border-radius:0; border-width:0 0 0 1px; box-shadow:-18px 0 50px rgba(0,0,0,.28); animation:slidein .2s ease-out; }
+}
+@keyframes slidein { from { opacity:0; transform:translateX(28px) } to { opacity:1; transform:none } }
 .item { display:flex; align-items:center; gap:12px; width:100%; text-align:left; border:0; background:none;
   padding:12px 4px; min-height:52px; border-bottom:1px solid var(--line); font-size:16px; }
 .item.danger { color:var(--bad); } .item .sub { font-size:13px; color:var(--mut); }
@@ -2010,11 +2020,16 @@ quoteBtn.onclick = () => {
 let sheetDone = null;   // resolves the open ask() with false when the sheet is dismissed any other way
 let sheetReturn = null;   // what had focus before a sheet opened; it gets it back when the sheet closes
 const sheetOpen = () => !$("sheet").classList.contains("hidden");
-function openSheet(...kids) { if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
+// A leading plain-object argument (not a DOM node or array) is options: {pane:true} makes a tall reading pane
+// (full-height on the right on a wide screen) instead of the centred dialog — for long content like a file's text.
+function openSheet(...kids) { let opts = {};
+  if (kids[0] && typeof kids[0] === "object" && !Array.isArray(kids[0]) && !(kids[0] instanceof Node)) opts = kids.shift();
+  if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (!sheetOpen()) sheetReturn = document.activeElement;
-  $("sheetbody").replaceChildren(...kids.flat().filter(k => k != null && k !== false)); $("sheet").classList.remove("hidden");
+  $("sheetbody").replaceChildren(...kids.flat().filter(k => k != null && k !== false));
+  $("sheet").classList.toggle("pane", !!opts.pane); $("sheet").classList.remove("hidden");
   focusSheet(); }
-function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheetbody").replaceChildren();
+function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane"); $("sheetbody").replaceChildren();
   if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (was && sheetReturn && sheetReturn.isConnected && sheetReturn !== document.body) sheetReturn.focus({preventScroll: true});
   sheetReturn = null; }
@@ -2941,7 +2956,7 @@ window.grovy = Object.freeze({
   h, md, api,
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
-  sheet: (...kids) => openSheet(...kids), closeSheet,
+  sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead
   // a searchable, sortable list for picking one item; returns the node to drop in a sheet (see pickList above for opts)
   picker(opts) {
     if (!opts || !Array.isArray(opts.items)) throw new Error("grovy.picker: opts.items must be an array");

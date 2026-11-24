@@ -681,7 +681,12 @@ The built-in extension `extensions/git.js` uses it:
   digits) of that repository becomes a link, with a small icon for its type (commit, branch, tag): a commit opens it, a ref opens the graph on it. `code` whose
   text is a path (relative to the folder Claude works in) to a file in that repository becomes a link too (a document
   icon): tapping it opens the file's current contents on disk (`GET /api/x/git/file`), with its size and line count and an "Ask Claude about it"
-  button; a binary file is named but not shown, and a file over 256 KB is cut short. A ref of the same name wins
+  button; a binary file is named but not shown, and a file over 256 KB is cut short. It opens in a *reading pane*
+  rather than the centred dialog — a tall column pinned to the right of a wide screen, near-full-height on a phone
+  (`grovy.sheet({pane:true}, …)`, a sheet option in `index.html`) — with room for long files. The text is
+  syntax-highlighted by a small self-contained tokeniser in `git.js` (no library): comments, strings, numbers and
+  keywords, by file extension (C-like, Python, shell, SQL, CSS, markup and `#`-comment config), coloured with theme
+  tokens; an unrecognised type shows as plain text. A ref of the same name wins
   (a branch `b.txt` stays a branch link). Names are looked up in
   batches (`POST /api/x/git/resolve`) after a message is drawn, and remembered per session; a miss is retried after a
   minute, and a session's answers are forgotten when its turn ends, since Claude may have made or moved a branch or
