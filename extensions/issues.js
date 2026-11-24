@@ -32,10 +32,12 @@ grovy.extension("issues", grovy => {
     try { projects = (await grovy.api("/api/issues/projects")).projects; } catch (e) { return grovy.say(e.message); }
     if (!projects.length) return grovy.say("No project to start an issue in: an issue needs a git repository Claude " +
       "already trusts (run claude once in it on the computer, and accept its trust prompt).");
-    // Two steps, so neither screen overflows a phone: first pick the project, then describe the issue (the text box
-    // wants the room, and the keyboard eats half the viewport). With only one project there's no choice, so it's
-    // skipped and the issue step opens straight away.
-    const several = projects.length > 1;
+    // On a phone, two steps, so neither screen overflows: first pick the project, then describe the issue (the text
+    // box wants the room, and the keyboard eats half the viewport). A wide screen (a PC) has room for both on one
+    // sheet, so there they go together. With only one project there's nothing to pick either way, so the issue step
+    // opens straight away.
+    const several = projects.length > 1, wide = matchMedia("(min-width: 1000px)").matches;
+    const single = several && wide;   // both the project and the issue on one sheet
     let picked = several ? null : projects[0], busy = false;   // one issue per tap, even if the text or project changes
     const ask = h("input", {type: "checkbox"});
     const note = h("div", {class: "note"});
@@ -92,8 +94,18 @@ grovy.extension("issues", grovy => {
       valid();
       box.focus();
     }
+    function singleStep() {
+      // A wide screen fits the project picker and the issue box on one sheet (the picker's list scrolls at 38vh), so
+      // there's no project step to step back from and no back pill: title, picker, box, Ask and Start all together.
+      grovy.sheet(h("h2", {}, "New issue"), meta(),
+        h("div", {class: "lbl"}, "Project"), list,
+        h("div", {class: "lbl"}, "The issue"), box.el,
+        h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, start));
+      valid();
+      box.focus();
+    }
     valid();
-    if (several) projectStep(); else issueStep();
+    if (single) singleStep(); else if (several) projectStep(); else issueStep();
   }, {where: "new", sub: "A quick fix in a worktree of its own"});
 
   const draftRebase = base => `Rebase this branch onto ${base}, run the tests, and fix anything that breaks.`;

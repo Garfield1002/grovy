@@ -412,6 +412,8 @@ const document = {createElement: t => new El(t), createElementNS: (ns, t) => new
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
 globalThis.location = {hash: ""};
 globalThis.addEventListener = () => {};
+globalThis.matchMedia = q => ({matches: wideScreen});   // a test flips wideScreen to put New issue on one sheet
+let wideScreen = false;
 globalThis.fetch = () => Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})});
 let newIssue = null, pbOpts = null, pb = null, pickOpts = null;
 const apiCalls = [], sheets = [];   // sheets: each grovy.sheet(...) render, so a test can see which step is shown
@@ -496,6 +498,30 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async ()
         self.assertNotIn("Next", r["l2"])              # …no Next here
         self.assertTrue(r["hasBox2"])                  # and the text box is on it
         self.assertEqual(r["solo"], ["Start"])         # one project: straight to the issue step, no Next
+
+    def test_new_issue_is_one_sheet_on_a_wide_screen(self):
+        """On a wide screen (a PC) there's room for the project picker and the text box together, so even with several
+        projects New issue is a single sheet: no Next (the project picker and Start on the same sheet), and the text
+        box is there from the start. Regression: it was always two steps, which a PC has no need for."""
+        r = self.run_issues(r"""
+(async () => {
+  wideScreen = true;   // a PC
+  grovy.api = () => Promise.resolve({projects: [{path: "/a/one", base: "main"}, {path: "/a/two", base: "main"}]});
+  await newIssue();
+  const only = sheets[sheets.length - 1], labels = btnLabels(only);
+  const hasBox = only.some(k => k === pb.el), hasPicker = !!pickOpts;
+  // one sheet, not two: picking a project doesn't open a second sheet
+  const sheetsBefore = sheets.length;
+  pickOpts.onPick({path: "/a/two", base: "main"});
+  const sheetsAfter = sheets.length;
+  wideScreen = false;
+  console.log(JSON.stringify({labels, hasBox, hasPicker, sheetsBefore, sheetsAfter}));
+})();""")
+        self.assertIn("Start", r["labels"])            # the issue starts right from this sheet…
+        self.assertNotIn("Next", r["labels"])          # …there's no project step to advance from
+        self.assertTrue(r["hasBox"])                   # the text box is on the one sheet
+        self.assertTrue(r["hasPicker"])                # so is the project picker
+        self.assertEqual(r["sheetsAfter"], r["sheetsBefore"])   # picking a project stays on the same sheet
 
 
 
