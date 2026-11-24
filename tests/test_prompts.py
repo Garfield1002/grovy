@@ -84,6 +84,41 @@ class TestGoalCommand(StoreCase):
         self.wait_pasted(1)
         self.assertIsNone(self.store.sessions["a"]["goal"])
 
+    def _wait_status(self, text_prefix, status):
+        for _ in range(200):
+            p = next((p for p in self.store.prompts if p["text"].startswith(text_prefix)), None)
+            if p and p["status"] == status:
+                return p
+            time.sleep(0.01)
+        self.fail(f"{text_prefix!r} never reached {status!r} "
+                  f"(got {p['status'] if p else None})")
+
+    def test_goal_clear_confirms_itself_and_does_not_jam_the_queue(self):
+        """Regression: /goal clear (and bare /goal) fire NO hook in Claude Code, so nothing used to confirm
+        the injected prompt: the session stayed falsely "working" until the reaper flipped it to "unknown",
+        and a goal queued behind the clear never delivered. The Enter grovy presses is the receipt now."""
+        self.idle()
+        self.store.sessions["a"]["goal"] = "old goal"
+        # Queue a real goal right behind the clear: it must still be delivered.
+        self.assertEqual(self.store.enqueue("a", "/goal clear")[0], 200)
+        self.assertEqual(self.store.enqueue("a", "/goal ship it")[0], 200)
+        clear = self._wait_status("/goal clear", "submitted")   # confirmed with no hook at all
+        self.assertIsNone(clear["error"])
+        self.wait_pasted(2)                                     # the queued /goal ship it still delivered
+        self.assertIn(("a", "/goal ship it"), self.pasted)
+        self.assertEqual(self.store.sessions["a"]["goal"], "ship it")   # banner now tracks the new goal
+
+    def test_goal_status_view_confirms_itself(self):
+        """Bare /goal is a status view: no hook, so grovy confirms it on the keystrokes and returns to idle
+        (it does not leave the goal condition changed)."""
+        self.idle()
+        self.store.sessions["a"]["goal"] = "keep"
+        self.assertEqual(self.store.enqueue("a", "/goal")[0], 200)
+        p = self._wait_status("/goal", "submitted")
+        self.assertIsNone(p["error"])
+        self.assertEqual(self.store.sessions["a"]["state"], "idle")
+        self.assertEqual(self.store.sessions["a"]["goal"], "keep")
+
     def test_apply_goal_parsing(self):
         s = self.store.sessions["a"]
         self.store._apply_goal("a", {"command": "goal", "text": "/goal ship it"})

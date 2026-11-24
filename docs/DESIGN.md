@@ -557,6 +557,13 @@ terminal, via `SessionStart(source=clear)`), when a new `/goal` replaces it, and
 **not** show a goal set in the terminal, nor clear itself when the evaluator meets the goal (that would mean reading the
 `goal_status` attachment from the transcript). `/goal` with no argument is a status view and leaves the banner unchanged.
 
+Only `/goal <condition>` fires `UserPromptSubmit`; **`/goal clear` (and the other clear words) and bare `/goal` fire no
+hook at all** (unlike `/clear`/`/compact`, which confirm via `SessionStart`). Claude Code handles them synchronously, so
+nothing would ever confirm the injected prompt: left alone, delivery kept the session falsely "working" until the
+confirm-timeout reaper flipped it to "unknown" with an error, jamming the **Clear** button and any goal queued behind it.
+`Prompts._goal_no_turn` recognises these, so `_paste` treats the Enter it pressed as the receipt — marks the prompt
+submitted, returns the session to idle, and delivers whatever was queued behind it.
+
 **Side questions (`/btw`).** Claude Code's `/btw` answers a question about the session from its conversation without
 adding anything to the history — but it's interactive-only and its answer lives in an in-memory terminal overlay that
 reaches neither a hook nor the transcript (verified: `claude -p "/btw …"` prints "not available in this environment"),
