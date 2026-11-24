@@ -47,12 +47,18 @@ button.gref { cursor:pointer; background:none; }
 .gc-diff .a { color:var(--ok); } .gc-diff .d { color:var(--bad); } .gc-diff .h { color:var(--busy); }
 .gc-diff .f { color:var(--fg); font-weight:700; }
 .gc-fmeta { font-size:13px; color:var(--mut); margin:4px 0 10px; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; }
-.gc-file { font:12.5px/1.5 ui-monospace,monospace; background:var(--code); border-radius:8px; padding:10px 12px; overflow-x:auto;
-  white-space:pre; margin:6px 0 0; tab-size:4; }
+/* file text with a line-number gutter: a flex row that scrolls sideways as one; the gutter sticks to the left
+   (position:sticky) so the numbers stay put while the code scrolls under them. Both panes share the font and
+   line-height, so the numbers line up with the lines. */
+.gc-code { display:flex; background:var(--code); border-radius:8px; margin:6px 0 0; overflow-x:auto; tab-size:4; }
+.gc-gutter { position:sticky; left:0; z-index:1; flex:none; margin:0; padding:10px 8px 10px 12px;
+  font:12.5px/1.5 ui-monospace,monospace; color:var(--mut); opacity:.7; text-align:right; white-space:pre;
+  user-select:none; -webkit-user-select:none; background:var(--code); border-right:1px solid var(--line); }
+.gc-file { flex:none; margin:0; padding:10px 12px; font:12.5px/1.5 ui-monospace,monospace; white-space:pre; }
 .gc-file .com { color:var(--mut); font-style:italic; } .gc-file .str { color:var(--ok); }
 .gc-file .num { color:var(--busy); } .gc-file .kw { color:var(--acc); } .gc-file .attr { color:var(--warn); }
 /* in a reading pane on a wide screen the file runs edge to edge (the body's 20px padding is cancelled) */
-@media (min-width: 1000px) { #sheet.pane .gc-file { border-radius:0; margin:6px -20px 0; padding:10px 20px; } }
+@media (min-width: 1000px) { #sheet.pane .gc-code { border-radius:0; margin:6px -20px 0; } }
 .gg-note { color:var(--mut); font-size:13px; margin:10px 0; }`);
 
   // ---- data
@@ -405,6 +411,15 @@ button.gref { cursor:pointer; background:none; }
     if (plain) out.push(plain);
     return out;
   }
+  // The highlighted text beside a line-number gutter. A trailing newline is dropped so the visible line count
+  // matches `n` (and the gutter) instead of showing an extra blank line.
+  function fileBody(text, n, rules) {
+    const shown = text.endsWith("\n") ? text.slice(0, -1) : text;
+    const gutter = Array.from({length: n}, (_, i) => i + 1).join("\n");
+    return h("div", {class: "gc-code"},
+      h("pre", {class: "gc-gutter", "aria-hidden": "true"}, gutter),
+      h("pre", {class: "gc-file"}, ...highlight(shown, rules)));
+  }
 
   // ---- one file (its current contents on disk, in the folder Claude works in)
   const bytes = n => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(n < 10240 ? 1 : 0) + " KB"
@@ -425,7 +440,7 @@ button.gref { cursor:pointer; background:none; }
       d.truncated ? h("span", {}, "shown up to here (too long)") : null);
     const body = d.binary ? h("p", {class: "gg-note"}, "A binary file — not shown.")
       : d.text === "" ? h("p", {class: "gg-note"}, "Empty file.")
-      : h("pre", {class: "gc-file"}, ...highlight(d.text, langFor(path)));
+      : fileBody(d.text, n, langFor(path));
     grovy.sheet({pane: true}, title(), meta, body,
       h("button", {class: "chip", style: "margin-top:12px", onclick: () => { grovy.closeSheet(); grovy.draft(`In \`${path}\`: `); }},
         "Ask Claude about it"));
