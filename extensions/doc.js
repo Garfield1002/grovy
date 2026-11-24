@@ -1,5 +1,9 @@
-// Document notes: ⋯ → Document notes lets you read a Markdown file the session works in and leave comments on it,
-// anchored to the passage you select. You write the Markdown yourself in your own editor; grovy never changes it.
+// Document notes: ⋯ → Document notes lets you read a Markdown or LaTeX file the session works in and leave comments on
+// it, anchored to the passage you select. You write the document yourself in your own editor; grovy never changes it.
+// A `.tex` file is shown as its raw source (so notes anchor to the text you see); Markdown is rendered. LaTeX files
+// are also editable in place: tap Edit, change the source, Save (grovy writes the file — the one thing it writes). A
+// save is refused if the file changed on disk meanwhile, so you never silently clobber Claude's or an Overleaf pull's
+// edit. Push the saved file to Overleaf from ⋯ → Overleaf. Markdown stays read-only — you write it in your own editor.
 // The session's Claude can read your notes and add its own (ask it to "review NAME.md and leave notes"); its notes
 // turn up here, and yours turn up for it. Best on a wide screen: the notes sit in a column beside the document.
 //
@@ -26,6 +30,12 @@ grovy.extension("doc", grovy => {
 .doc-cols { display:flex; flex-direction:column; gap:14px; }
 .doc-body { -webkit-user-select:text; user-select:text; overflow-wrap:anywhere; min-width:0; }
 .doc-body :is(h1,h2,h3,h4) { margin:.8em 0 .3em; } .doc-body > :first-child { margin-top:0; }
+pre.doc-body.doc-tex { white-space:pre-wrap; font-family:ui-monospace,monospace; font-size:13px; line-height:1.5;
+  margin:0; tab-size:2; }
+.doc-editor { width:100%; min-height:55vh; resize:vertical; font:13px/1.5 ui-monospace,monospace; color:inherit;
+  background:var(--bg); border:1px solid var(--acc); border-radius:8px; padding:8px 10px; tab-size:2;
+  -webkit-user-select:text; user-select:text; }
+.doc-editing { font-size:12px; color:var(--mut); }
 .doc-body mark.doc-hl { background:color-mix(in srgb, var(--warn) 30%, transparent); border-radius:3px;
   padding:0 1px; cursor:pointer; }
 .doc-body mark.doc-hl.sel { background:color-mix(in srgb, var(--warn) 55%, transparent); }
@@ -141,6 +151,7 @@ grovy.extension("doc", grovy => {
 
   // ---- the document view
   let session = null, path = null, state = null, compose = null;   // compose: {quote,prefix} to add, or {reply:id}, or null
+  let editing = false, editDraft = null;   // editing a .tex in place; editDraft holds the textarea's text across renders
 
   function scroller() { return document.getElementById("sheetbody") || null; }
 
@@ -154,12 +165,13 @@ grovy.extension("doc", grovy => {
   }
 
   const note = (msg, cls = "doc-dim") => h("p", {class: cls}, msg);
-  function head(extra) {
+  function head(extra, plain) {
+    // `plain` (while editing) drops Files/Re-read: both would re-read and silently throw away the unsaved draft.
     return h("div", {class: "doc-head"},
-      h("h2", {}, "Notes · ", h("span", {class: "path"}, path || "")),
+      h("h2", {}, (editing ? "Editing · " : "Notes · "), h("span", {class: "path"}, path || "")),
       extra || null,
-      h("button", {class: "doc-btn", onclick: open, title: "Back to the file list"}, "Files"),
-      h("button", {class: "doc-btn", onclick: () => reload(true), title: "Re-read the file and notes from disk"}, "Re-read"));
+      plain ? null : h("button", {class: "doc-btn", onclick: open, title: "Back to the file list"}, "Files"),
+      plain ? null : h("button", {class: "doc-btn", onclick: () => reload(true), title: "Re-read the file and notes from disk"}, "Re-read"));
   }
 
   function composeBox() {
@@ -217,8 +229,16 @@ grovy.extension("doc", grovy => {
     const cb = document.querySelector(".doc-compose"); if (cb) cb.scrollIntoView({block: "center"});
   }
 
+  const isTex = p => /\.(tex|latex)$/i.test(p || "");
+
+  const actions = (...btns) => h("span", {style: "display:contents"}, ...btns.filter(Boolean));
+
   function render() {
-    const body = h("div", {class: "doc-body"}, md(state.text || "", {widgets: false}));
+    if (editing) return renderEdit();
+    // LaTeX is shown verbatim (a note's quote then anchors to the source you see); Markdown is rendered.
+    const body = isTex(path)
+      ? h("pre", {class: "doc-body doc-tex"}, state.text || "")
+      : h("div", {class: "doc-body"}, md(state.text || "", {widgets: false}));
     const comments = state.comments || [];
     const scrollToMark = id => { const m = document.querySelector(`.doc-body mark.doc-hl[data-id="${id}"]`); if (m) flash(m); };
     const marks = anchor(body, comments, id => {
@@ -228,16 +248,51 @@ grovy.extension("doc", grovy => {
     const rail = h("div", {class: "doc-rail"},
       compose ? composeBox() : null,
       state.notes_error ? note("Notes file problem: " + state.notes_error, "doc-warn") : null,
-      state.truncated ? note("The document was truncated (it's large).", "doc-warn") : null,
+      state.truncated ? note("The document was truncated (it's large) — it can't be edited here until it fits.", "doc-warn") : null,
       !comments.length && !compose ? h("div", {class: "doc-empty"}, "No notes yet. Select a passage and tap Add note, or ask Claude to review this file.") : null,
       ...comments.map(c => noteCard(c, anchored(c), scrollToMark)));
     grovy.sheet(h("div", {class: "doc-view"},
-      head(h("button", {class: "doc-btn pri", onclick: addNote, title: "Comment on the selected passage"}, "＋ Add note")),
+      head(actions(
+        state.editable ? h("button", {class: "doc-btn", onclick: startEdit, title: "Edit this file and save it to disk"}, "✎ Edit") : null,
+        h("button", {class: "doc-btn pri", onclick: addNote, title: "Comment on the selected passage"}, "＋ Add note"))),
       h("div", {class: "doc-cols"}, body, rail)));
     sig = signature(state);
   }
 
-  function openDoc(s, p) { session = s; path = p; state = null; compose = null; reload(false); }
+  function startEdit() { editing = true; editDraft = state.text || ""; render(); }
+
+  function renderEdit() {
+    const ta = h("textarea", {class: "doc-editor", spellcheck: "false"});
+    ta.value = editDraft != null ? editDraft : (state.text || "");
+    ta.oninput = () => { editDraft = ta.value; };
+    const leave = () => { editing = false; editDraft = null; };
+    const save = async (force) => {
+      const body = {session, path, text: ta.value};
+      if (!force) body.base_sha = state.sha;
+      try { await call("write", body); }
+      catch (e) {
+        if (!force && /changed on disk/i.test(e.message)) {
+          if (await grovy.ask("The file changed on disk since you opened it (Claude or an Overleaf pull edited it). Overwrite it with your version?")) return save(true);
+          return;
+        }
+        return grovy.say(e.message);
+      }
+      leave(); await reload(true);   // re-read: fresh hash, and notes re-anchored against the saved text
+    };
+    const cancel = async () => {
+      if ((editDraft != null ? editDraft : "") !== (state.text || "") && !(await grovy.ask("Discard your edits?"))) return;
+      leave(); render();
+    };
+    grovy.sheet(h("div", {class: "doc-view"},
+      head(actions(
+        h("button", {class: "doc-btn pri", onclick: () => save(false), title: "Write your changes to the file"}, "Save"),
+        h("button", {class: "doc-btn", onclick: cancel}, "Cancel")), true),
+      h("p", {class: "doc-editing"}, "Save writes it to disk. Push it to Overleaf from ⋯ → Overleaf."),
+      ta));
+    setTimeout(() => ta.focus(), 0);
+  }
+
+  function openDoc(s, p) { session = s; path = p; state = null; compose = null; editing = false; editDraft = null; reload(false); }
 
   // ---- live refresh (Claude -> me): Claude writing the sidecar is a tool call, which already fires an event on the
   // stream the page listens to; on that event we re-read and show the new notes. No background polling — it reacts to
@@ -247,7 +302,7 @@ grovy.extension("doc", grovy => {
   const signature = st => st ? (st.text || "").length + "|" + JSON.stringify(st.comments || []) : "";
   const docOpen = () => !!document.querySelector(".doc-view");
   function busy() {
-    if (compose) return true;
+    if (compose || editing) return true;   // never re-read over an open note or an in-progress edit
     const s = window.getSelection(), b = document.querySelector(".doc-body");
     return !!(s && !s.isCollapsed && s.rangeCount && b && b.contains(s.getRangeAt(0).commonAncestorContainer) && s.toString().trim());
   }
@@ -276,13 +331,13 @@ grovy.extension("doc", grovy => {
     try { r = await get("list", {session: s}); }
     catch (e) { return grovy.sheet(h("h2", {}, "Document notes"), note(/not found/i.test(e.message) ? "The doc plugin isn't loaded." : e.message, "doc-warn")); }
     if (r.dir === null) return grovy.sheet(h("h2", {}, "Document notes"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
-    if (!r.files.length) return grovy.sheet(h("h2", {}, "Document notes"), note("No Markdown (.md) files under this session's folder."));
+    if (!r.files.length) return grovy.sheet(h("h2", {}, "Document notes"), note("No Markdown or LaTeX files (.md, .tex) under this session's folder."));
     const picker = grovy.picker({items: r.files, title: f => f.path, search: f => f.path,
       sub: f => f.count ? f.count + (f.count > 1 ? " notes" : " note") : "", onPick: f => openDoc(s, f.path)});
     grovy.sheet(h("h2", {}, "Document notes"),
-      note("Pick a Markdown file to read and comment on." + (r.truncated ? " (Only the first files are listed.)" : "")),
+      note("Pick a document to read and comment on." + (r.truncated ? " (Only the first files are listed.)" : "")),
       picker);
   }
 
-  grovy.menu("Document notes", open, {section: "Conversation", sub: "Read and comment on a Markdown file"});
-}, {about: "Read a Markdown file the session works in and leave notes anchored to the text (⋯ → Document notes)."});
+  grovy.menu("Document notes", open, {section: "Conversation", sub: "Read, comment on, and edit (.tex) a document"});
+}, {about: "Read a Markdown or LaTeX file the session works in, leave notes anchored to the text, and edit LaTeX in place (⋯ → Document notes)."});

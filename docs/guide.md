@@ -78,11 +78,16 @@ normal question in the terminal is still there.
 - **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
   and diff. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
   a link too — tap it to read that file's current contents.
-- **Document notes:** ⋯ → Document notes opens a Markdown file in the session's folder. You keep writing the file
-  yourself; here you highlight a passage and leave a comment, reply, or clear it once it's handled. Ask Claude to
-  "review NAME.md and leave notes" and its notes appear beside the text as it writes them; your own notes just wait in
-  the file until you ask Claude to look. The notes live in a small file next to the document, kept out of `git status`
-  by default. Best on a wide screen, where the notes sit beside the text.
+- **Document notes:** ⋯ → Document notes opens a Markdown or LaTeX (`.tex`) file in the session's folder. You highlight
+  a passage and leave a comment, reply, or clear it once it's handled. Ask Claude to "review NAME.tex and leave notes"
+  and its notes appear beside the text as it writes them; your own notes just wait in the file until you ask Claude to
+  look. A `.tex` file you can also **edit** here — tap Edit, change it, Save — handy for a quick fix on your phone; a
+  Markdown file you keep writing in your own editor. The notes live in a small file next to the document, kept out of
+  `git status` by default. Best on a wide screen, where the notes sit beside the text.
+- **Overleaf:** ⋯ → Overleaf syncs the session's folder with an Overleaf project over git. Clone your project once (its
+  git URL is under Overleaf → Menu → Git) into the folder you start the session in, then Pull to bring down edits made
+  in the browser and Push to send yours up. Edit and comment on the `.tex` files in Document notes, then Push. grovy
+  never sees your Overleaf token — it uses the login you already set up.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour
   codes such as `#3e5482` show a dot of the colour.
 

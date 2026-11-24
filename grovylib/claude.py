@@ -146,10 +146,12 @@ phone as they go. Python: `import grovy` (on PYTHONPATH; does nothing outside gr
 `lg = grovy.log("T")` then `print(.., file=lg)`; `w = grovy.show(widget_dict)` then `w.update(d)`, `w.done()`. \
 Shell: `cmd | GROVY tail --title T`, `GROVY progress KEY N --max M [--done]`, `GROVY note TEXT`. Use these in \
 scripts you write to run, not in the user's code unless asked.
-Document review: if the user asks you to comment on, review or leave notes in a Markdown file (NAME.md), don't edit \
-the file — they write it. Add each note with `GROVY x doc note NAME.md --body "the note" [--quote "the passage it is \
-about, quoted as it reads, no Markdown punctuation"]`; grovy stores it beside the file in NAME.notes.json, where the \
-user reads and replies to it (⋯ → Document notes). Read NAME.notes.json (plain JSON) to see the user's own notes."""
+Document review: if the user asks you to comment on, review or leave notes in a Markdown or LaTeX file (NAME.md or \
+NAME.tex), don't edit the file — they write it. Add each note with `GROVY x doc note NAME.tex --body "the note" \
+[--quote "the passage it is about, quoted as it reads, without Markdown/LaTeX punctuation it isn't shown with"]`; \
+grovy stores it beside the file in NAME.notes.json, where the user reads and replies to it (⋯ → Document notes). \
+Read NAME.notes.json (plain JSON) to see the user's own notes. (A `.tex` file is shown as its raw source, so quote \
+it verbatim; Markdown is rendered, so quote the rendered text.)"""
 
 GROVY_BIN = os.path.join(core.HERE, "grovy")
 WIDGET_GUIDE = WIDGET_GUIDE.replace("GROVY ", shlex.quote(GROVY_BIN) + " ")

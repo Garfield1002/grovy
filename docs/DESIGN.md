@@ -255,7 +255,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
 
 * **Built-in extensions** are `extensions/*.js` in the grovy folder, loaded in file-name order right after grovy's own
   script. They are ordinary features written against `window.grovy` only: `context-bar.js` (the line above the message
-  box, see "Status info"), `git.js` (see "Git"), `doc.js` (see "Document notes"), `issues.js` (see "Issues"), `links.js` (http(s) links in replies get an icon and a tint; a bare address shows as
+  box, see "Status info"), `git.js` (see "Git"), `doc.js` (see "Document notes"), `overleaf.js` (see "Overleaf"), `issues.js` (see "Issues"), `links.js` (http(s) links in replies get an icon and a tint; a bare address shows as
   its host and its path (faint), the middle of a long one cut, set like code and like git.js's links, the full address as the title; inline code that is
   exactly an address becomes a link, `target=_blank` and `rel=noopener noreferrer` like markdown's; the address is read
   with `URL()` and only http(s) is touched), `math.js` (see "Math"), `swatch.js` (a dot of the colour in front of inline code that is exactly a hex colour,
@@ -761,16 +761,24 @@ deadline. Hashes in other forms (`abc1234^`, a URL) are not linked. A short hash
 is taken as that ref. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started before it existed) there are no
 links, and ⋯ → Git says so (asked again after a minute: plugins load just after the server starts).
 
-**Document notes.** Comments on a Markdown file a session works in, for reading and reviewing a document together with
-Claude. The user writes the Markdown themselves; grovy never changes it. The built-in plugin `plugins/doc.py` serves
-the data and the built-in extension `extensions/doc.js` is the UI (⋯ → Document notes). Best on a wide screen: the
-notes sit in a column beside the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two columns).
+**Document notes.** Comments on — and, for LaTeX, edits to — a Markdown or LaTeX file a session works in, for reading
+and reviewing a document together with Claude. Markdown (`.md`, `.markdown`) is read-only: the user writes it
+themselves and grovy never changes it. LaTeX (`.tex`, `.latex`) is editable in the pane (an Overleaf project is a
+folder of `.tex` notes; see "Overleaf"). The built-in plugin `plugins/doc.py` serves the data and the built-in
+extension `extensions/doc.js` is the UI (⋯ → Document notes). Best on a wide screen: the notes sit in a column beside
+the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two columns).
 
-* ⋯ → Document notes lists the Markdown files under the session's folder with each one's note count (`GET
+* ⋯ → Document notes lists the Markdown and LaTeX files under the session's folder with each one's note count (`GET
   /api/x/doc/list`: a bounded walk that skips hidden and heavy directories — `.git`, `node_modules`, … — capped at 500
-  files; only files that have a sidecar are parsed, to count them). Pick one and it opens rendered, with its notes
-  beside it (`GET /api/x/doc/read`). Select a passage and *Add note* to comment on it; each note can be replied to, or
-  cleared (`POST comment|reply|remove`). *Re-read* reloads the file and notes from disk.
+  files; only files that have a sidecar are parsed, to count them). Pick one and it opens — Markdown rendered, LaTeX as
+  its raw source — with its notes beside it (`GET /api/x/doc/read`). Select a passage and *Add note* to comment on it;
+  each note can be replied to, or cleared (`POST comment|reply|remove`). *Re-read* reloads the file and notes from disk.
+* **Editing (LaTeX only).** A `.tex`/`.latex` file has an *Edit* button: it opens in a textarea, and *Save* writes it
+  to disk (`POST /api/x/doc/write` — the one route that changes the document; Markdown has no *Edit*). The read returns
+  a short content hash (`sha`); *Save* sends it back as `base_sha`, and the write is refused (409) when the file changed
+  underneath meanwhile (Claude edited it, or an Overleaf pull landed), rather than silently clobbering it — the page
+  then offers to overwrite anyway (a save with no `base_sha`). A document too large to send whole (truncated on read) is
+  not editable, so the unseen tail can't be lost. Writing never *creates* a file; the file must already exist.
 * **Notes are ephemeral.** There is no "resolved" state: *Resolve* on a note deletes it (addressed, or not wanted) —
   the UI's one clear-it action is a `remove`. So nothing accumulates, and the sidecar is kept out of `git status`: the
   first time grovy writes one in a repo, it adds `*.notes.json` to the repo's local, never-committed `.git/info/exclude`
@@ -789,8 +797,9 @@ notes sit in a column beside the document (`#sheet .panel:has(.doc-view)` widens
   notes, and *adds* its own with the plugin command `grovy x doc note FILE --body TEXT [--quote TEXT] [--prefix TEXT]`
   (one per plugin, via `grovy.command`), so it never hand-edits JSON and can't corrupt the file. The command resolves
   `FILE` against the folder Claude ran it in, with the same path safety as the routes, and writes the note as author
-  `claude`. Claude is told this at SessionStart (`WIDGET_GUIDE` in `grovylib/claude.py`): don't edit the `.md`; add
-  notes with the command; quote the passage *as it reads* (without Markdown punctuation) so it anchors.
+  `claude`. Claude is told this at SessionStart (`WIDGET_GUIDE` in `grovylib/claude.py`): when reviewing, don't edit the
+  file; add notes with the command; quote the passage *as it reads* (a `.tex` verbatim, Markdown without its
+  punctuation) so it anchors.
 * **Anchoring is by the quoted passage, not a line number**, so a note survives edits to the Markdown. The extension
   finds the note's `quote` in the *rendered* document and wraps it in `<mark>`; matching collapses runs of whitespace
   (the source wraps lines, the render reflows them), and a passage that appears more than once is disambiguated by the
@@ -807,11 +816,12 @@ notes sit in a column beside the document (`#sheet .panel:has(.doc-view)` widens
 Which folder, and safety: as for Git, the folder is the one Claude last reported working in (`cwd`) — or, for the
 command, the folder Claude ran it in — never a path from
 the request; before the first hook event it is unknown and the page says so. A document path must be a relative,
-`..`-free name ending in `.md`/`.markdown`; it is joined to that folder and read only if no component is a symlink
-(`realpath` leaves it unchanged, `O_NOFOLLOW` on the open, a regular-file check on the fd), the same gate Git's file
-view uses — so a link can't redirect the read outside the tree. The sidecar is the only thing grovy **writes**, always
-beside the document inside that folder, and atomically (a temp file in the same directory, then `rename`, which
-replaces any symlink left at the sidecar's name with the real file). As with Git's file view, the check guards the
+`..`-free name ending in a document extension (`.md`/`.markdown`/`.tex`/`.latex`); it is joined to that folder and read
+only if no component is a symlink (`realpath` leaves it unchanged, `O_NOFOLLOW` on the open, a regular-file check on
+the fd), the same gate Git's file view uses — so a link can't redirect the read outside the tree. What grovy
+**writes** is the sidecar, and — only on an explicit *Save* of a `.tex` — the document itself; both always sit beside
+the document inside that folder, and are written atomically (a temp file in the same directory, then `rename`, which
+replaces any symlink left at the name with the real file). As with Git's file view, the check guards the
 final component and any symlink present when it runs; a *directory* component swapped for a symlink in the race
 between the check and the open/rename is not caught — but the only racer with write access is the session's own
 Claude, which already has the user's rights and could write outside the tree directly, so the gate buys nothing more
@@ -822,8 +832,37 @@ Limitations: a note's anchor is resolved in the browser against the rendered tex
 Markdown punctuation (e.g. a bare URL inside a link) may show "unanchored". grovy and the session's Claude both write
 the sidecar; they don't lock against *each other* (only grovy's own writes serialize), so a note the user adds on the
 page in the same instant Claude is rewriting the file by hand could be lost — the window is one request wide, and *Re-read*
-shows the on-disk truth. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started before it existed) ⋯ → Document
+shows the on-disk truth. Editing a `.tex` is guarded by the `base_sha` check (a concurrent edit by Claude or a pull
+makes *Save* refuse rather than clobber), but if the user chooses *overwrite anyway*, that intervening change is lost —
+by their choice. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started before it existed) ⋯ → Document
 notes says so.
+
+**Overleaf.** Pull and push the git repository a session works in, for syncing an Overleaf project (⋯ → Overleaf).
+Overleaf projects can be shared as a git remote (`https://git.overleaf.com/<project>`), so a project cloned into the
+session's folder is just a git repository; this gives the phone a *Pull* / *Push* over it, and its `.tex` files are
+edited and reviewed in the document pane above. The built-in plugin `plugins/overleaf.py` serves the data and runs
+git; `extensions/overleaf.js` is the UI.
+
+* **grovy never sees the Overleaf token.** The user clones the project once themselves (or sets a git credential
+  helper / keychain), and the plugin runs `git pull` / `git push` over that existing authentication — nothing about the
+  credential is stored or passed by grovy. The sync isn't Overleaf-specific (it works on any remote); the status names
+  the remote's host and whether it is Overleaf (`git.overleaf.com`), and never hands the page the raw remote URL (a
+  token someone embedded in it is dropped — only host + project path are shown).
+* ⋯ → Overleaf shows the branch, upstream, ahead/behind (from local refs, as of the last pull — no fetch), the
+  uncommitted files, and the remote (`GET /api/x/overleaf/status`). *Pull* is `git pull --ff-only` (`POST pull`): a
+  fetch then a fast-forward, so a divergent history or local changes that would be overwritten make git refuse with its
+  own message rather than start a merge the phone can't finish — nothing is left half-done. *Push* (`POST push`) stages
+  everything (`git add -A`), commits (a default message, or one from the page) when there is something to commit, then
+  `git push`; the page confirms it first because it commits the whole working tree.
+* **Why this plugin talks to the network and the read-only Git plugin (`plugins/git.py`) doesn't.** Git display runs
+  against any repo the user browses to, so it strips everything a hostile `.git/config` could run and never fetches.
+  Overleaf runs only in the session's own folder — a directory the user trusted when they started the session, the same
+  trust Claude's shell already has there — so it runs the user's real git config (that's how it authenticates). It
+  still runs git in a process group with a deadline that kills the whole group (a hung fetch, a waiting askpass), caps
+  output, sets `GIT_TERMINAL_PROMPT=0` so a missing credential fails fast instead of blocking the daemon, and disables
+  repo hooks (`core.hooksPath=/dev/null`). Pull/push serialize under a lock; a bounded semaphore caps concurrent git.
+* Folder and session gating mirror Git and Document notes: the folder is the session's `cwd`, never a path from the
+  request; an unknown folder or a non-repository is reported as such, and without the plugin ⋯ → Overleaf says so.
 
 **Issues.** One small change, in a session and a git worktree of its own, merged back in one tap (`grovylib/issues.py`,
 the `Issues` part of `Store`; the page side is the built-in extension `extensions/issues.js`).

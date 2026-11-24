@@ -7081,6 +7081,75 @@ class TestDocPlugin(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.dir, "a/plan.notes.json")))
         self.assertFalse(os.path.exists(os.path.join(self.dir, "a/plan.markdown.notes.json")))
 
+    def test_tex_files_are_listed_and_annotated(self):
+        # LaTeX notes (an Overleaf project is a folder of .tex files) are listed and annotated like Markdown.
+        self.write("main.tex", "\\section{Intro}\nThe result holds for all n.\n")
+        self.write("chapters/one.latex", "\\chapter{One}\n")
+        self.write("skip.txt", "not a document")
+        paths = {f["path"] for f in self.ok(self.call("GET", "list"))["files"]}
+        self.assertEqual(paths, {"main.tex", "chapters/one.latex"})
+        c = self.ok(self.call("POST", "comment", path="main.tex",
+                              quote="The result holds for all n.", prefix="", body="cite a source"))["comment"]
+        self.assertEqual(c["author"], "you")
+        # the sidecar sits beside the .tex (extension replaced, not appended) and the .tex itself is untouched
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "main.notes.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "main.tex.notes.json")))
+        self.assertEqual(self.ok(self.call("GET", "read", path="main.tex"))["comments"][0]["body"], "cite a source")
+        # Claude's command annotates a .tex too
+        self.cmd_ok("note", "chapters/one.latex", "--body", "expand this chapter")
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "chapters/one.notes.json")))
+
+    # ---- editing (.tex is editable in the pane; .md stays read-only)
+    def test_read_reports_editable_and_a_hash_for_tex_only(self):
+        self.write("main.tex", "\\section{A}\n")
+        self.write("plan.md", "# P\n")
+        tex = self.ok(self.call("GET", "read", path="main.tex"))
+        self.assertTrue(tex["editable"])
+        self.assertTrue(tex["sha"])
+        self.assertFalse(self.ok(self.call("GET", "read", path="plan.md"))["editable"])   # Markdown is not editable
+
+    def test_write_edits_the_tex_on_disk_and_updates_the_hash(self):
+        self.write("main.tex", "\\section{A}\n")
+        sha = self.ok(self.call("GET", "read", path="main.tex"))["sha"]
+        r = self.ok(self.call("POST", "write", path="main.tex", text="\\section{B}\n", base_sha=sha))
+        self.assertEqual(r["text"], "\\section{B}\n")
+        self.assertNotEqual(r["sha"], sha)
+        with open(os.path.join(self.dir, "main.tex"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "\\section{B}\n")
+
+    def test_write_refuses_markdown_and_leaves_it_untouched(self):
+        self.write("plan.md", "# P\n")
+        code, err = self.bad(self.call("POST", "write", path="plan.md", text="# Q\n"))
+        self.assertEqual(code, 400)
+        self.assertIn("LaTeX", err)
+        with open(os.path.join(self.dir, "plan.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "# P\n")
+
+    def test_write_is_refused_when_the_file_changed_underneath(self):
+        self.write("main.tex", "original\n")
+        stale = self.ok(self.call("GET", "read", path="main.tex"))["sha"]
+        self.write("main.tex", "changed by someone else\n")   # Claude or an Overleaf pull edits it
+        code, _ = self.bad(self.call("POST", "write", path="main.tex", text="my version\n", base_sha=stale))
+        self.assertEqual(code, 409)                            # the stale save is refused
+        with open(os.path.join(self.dir, "main.tex"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "changed by someone else\n")   # and nothing was clobbered
+        self.ok(self.call("POST", "write", path="main.tex", text="my version\n"))   # no base_sha = force overwrite
+        with open(os.path.join(self.dir, "main.tex"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "my version\n")
+
+    def test_write_missing_and_bad_paths(self):
+        self.assertEqual(self.bad(self.call("POST", "write", path="ghost.tex", text="x"))[0], 404)
+        self.assertEqual(self.bad(self.call("POST", "write", path="../esc.tex", text="x"))[0], 400)
+
+    def test_write_cannot_follow_a_symlink_out_of_the_tree(self):
+        outside = tempfile.mkdtemp(dir=TMP)
+        with open(os.path.join(outside, "target.tex"), "w") as f:
+            f.write("outside\n")
+        os.symlink(os.path.join(outside, "target.tex"), os.path.join(self.dir, "link.tex"))
+        self.assertEqual(self.bad(self.call("POST", "write", path="link.tex", text="hacked\n"))[0], 404)
+        with open(os.path.join(outside, "target.tex"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "outside\n")   # the symlink target is untouched
+
     def test_claude_authored_sidecar_is_read(self):
         self.write("plan.md", "# Plan\n")
         self.write("plan.notes.json", json.dumps({"doc": "plan.md", "comments": [
@@ -7231,3 +7300,131 @@ console.log("OK");
                              capture_output=True, text=True, timeout=20)
         self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
         self.assertIn("OK", out.stdout)
+
+
+class TestOverleafPlugin(StoreCase):
+    """plugins/overleaf.py: pull/push the git repository a session works in, over the user's own git auth (grovy never
+    sees the Overleaf token). Tested with local file-path remotes, so no network is touched."""
+
+    def git(self, cwd, *args):
+        env = dict(os.environ, GIT_AUTHOR_NAME="Ada", GIT_AUTHOR_EMAIL="a@x", GIT_COMMITTER_NAME="Ada",
+                   GIT_COMMITTER_EMAIL="a@x")
+        return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def setUp(self):
+        super().setUp()
+        self.bare = tempfile.mkdtemp(dir=TMP)
+        self.git(self.bare, "init", "-q", "--bare", "-b", "main")
+        # `work` stands in for the other side (Overleaf's web editor): commits pushed here reach the shared remote.
+        self.work = tempfile.mkdtemp(dir=TMP)
+        self.git(self.work, "clone", "-q", self.bare, ".")
+        self.git(self.work, "config", "user.name", "Ada")
+        self.git(self.work, "config", "user.email", "a@x")
+        with open(os.path.join(self.work, "main.tex"), "w") as f:
+            f.write("\\section{Intro}\n")
+        self.git(self.work, "add", ".")
+        self.git(self.work, "commit", "-q", "-m", "First")
+        self.git(self.work, "push", "-q", "origin", "main")
+        # `repo` is the session's folder: a clone of the same remote, in sync with it.
+        self.repo = tempfile.mkdtemp(dir=TMP)
+        self.git(self.repo, "clone", "-q", self.bare, ".")
+        self.git(self.repo, "config", "user.name", "Tester")   # so the plugin's own `git commit` has an identity
+        self.git(self.repo, "config", "user.email", "t@x")
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = self.repo
+            self.store.sessions["b"]["cwd"] = TMP               # not a repository
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.host = plugins.Plugins(self.store, "/nonexistent", builtin=plugins.BUILTIN_DIR).load()
+
+    def call(self, method, path, args):
+        code, body = self.host.handle(method, "overleaf", path, args if method == "GET" else {},
+                                      args if method == "POST" else None)
+        return code, json.loads(body) if isinstance(body, bytes) else body
+
+    def ok(self, method, path, **args):
+        args.setdefault("session", "a")
+        code, res = self.call(method, path, args)
+        self.assertEqual(code, 200, res)
+        self.assertTrue(res.get("repo"), res)
+        return res
+
+    def publish_from_work(self, name, text):
+        """Commit a file on the `work` side and push it to the shared remote (what Overleaf would do)."""
+        with open(os.path.join(self.work, name), "w") as f:
+            f.write(text)
+        self.git(self.work, "add", ".")
+        self.git(self.work, "commit", "-q", "-m", "work: " + name)
+        self.git(self.work, "push", "-q", "origin", "main")
+
+    def test_status_in_sync(self):
+        r = self.ok("GET", "status")
+        self.assertEqual((r["branch"], r["detached"], r["upstream"]), ("main", False, "origin/main"))
+        self.assertEqual((r["ahead"], r["behind"], r["dirty_count"]), (0, 0, 0))
+        self.assertFalse(r["remote"]["overleaf"])   # a local file-path remote: not Overleaf, no host
+
+    def test_status_reports_dirty_and_ahead(self):
+        with open(os.path.join(self.repo, "new.tex"), "w") as f:
+            f.write("\\chapter{Two}\n")           # untracked
+        with open(os.path.join(self.repo, "main.tex"), "a") as f:
+            f.write("more\n")                      # modified
+        self.git(self.repo, "commit", "-q", "-am", "local edit")   # one unpushed commit
+        r = self.ok("GET", "status")
+        self.assertEqual(r["ahead"], 1)
+        self.assertEqual(r["behind"], 0)
+        self.assertEqual(r["dirty_count"], 1)      # new.tex is still untracked
+        self.assertEqual(r["dirty"][0]["path"], "new.tex")
+
+    def test_pull_fast_forwards(self):
+        self.publish_from_work("ch2.tex", "\\chapter{Two}\n")
+        r = self.ok("POST", "pull")
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "ch2.tex")))
+        self.assertEqual(r["status"]["behind"], 0)
+
+    def test_pull_ff_only_refuses_divergence_and_changes_nothing(self):
+        self.publish_from_work("remote.tex", "remote side\n")      # the remote moves ahead
+        with open(os.path.join(self.repo, "local.tex"), "w") as f:  # and we have our own commit
+            f.write("local side\n")
+        self.git(self.repo, "add", ".")
+        self.git(self.repo, "commit", "-q", "-m", "local commit")
+        head_before = self.git(self.repo, "rev-parse", "HEAD")
+        r = self.ok("POST", "pull")
+        self.assertFalse(r["ok"], r)               # ff-only can't reconcile diverged histories
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "remote.tex")))   # nothing was merged in
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), head_before)   # HEAD untouched: no half-merge
+
+    def test_push_commits_everything_and_sends_it(self):
+        with open(os.path.join(self.repo, "draft.tex"), "w") as f:
+            f.write("my draft\n")
+        r = self.ok("POST", "push", message="add draft")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["status"]["dirty_count"], 0)    # everything was committed
+        self.assertEqual(r["status"]["ahead"], 0)          # and pushed
+        self.git(self.work, "pull", "-q", "origin", "main")
+        self.assertTrue(os.path.exists(os.path.join(self.work, "draft.tex")))   # it reached the shared remote
+
+    def test_push_with_clean_tree_still_pushes_unpushed_commits(self):
+        with open(os.path.join(self.repo, "committed.tex"), "w") as f:
+            f.write("already committed\n")
+        self.git(self.repo, "add", ".")
+        self.git(self.repo, "commit", "-q", "-m", "committed locally")   # clean tree, one unpushed commit
+        r = self.ok("POST", "push")
+        self.assertTrue(r["ok"], r)
+        self.assertIn("Nothing to commit", r["output"])
+        self.git(self.work, "pull", "-q", "origin", "main")
+        self.assertTrue(os.path.exists(os.path.join(self.work, "committed.tex")))
+
+    def test_remote_overleaf_detected_and_token_hidden(self):
+        self.git(self.repo, "remote", "set-url", "origin", "https://git:SEKRET@git.overleaf.com/656abc.git")
+        rem = self.ok("GET", "status")["remote"]
+        self.assertTrue(rem["overleaf"])
+        self.assertEqual(rem["host"], "git.overleaf.com")
+        self.assertEqual(rem["url"], "git.overleaf.com/656abc.git")   # scheme and user:token dropped
+        self.assertNotIn("SEKRET", json.dumps(rem))                   # the token never reaches the page
+
+    def test_not_a_repo_unknown_and_before_any_hook(self):
+        self.assertEqual(self.call("GET", "status", {"session": "b"}), (200, {"repo": False}))
+        self.assertEqual(self.call("GET", "status", {"session": "zz"})[0], 404)
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = None
+        self.assertEqual(self.call("GET", "status", {"session": "a"}), (200, {"repo": None}))

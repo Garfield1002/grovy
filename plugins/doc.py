@@ -1,7 +1,10 @@
-"""grovy's built-in document-notes plugin: comments and notes on a Markdown file a session works in, for
-extensions/doc.js (⋯ → Document notes). You write the Markdown yourself; grovy never changes it. The notes live in a
+"""grovy's built-in document-notes plugin: comments and notes on a Markdown or LaTeX file a session works in, for
+extensions/doc.js (⋯ → Document notes). You write the document yourself; grovy never changes it. The notes live in a
 sidecar JSON file next to the document, so they are plain text and editable in any editor — and the session's Claude
 can read them with its ordinary file tools and add its own with `grovy x doc note`.
+
+Markdown (`.md`, `.markdown`) and LaTeX (`.tex`, `.latex`) files are both listed and annotated — a folder of `.tex`
+files synced with Overleaf (extensions/overleaf.js) is reviewed here the same way a single `.md` is.
 
 A document `plan.md` keeps its notes in `plan.notes.json` beside it:
 
@@ -18,23 +21,32 @@ there is no "resolved" state — you clear a note (addressed, or not wanted) and
 `git status` (added to the repo's local, never-committed `.git/info/exclude`) the first time grovy writes one.
 
 Routes (behind grovy's login, called with grovy.api() from the page):
-    GET  /api/x/doc/list?session=S                    -> the Markdown files under the session's folder, with note counts
-    GET  /api/x/doc/read?session=S&path=P             -> one document's text and its notes
+    GET  /api/x/doc/list?session=S                    -> the documents under the session's folder, with note counts
+    GET  /api/x/doc/read?session=S&path=P             -> one document's text, a content hash, whether it's editable, notes
     POST /api/x/doc/comment {session, path, quote, prefix, body}  -> add a note (author "you")
     POST /api/x/doc/reply   {session, path, id, body}             -> reply to a note (author "you")
     POST /api/x/doc/remove  {session, path, id}                   -> delete a note
+    POST /api/x/doc/write   {session, path, text, base_sha?}      -> overwrite an editable (.tex) document's text
 
 Command (run by the session's Claude, so it can add notes without hand-editing JSON):
     grovy x doc note FILE --body TEXT [--quote TEXT] [--prefix TEXT]   -> add a note (author "claude")
 
-Safety (docs/DESIGN.md, "Document notes", has the reasons): files are only ever read from, and the sidecar only ever
-written to, inside the folder the session works in (routes) or the folder Claude ran the command in — never a path
-escaping it. A path is a relative, `..`-free name ending in .md/.markdown; it is joined to that folder and must
+The document itself is read-only except for `.tex`/`.latex` files (a folder of LaTeX notes, e.g. an Overleaf project):
+those can be edited in the pane and saved with `write`, which is the only route that ever changes the document. The
+write is optimistic-concurrency guarded: the page sends the hash of the text it started from, and a save is refused
+(409) when the file changed underneath it (Claude or an Overleaf pull touched it), so an edit can't silently clobber
+another. Markdown is still never written by grovy — you write it in your own editor.
+
+Safety (docs/DESIGN.md, "Document notes", has the reasons): files are only ever read from, and the sidecar (and an
+editable document on an explicit save) only ever written to, inside the folder the session works in (routes) or the
+folder Claude ran the command in — never a path escaping it. A path is a relative, `..`-free name ending in a document
+extension; it is joined to that folder and must
 resolve with no symlink component, so a link can't redirect the read or write outside the tree (the same gate
 extensions/git.js's file view uses). Reads use O_NOFOLLOW and the sidecar is written atomically (a temp file, then
 rename), replacing any symlink left in its place. A plugin of your own named doc.py (~/.config/grovy/plugins/)
 replaces this one.
 """
+import hashlib
 import json
 import os
 import re
@@ -44,7 +56,8 @@ import subprocess
 import threading
 import time
 
-MD_EXT = (".md", ".markdown")
+DOC_EXT = (".md", ".markdown", ".tex", ".latex")   # files that can be annotated: Markdown and LaTeX
+EDIT_EXT = (".tex", ".latex")                       # files that can also be edited and saved in the pane (LaTeX source)
 NOTES_SUFFIX = ".notes.json"
 EXCLUDE_PATTERN = "*.notes.json"
 FILES_MAX = 500              # Markdown files listed for one folder
@@ -79,17 +92,30 @@ class BadRequest(DocError):
     status = 400
 
 
+class Conflict(DocError):
+    status = 409
+
+
 class Unknown(LookupError):
     """No hook has said where the session works yet."""
 
 
-def is_md(name):
-    return name.lower().endswith(MD_EXT)
+def is_doc(name):
+    return name.lower().endswith(DOC_EXT)
+
+
+def is_editable(name):
+    return name.lower().endswith(EDIT_EXT)
+
+
+def content_sha(text):
+    """A short content fingerprint of a document's text, so a save can tell whether the file changed underneath it."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
 def notes_path_of(docrel):
-    """The sidecar path for a document path: plan.md -> plan.notes.json (plan.markdown -> plan.notes.json)."""
-    for ext in MD_EXT:
+    """The sidecar path for a document path: plan.md -> plan.notes.json (plan.tex -> plan.notes.json)."""
+    for ext in DOC_EXT:
         if docrel.lower().endswith(ext):
             return docrel[: -len(ext)] + NOTES_SUFFIX
     return docrel + NOTES_SUFFIX
@@ -141,10 +167,10 @@ def read_file(full, limit):
 
 
 def doc_rel(path):
-    """A document path from the request: `safe_rel`, and a Markdown name."""
+    """A document path from the request: `safe_rel`, and a Markdown or LaTeX name."""
     rel = safe_rel(path)
-    if not is_md(rel):
-        raise BadRequest("not a Markdown (.md) file")
+    if not is_doc(rel):
+        raise BadRequest("not a Markdown or LaTeX file (.md, .markdown, .tex, .latex)")
     return rel
 
 
@@ -291,6 +317,29 @@ def sidecar_exists(base, docrel):
     return os.path.exists(os.path.join(os.path.realpath(base), notes_path_of(docrel)))
 
 
+def atomic_write(cwd, rel, data, what="file"):
+    """Write `data` (bytes) to `rel` inside `cwd`, atomically and without following a symlink. `rel` is already a safe
+    relative path; its parent must contain no symlink component (so the write stays in the tree), and the final write
+    is a temp file in the same directory followed by a rename (which replaces any symlink left at the name)."""
+    base_real = os.path.realpath(cwd)
+    full = os.path.join(base_real, rel)
+    parent = os.path.dirname(full)
+    if os.path.realpath(parent) != parent:   # a symlinked folder would place the write outside the tree
+        raise NotFound(f"can't write the {what} here")
+    tmp = full + f".tmp.{secrets.token_hex(6)}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, full)
+    except OSError as e:
+        try:   # a failed open, write or rename must not leave the temp file behind
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise DocError(f"can't write the {what}: {e}")
+
+
 def setup(grovy):
 
     def working_dir(session):
@@ -337,7 +386,7 @@ def setup(grovy):
                 if len(found) > FILES_MAX or scanned > WALK_ENTRIES_MAX:
                     cut = True   # stop here, before statting every file in one huge directory
                     break
-                if is_md(f) and not f.startswith("."):
+                if is_doc(f) and not f.startswith("."):
                     rel = os.path.relpath(os.path.join(root, f), base_real)
                     found.append({"path": rel, "count": note_count(base_real, rel)})
             if cut:
@@ -357,30 +406,49 @@ def setup(grovy):
         if cut:
             text = text.rstrip("�")
         obj, err = load_notes(cwd, rel)
-        return {"path": rel, "text": text, "truncated": cut, "comments": comments_list(obj), "notes_error": err}
+        # Editable only when it's a .tex/.latex file and we have all of it: saving a truncated document would drop the
+        # tail that was never sent to the page. `sha` is the fingerprint the page echoes back on save (see `write`).
+        return {"path": rel, "text": text, "truncated": cut, "comments": comments_list(obj), "notes_error": err,
+                "editable": is_editable(rel) and not cut, "sha": content_sha(text)}
+
+    @grovy.route("POST", "write")
+    @answer
+    def write_doc(cwd, args):
+        """Overwrite an editable document (.tex/.latex) with new text. The only route that changes the document.
+        Guarded: `base_sha` is the hash the page read; if the file changed underneath (Claude, an Overleaf pull), the
+        save is refused (409) rather than clobbering it. Markdown is never written here."""
+        rel = doc_rel(args.get("path"))
+        if not is_editable(rel):
+            raise BadRequest("only LaTeX (.tex/.latex) documents can be edited here")
+        text = args.get("text")
+        if not isinstance(text, str):
+            raise BadRequest("the document text is required")
+        if "\0" in text:
+            raise BadRequest("the document text can't contain a NUL byte")
+        data = text.encode("utf-8")
+        if len(data) > DOC_MAX:
+            raise BadRequest(f"the document is larger than {DOC_MAX // 1024} KB")
+        base_sha = args.get("base_sha") if isinstance(args.get("base_sha"), str) else None
+        with WRITE_LOCK:
+            full = resolve_in(cwd, rel)   # must exist and sit safely inside the folder (no symlink component)
+            if not os.path.exists(full):
+                raise NotFound(f"no such document: {rel[:100]}")
+            cur, cut = read_file(full, DOC_MAX)
+            if b"\0" in cur:
+                raise BadRequest("that file isn't text")
+            current = cur.decode("utf-8", "replace")
+            if cut:
+                current = current.rstrip("�")
+            if base_sha and content_sha(current) != base_sha:
+                raise Conflict("the file changed on disk since you opened it — re-read it before saving")
+            atomic_write(cwd, rel, data, what="document")
+        return {"path": rel, "text": text, "sha": content_sha(text), "editable": True, "truncated": False}
 
     def write_notes(cwd, rel, obj):
-        sidecar = notes_path_of(rel)
-        base_real = os.path.realpath(cwd)
-        full = os.path.join(base_real, sidecar)
-        parent = os.path.dirname(full)
-        if os.path.realpath(parent) != parent:   # a symlinked folder would place the write outside the tree
-            raise NotFound("can't write notes here")
         data = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
         if len(data) > NOTES_MAX:
             raise BadRequest(f"the notes would be larger than {NOTES_MAX // 1024} KB")
-        tmp = full + f".tmp.{secrets.token_hex(6)}"
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            os.replace(tmp, full)   # rename replaces any symlink sitting at the sidecar name with the real file
-        except OSError as e:
-            try:   # a failed open, write or rename must not leave the temp file behind
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise DocError(f"can't write the notes: {e}")
+        atomic_write(cwd, notes_path_of(rel), data, what="notes")
 
     def mutate(cwd, rel, change):
         """Read-modify-write the sidecar under WRITE_LOCK: load it (fresh, so a concurrent change isn't lost),
@@ -500,7 +568,7 @@ def setup(grovy):
             fresh = not sidecar_exists(base, rel)
             c = mutate(base, rel, lambda cs: append(cs, "claude", opts["quote"], opts["prefix"], opts["body"]))
         except NotFound as e:
-            return 1, f"doc: {e} (the file must be a Markdown file in this folder)"
+            return 1, f"doc: {e} (the file must be a Markdown or LaTeX file in this folder)"
         except DocError as e:
             return 1, f"doc: {e}"
         if fresh:
