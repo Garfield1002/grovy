@@ -68,8 +68,12 @@ If `$GROVY_SESSION` (or `$CCS_SESSION`, for sessions started before the rename f
 ## Testing
 
 ```sh
-python3 -m unittest discover -s tests        # ~10s, no API key, private tmux server
+python3 -m unittest discover -s tests        # full suite: 550 tests, ~2 min, no API key, private tmux server
+GROVY_FAST=1 python3 -m unittest discover -s tests   # inner loop: skips the real tmux/TLS/browser/peer tests (~35s)
 ```
+
+Run the full suite before you commit or restart the daemon; `GROVY_FAST` is only for the edit loop. Running
+`python3 tests/test_grovy.py` directly also works, but the canonical command is `discover` (it finds every file).
 
 **Scratch daemon** (never the live one, never `~/.local/state/grovy`, never port 7333). Keep the state dir short:
 AF_UNIX paths over ~100 bytes fall back to `$XDG_RUNTIME_DIR`.

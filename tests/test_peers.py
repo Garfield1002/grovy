@@ -132,6 +132,7 @@ def wait_for(cond, timeout=8):
     return False
 
 
+@base.slow   # each test spins up two real HTTP servers + a forwarder; skipped under GROVY_FAST
 class PeerLink(unittest.TestCase):
     """A hub and a peer, linked through a forwarder."""
 
