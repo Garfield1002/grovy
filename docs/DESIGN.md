@@ -777,12 +777,18 @@ the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two co
   way `git.js`'s file pane shows code, for reading and editing: the vendored Prism (`extensions/prism.js`, whose bundle
   now includes the `latex` grammar) tokenises it and `doc.js` builds the spans with `h()` (never `innerHTML`), so the
   untrusted source stays text; Prism's token classes map to the theme's colours in CSS. It caps size and line length and
-  falls back to plain text past them, like the file pane. The gutter is `aria-hidden` and sits beside `.doc-body` (not
+  falls back to plain text past them, like the file pane, plus one latex-specific cap: Prism's grammar scans each
+  `\begin{env}` of a verbatim/display-maths environment to its `\end{env}`, so a file with many *unclosed* such
+  environments (broken mid-edit, or a hostile co-author's `.tex` pulled from Overleaf) is O(n²) — an O(n) prescan bails
+  to plain when these `\begin` far outnumber `\end` (a balanced paper highlights at any size under the cap). `git.js`
+  carries the same guard now that it highlights `.tex`. The gutter is `aria-hidden` and sits beside `.doc-body` (not
   inside it), so note anchoring, which
   scans `.doc-body`'s text nodes, never sees the numbers and still wraps marks across the highlight spans. The editor
   layers a transparent `textarea` (the caret and the only scroller; `wrap=off`) over a read-only highlighted copy and a
   gutter that follow its scroll; all three share font, line-height, padding and `white-space:pre`, so characters and
-  numbers line up. Long lines scroll sideways rather than wrap.
+  numbers line up. Long lines scroll sideways rather than wrap. Tokenising the whole document is too slow to run on
+  every keystroke, so typing only mirrors the text *plain* (instant, since the textarea's text is transparent) and the
+  colouring is debounced to when typing settles.
 * **Editing (LaTeX only).** A `.tex`/`.latex` file has an *Edit* button: it opens in the editor, and *Save* writes it
   to disk (`POST /api/x/doc/write` — the one route that changes the document; Markdown has no *Edit*). The read returns
   a short content hash (`sha`); *Save* sends it back as `base_sha`, and the write is refused (409) when the file changed

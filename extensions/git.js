@@ -373,7 +373,7 @@ button.gref { cursor:pointer; background:none; }
     json: "json", java: "java", c: "c", h: "c", cc: "cpp", cpp: "cpp", hpp: "cpp", cxx: "cpp", hxx: "cpp", cs: "csharp",
     go: "go", rs: "rust", py: "python", pyw: "python", rb: "ruby", sh: "bash", bash: "bash", zsh: "bash", sql: "sql",
     yaml: "yaml", yml: "yaml", toml: "toml", ini: "ini", cfg: "ini", conf: "ini", properties: "ini",
-    tex: "latex", latex: "latex", sty: "latex", cls: "latex", bib: "latex",
+    tex: "latex", latex: "latex", sty: "latex", cls: "latex",   // not .bib: BibTeX isn't LaTeX (no % comments)
     css: "css", scss: "css", sass: "css", less: "css", md: "markdown", markdown: "markdown", mdx: "markdown",
     mkd: "markdown", html: "markup", htm: "markup", xml: "markup", svg: "markup", vue: "markup", xhtml: "markup",
     plist: "markup",
@@ -408,9 +408,21 @@ button.gref { cursor:pointer; background:none; }
     for (let i = 0; i < t.length; i++) if (t[i] === "\n") { if (i - last - 1 > max) max = i - last - 1; last = i; }
     return Math.max(max, t.length - last - 1);
   }
+  // The latex grammar scans each `\begin{env}` of a verbatim/display-maths environment to its `\end{env}` with a
+  // lazy `[\s\S]*?`; many *unclosed* ones each re-scan to end-of-file — O(n²) that the size caps don't bound (short
+  // lines). A well-formed file is balanced, so bail to plain only when such `\begin` far outnumber `\end`. (doc.js
+  // carries the same guard for the editable .tex pane.)
+  const TEX_ENV = /\\(begin|end)\s*\{\s*(?:verbatim|lstlisting|align|eqnarray|equation|gather|math|multline)\*?\s*\}/g;
+  function texRunaway(text) {
+    let open = 0, m, n = 0;
+    TEX_ENV.lastIndex = 0;
+    while ((m = TEX_ENV.exec(text))) { open += m[1] === "begin" ? 1 : -1; if (++n > 200000) break; }
+    return open > 32;
+  }
   function highlight(text, grammar) {
     if (!grammar || !window.Prism) return [text];                          // unknown language or Prism missing
     if (text.length > MAX_HL || longestLine(text) > MAX_LINE) return [text];   // too big / too long a line: plain
+    if (grammar === window.Prism.languages.latex && texRunaway(text)) return [text];   // many unclosed envs: O(n²)
     try { return toNodes(window.Prism.tokenize(text, grammar)); }
     catch (e) { return [text]; }                                          // never throw: worst case unhighlighted
   }

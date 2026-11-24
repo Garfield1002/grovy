@@ -44,7 +44,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 /* Editor: a transparent textarea over a highlighted, read-only copy of the same text; they scroll as one (the
    textarea is the scroller, the copy and gutter follow it). The textarea's own text is transparent so only the
    coloured copy shows, with the caret on top. */
-.doc-code.doc-edit { border-color:var(--acc); height:min(62vh,640px); min-height:220px; resize:vertical;
+.doc-code.doc-edit { border-color:var(--acc); height:min(62dvh,640px); min-height:220px; resize:vertical;
   overflow:hidden; }
 .doc-code.doc-edit .doc-gutter { overflow:hidden; }
 .doc-ewrap { position:relative; flex:1 1 auto; min-width:0; overflow:hidden; }
@@ -279,11 +279,26 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     const alias = x.alias ? (Array.isArray(x.alias) ? x.alias.join(" ") : x.alias) : "";
     return [h("span", {class: "token " + x.type + (alias ? " " + alias : "")}, ...toNodes(x.content))];
   }
+  // Prism's latex grammar scans each `\begin{env}` of a verbatim/display-maths environment to its matching `\end{env}`
+  // with a lazy `[\s\S]*?`. When many such environments are left *unclosed* (a broken file mid-edit, or a hostile
+  // co-author's .tex pulled from Overleaf), each one re-scans to end-of-file: O(n²), which the size/line caps don't
+  // bound (the lines are short). A well-formed document is balanced, so bail to plain only when there are far more of
+  // these `\begin` than `\end` — that is the exact signal for the runaway, and it leaves balanced maths-heavy papers
+  // highlighted at any size under the cap. (Measured: 15000 unclosed `\begin{verbatim}` = 5s tokenise; this guard
+  // catches it in an O(n) prescan, while 1500 balanced `align`s stay fast and highlighted.)
+  const TEX_ENV = /\\(begin|end)\s*\{\s*(?:verbatim|lstlisting|align|eqnarray|equation|gather|math|multline)\*?\s*\}/g;
+  function texRunaway(text) {
+    let open = 0, m, n = 0;
+    TEX_ENV.lastIndex = 0;
+    while ((m = TEX_ENV.exec(text))) { open += m[1] === "begin" ? 1 : -1; if (++n > 200000) break; }
+    return open > 32;
+  }
   function highlightTex(text) {
     const P = window.Prism;
     if (!text) return [];
     if (!P || !P.languages.latex) return [text];                               // Prism or its latex grammar missing
     if (text.length > MAX_HL || longestLine(text) > MAX_LINE) return [text];   // too big / too long a line: plain
+    if (texRunaway(text)) return [text];                                       // many unclosed environments: O(n²)
     try { return toNodes(P.tokenize(text, P.languages.latex)); }
     catch (e) { return [text]; }                                              // never throw: worst case unhighlighted
   }
@@ -338,16 +353,25 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     const ta = h("textarea", {class: "doc-editor", spellcheck: "false", wrap: "off", autocapitalize: "off",
       autocorrect: "off", autocomplete: "off"});
     ta.value = editDraft != null ? editDraft : (state.text || "");
-    const repaint = () => {   // trailing space keeps a final newline's empty line from collapsing in the copy
-      paint.replaceChildren(...highlightTex(ta.value), " ");
-      gut.textContent = gutterText(ta.value.split("\n").length);
-    };
+    // Tokenising the whole document costs O(doc) and on a big paper is tens of ms — too slow to run on every
+    // keystroke. So each keystroke only mirrors the text *plain* (instant: the typed character shows at once, since
+    // the textarea's own text is transparent) and updates the gutter; the colouring catches up a frame or two after
+    // typing pauses. The trailing space keeps a final newline's empty line from collapsing in the copy.
+    const lines = () => { gut.textContent = gutterText(ta.value.split("\n").length); };
+    const mirror = () => { paint.textContent = ta.value + " "; };              // instant, uncoloured
+    const recolor = () => { paint.replaceChildren(...highlightTex(ta.value), " "); };
     const sync = () => { paint.scrollTop = ta.scrollTop; paint.scrollLeft = ta.scrollLeft; gut.scrollTop = ta.scrollTop; };
-    ta.oninput = () => { editDraft = ta.value; repaint(); sync(); };
+    let hlTimer = 0;
+    ta.oninput = () => {
+      editDraft = ta.value;
+      mirror(); lines(); sync();                                              // visible text + numbers, aligned, now
+      clearTimeout(hlTimer);
+      hlTimer = setTimeout(() => { hlTimer = 0; recolor(); sync(); }, 160);   // colour once typing settles
+    };
     ta.onscroll = sync;
-    repaint();
+    recolor(); lines();                                                       // open already coloured
     const editor = h("div", {class: "doc-code doc-edit"}, gut, h("div", {class: "doc-ewrap"}, paint, ta));
-    const leave = () => { editing = false; editDraft = null; };
+    const leave = () => { editing = false; editDraft = null; clearTimeout(hlTimer); };
     const save = async (force) => {
       const body = {session, path, text: ta.value};
       if (!force) body.base_sha = state.sha;
