@@ -6579,6 +6579,7 @@ let newIssue = null, pbOpts = null, pb = null;
 const apiCalls = [];
 const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async () => true,
   menu(label, fn) { if (label === "New issue") newIssue = fn; },
+  picker(opts) { return new El("div"); },   // main's searchable project list; the stub just needs to not throw
   sheet() {},
   api(path, body) { apiCalls.push([path, body]);
     return Promise.resolve(path === "/api/issues/projects"
