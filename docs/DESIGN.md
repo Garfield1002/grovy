@@ -900,7 +900,11 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   `POST /api/report` → `Issues.report_grovy_issue`, which resolves grovy's own main checkout (`issues.grovy_repo`,
   from `core.HERE`, de-worktree'd via `--git-common-dir`) and files it with the ordinary `create_issue` path. On a
   graft it is refused with a clear message (filing on the trunk's grovy from a graft isn't wired up yet, so it never
-  quietly files on the graft's own copy — the one that isn't merged or deployed).
+  quietly files on the graft's own copy — the one that isn't merged or deployed). In the conversation the phone renders
+  that first message as a message, not a wall of text: `reportParts`/`reportNode` (`index.html`) split it on the
+  `--- Filed from the grovy phone UI…` header, show the user's note and the screenshot inline (the `.report` folder is
+  served as a thumbnail like any attachment — `read_attachment` allows that one fixed, non-session name), and tuck the
+  captured context behind a *"Context sent to the agent"* toggle (still sent to Claude verbatim, just collapsed).
 
 **New projects.** ＋ → New project (home screen) makes a project and starts a session in it (`grovylib/newproject.py`,
 the `NewProjects` part of `Store`; the page side is `extensions/projects.js`).

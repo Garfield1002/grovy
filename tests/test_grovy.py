@@ -5384,6 +5384,19 @@ class TestHttp(unittest.TestCase):
                 self.assertEqual(self.req("/api/issues/attachments", raw=b"12345",
                                           headers={"Content-Type": "application/octet-stream", "X-Filename": "x"})[0], 413)
 
+    def test_report_screenshot_is_served_to_the_phone(self):
+        """The phone shows Report's screenshot inline in the issue it files, so ".report" is served like any
+        thumbnail even though it isn't a session name — but only as an attachment, never from the images folder."""
+        top = os.path.join(tempfile.mkdtemp(dir=TMP), "grovy-rs", "attachments")
+        png = b"\x89PNG\r\n\x1a\n" + b"pixels" * 20000
+        with mock.patch.object(core, "attachments_dir", lambda: top):
+            path = json.loads(self.req("/api/report/screenshot", raw=png,
+                                       headers={"Content-Type": "application/octet-stream"})[1])["path"]
+            name = os.path.basename(path)
+            code, body, h = self.req("/api/attachments/.report/" + name)
+            self.assertEqual((code, body, h["Content-Type"]), (200, png, "image/png"))
+            self.assertEqual(self.req("/api/images/.report/" + name)[0], 404)   # screenshots aren't image widgets
+
     def test_attachment_thumbnails(self):
         top = os.path.join(tempfile.mkdtemp(dir=TMP), "grovy-t", "attachments")
         with mock.patch.object(core, "attachments_dir", lambda: top):

@@ -112,9 +112,12 @@ class Attachments:
 
     def read_attachment(self, name, filename, images=False):
         """An image the phone sent (thumbnails), or with images=True one Claude kept with `grovy image` (image
-        widgets): (content type, bytes) or None."""
+        widgets): (content type, bytes) or None. ".report" isn't a session name but is a fixed, safe folder of
+        Report's own screenshots (save_report_shot), served so the phone can show them inline in the issue it files."""
         ext = filename.rsplit(".", 1)[-1].lower()
-        if not core.valid_name(name) or not ATTACH_NAME.fullmatch(filename) or ext not in IMAGE_TYPES:
+        if not (core.valid_name(name) or (name == ".report" and not images)):
+            return None
+        if not ATTACH_NAME.fullmatch(filename) or ext not in IMAGE_TYPES:
             return None
         try:
             top = os.path.join(self.dir, "images") if images else private_dir(core.attachments_dir())
