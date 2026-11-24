@@ -412,6 +412,8 @@ class Issues:
         except GitError:
             commit = "?"
         body = context.strip() if isinstance(context, str) else ""
+        # The phone splits the message on this exact header line to render it (reportParts/REPORT_HEAD in index.html):
+        # show the note and screenshot, hide the context. Keep the two in step if you reword it.
         header = ("Filed from the grovy phone UI: I painted over part of the screen to point at what I mean.\n"
                   f"grovy: {root} @ {commit}")
         text = note.strip() + "\n\n---\n" + header + (("\n\n" + body) if body else "")
