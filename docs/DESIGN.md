@@ -753,28 +753,43 @@ Claude. The user writes the Markdown themselves; grovy never changes it. The bui
 the data and the built-in extension `extensions/doc.js` is the UI (⋯ → Document notes). Best on a wide screen: the
 notes sit in a column beside the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two columns).
 
-* ⋯ → Document notes lists the Markdown files under the session's folder (`GET /api/x/doc/list`: a bounded walk that
-  skips hidden and heavy directories — `.git`, `node_modules`, … — capped at 500 files). Pick one and it opens rendered,
-  with its notes beside it (`GET /api/x/doc/read`). Select a passage and *Add note* to comment on it; each note can be
-  replied to, resolved/reopened or deleted (`POST comment|reply|resolve|remove`). *Re-read* reloads the file and notes
-  from disk (to pick up the user's own edits, or notes Claude just added).
+* ⋯ → Document notes lists the Markdown files under the session's folder with each one's note count (`GET
+  /api/x/doc/list`: a bounded walk that skips hidden and heavy directories — `.git`, `node_modules`, … — capped at 500
+  files; only files that have a sidecar are parsed, to count them). Pick one and it opens rendered, with its notes
+  beside it (`GET /api/x/doc/read`). Select a passage and *Add note* to comment on it; each note can be replied to, or
+  cleared (`POST comment|reply|remove`). *Re-read* reloads the file and notes from disk.
+* **Notes are ephemeral.** There is no "resolved" state: *Resolve* on a note deletes it (addressed, or not wanted) —
+  the UI's one clear-it action is a `remove`. So nothing accumulates, and the sidecar is kept out of `git status`: the
+  first time grovy writes one in a repo, it adds `*.notes.json` to the repo's local, never-committed `.git/info/exclude`
+  (found via `git rev-parse --git-path info/exclude`, so it is right for a worktree too). Best-effort — a failure just
+  means the file shows in `git status`.
 * The notes live in a **sidecar JSON file beside the document**: `plan.md` → `plan.notes.json` (a `.md`/`.markdown`
-  extension is replaced, so it is `plan.notes.json`, not `plan.md.notes.json`). Plain text, git-trackable, editable in
-  any editor. Shape: `{"doc": "plan.md", "comments": [{"id": "<6–32 hex>", "author": "you"|"claude", "quote": "...",
-  "prefix": "...", "body": "<Markdown>", "created": <unix seconds>, "resolved": false, "replies": [{"author", "body",
-  "created"}]}]}`. The session's Claude reads and writes it with its ordinary file tools — it is told the convention at
-  SessionStart (`WIDGET_GUIDE` in `grovylib/claude.py`): to review a document it adds notes to the sidecar and never
-  edits the `.md`. A malformed or hand-broken sidecar is tolerated on read (the page shows `notes_error` and no notes,
-  rather than failing), and a write refuses to clobber one it couldn't parse.
+  extension is replaced, so it is `plan.notes.json`, not `plan.md.notes.json`). Plain text, editable in any editor.
+  Shape: `{"doc": "plan.md", "comments": [{"id": "<6–32 hex>", "author": "you"|"claude", "quote": "...", "prefix":
+  "...", "body": "<Markdown>", "created": <unix seconds>, "replies": [{"author", "body", "created"}]}]}`. A malformed or
+  hand-broken sidecar is tolerated on read (the page shows `notes_error` and no notes, rather than failing), and a write
+  refuses to clobber one it couldn't parse.
+* **Claude's side.** The session's Claude reads the sidecar with its ordinary file tools (plain JSON) to see the user's
+  notes, and *adds* its own with the plugin command `grovy x doc note FILE --body TEXT [--quote TEXT] [--prefix TEXT]`
+  (one per plugin, via `grovy.command`), so it never hand-edits JSON and can't corrupt the file. The command resolves
+  `FILE` against the folder Claude ran it in, with the same path safety as the routes, and writes the note as author
+  `claude`. Claude is told this at SessionStart (`WIDGET_GUIDE` in `grovylib/claude.py`): don't edit the `.md`; add
+  notes with the command; quote the passage *as it reads* (without Markdown punctuation) so it anchors.
 * **Anchoring is by the quoted passage, not a line number**, so a note survives edits to the Markdown. The extension
   finds the note's `quote` in the *rendered* document and wraps it in `<mark>`; matching collapses runs of whitespace
   (the source wraps lines, the render reflows them), and a passage that appears more than once is disambiguated by the
-  short run of text stored before it (`prefix`). A passage that no longer appears is shown "unanchored" in the list
-  rather than moved to the wrong place. The wrap spans several text nodes when a passage crosses inline markup. Claude
-  is asked to quote the text *as it reads* (without Markdown punctuation) so its quotes anchor the same way. Resolved
-  notes are listed but not highlighted.
+  short run of text stored before it (`prefix`; the comparison drops the one space collapse inserts between the prefix
+  and the passage). A passage that no longer appears is shown "unanchored" in the list rather than moved to the wrong
+  place. The wrap spans several text nodes when a passage crosses inline markup.
+* **Live, one way.** Claude writing a note is a tool call, which already pushes an event down the page's event stream;
+  the open doc view listens on `grovy.on("update")` and, debounced, re-reads and shows the new notes — so Claude's
+  notes appear live without any background polling. It never interrupts: the re-render is skipped while the user is
+  composing a note or has text selected, and happens only when the notes or text actually changed. The other
+  direction is manual: a note the user adds is just written to the file; nothing is injected into Claude's context, and
+  the user prompts it to look when ready. *Re-read* is the manual fallback.
 
-Which folder, and safety: as for Git, the folder is the one Claude last reported working in (`cwd`), never a path from
+Which folder, and safety: as for Git, the folder is the one Claude last reported working in (`cwd`) — or, for the
+command, the folder Claude ran it in — never a path from
 the request; before the first hook event it is unknown and the page says so. A document path must be a relative,
 `..`-free name ending in `.md`/`.markdown`; it is joined to that folder and read only if no component is a symlink
 (`realpath` leaves it unchanged, `O_NOFOLLOW` on the open, a regular-file check on the fd), the same gate Git's file

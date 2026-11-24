@@ -6816,9 +6816,14 @@ class TestDocPlugin(unittest.TestCase):
             def session(self, name):
                 return {"session": {"cwd": test.cwd}} if name == "s" else None
 
+            def command(self, fn):
+                test.command_fn = fn
+                return fn
+
             def log(self, msg):
                 pass
 
+        self.command_fn = None
         self.mod.setup(G())
 
     def write(self, rel, text):
@@ -6845,20 +6850,36 @@ class TestDocPlugin(unittest.TestCase):
         with open(os.path.join(self.dir, rel), encoding="utf-8") as f:
             return json.load(f)
 
+    def cmd(self, *args, cwd=None):
+        c = type("C", (), {"args": list(args), "session": "s", "cwd": cwd or self.dir})()
+        return self.command_fn(c)
+
+    def cmd_ok(self, *args, **kw):
+        r = self.cmd(*args, **kw)
+        self.assertIsInstance(r, str, r)   # a plain string is a status-0 success
+        return r
+
+    def cmd_err(self, *args, **kw):
+        r = self.cmd(*args, **kw)
+        self.assertIsInstance(r, tuple, r)   # (status, text) with a non-zero status
+        self.assertNotEqual(r[0], 0, r)
+        return r[0], r[1]
+
     # ---- listing
-    def test_list_finds_markdown_and_skips_noise(self):
+    def test_list_finds_markdown_with_counts_and_skips_noise(self):
         self.write("a.md", "# A")
         self.write("sub/b.markdown", "# B")
-        self.write("a.notes.json", json.dumps({"doc": "a.md", "comments": []}))
+        self.write("a.notes.json", json.dumps({"doc": "a.md", "comments": [
+            {"id": "abc123", "author": "claude", "body": "one"}, {"id": "def456", "author": "you", "body": "two"}]}))
         self.write(".git/c.md", "hidden")
         self.write(".secret/d.md", "hidden dir")
         self.write("node_modules/e.md", "dep")
         self.write("notes.txt", "not markdown")
         r = self.ok(self.call("GET", "list"))
-        paths = {f["path"]: f["notes"] for f in r["files"]}
-        self.assertEqual(set(paths), {"a.md", "sub/b.markdown"})
-        self.assertTrue(paths["a.md"])            # has a sidecar
-        self.assertFalse(paths["sub/b.markdown"])
+        counts = {f["path"]: f["count"] for f in r["files"]}
+        self.assertEqual(set(counts), {"a.md", "sub/b.markdown"})
+        self.assertEqual(counts["a.md"], 2)            # two usable notes in its sidecar
+        self.assertEqual(counts["sub/b.markdown"], 0)
 
     def test_list_unknown_folder_and_session(self):
         self.cwd = None
@@ -6886,15 +6907,14 @@ class TestDocPlugin(unittest.TestCase):
         self.assertEqual(again["comments"][0]["body"], "Is Friday realistic?")
         self.assertIsNone(again["notes_error"])
 
-    def test_reply_resolve_remove(self):
+    def test_reply_and_remove(self):
         self.write("plan.md", "# Plan\n")
         cid = self.ok(self.call("POST", "comment", path="plan.md", quote="Plan", prefix="", body="note"))["comment"]["id"]
         rep = self.ok(self.call("POST", "reply", path="plan.md", id=cid, body="a reply"))["comment"]
         self.assertEqual([(x["author"], x["body"]) for x in rep["replies"]], [("you", "a reply")])
-        res = self.ok(self.call("POST", "resolve", path="plan.md", id=cid, resolved=True))["comment"]
-        self.assertTrue(res["resolved"])
-        self.assertTrue(self.ok(self.call("GET", "read", path="plan.md"))["comments"][0]["resolved"])
-        self.ok(self.call("POST", "remove", path="plan.md", id=cid))
+        self.assertNotIn("resolved", rep)                 # notes are ephemeral: there is no resolved state
+        self.assertNotIn(("POST", "resolve"), self.routes)   # and no resolve route
+        self.ok(self.call("POST", "remove", path="plan.md", id=cid))   # "Resolve" in the UI calls remove
         self.assertEqual(self.ok(self.call("GET", "read", path="plan.md"))["comments"], [])
         self.assertEqual(self.bad(self.call("POST", "reply", path="plan.md", id=cid, body="x"))[0], 404)
 
@@ -6937,14 +6957,14 @@ class TestDocPlugin(unittest.TestCase):
         self.assertEqual([x["body"] for x in c], ["good"])
 
     def test_malformed_replies_never_crash(self):
-        # A sidecar whose `replies` is a truthy non-list (dict/int/True) must not make a route raise (500); it is
-        # ignored. Also exercises a mutation, which re-cleans the comment after writing — a crash there would 500
-        # *after* the on-disk change.
+        # A sidecar whose `replies` is a truthy non-list (dict/int/True) must not make clean_comment raise (which,
+        # unhandled, is a 500); it is ignored on read. A mutation that touches such a note fails cleanly (400), never
+        # with an unhandled crash.
         self.write("plan.md", "# Plan\n")
         self.write("plan.notes.json", json.dumps({"doc": "plan.md", "comments": [
             {"id": "abcdef", "author": "you", "body": "x", "replies": {"oops": 1}}]}))
         self.assertEqual(self.ok(self.call("GET", "read", path="plan.md"))["comments"][0]["replies"], [])
-        self.ok(self.call("POST", "resolve", path="plan.md", id="abcdef", resolved=True))
+        self.assertEqual(self.bad(self.call("POST", "reply", path="plan.md", id="abcdef", body="hi"))[0], 400)
 
     # ---- path safety
     def test_paths_outside_the_folder_and_non_markdown_are_refused(self):
@@ -6967,6 +6987,39 @@ class TestDocPlugin(unittest.TestCase):
 
     def test_comment_on_missing_document_is_refused(self):
         self.assertEqual(self.bad(self.call("POST", "comment", path="ghost.md", quote="q", prefix="", body="n"))[0], 404)
+
+    # ---- the `grovy x doc note` command (how the session's Claude adds notes)
+    def test_command_adds_a_claude_note(self):
+        self.write("plan.md", "# Plan\n\nShip on Friday.\n")
+        out = self.cmd_ok("note", "plan.md", "--body", "Looks good", "--quote", "Ship on Friday")
+        self.assertIn("Added a note", out)
+        c = self.ok(self.call("GET", "read", path="plan.md"))["comments"]
+        self.assertEqual((c[0]["author"], c[0]["body"], c[0]["quote"]), ("claude", "Looks good", "Ship on Friday"))
+
+    def test_command_rejects_bad_input(self):
+        self.write("plan.md", "# Plan\n")
+        self.assertEqual(self.cmd_err("note")[0], 2)                                   # no FILE
+        self.assertEqual(self.cmd_err("note", "plan.md")[0], 2)                        # no --body
+        self.assertEqual(self.cmd_err("note", "plan.md", "--body", "x", "--bogus")[0], 2)  # unknown option
+        self.cmd_err("note", "plan.txt", "--body", "x")                               # not Markdown
+        self.cmd_err("note", "../escape.md", "--body", "x")                           # escapes the folder
+        self.cmd_err("note", "missing.md", "--body", "x")                             # no such document
+        self.assertEqual(self.ok(self.call("GET", "read", path="plan.md"))["comments"], [])   # nothing written
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_sidecar_is_git_excluded_on_first_write(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True,
+                       env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"})
+        excl = os.path.join(self.dir, ".git", "info", "exclude")
+        self.write("plan.md", "# Plan\n")
+        self.ok(self.call("POST", "comment", path="plan.md", quote="Plan", prefix="", body="n"))
+        with open(excl, encoding="utf-8") as f:
+            self.assertIn("*.notes.json", f.read().splitlines())
+        # a second new sidecar doesn't duplicate the pattern
+        self.write("plan2.md", "# P2\n")
+        self.ok(self.call("POST", "comment", path="plan2.md", quote="P2", prefix="", body="n"))
+        with open(excl, encoding="utf-8") as f:
+            self.assertEqual(f.read().count("*.notes.json"), 1)
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

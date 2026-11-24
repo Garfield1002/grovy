@@ -1,7 +1,7 @@
 """grovy's built-in document-notes plugin: comments and notes on a Markdown file a session works in, for
 extensions/doc.js (⋯ → Document notes). You write the Markdown yourself; grovy never changes it. The notes live in a
-sidecar JSON file next to the document, so they are plain text, git-trackable, and editable in any editor — and the
-session's Claude can read and add them with its ordinary file tools.
+sidecar JSON file next to the document, so they are plain text and editable in any editor — and the session's Claude
+can read them with its ordinary file tools and add its own with `grovy x doc note`.
 
 A document `plan.md` keeps its notes in `plan.notes.json` beside it:
 
@@ -9,37 +9,44 @@ A document `plan.md` keeps its notes in `plan.notes.json` beside it:
      "comments": [
        {"id": "7f3a1c", "author": "you"|"claude", "quote": "exact passage selected from the document",
         "prefix": "a little of the text just before the quote (disambiguates a repeated passage; may be empty)",
-        "body": "the note (Markdown)", "created": 1764000000, "resolved": false,
+        "body": "the note (Markdown)", "created": 1764000000,
         "replies": [{"author": "claude", "body": "..", "created": 1764000100}]}]}
 
 A note is anchored to the quoted passage, not a line number, so it survives edits to the Markdown; a passage that no
-longer appears in the document is shown as "unanchored" rather than moved to the wrong place.
+longer appears in the document is shown as "unanchored" rather than moved to the wrong place. Notes are ephemeral:
+there is no "resolved" state — you clear a note (addressed, or not wanted) and it's gone. The sidecar is kept out of
+`git status` (added to the repo's local, never-committed `.git/info/exclude`) the first time grovy writes one.
 
 Routes (behind grovy's login, called with grovy.api() from the page):
-    GET  /api/x/doc/list?session=S                     -> the Markdown files under the session's folder
-    GET  /api/x/doc/read?session=S&path=P              -> one document's text and its notes
+    GET  /api/x/doc/list?session=S                    -> the Markdown files under the session's folder, with note counts
+    GET  /api/x/doc/read?session=S&path=P             -> one document's text and its notes
     POST /api/x/doc/comment {session, path, quote, prefix, body}  -> add a note (author "you")
     POST /api/x/doc/reply   {session, path, id, body}             -> reply to a note (author "you")
-    POST /api/x/doc/resolve {session, path, id, resolved}         -> mark a note resolved or reopen it
     POST /api/x/doc/remove  {session, path, id}                   -> delete a note
 
+Command (run by the session's Claude, so it can add notes without hand-editing JSON):
+    grovy x doc note FILE --body TEXT [--quote TEXT] [--prefix TEXT]   -> add a note (author "claude")
+
 Safety (docs/DESIGN.md, "Document notes", has the reasons): files are only ever read from, and the sidecar only ever
-written to, inside the folder Claude last reported working in — never a path from the request. A path is a relative,
-`..`-free name ending in .md/.markdown; it is joined to that folder and must resolve with no symlink component, so a
-link can't redirect the read or write outside the tree (the same gate extensions/git.js's file view uses). Reads use
-O_NOFOLLOW and the sidecar is written atomically (a temp file, then rename), replacing any symlink left in its place.
-A plugin of your own named doc.py (~/.config/grovy/plugins/) replaces this one.
+written to, inside the folder the session works in (routes) or the folder Claude ran the command in — never a path
+escaping it. A path is a relative, `..`-free name ending in .md/.markdown; it is joined to that folder and must
+resolve with no symlink component, so a link can't redirect the read or write outside the tree (the same gate
+extensions/git.js's file view uses). Reads use O_NOFOLLOW and the sidecar is written atomically (a temp file, then
+rename), replacing any symlink left in its place. A plugin of your own named doc.py (~/.config/grovy/plugins/)
+replaces this one.
 """
 import json
 import os
 import re
 import secrets
 import stat
+import subprocess
 import threading
 import time
 
 MD_EXT = (".md", ".markdown")
 NOTES_SUFFIX = ".notes.json"
+EXCLUDE_PATTERN = "*.notes.json"
 FILES_MAX = 500              # Markdown files listed for one folder
 WALK_ENTRIES_MAX = 20000     # directory entries scanned before the walk gives up (a huge tree)
 DOC_MAX = 512 * 1024         # bytes of a document sent to the page
@@ -49,11 +56,12 @@ REPLIES_MAX = 200            # replies kept on one note
 QUOTE_MAX = 4000             # characters of an anchored passage
 PREFIX_MAX = 120             # characters of disambiguating text before the passage
 BODY_MAX = 16 * 1024         # characters of one note or reply
+GIT_TIMEOUT = 5              # seconds for the one `git rev-parse` used to find the exclude file
 ID_RE = re.compile(r"[0-9a-f]{6,32}")
 SKIP_DIRS = {".git", "node_modules", ".hg", ".svn", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache",
              ".pytest_cache", "dist", "build", ".next", ".cache"}
 
-# Writes serialize: two taps from the page (or a reply racing a resolve) each do read-modify-write on the sidecar, so
+# Writes serialize: two taps from the page (or a reply racing a delete) each do read-modify-write on the sidecar, so
 # without this the second could drop the first's change. Claude editing the file between turns is outside this and is
 # a documented limitation (DESIGN.md): the window is one request wide.
 WRITE_LOCK = threading.Lock()
@@ -141,7 +149,7 @@ def doc_rel(path):
 
 
 def load_notes(base, docrel):
-    """The sidecar's parsed contents (a dict with a `comments` list), ('', error message) if it won't parse, or
+    """The sidecar's parsed contents (a dict with a `comments` list), (None, error message) if it won't parse, or
     (None, None) if there is none. Never raises for a bad sidecar: the page shows the error so it can be fixed."""
     sidecar = notes_path_of(docrel)
     try:
@@ -167,6 +175,14 @@ def load_notes(base, docrel):
     return obj, None
 
 
+def author_of(a):
+    return "claude" if a == "claude" else "you"
+
+
+def num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
+
+
 def clean_comment(c):
     """One stored comment, as the page should see it: tolerant of hand-edited or Claude-written entries. Returns
     None for something that isn't a usable note (no id or no body)."""
@@ -187,16 +203,7 @@ def clean_comment(c):
     return {"id": cid, "author": author_of(c.get("author")),
             "quote": c.get("quote")[:QUOTE_MAX] if isinstance(c.get("quote"), str) else "",
             "prefix": c.get("prefix")[:PREFIX_MAX] if isinstance(c.get("prefix"), str) else "",
-            "body": body[:BODY_MAX], "created": num(c.get("created")),
-            "resolved": bool(c.get("resolved")), "replies": replies}
-
-
-def author_of(a):
-    return "claude" if a == "claude" else "you"
-
-
-def num(x):
-    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
+            "body": body[:BODY_MAX], "created": num(c.get("created")), "replies": replies}
 
 
 def comments_list(obj):
@@ -204,6 +211,60 @@ def comments_list(obj):
     if not obj:
         return []
     return [c for c in (clean_comment(x) for x in obj.get("comments", [])) if c][:COMMENTS_MAX]
+
+
+def note_count(base, docrel):
+    """How many usable notes a document has (0 if it has no sidecar). Only annotated files are parsed."""
+    if not os.path.exists(os.path.join(os.path.realpath(base), notes_path_of(docrel))):
+        return 0
+    obj, _ = load_notes(base, docrel)
+    return len(comments_list(obj))
+
+
+def make_comment(author, quote, prefix, body):
+    """A fresh note. `body` is already validated non-empty; quote/prefix are optional anchors."""
+    return {"id": secrets.token_hex(6), "author": author_of(author), "quote": (quote or "")[:QUOTE_MAX],
+            "prefix": (prefix or "")[:PREFIX_MAX], "body": body, "created": int(time.time()), "replies": []}
+
+
+def git_exclude_path(folder):
+    """The repo's local exclude file for `folder` (handles worktrees via `git rev-parse --git-path`), or None if it
+    isn't a git repo / git isn't available. `--git-path` runs no repo-configured program (no pager, hook or filter)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", LC_ALL="C")
+    try:
+        p = subprocess.run(["git", "-C", folder, "rev-parse", "--git-path", "info/exclude"],
+                           capture_output=True, text=True, env=env, timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = p.stdout.strip()
+    if p.returncode != 0 or not out:
+        return None
+    return out if os.path.isabs(out) else os.path.join(folder, out)
+
+
+def ensure_excluded(folder):
+    """Best-effort: keep the sidecar out of `git status` by adding `*.notes.json` to the repo's local, never-committed
+    exclude file. Never raises (a failure just means the file shows in git status). Called once, when a new sidecar is
+    created in `folder`."""
+    try:
+        path = git_exclude_path(folder)
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                existing = f.read()
+        except OSError:
+            existing = ""
+        if EXCLUDE_PATTERN in existing.splitlines():
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            if existing and not existing.endswith("\n"):
+                f.write("\n")
+            f.write(f"# grovy document notes (ephemeral; delete this line to track them)\n{EXCLUDE_PATTERN}\n")
+    except OSError:
+        pass
 
 
 def setup(grovy):
@@ -254,7 +315,7 @@ def setup(grovy):
                     break
                 if is_md(f) and not f.startswith("."):
                     rel = os.path.relpath(os.path.join(root, f), base_real)
-                    found.append({"path": rel, "notes": os.path.exists(os.path.join(base_real, notes_path_of(rel)))})
+                    found.append({"path": rel, "count": note_count(base_real, rel)})
             if cut:
                 break
         found.sort(key=lambda e: e["path"].lower())
@@ -274,6 +335,32 @@ def setup(grovy):
         obj, err = load_notes(cwd, rel)
         return {"path": rel, "text": text, "truncated": cut, "comments": comments_list(obj), "notes_error": err}
 
+    def write_notes(cwd, rel, obj):
+        sidecar = notes_path_of(rel)
+        base_real = os.path.realpath(cwd)
+        full = os.path.join(base_real, sidecar)
+        parent = os.path.dirname(full)
+        if os.path.realpath(parent) != parent:   # a symlinked folder would place the write outside the tree
+            raise NotFound("can't write notes here")
+        data = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
+        if len(data) > NOTES_MAX:
+            raise BadRequest(f"the notes would be larger than {NOTES_MAX // 1024} KB")
+        new = not os.path.lexists(full)
+        tmp = full + f".tmp.{secrets.token_hex(6)}"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, full)   # rename replaces any symlink sitting at the sidecar name with the real file
+        except OSError as e:
+            try:   # a failed open, write or rename must not leave the temp file behind
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise DocError(f"can't write the notes: {e}")
+        if new:
+            ensure_excluded(parent)   # keep *.notes.json out of git status, best-effort
+
     def mutate(cwd, rel, change):
         """Read-modify-write the sidecar under WRITE_LOCK: load it (fresh, so a concurrent change isn't lost),
         hand `change` the comments list to edit, and write it back atomically. `change` returns a value to pass on."""
@@ -292,28 +379,12 @@ def setup(grovy):
             write_notes(cwd, rel, obj)
             return out
 
-    def write_notes(cwd, rel, obj):
-        sidecar = notes_path_of(rel)
-        base_real = os.path.realpath(cwd)
-        full = os.path.join(base_real, sidecar)
-        parent = os.path.dirname(full)
-        if os.path.realpath(parent) != parent:   # a symlinked folder would place the write outside the tree
-            raise NotFound("can't write notes here")
-        data = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
-        if len(data) > NOTES_MAX:
-            raise BadRequest(f"the notes would be larger than {NOTES_MAX // 1024} KB")
-        tmp = full + f".tmp.{secrets.token_hex(6)}"
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            os.replace(tmp, full)   # rename replaces any symlink sitting at the sidecar name with the real file
-        except OSError as e:
-            try:   # a failed open, write or rename must not leave the temp file behind
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise DocError(f"can't write the notes: {e}")
+    def append(comments, author, quote, prefix, body):
+        if len(comments) >= COMMENTS_MAX:
+            raise BadRequest(f"this document already has {COMMENTS_MAX} notes")
+        c = make_comment(author, quote, prefix, body)
+        comments.append(c)
+        return c
 
     def find(comments, cid):
         if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
@@ -338,16 +409,7 @@ def setup(grovy):
         quote = args.get("quote") if isinstance(args.get("quote"), str) else ""
         prefix = args.get("prefix") if isinstance(args.get("prefix"), str) else ""
         body = text_arg(args, "body", BODY_MAX, "the note")
-
-        def change(comments):
-            if len(comments) >= COMMENTS_MAX:
-                raise BadRequest(f"this document already has {COMMENTS_MAX} notes")
-            c = {"id": secrets.token_hex(6), "author": "you", "quote": quote[:QUOTE_MAX],
-                 "prefix": prefix[:PREFIX_MAX], "body": body, "created": int(time.time()),
-                 "resolved": False, "replies": []}
-            comments.append(c)
-            return c
-        return {"comment": clean_comment(mutate(cwd, rel, change))}
+        return {"comment": clean_comment(mutate(cwd, rel, lambda cs: append(cs, "you", quote, prefix, body)))}
 
     @grovy.route("POST", "reply")
     @answer
@@ -366,26 +428,55 @@ def setup(grovy):
             return c
         return {"comment": clean_comment(mutate(cwd, rel, change))}
 
-    @grovy.route("POST", "resolve")
-    @answer
-    def set_resolved(cwd, args):
-        rel = doc_rel(args.get("path"))
-        resolved = bool(args.get("resolved"))
-
-        def change(comments):
-            c = find(comments, args.get("id"))
-            c["resolved"] = resolved
-            return c
-        return {"comment": clean_comment(mutate(cwd, rel, change))}
-
     @grovy.route("POST", "remove")
     @answer
     def remove_comment(cwd, args):
         rel = doc_rel(args.get("path"))
 
         def change(comments):
-            c = find(comments, args.get("id"))
-            comments.remove(c)
+            comments.remove(find(comments, args.get("id")))
             return True
         mutate(cwd, rel, change)
         return {"ok": True}
+
+    USAGE = "usage: grovy x doc note FILE --body TEXT [--quote TEXT] [--prefix TEXT]"
+
+    @grovy.command
+    def doc_command(cmd):
+        """`grovy x doc note ...`, for the session's Claude to add a note without hand-editing JSON (author "claude").
+        Resolves FILE against the folder the command ran in, with the same path safety as the routes."""
+        args = cmd.args
+        if not args or args[0] != "note":
+            return 2, USAGE
+        opts, positional, rest, i = {"body": None, "quote": "", "prefix": ""}, [], args[1:], 0
+        while i < len(rest):
+            a = rest[i]
+            if a in ("--body", "--quote", "--prefix"):
+                if i + 1 >= len(rest):
+                    return 2, f"{a} needs a value\n{USAGE}"
+                opts[a[2:]], i = rest[i + 1], i + 2
+            elif a.startswith("--"):
+                return 2, f"unknown option {a}\n{USAGE}"
+            else:
+                positional.append(a)
+                i += 1
+        if len(positional) != 1:
+            return 2, f"give exactly one FILE to annotate\n{USAGE}"
+        if not opts["body"] or not opts["body"].strip():
+            return 2, f"--body is required (the note text)\n{USAGE}"
+        if len(opts["body"]) > BODY_MAX:
+            return 2, f"the note is too long (over {BODY_MAX} characters)"
+        base = cmd.cwd
+        if not base or not os.path.isdir(base):
+            return 2, "couldn't tell which folder this ran in"
+        want = os.path.relpath(positional[0], base) if os.path.isabs(positional[0]) else positional[0]
+        try:
+            rel = doc_rel(want)
+            c = mutate(base, rel, lambda cs: append(cs, "claude", opts["quote"], opts["prefix"], opts["body"]))
+        except NotFound as e:
+            return 1, f"doc: {e} (the file must be a Markdown file in this folder)"
+        except DocError as e:
+            return 1, f"doc: {e}"
+        n = note_count(base, rel)
+        return (f"Added a note to {rel} (id {c['id']}; {n} note{'s' if n != 1 else ''} now). "
+                f"The user reads and replies to it in grovy under ⋯ → Document notes.")

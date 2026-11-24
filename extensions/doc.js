@@ -33,7 +33,6 @@ grovy.extension("doc", grovy => {
 .doc-note { border:1px solid var(--line); border-left:3px solid var(--warn); border-radius:10px; padding:9px 11px;
   background:var(--card); }
 .doc-note.you { border-left-color:var(--busy); } .doc-note.claude { border-left-color:var(--acc); }
-.doc-note.done { opacity:.6; border-left-color:var(--faint); }
 .doc-note.orphan { border-left-style:dashed; }
 .doc-note.flash { box-shadow:0 0 0 3px color-mix(in srgb, var(--warn) 55%, transparent); }
 .doc-meta { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--mut); margin-bottom:4px; }
@@ -111,10 +110,10 @@ grovy.extension("doc", grovy => {
     }
     return hits[0];
   }
-  function anchor(body, comments, onClick) {   // wrap each unresolved note's passage; returns Map(id -> [marks])
+  function anchor(body, comments, onClick) {   // wrap each note's passage; returns Map(id -> [marks])
     const marks = new Map();
     for (const c of comments) {
-      if (c.resolved || !c.quote) continue;
+      if (!c.quote) continue;
       const {nodes, full} = scan(body);         // re-scanned per note: an earlier wrap changed the tree
       const H = collapse(full), q = collapse(c.quote).t, pre = collapse(c.prefix || "").t.slice(-PREFIX_MAX);
       const at = occurrence(H.t, q, pre);
@@ -183,17 +182,13 @@ grovy.extension("doc", grovy => {
   }
 
   function noteCard(c, anchored, scrollToMark) {
-    const act = (label, fn, danger) => h("button", danger ? {class: "danger", onclick: fn} : {onclick: fn}, label);
-    const resolve = async () => { try { await call("resolve", {session, path, id: c.id, resolved: !c.resolved}); } catch (e) { return grovy.say(e.message); } reload(true); };
-    const remove = async () => {
-      if (!await grovy.ask("Delete this note?", "Delete", {danger: true})) return;
+    const resolve = async () => {   // ephemeral: resolving a note just clears it (addressed, or not wanted)
       try { await call("remove", {session, path, id: c.id}); } catch (e) { return grovy.say(e.message); }
       reload(true);
     };
-    return h("div", {class: "doc-note " + c.author + (c.resolved ? " done" : "") + (anchored ? "" : " orphan"), "data-id": c.id},
+    return h("div", {class: "doc-note " + c.author + (anchored ? "" : " orphan"), "data-id": c.id},
       h("div", {class: "doc-meta"}, h("b", {}, who(c.author)), h("span", {}, age(c.created)),
-        c.resolved ? h("span", {class: "doc-tag"}, "resolved") : null,
-        !anchored && !c.resolved && c.quote ? h("span", {class: "doc-tag", title: "Its passage isn't in the document any more"}, "unanchored") : null),
+        !anchored && c.quote ? h("span", {class: "doc-tag", title: "Its passage isn't in the document any more"}, "unanchored") : null),
       c.quote ? h("div", {class: "doc-quote", onclick: () => scrollToMark(c.id), title: anchored ? "Show in the document" : "This passage isn't in the document any more"},
         "“", c.quote.slice(0, 200), c.quote.length > 200 ? "…" : "", "”") : null,
       h("div", {class: "doc-nbody"}, md(c.body, {widgets: false})),
@@ -201,9 +196,8 @@ grovy.extension("doc", grovy => {
         h("div", {class: "doc-meta"}, h("b", {}, who(r.author)), h("span", {}, age(r.created))),
         h("div", {class: "doc-nbody"}, md(r.body, {widgets: false})))),
       h("div", {class: "doc-acts"},
-        act("Reply", () => { compose = {reply: c.id}; render(); }),
-        act(c.resolved ? "Reopen" : "Resolve", resolve),
-        act("Delete", remove, true)));
+        h("button", {onclick: () => { compose = {reply: c.id}; render(); }}, "Reply"),
+        h("button", {onclick: resolve, title: "Clear this note — it's handled"}, "Resolve")));
   }
 
   function addNote() {
@@ -228,22 +222,47 @@ grovy.extension("doc", grovy => {
     const marks = anchor(body, comments, id => {
       const card = document.querySelector(`.doc-rail .doc-note[data-id="${id}"]`); if (card) flash(card);
     });
-    const live = comments.filter(c => !c.resolved), done = comments.filter(c => c.resolved);
     const anchored = c => marks.has(c.id);
     const rail = h("div", {class: "doc-rail"},
       compose ? composeBox() : null,
       state.notes_error ? note("Notes file problem: " + state.notes_error, "doc-warn") : null,
       state.truncated ? note("The document was truncated (it's large).", "doc-warn") : null,
       !comments.length && !compose ? h("div", {class: "doc-empty"}, "No notes yet. Select a passage and tap Add note, or ask Claude to review this file.") : null,
-      ...live.map(c => noteCard(c, anchored(c), scrollToMark)),
-      done.length ? h("div", {class: "doc-meta", style: "margin-top:6px"}, h("b", {}, "Resolved (" + done.length + ")")) : null,
-      ...done.map(c => noteCard(c, anchored(c), scrollToMark)));
+      ...comments.map(c => noteCard(c, anchored(c), scrollToMark)));
     grovy.sheet(h("div", {class: "doc-view"},
       head(h("button", {class: "doc-btn pri", onclick: addNote, title: "Comment on the selected passage"}, "＋ Add note")),
       h("div", {class: "doc-cols"}, body, rail)));
+    sig = signature(state);
   }
 
   function openDoc(s, p) { session = s; path = p; state = null; compose = null; reload(false); }
+
+  // ---- live refresh (Claude -> me): Claude writing the sidecar is a tool call, which already fires an event on the
+  // stream the page listens to; on that event we re-read and show the new notes. No background polling — it reacts to
+  // the session doing something. It never interrupts you: skipped while you compose or have text selected, and it
+  // re-renders only when the notes or text actually changed.
+  let sig = "", liveTimer = 0;
+  const signature = st => st ? (st.text || "").length + "|" + JSON.stringify(st.comments || []) : "";
+  const docOpen = () => !!document.querySelector(".doc-view");
+  function busy() {
+    if (compose) return true;
+    const s = window.getSelection(), b = document.querySelector(".doc-body");
+    return !!(s && !s.isCollapsed && s.rangeCount && b && b.contains(s.getRangeAt(0).commonAncestorContainer) && s.toString().trim());
+  }
+  async function liveRefresh() {
+    if (!docOpen() || session !== grovy.session || busy()) return;
+    let fresh;
+    try { fresh = await call("read", {session, path, _: Date.now()}); } catch (e) { return; }
+    if (!docOpen() || session !== grovy.session || busy() || signature(fresh) === sig) return;
+    const sc = scroller() ? scroller().scrollTop : 0;
+    state = fresh;
+    try { render(); } catch (e) { return; }
+    if (scroller()) scroller().scrollTop = sc;
+  }
+  grovy.on("update", st => {   // st is the open session's state; debounce so a burst of tool calls refreshes once
+    if (!st || st.name !== session || !docOpen() || liveTimer) return;
+    liveTimer = setTimeout(() => { liveTimer = 0; liveRefresh(); }, 1200);
+  });
 
   // ---- entry: ⋯ → Document notes
   async function open() {
@@ -257,7 +276,7 @@ grovy.extension("doc", grovy => {
     if (r.dir === null) return grovy.sheet(h("h2", {}, "Document notes"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
     if (!r.files.length) return grovy.sheet(h("h2", {}, "Document notes"), note("No Markdown (.md) files under this session's folder."));
     const picker = grovy.picker({items: r.files, title: f => f.path, search: f => f.path,
-      sub: f => f.notes ? "has notes" : "", onPick: f => openDoc(s, f.path)});
+      sub: f => f.count ? f.count + (f.count > 1 ? " notes" : " note") : "", onPick: f => openDoc(s, f.path)});
     grovy.sheet(h("h2", {}, "Document notes"),
       note("Pick a Markdown file to read and comment on." + (r.truncated ? " (Only the first files are listed.)" : "")),
       picker);

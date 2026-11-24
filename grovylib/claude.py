@@ -147,10 +147,9 @@ phone as they go. Python: `import grovy` (on PYTHONPATH; does nothing outside gr
 Shell: `cmd | GROVY tail --title T`, `GROVY progress KEY N --max M [--done]`, `GROVY note TEXT`. Use these in \
 scripts you write to run, not in the user's code unless asked.
 Document review: if the user asks you to comment on, review or leave notes in a Markdown file (NAME.md), don't edit \
-the file — they write it. Add each note to the sidecar NAME.notes.json beside it (create it if absent), which they \
-see and reply to in grovy (⋯ → Document notes). Shape: {"doc":"NAME.md","comments":[{"id":"a1b2c3","author":"claude",\
-"quote":"the passage the note is about, as it reads (no Markdown punctuation)","body":"the note","created":<unix \
-seconds>,"resolved":false,"replies":[]}]}. Read NAME.notes.json to see the user's own notes; keep it valid JSON."""
+the file — they write it. Add each note with `GROVY x doc note NAME.md --body "the note" [--quote "the passage it is \
+about, quoted as it reads, no Markdown punctuation"]`; grovy stores it beside the file in NAME.notes.json, where the \
+user reads and replies to it (⋯ → Document notes). Read NAME.notes.json (plain JSON) to see the user's own notes."""
 
 GROVY_BIN = os.path.join(core.HERE, "grovy")
 WIDGET_GUIDE = WIDGET_GUIDE.replace("GROVY ", shlex.quote(GROVY_BIN) + " ")

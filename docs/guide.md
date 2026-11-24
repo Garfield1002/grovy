@@ -78,9 +78,10 @@ normal question in the terminal is still there.
   and diff. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
   a link too — tap it to read that file's current contents.
 - **Document notes:** ⋯ → Document notes opens a Markdown file in the session's folder. You keep writing the file
-  yourself; here you highlight a passage and leave a comment, reply, or mark one resolved — and Claude can read your
-  notes and add its own (ask it to "review NAME.md and leave notes"). The notes are kept in a small file next to the
-  document, so they travel with it in git. Best on a wide screen, where the notes sit beside the text.
+  yourself; here you highlight a passage and leave a comment, reply, or clear it once it's handled. Ask Claude to
+  "review NAME.md and leave notes" and its notes appear beside the text as it writes them; your own notes just wait in
+  the file until you ask Claude to look. The notes live in a small file next to the document, kept out of `git status`
+  by default. Best on a wide screen, where the notes sit beside the text.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour
   codes such as `#3e5482` show a dot of the colour.
 
