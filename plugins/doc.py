@@ -245,26 +245,50 @@ def git_exclude_path(folder):
 
 def ensure_excluded(folder):
     """Best-effort: keep the sidecar out of `git status` by adding `*.notes.json` to the repo's local, never-committed
-    exclude file. Never raises (a failure just means the file shows in git status). Called once, when a new sidecar is
-    created in `folder`."""
+    exclude file. Never raises (a failure just means the file shows in git status). Called once, off the write lock,
+    when a new sidecar is created under `folder`.
+
+    `git rev-parse --git-path` computes the path lexically from (untrusted) git metadata, so a hostile repo could point
+    it at a symlink (`.git/info/exclude -> ~/.bashrc`) or a FIFO. We therefore open with O_NOFOLLOW (a symlinked
+    exclude file is refused, not followed), never create directories (a missing `info/` just means we skip, never a
+    write at a redirected path), and confirm a regular file on the fd — so this can only ever append to a real exclude
+    file that already sits where git put it."""
     try:
         path = git_exclude_path(folder)
         if not path:
             return
         try:
-            with open(path, encoding="utf-8") as f:
-                existing = f.read()
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
         except OSError:
-            existing = ""
-        if EXCLUDE_PATTERN in existing.splitlines():
-            return
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "a", encoding="utf-8") as f:
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write(f"# grovy document notes (ephemeral; delete this line to track them)\n{EXCLUDE_PATTERN}\n")
+            return   # a symlink at the final component (ELOOP), a missing info/ directory (ENOENT), a permission error
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return
+            existing = b""
+            while len(existing) <= 1_000_000:   # an enormous exclude file: leave it well alone
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                existing += chunk
+            else:
+                return
+            if EXCLUDE_PATTERN in existing.decode("utf-8", "replace").splitlines():
+                return
+            lead = b"" if (not existing or existing.endswith(b"\n")) else b"\n"
+            os.write(fd, lead + f"# grovy document notes (ephemeral; delete this line to track them)\n"
+                     f"{EXCLUDE_PATTERN}\n".encode("utf-8"))
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     except OSError:
         pass
+
+
+def sidecar_exists(base, docrel):
+    """Whether a document already has a sidecar (so a write to it isn't a first creation)."""
+    return os.path.exists(os.path.join(os.path.realpath(base), notes_path_of(docrel)))
 
 
 def setup(grovy):
@@ -345,7 +369,6 @@ def setup(grovy):
         data = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
         if len(data) > NOTES_MAX:
             raise BadRequest(f"the notes would be larger than {NOTES_MAX // 1024} KB")
-        new = not os.path.lexists(full)
         tmp = full + f".tmp.{secrets.token_hex(6)}"
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -358,8 +381,6 @@ def setup(grovy):
             except OSError:
                 pass
             raise DocError(f"can't write the notes: {e}")
-        if new:
-            ensure_excluded(parent)   # keep *.notes.json out of git status, best-effort
 
     def mutate(cwd, rel, change):
         """Read-modify-write the sidecar under WRITE_LOCK: load it (fresh, so a concurrent change isn't lost),
@@ -409,7 +430,11 @@ def setup(grovy):
         quote = args.get("quote") if isinstance(args.get("quote"), str) else ""
         prefix = args.get("prefix") if isinstance(args.get("prefix"), str) else ""
         body = text_arg(args, "body", BODY_MAX, "the note")
-        return {"comment": clean_comment(mutate(cwd, rel, lambda cs: append(cs, "you", quote, prefix, body)))}
+        fresh = not sidecar_exists(cwd, rel)
+        out = mutate(cwd, rel, lambda cs: append(cs, "you", quote, prefix, body))
+        if fresh:
+            ensure_excluded(cwd)   # off the write lock: it shells out to git
+        return {"comment": clean_comment(out)}
 
     @grovy.route("POST", "reply")
     @answer
@@ -472,11 +497,14 @@ def setup(grovy):
         want = os.path.relpath(positional[0], base) if os.path.isabs(positional[0]) else positional[0]
         try:
             rel = doc_rel(want)
+            fresh = not sidecar_exists(base, rel)
             c = mutate(base, rel, lambda cs: append(cs, "claude", opts["quote"], opts["prefix"], opts["body"]))
         except NotFound as e:
             return 1, f"doc: {e} (the file must be a Markdown file in this folder)"
         except DocError as e:
             return 1, f"doc: {e}"
+        if fresh:
+            ensure_excluded(base)
         n = note_count(base, rel)
         return (f"Added a note to {rel} (id {c['id']}; {n} note{'s' if n != 1 else ''} now). "
                 f"The user reads and replies to it in grovy under ⋯ → Document notes.")

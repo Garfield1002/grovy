@@ -7021,6 +7021,26 @@ class TestDocPlugin(unittest.TestCase):
         with open(excl, encoding="utf-8") as f:
             self.assertEqual(f.read().count("*.notes.json"), 1)
 
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_git_exclude_wont_follow_a_symlinked_exclude_file(self):
+        # A hostile repo could symlink .git/info/exclude at a file outside the tree (e.g. ~/.bashrc); the exclude
+        # write must not follow it. The note itself still succeeds.
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True,
+                       env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"})
+        victim = os.path.join(tempfile.mkdtemp(dir=TMP), "victim")
+        with open(victim, "w") as f:
+            f.write("ORIGINAL")
+        excl = os.path.join(self.dir, ".git", "info", "exclude")
+        os.makedirs(os.path.dirname(excl), exist_ok=True)
+        if os.path.lexists(excl):
+            os.remove(excl)
+        os.symlink(victim, excl)
+        self.write("plan.md", "# Plan\n")
+        self.ok(self.call("POST", "comment", path="plan.md", quote="Plan", prefix="", body="n"))
+        with open(victim, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "ORIGINAL")   # nothing written through the symlink, out of the tree
+        self.assertEqual(len(self.ok(self.call("GET", "read", path="plan.md"))["comments"]), 1)
+
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestDocAnchoring(unittest.TestCase):

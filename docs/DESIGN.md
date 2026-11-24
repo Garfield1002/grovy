@@ -761,8 +761,11 @@ notes sit in a column beside the document (`#sheet .panel:has(.doc-view)` widens
 * **Notes are ephemeral.** There is no "resolved" state: *Resolve* on a note deletes it (addressed, or not wanted) —
   the UI's one clear-it action is a `remove`. So nothing accumulates, and the sidecar is kept out of `git status`: the
   first time grovy writes one in a repo, it adds `*.notes.json` to the repo's local, never-committed `.git/info/exclude`
-  (found via `git rev-parse --git-path info/exclude`, so it is right for a worktree too). Best-effort — a failure just
-  means the file shows in `git status`.
+  (found via `git rev-parse --git-path info/exclude`, so it is right for a worktree too). `--git-path` computes that
+  path lexically from the repo's (untrusted) git metadata, so the exclude file is opened with `O_NOFOLLOW` and no
+  directory is created: a hostile repo that points `.git/info/exclude` at a symlink (say `~/.bashrc`) just makes grovy
+  skip, never follow it out of the tree. Best-effort, and done off the write lock (it shells out to git) — a failure
+  just means the file shows in `git status`.
 * The notes live in a **sidecar JSON file beside the document**: `plan.md` → `plan.notes.json` (a `.md`/`.markdown`
   extension is replaced, so it is `plan.notes.json`, not `plan.md.notes.json`). Plain text, editable in any editor.
   Shape: `{"doc": "plan.md", "comments": [{"id": "<6–32 hex>", "author": "you"|"claude", "quote": "...", "prefix":
