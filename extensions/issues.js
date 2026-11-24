@@ -11,7 +11,10 @@ grovy.extension("issues", grovy => {
 .iss-c { font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--bg); border-radius:8px; padding:8px 10px;
   margin:0 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:14em; overflow:auto; }
 .iss-meta { font-size:13px; color:var(--mut); margin:2px 0 12px; overflow-wrap:anywhere; }
-.iss-meta b { color:var(--fg); font-family:ui-monospace,monospace; font-weight:600; }`);
+.iss-meta b { color:var(--fg); font-family:ui-monospace,monospace; font-weight:600; }
+.iss-back { display:inline-flex; align-items:center; gap:2px; max-width:100%; margin:0 0 12px; padding:7px 14px 7px 10px;
+  border:1px solid var(--line); border-radius:99px; background:var(--card); color:var(--fg); font:inherit; font-size:14px;
+  font-weight:600; min-height:40px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }`);
   const base = p => p.replace(/\/+$/, "").split("/").pop() || p;
   const buttons = (...b) => h("div", {style: "display:flex;gap:10px;flex-wrap:wrap"}, ...b);
   const btn = (label, cls, run) => h("button", {class: "btn " + cls, onclick: run}, label);
@@ -26,10 +29,15 @@ grovy.extension("issues", grovy => {
     try { projects = (await grovy.api("/api/issues/projects")).projects; } catch (e) { return grovy.say(e.message); }
     if (!projects.length) return grovy.say("No project to start an issue in: an issue needs a git repository Claude " +
       "already trusts (run claude once in it on the computer, and accept its trust prompt).");
-    let picked = projects.length === 1 ? projects[0] : null, busy = false;   // one issue per tap, even if the text or project changes
+    // Two steps, so neither screen overflows a phone: first pick the project, then describe the issue (the text box
+    // wants the room, and the keyboard eats half the viewport). With only one project there's no choice, so it's
+    // skipped and the issue step opens straight away.
+    const several = projects.length > 1;
+    let picked = several ? null : projects[0], busy = false;   // one issue per tap, even if the text or project changes
     const ask = h("input", {type: "checkbox"});
     const note = h("div", {class: "note"});
     const start = h("button", {class: "btn allow", disabled: ""}, "Start");
+    const next = h("button", {class: "btn allow", disabled: ""}, "Next");
     // The message box, as its own component: same formatting, 📎 attachments and ✕; Ctrl/Cmd+Enter starts the issue,
     // like it sends a message. Attachments upload before the session exists (staging), and the first message names them.
     const box = grovy.promptBox({
@@ -47,7 +55,8 @@ grovy.extension("issues", grovy => {
     const valid = () => { start.disabled = busy || box.hasBusy() || !(picked && (box.input.value.trim() || box.attachments().length)); };
     const list = grovy.picker({
       items: projects, title: p => base(p.path), sub: p => `from ${p.base} · ${p.path}`, recent: p => p.recent,
-      selected: picked, placeholder: "Search projects…", onPick: p => { picked = p; valid(); }});
+      selected: picked, placeholder: "Search projects…", onPick: p => { picked = p; next.disabled = false; valid(); }});
+    next.onclick = () => issueStep();
     start.onclick = async () => {
       busy = true; valid(); note.className = "note"; note.textContent = "Making the worktree, starting Claude…";
       const words = box.outgoingText();   // the words plus any "Attached: <path>" lines, as the message box composes them
@@ -62,13 +71,21 @@ grovy.extension("issues", grovy => {
         else { note.className = "errline"; note.textContent = e.message; }
       } finally { busy = false; valid(); }
     };
+    const meta = () => h("p", {class: "iss-meta", style: "margin-top:0"}, "A branch in a worktree of its own, a " +
+      "session for it. When Claude has committed the fix, ⋯ → Finish issue merges it and cleans up.");
+    const projectStep = () => grovy.sheet(h("h2", {}, "New issue"), meta(),
+      h("div", {class: "lbl"}, "Project"), list, h("div", {class: "row"}, next));
+    function issueStep() {
+      // On a multi-project issue the chosen project rides along as a back pill: it names the pick and taps back to change it.
+      grovy.sheet(h("h2", {}, "New issue"),
+        several ? h("button", {class: "iss-back", onclick: projectStep}, "‹ ", base(picked.path)) : meta(),
+        h("div", {class: "lbl"}, "The issue"), box.el,
+        h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, start));
+      valid();
+      box.focus();
+    }
     valid();
-    grovy.sheet(h("h2", {}, "New issue"),
-      h("p", {class: "iss-meta", style: "margin-top:0"}, "A branch in a worktree of its own, a session for it. When " +
-        "Claude has committed the fix, ⋯ → Finish issue merges it and cleans up."),
-      h("div", {class: "lbl"}, "Project"), list, h("div", {class: "lbl"}, "The issue"), box.el,
-      h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, start));
-    box.focus();
+    if (several) projectStep(); else issueStep();
   }, {where: "new", sub: "A quick fix in a worktree of its own"});
 
   const draftRebase = base => `Rebase this branch onto ${base}, run the tests, and fix anything that breaks.`;
