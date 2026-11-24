@@ -93,7 +93,9 @@ document.addEventListener("DOMContentLoaded",()=>{
  pb.setAttachments([{path:"/t/a/z.txt",name:"z.txt",size:5}]);
  ok("pbox chip drawn", pb.el.querySelectorAll(".attc").length===1, pb.el.querySelectorAll(".attc").length);
  ok("pbox outgoing composes attachment", pb.outgoingText()==="do **it**\n\nAttached: /t/a/z.txt", JSON.stringify(pb.outgoingText()));
- pb.clearAll(); ok("pbox clear empties text and files", pb.input.value==="" && pb.attachments().length===0, JSON.stringify(pb.input.value)+" "+pb.attachments().length);
+ pb.input.value="again"; pb.clear.click();   // the ✕ clears the words but keeps the attachments
+ ok("pbox ✕ clears words, keeps files", pb.input.value==="" && pb.attachments().length===1, JSON.stringify(pb.input.value)+" "+pb.attachments().length);
+ pb.clearAll(); ok("pbox clearAll empties text and files", pb.input.value==="" && pb.attachments().length===0, JSON.stringify(pb.input.value)+" "+pb.attachments().length);
  const bad=R.filter(r=>!r.startsWith("PASS"));
  const v=document.createElement("pre"); v.id="verdict";
  v.style.cssText="position:fixed;inset:0;z-index:2147483647;margin:0;padding:8px;font-size:12px;background:"+(bad.length?"#ff0000":"#00ff00");

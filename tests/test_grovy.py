@@ -5380,6 +5380,9 @@ class TestHttp(unittest.TestCase):
             self.assertEqual((code, served), (200, b"\x89PNG data"))   # the chip thumbnail
             self.assertEqual(self.req("/api/issues/attachments", raw=b"x", headers={"Content-Type": "application/json"})[0], 415)
             self.assertEqual(self.req("/api/issues/attachments", raw=b"", headers={"Content-Type": "application/octet-stream"})[0], 400)
+            with mock.patch.object(uploads, "MAX_UPLOAD", 4):
+                self.assertEqual(self.req("/api/issues/attachments", raw=b"12345",
+                                          headers={"Content-Type": "application/octet-stream", "X-Filename": "x"})[0], 413)
 
     def test_attachment_thumbnails(self):
         top = os.path.join(tempfile.mkdtemp(dir=TMP), "grovy-t", "attachments")
