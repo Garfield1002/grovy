@@ -70,7 +70,9 @@ normal question in the terminal is still there.
 - **Issues:** ＋ → New issue (or Alt+N) starts Claude on one small fix in a copy of the project of its own (a git
   worktree, on a new branch). Pick the project from a searchable, sortable list, then say what to fix in the same box as the
   message box — same formatting, you can attach files, and Ctrl/Cmd+Enter starts it. When it has committed,
-  ⋯ → Finish issue shows the commits; one tap merges them into your main branch and cleans everything up.
+  ⋯ → Finish issue shows the commits; one tap merges them into your main branch and cleans everything up. When Claude's
+  answer sounds finished, a **Review · Finish issue** bar appears above the message box as a shortcut: Finish issue
+  opens that same merge sheet, and Review fills the box with a prompt asking Claude to double-check its work first.
 - **Report (for grovy itself):** press **Alt+R**, or hold two fingers on the screen for a moment, to paint over
   anything in grovy's own UI you don't like, add a line about what's wrong, and file it as an issue in your grovy
   repo; the agent gets a screenshot with your paint on it. It paints on top of what you were doing and leaves it untouched, so cancelling puts you right back.

@@ -437,7 +437,7 @@ class TestIssuesExtension(unittest.TestCase):
 class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.value = ""; }
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
   replaceChildren(...ks) { this.kids = []; this.append(...ks); }
-  focus() {} click() { if (this.onclick) this.onclick(); }
+  focus() {} click() { const f = this.onclick || this.attrs.onclick; if (f) f(); }   // onclick set as a property or via h(attrs)
   querySelectorAll(sel) { const out = [], walk = e => { for (const k of e.kids) if (k instanceof El) {
       if (k.tag === sel) out.push(k); walk(k); } }; walk(this); return out; } }
 const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t)};
@@ -449,11 +449,15 @@ let wideScreen = false;
 globalThis.fetch = () => Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})});
 let newIssue = null, pbOpts = null, pb = null, pickOpts = null;
 const keys = [];   // every grovy.key(combo, fn, opts) the extension registers
+const slotEl = new El("div");   // grovy.slot("composer"): where the finish/review bar is appended
+const onHandlers = {};   // grovy.on(name, fn): the update/route handlers the extension registers
+const drafts = [];   // each grovy.draft(text): what the Review button puts in the message box
 const apiCalls = [], sheets = [];   // sheets: each grovy.sheet(...) render, so a test can see which step is shown
 const btnLabels = kids => { const out = [], txt = e => e.kids.map(k => typeof k === "string" ? k : k instanceof El ? txt(k) : "").join("");
   const walk = n => { if (!(n instanceof El)) return; if (n.tag === "button") out.push(txt(n)); n.kids.forEach(walk); };
   kids.forEach(walk); return out; };
-const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async () => true,
+const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t); }, ask: async () => true,
+  slot() { return slotEl; }, on(name, fn) { (onHandlers[name] ||= []).push(fn); },
   menu(label, fn) { if (label === "New issue") newIssue = fn; },
   key(combo, fn, opts) { keys.push({combo, fn, opts}); },   // the Alt+N shortcut; the keydown handler itself is browser-tested
   picker(opts) { pickOpts = opts; return new El("div"); },   // main's searchable project list
@@ -572,6 +576,51 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async ()
         self.assertTrue(r["sameAsMenu"])       # it runs the same handler as ＋ → New issue
         self.assertEqual(r["label"], "New issue")   # and is named in the shortcuts list
         self.assertTrue(r["opened"])           # invoking it opens the New issue form
+
+    def test_finish_review_bar_shows_when_an_issue_answer_looks_done(self):
+        """Above the message box, issues.js shows a Review + Finish-issue bar — but only in an issue session whose last
+        answer (s.activity) reads like it's wrapped up. Review drafts an adversarial-review prompt naming the base;
+        Finish opens the same finish sheet the ⋯ menu does. A plain (non-issue) session never shows it."""
+        r = self.run_issues(r"""
+(async () => {
+  const bar = slotEl.kids.find(k => k.attrs.class && k.attrs.class.includes("iss-bar"));
+  const labels = () => btnLabels([bar]);
+  const fire = s => onHandlers.update.forEach(fn => fn(s));
+  const issue = (activity, extra = {}) => ({name: "issue-x", accepts_input: true, activity,
+    issue: {branch: "issue-x", base: "main", root: "/repo"}, ...extra});
+  // not an issue: never shown, whatever the answer says
+  fire({name: "s1", accepts_input: true, activity: "all done here", issue: null});
+  const nonIssue = bar.hidden;
+  // an issue, but the answer doesn't read as finished: still hidden
+  fire(issue("I updated the parser and added a test."));
+  const midway = bar.hidden;
+  // an issue whose answer reads as done: shown, with both buttons
+  fire(issue("Done — committed the fix on this branch."));
+  const doneHidden = bar.hidden, doneLabels = labels();
+  // Review drafts the adversarial-review prompt (naming the base branch); it doesn't send
+  bar.kids.find(b => btnLabels([b])[0] === "Review").click();
+  // Finish opens the finish sheet (reads the issue state, then renders) — the same path as the menu item
+  grovy.api = (path, body) => { apiCalls.push([path, body]); return Promise.resolve({branch: "issue-x",
+    base: "main", ahead: 1, behind: 0, commits: ["abc fix"], dirty: [], tip: "abc"}); };
+  bar.kids.find(b => btnLabels([b])[0] === "Finish issue").click();
+  await new Promise(r => setTimeout(r, 0));
+  // while Claude is working again (not accepting input) the bar hides, even on a done-looking answer
+  fire(issue("Done.", {accepts_input: false}));
+  const busyHidden = bar.hidden;
+  const finishApi = apiCalls.some(c => c[0] === "/api/issues/issue-x");
+  console.log(JSON.stringify({nonIssue, midway, doneHidden, doneLabels, drafts, busyHidden, finishApi,
+    sawFinishSheet: sheets.length > 0}));
+})();""")
+        self.assertTrue(r["nonIssue"])                 # a plain session never gets the bar
+        self.assertTrue(r["midway"])                   # an in-progress answer doesn't trigger it
+        self.assertFalse(r["doneHidden"])              # a "done"-looking answer shows it
+        self.assertEqual(r["doneLabels"], ["Review", "Finish issue"])
+        self.assertEqual(len(r["drafts"]), 1)          # Review drafts once (the user sends it), nothing auto-sent
+        self.assertIn("adversarial", r["drafts"][0])
+        self.assertIn("main", r["drafts"][0])          # the prompt names the base branch to review against
+        self.assertTrue(r["finishApi"])                # Finish reads the issue state, like ⋯ → Finish issue
+        self.assertTrue(r["sawFinishSheet"])           # and opens the finish sheet
+        self.assertTrue(r["busyHidden"])               # hidden again once Claude is no longer idle
 
 
 

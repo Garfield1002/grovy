@@ -976,6 +976,14 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   moves it, only from the commit it was checked against. Then the session is stopped and forgotten, and the worktree
   (`git worktree remove`, which refuses if anything changed since) and the branch (once checked to be in the base branch: `git branch -d` would check the branch your checkout has out) deleted.
   Nothing is pushed.
+* A **Review + Finish issue** bar sits just above the message box (the `composer` slot) in an issue's session, but only
+  while Claude is idle and accepting input *and* its last answer reads as wrapped up — a deliberately rough grep of
+  `s.activity` (the first ~200 chars of the last `Stop` message that `Store._set` keeps) for `done`/`finish`/`merg`/
+  `complete`/`ready` (`DONE_RE` in `issues.js`). It's a shortcut only, so a false positive or a miss costs nothing.
+  **Finish issue** opens the very same finish sheet the ⋯ menu does; **Review** drafts an adversarial-review prompt
+  (naming the base branch, asking for a subagent review of the diff) into the message box for you to send — it never
+  sends on its own. On a route change, or any update that no longer meets the test, the bar hides. Covered by
+  `TestIssuesExtension`.
 * **Report** (the built-in extension `extensions/report.js`, for bootstrapping grovy on itself) files an issue in
   grovy's *own* repo straight from a picture of the screen. `Alt+R`, or a two-finger press-and-hold anywhere (~0.55s; a
   finger moving over 12px, lifting, or the browser cancelling the touch drops it: fingers always jitter a little), opens a

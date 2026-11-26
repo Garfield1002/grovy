@@ -171,4 +171,29 @@ grovy.extension("issues", grovy => {
   }
   grovy.menu("Finish issue", finishSheet,
     {where: "session", section: "Session", when: state => !!(state && state.issue)});
+
+  // When Claude's last answer in an issue session reads like it's wrapped up, offer two shortcuts just above the
+  // message box: a review pass before merging, and the Finish-issue sheet itself. The "looks finished" test is a
+  // rough grep of that answer (grovy keeps the first ~200 chars as s.activity when a turn ends) — it's only a
+  // shortcut, so a false positive or miss costs nothing; the real merge still goes through the sheet above.
+  const DONE_RE = /\b(done|finish|merg|complete|ready)/i;
+  const review = baseBranch => `Before I finish this issue, run an adversarial review of the work on this branch. ` +
+    `Launch a subagent to review the full diff against ${baseBranch} with fresh, critical eyes: have it hunt for ` +
+    `correctness bugs, missed edge cases, regressions and anything out of step with the codebase, and report only ` +
+    `real problems — most serious first, no rubber-stamping. Then tell me what it found and fix anything that matters.`;
+  grovy.css(`
+.iss-bar { display:flex; gap:8px; margin:0 0 8px; }
+.iss-bar[hidden] { display:none; }
+.iss-bar .btn { flex:1; min-height:38px; font-size:13px; }`);
+  let open = null;   // {name, base} when the open session is an issue whose last answer looks finished, else null
+  const reviewBtn = btn("Review", "", () => { if (open) grovy.draft(review(open.base)); });
+  const finishBtn = btn("Finish issue", "allow", () => { if (open) finishSheet(open.name); });
+  const bar = h("div", {class: "iss-bar", hidden: ""}, reviewBtn, finishBtn);
+  grovy.slot("composer").append(bar);
+  grovy.on("route", () => { open = null; bar.hidden = true; });
+  grovy.on("update", s => {
+    const show = !!(s.issue && s.accepts_input && DONE_RE.test(s.activity || ""));
+    open = show ? {name: s.name, base: s.issue.base} : null;
+    bar.hidden = !show;
+  });
 }, {about: "＋ → New issue (Alt+N), ⋯ → Finish issue"});
