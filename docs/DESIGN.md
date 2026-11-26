@@ -925,7 +925,8 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   raises the whole block (pin a nested issue and its project comes up with it). Pins are a per-device view preference,
   kept by name in `localStorage` (`grovy-pins:sessions`); a name no longer in the list is ignored, *Remove from list*
   drops it, and *Rename* carries it to the new name. Nothing server-side changes, so pins differ between devices.
-* ＋ → New issue (home screen) lists the trusted projects that are git repositories (a main checkout, not a linked
+* ＋ → New issue (home screen), or the `Alt+N` shortcut (`grovy.key`, so it's listed under *Settings → Keyboard
+  shortcuts → From extensions*), lists the trusted projects that are git repositories (a main checkout, not a linked
   worktree), each with its default branch: origin's HEAD if it has one locally, else `main`, else `master`. Always that
   branch, whatever is checked out: an issue is a fix for the main line. The list is the same `grovy.picker` as New
   session's folders (search box plus a Recent ⇄ A–Z sort, Recent being each project's `project_mtime`), so a long

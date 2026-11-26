@@ -448,12 +448,14 @@ globalThis.matchMedia = q => ({matches: wideScreen});   // a test flips wideScre
 let wideScreen = false;
 globalThis.fetch = () => Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})});
 let newIssue = null, pbOpts = null, pb = null, pickOpts = null;
+const keys = [];   // every grovy.key(combo, fn, opts) the extension registers
 const apiCalls = [], sheets = [];   // sheets: each grovy.sheet(...) render, so a test can see which step is shown
 const btnLabels = kids => { const out = [], txt = e => e.kids.map(k => typeof k === "string" ? k : k instanceof El ? txt(k) : "").join("");
   const walk = n => { if (!(n instanceof El)) return; if (n.tag === "button") out.push(txt(n)); n.kids.forEach(walk); };
   kids.forEach(walk); return out; };
 const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async () => true,
   menu(label, fn) { if (label === "New issue") newIssue = fn; },
+  key(combo, fn, opts) { keys.push({combo, fn, opts}); },   // the Alt+N shortcut; the keydown handler itself is browser-tested
   picker(opts) { pickOpts = opts; return new El("div"); },   // main's searchable project list
   sheet(...kids) { sheets.push(kids.flat().filter(k => k != null)); },
   api(path, body) { apiCalls.push([path, body]);
@@ -554,6 +556,22 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async ()
         self.assertTrue(r["hasBox"])                   # the text box is on the one sheet
         self.assertTrue(r["hasPicker"])                # so is the project picker
         self.assertEqual(r["sheetsAfter"], r["sheetsBefore"])   # picking a project stays on the same sheet
+
+    def test_new_issue_has_a_keyboard_shortcut(self):
+        """New issue is bound to Alt+N (grovy.key), opening the very same form as the ＋ menu, so it's reachable from
+        the keyboard and listed under Settings → Keyboard shortcuts. Regression: it was only on the ＋ menu."""
+        r = self.run_issues(r"""
+(async () => {
+  const k = keys.find(k => k.combo === "Alt+N");
+  // the shortcut runs the same handler the ＋ menu does, and opens the form
+  let opened = false;
+  if (k) { await k.fn(); opened = sheets.length > 0; }
+  console.log(JSON.stringify({bound: !!k, sameAsMenu: !!k && k.fn === newIssue, label: k && k.opts && k.opts.label, opened}));
+})();""")
+        self.assertTrue(r["bound"])            # Alt+N is registered
+        self.assertTrue(r["sameAsMenu"])       # it runs the same handler as ＋ → New issue
+        self.assertEqual(r["label"], "New issue")   # and is named in the shortcuts list
+        self.assertTrue(r["opened"])           # invoking it opens the New issue form
 
 
 

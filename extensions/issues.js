@@ -1,4 +1,4 @@
-// Issues: one small fix, in a session of its own. ＋ → New issue (home screen): pick a project, say what to fix;
+// Issues: one small fix, in a session of its own. ＋ → New issue (home screen), or Alt+N: pick a project, say what to fix;
 // grovy makes a branch off the default branch in a git worktree of its own and starts Claude there with your words.
 // ⋯ → Finish issue (in that session): see its commits, then merge them (fast-forward, done by grovy) and close it
 // all (session, worktree, branch), or discard it.
@@ -27,7 +27,7 @@ grovy.extension("issues", grovy => {
     location.hash = "#/";
   }
 
-  grovy.menu("New issue", async () => {
+  async function newIssue() {
     let projects;
     try { projects = (await grovy.api("/api/issues/projects")).projects; } catch (e) { return grovy.say(e.message); }
     if (!projects.length) return grovy.say("No project to start an issue in: an issue needs a git repository Claude " +
@@ -106,7 +106,10 @@ grovy.extension("issues", grovy => {
     }
     valid();
     if (single) singleStep(); else if (several) projectStep(); else issueStep();
-  }, {where: "new", sub: "A quick fix in a worktree of its own"});
+  }
+  grovy.menu("New issue", newIssue, {where: "new", sub: "A quick fix in a worktree of its own"});
+  // A keyboard shortcut for it too (wide screens): Alt+N opens the same sheet, from anywhere.
+  grovy.key("Alt+N", newIssue, {label: "New issue"});
 
   const draftRebase = base => `Rebase this branch onto ${base}, run the tests, and fix anything that breaks.`;
   async function finishSheet(session) {
@@ -168,4 +171,4 @@ grovy.extension("issues", grovy => {
   }
   grovy.menu("Finish issue", finishSheet,
     {where: "session", section: "Session", when: state => !!(state && state.issue)});
-}, {about: "＋ → New issue, ⋯ → Finish issue"});
+}, {about: "＋ → New issue (Alt+N), ⋯ → Finish issue"});
