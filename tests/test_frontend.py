@@ -576,6 +576,52 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft() {}, ask: async ()
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestHelpExtension(unittest.TestCase):
+    """extensions/help.js, run in node on a minimal DOM: a ⚙ → Help item that opens a reading pane teaching the issue
+    pipeline. Regression: nothing in the UI walked a new user through New issue → commit → Finish issue."""
+    HARNESS = r"""
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; }
+  append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); } }
+const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
+const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "string" ? n : "");
+let menuItem = null;   // the grovy.menu(…) Help registers
+const sheets = [];     // each grovy.sheet(...) render and whether it was a reading pane
+const grovy = {h, css() {}, md: s => h("div", {}, s),   // the real markdown render is tested elsewhere; keep the source text
+  menu(label, run, opts) { menuItem = {label, run, opts}; },
+  sheet(...kids) { let pane = false;
+    if (kids[0] && typeof kids[0] === "object" && !(kids[0] instanceof El) && !Array.isArray(kids[0])) pane = !!kids.shift().pane;
+    sheets.push({pane, kids: kids.flat().filter(k => k != null)}); },
+  extension(name, setup, opts) { grovy._about = opts && opts.about; setup(grovy); }};
+const btnLabels = kids => { const out = [], walk = n => { if (!(n instanceof El)) return;
+  if (n.tag === "button") out.push(text(n)); n.kids.forEach(walk); }; kids.forEach(walk); return out; };
+"""
+
+    def run_help(self, body):
+        with open(os.path.join(ROOT, "extensions", "help.js"), encoding="utf-8") as f:
+            src = f.read()
+        out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_help_lives_in_settings_and_teaches_the_issue_loop(self):
+        """Help is a ⚙ → Help item (where:"home"); opening it shows a reading pane whose text names each step of the
+        loop — New issue (and Alt+N), Finish issue, and the Alt+R report — so the whole pipeline is one tap away."""
+        r = self.run_help(r"""
+menuItem.run();   // ⚙ → Help
+const pane = sheets[sheets.length - 1];
+const body = pane.kids.map(text).join(" ");
+console.log(JSON.stringify({
+  label: menuItem.label, where: menuItem.opts && menuItem.opts.where, about: grovy._about,
+  pane: pane.pane, body}));""")
+        self.assertEqual(r["label"], "Help")
+        self.assertEqual(r["where"], "home")           # in ⚙ Settings, reachable from the home screen
+        self.assertTrue(r["about"])                    # it has an ⚙ → Extensions about line
+        self.assertTrue(r["pane"])                     # a reading pane, not a cramped dialog
+        for phrase in ("New issue", "Alt+N", "Finish issue", "Alt+R"):
+            self.assertIn(phrase, r["body"], f"the help text doesn't mention {phrase!r}")
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestMath(unittest.TestCase):
     """LaTeX in replies: index.html's inline() finds it, extensions/math.js draws it as MathML (run in node, fake DOM)."""
     HARNESS = r"""
