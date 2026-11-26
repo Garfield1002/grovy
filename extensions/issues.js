@@ -12,9 +12,10 @@ grovy.extension("issues", grovy => {
   margin:0 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:14em; overflow:auto; }
 .iss-meta { font-size:13px; color:var(--mut); margin:2px 0 12px; overflow-wrap:anywhere; }
 .iss-meta b { color:var(--fg); font-family:ui-monospace,monospace; font-weight:600; }
-.iss-back { display:inline-flex; align-items:center; gap:2px; max-width:100%; margin:0 0 12px; padding:7px 14px 7px 10px;
-  border:1px solid var(--line); border-radius:99px; background:var(--card); color:var(--fg); font:inherit; font-size:14px;
-  font-weight:600; min-height:40px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.iss-back { display:inline-flex; align-items:center; gap:5px; max-width:100%; margin:0 0 12px; padding:5px 13px 5px 11px;
+  border:1px solid var(--line); border-radius:99px; background:var(--card); color:var(--fg); font:inherit; font-size:13.5px;
+  font-weight:600; min-height:32px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.iss-back .chev { flex:none; font-size:18px; line-height:1; color:var(--mut); }
 /* title and back pill share a row (the ✕ lives in the top-right, so leave it room) */
 .iss-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0 40px 14px 0; }
 .iss-head h2 { margin:0; } .iss-head .iss-back { margin:0; min-width:0; }`);
@@ -86,7 +87,7 @@ grovy.extension("issues", grovy => {
       // on its own above the explanatory line.
       const head = several
         ? h("div", {class: "iss-head"}, h("h2", {}, "New issue"),
-            h("button", {class: "iss-back", onclick: projectStep}, "‹ ", base(picked.path)))
+            h("button", {class: "iss-back", onclick: projectStep}, h("span", {class: "chev"}, "‹"), base(picked.path)))
         : h("h2", {}, "New issue");
       grovy.sheet(head, several ? null : meta(),
         h("div", {class: "lbl"}, "The issue"), box.el,

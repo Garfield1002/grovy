@@ -405,7 +405,7 @@ body.fulledit { overflow:hidden; }
 .attc span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .attc.busy { opacity:.6; padding-right:10px; }
 .attc button { border:0; background:none; color:var(--mut); min-width:30px; min-height:30px; flex:none; }
 /* grovy.promptBox outside the composer (e.g. the New issue sheet): the same box, standing on its own */
-.pbox { display:flex; flex-direction:column; }
+.pbox { display:flex; flex-direction:column; margin:0 0 16px; }   /* a standalone box (not the composer) stands clear of what follows */
 .pbox .attrow { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 8px; } .pbox .attrow:empty { display:none; }
 .pbox-input { flex:1; font:inherit; font-size:16px; padding:11px 44px 11px 14px; border-radius:16px; border:1px solid var(--line);
   background:var(--card); color:var(--fg); min-height:120px; max-height:40vh; overflow-y:auto; outline:none; }
