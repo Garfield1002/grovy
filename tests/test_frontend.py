@@ -297,6 +297,39 @@ window.EventSource = function () { this.close = () => {}; };
 
 @slow
 @unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
+class TestReportCaptureBrowser(unittest.TestCase):
+    """The report screenshot (extensions/report.js clonePage, via tests/report_capture_check.js) in a real browser.
+    The clone is rasterized in an <svg><foreignObject>, where CSS animations restart at their 0% keyframe — so a
+    just-opened sheet (animation:popin, from{opacity:0}) was captured invisible over an undimmed page. clonePage now
+    injects a <style id="report-still"> freezing animations; this guards that the serialized clone carries it."""
+    STUB = """<script>
+window.fetch = async () => { const d = {sessions: [], machines: [], pages: [], events: [], commands: []};
+  return {ok: true, status: 200, headers: new Headers({"content-type": "application/json"}), json: async () => d,
+          text: async () => JSON.stringify(d)}; };
+window.EventSource = function () { this.close = () => {}; };
+</script>"""
+
+    def test_capture_freezes_animations(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        page = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        report = open(os.path.join(ROOT, "extensions", "report.js"), encoding="utf-8").read()
+        check = open(os.path.join(ROOT, "tests", "report_capture_check.js"), encoding="utf-8").read()
+        page = page.replace("<head>", "<head>" + self.STUB, 1).replace("</style>", "*{animation:none!important}</style>", 1)
+        page = page.replace("</body>", "<script>" + report + "</script><script>" + check + "</script></body>")
+        html, png = os.path.join(d, "cap.html"), os.path.join(d, "cap.png")
+        with open(html, "w", encoding="utf-8") as f:
+            f.write(page)
+        os.makedirs(os.path.join(d, "profile"))
+        subprocess.run(["firefox", "--headless", "--no-remote", "--profile", os.path.join(d, "profile"),
+                        "--window-size=390,844", "--screenshot", png, "file://" + html],
+                       capture_output=True, timeout=120)
+        self.assertTrue(os.path.exists(png), "firefox made no screenshot")
+        r, g, b = _png_first_pixel(png)
+        self.assertTrue(g > 200 and r < 60, f"checks failed (pixel {r},{g},{b}): open {html} in a browser to see which")
+
+
+@slow
+@unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
 class TestGoalBarBrowser(unittest.TestCase):
     """The active-goal banner on a wide screen (tests/goalbar_check.js), in a real browser at 1200px. There the
     header is just the pill/steps/menu cluster floating over the top-right corner of the banner, so the banner must

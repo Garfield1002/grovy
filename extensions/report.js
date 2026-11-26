@@ -145,6 +145,14 @@ grovy.extension("report", grovy => {
       }
     });
     fixes.forEach(f => f());
+    // A CSS entrance animation (the sheet's popin, its backdrop's fadebg, a menu's slideup) restarts from its 0%
+    // keyframe when the clone is rasterized inside the <foreignObject>: a just-opened sheet is caught at opacity 0
+    // over an undimmed page, so the picture shows the modal blank. Freeze every animation/transition to its settled
+    // end state (which equals the base style — these are all fade/slide-ins), as prefers-reduced-motion does live.
+    const still = document.createElement("style");
+    still.id = "report-still";
+    still.textContent = "*,*::before,*::after{animation:none !important;transition:none !important}";
+    (copy.querySelector("head") || copy).appendChild(still);
     const docH = Math.max(root.scrollHeight, sy + H), docW = Math.max(root.scrollWidth, sx + W);
     copy.style.width = docW + "px"; copy.style.height = docH + "px";
     const xhtml = new XMLSerializer().serializeToString(copy);

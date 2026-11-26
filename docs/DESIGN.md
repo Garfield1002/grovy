@@ -1000,7 +1000,9 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   scroll position, focus, layout and browser, viewport, theme) and grovy's repo and commit become the agent's first
   message, with the path of a **screenshot**: when the overlay opens (before the keyboard squeezes the page) the live
   DOM is cloned with what a clone loses written back in (form values, canvases and same-origin images as data URLs,
-  inner scroll offsets as transforms, fixed and stuck elements pinned where they are on screen), and on filing it is
+  inner scroll offsets as transforms, fixed and stuck elements pinned where they are on screen, and CSS animations and
+  transitions frozen to their settled end state — else the `<foreignObject>` restarts every entrance animation at its
+  0% keyframe and a just-opened sheet is captured invisible, at `opacity:0`, over an undimmed page), and on filing it is
   drawn as an SVG `<foreignObject>` into a canvas, the paint on top, and sent as a PNG to `POST /api/report/screenshot`
   (`Attachments.save_report_shot`: PNG only, into the attachments folder's `.report`, which every session may read and
   no session can be named). No library; external fonts and CSS `url()` images other than `data:` ones don't show, and
