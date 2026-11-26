@@ -86,8 +86,9 @@ grovy.extension("issues", grovy => {
       // row: it names the pick and taps back to change it. With one project there's no pill, so the title stands
       // on its own above the explanatory line.
       const head = several
-        ? h("div", {class: "iss-head"}, h("h2", {}, "New issue"),
-            h("button", {class: "iss-back", onclick: projectStep}, h("span", {class: "chev"}, "‹"), base(picked.path)))
+        ? h("div", {class: "iss-head"},
+            h("button", {class: "iss-back", onclick: projectStep}, h("span", {class: "chev"}, "‹"), base(picked.path)),
+            h("h2", {}, "New issue"))
         : h("h2", {}, "New issue");
       grovy.sheet(head, several ? null : meta(),
         h("div", {class: "lbl"}, "The issue"), box.el,
