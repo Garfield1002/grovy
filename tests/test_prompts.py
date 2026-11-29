@@ -536,9 +536,21 @@ class TestInterrupt(StoreCase):
         self.assertEqual(self.store.interrupt("a")[0], 409)        # idle: nothing to interrupt
         self.store.ingest("a", ev("UserPromptSubmit", prompt="go"))
         self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash"))
-        self.assertEqual(self.store.interrupt("a")[0], 409)        # never Esc into a dialog
+        self.assertEqual(self.store.interrupt("a")[0], 409)        # never Esc a phone-answerable request
         self.store.perms.clear()
         self.store.sessions["a"]["state"] = "working"
+        self.assertEqual(self.store.interrupt("a")[0], 200)
+        self.assertEqual(keys, [("a", "Escape")])
+        self.assertEqual(self.store.sessions["a"]["state"], "unknown")
+
+    def test_dismisses_terminal_dialog(self):
+        """A needs_input with no phone-answerable request (a terminal-only dialog) is dismissable from the
+        phone: Esc backs out of it, so the session isn't stranded until someone runs `grovy attach`."""
+        keys = []
+        self.store.key = lambda n, k: keys.append((n, k))
+        self.store.ingest("a", ev("Notification", notification_type="permission_prompt", message="x"))
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")
+        self.assertEqual(self.store._pending("a"), [])             # no hook to answer: terminal-only
         self.assertEqual(self.store.interrupt("a")[0], 200)
         self.assertEqual(keys, [("a", "Escape")])
         self.assertEqual(self.store.sessions["a"]["state"], "unknown")

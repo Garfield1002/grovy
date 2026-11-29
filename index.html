@@ -1443,7 +1443,7 @@ async function renderDetail(name) {
     : d.permissions.length ? (d.permissions.some(p => p.kind === "question") ? "Answer Claude's question above first." : "Answer the request above first.") + " Messages will queue."
     : s.can_force ? (s.state === "unknown" ? "Claude's state is unknown (e.g. a dialog was answered in the terminal)."
         : "No activity for a while (an Esc interrupt sends no event).") + " Sending will ask first."
-    : s.state === "needs_input" ? "Claude is waiting on a terminal dialog (grovy attach " + s.name + "). Messages will queue."
+    : s.state === "needs_input" ? "Claude is waiting on a terminal dialog. Empty the box and tap ■ to dismiss it (Esc), or answer it: grovy attach " + s.name + ". Messages will queue."
     : s.state === "starting" && serverNow() - (s.last_event || 0) > 20 ? "Still starting: Claude is probably showing "
         + "the workspace-trust dialog for this folder. Accept it once in the terminal: grovy attach " + s.name + "."
     : "";   // working: the placeholder says it (a message reaches Claude at its next step)
@@ -1459,7 +1459,9 @@ async function renderDetail(name) {
     && (!input.value.trim() || $("quick").childElementCount > 0);   // a draft hides them, but keeps the space of ones shown
   $("quick").classList.toggle("hold", !!input.value.trim());
   $("quick").replaceChildren(...(asks ? ["Yes", "No", "Go ahead"].map(t => h("button", {class: "chip", onclick: () => quickSend(t)}, t)) : []));
-  canStop = s.state === "working" && !d.permissions.length; syncSend();
+  // ■ (stop) presses Esc: to interrupt a working turn, or to dismiss a terminal dialog grovy can't
+  // answer from the phone (needs_input with no phone-answerable permission above).
+  canStop = (s.state === "working" || s.state === "needs_input") && !d.permissions.length; syncSend();
 
   // scrolling: new reply -> its first line; otherwise stick to the bottom if we were there
   const maxId = d.events.length ? d.events[d.events.length - 1].id : 0;
@@ -1956,7 +1958,8 @@ function syncSend() {
   const mode = canStop && !typed ? "stop" : cur && cur.state === "working" ? "steer" : "send";
   const b = $("send");
   b.classList.toggle("stop", mode === "stop"); b.classList.toggle("steer", mode === "steer");
-  b.setAttribute("aria-label", mode === "stop" ? "Interrupt Claude" : mode === "steer" ? "Steer: Claude gets this at its next step" : "Send");
+  const stopLbl = cur && cur.state === "needs_input" ? "Dismiss the terminal dialog" : "Interrupt Claude";
+  b.setAttribute("aria-label", mode === "stop" ? stopLbl : mode === "steer" ? "Steer: Claude gets this at its next step" : "Send");
   const lbl = b.getAttribute("aria-label");   // the shortcut sends (not stop/interrupt), and only a keyboard has it
   b.title = mode !== "stop" && finePointer.matches ? lbl + " (" + comboLabel("Ctrl+Enter") + ")" : lbl;
 }
@@ -2009,7 +2012,13 @@ async function askSide(question) {
 }
 
 async function interrupt() {
-  if (!view || !await ask("Interrupt Claude? (Same as pressing Esc in the terminal.)", "Interrupt", {danger: true})) return;
+  if (!view) return;
+  const dialog = cur && cur.state === "needs_input";   // dismissing a terminal dialog, not stopping a turn
+  const ok = await ask(dialog
+      ? "Dismiss the terminal dialog? Same as pressing Esc in the terminal; Claude's state then becomes uncertain."
+      : "Interrupt Claude? (Same as pressing Esc in the terminal.)",
+    dialog ? "Dismiss" : "Interrupt", {danger: true});
+  if (!ok) return;
   try { await api(`/api/sessions/${encodeURIComponent(view)}/interrupt`, {}); } catch (e) { say(e.message); }
   refresh();
 }

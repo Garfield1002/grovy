@@ -600,10 +600,14 @@ every hook's `transcript_path`; popped from the public view like `s["tx"]`) so a
 `s["tx"]` is gone. `/btw` is still refused by the prompt queue itself (it's reserved and not in `PHONE_SAFE`); only the
 page's routing reaches the side channel.
 
-**Interrupt.** While a session is `working` with no pending dialog and the message box is empty, the send button
-becomes ■ (stop), which presses Esc (after a confirm); once you type, it becomes a blue steer arrow. Ctrl+Enter only
-ever sends, never stops. Esc
-emits no hook, so grovy records the interrupt itself and sets the state to `unknown`. The next send asks "type anyway?".
+**Interrupt / dismiss.** While a session is `working`, or in `needs_input` on a terminal-only dialog (no
+phone-answerable permission above), and the message box is empty, the send button becomes ■ (stop), which presses Esc
+(after a confirm — worded as *dismiss* for the dialog); once you type, it becomes a blue steer arrow (working) or a
+send arrow that queues (needs_input). Ctrl+Enter only ever sends, never stops. Pressing Esc for a terminal dialog
+grovy can't answer is the phone's recovery from one — otherwise the session would stay stuck until someone ran
+`grovy attach`. A pending permission or question is never escaped: it's answered in the UI (the ■ is withheld while one
+is up). Esc emits no hook, so grovy records the interrupt itself and sets the state to `unknown`. The next send asks
+"type anyway?".
 
 **The header buttons.** On the session list, **＋** holds the ways to start something, **⚡** opens the command
 palette and **⚙** grovy's own settings (the sidebar's header has the same three on a wide screen; ⋯ is only in a
