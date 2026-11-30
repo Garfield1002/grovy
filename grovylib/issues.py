@@ -210,6 +210,8 @@ def context_for(name):
         issue = (core.read_json(path(), {}) or {}).get(name)
         if not isinstance(issue, dict):
             return ""
+        if isinstance(issue.get("note"), str):   # a plugin's issue (a PR review) says what it is itself
+            return issue["note"]
         return (f"grovy: this session is an issue: one small change, in its own git worktree on branch "
                 f"`{issue['branch']}`, made from `{issue['base']}`. Make the change here, run the project's tests, "
                 f"and commit it on this branch (leave nothing uncommitted). Don't merge, push or switch branches: "
@@ -243,7 +245,16 @@ class Issues:
                     pass
         return 200, out
 
-    def create_issue(self, folder, text, ask=False):
+    def create_issue(self, folder, text, ask=False, start=None, stem=None, note=None, tag=None):
+        """start: a commit to branch from (default: the tip of the default branch); stem: the session/branch name to
+        start from (default: from the text); note: what Claude is told at SessionStart instead of the issue note; tag:
+        the plugin that owns it (grovy.start_issue): such an issue isn't merged with Finish issue, its plugin ends it."""
+        if start is not None and not (isinstance(start, str) and re.fullmatch(r"[0-9a-f]{40}", start)):
+            return 400, "start must be a full commit hash"
+        if stem is not None and not (isinstance(stem, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", stem)):
+            return 400, "name: lowercase letters, digits and -, up to 40"
+        if note is not None and not (isinstance(note, str) and len(note) <= MAX_TEXT):
+            return 400, f"note: text of at most {MAX_TEXT} characters"
         if not isinstance(text, str) or not text.strip():
             return 400, "say what the issue is"
         if text.lstrip()[:1] in ("/", "!"):
@@ -257,16 +268,19 @@ class Issues:
                 base = default_branch(folder)
                 reg = sessions.registry()
                 branches = set(git(folder, "for-each-ref", "--format=%(refname:short)", "refs/heads/").split())
-                stem = "issue-" + slug(text)
+                stem = stem or "issue-" + slug(text)
+                if start:
+                    git(folder, "cat-file", "-e", f"{start}^{{commit}}")
                 name = next(n for n in [stem] + [f"{stem}-{i}" for i in range(2, 100)]
                             if not sessions.name_in_use(reg, n) and n not in self.sessions and n not in branches
                             and not os.path.lexists(os.path.join(worktrees_dir(folder), n)))
-                wt = add_worktree(folder, name, base)
+                wt = add_worktree(folder, name, start or base)
             except StopIteration:
                 return 409, "too many issues with this name: finish some first"
             except GitError as e:
                 return 409, str(e)
             issue = {"root": folder, "base": base, "branch": name, "worktree": wt, "created": core.now()}
+            issue.update({k: v for k, v in (("note", note), ("tag", tag), ("start", start)) if v is not None})
             with self.lock:
                 self.issues[name] = issue
                 self._save_issues()   # before the session starts: its SessionStart hook reads this
@@ -348,6 +362,8 @@ class Issues:
             name, issue = self._issue(name)
             if not issue:
                 return 404, "not an issue"
+            if issue.get("tag"):
+                return 409, f"this session belongs to the {issue['tag']} plugin: it isn't merged from here"
             if not isinstance(tip, str) or not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", tip):
                 return 400, "tip: the commit you reviewed (from the issue's status)"
             why = self._busy(name)
@@ -377,6 +393,8 @@ class Issues:
             name, issue = self._issue(name)
             if not issue:
                 return 404, "not an issue"
+            if issue.get("tag"):
+                return 409, f"this session belongs to the {issue['tag']} plugin: it isn't rebased from here"
             why = self._busy(name)
             if why:
                 return 409, why
@@ -393,12 +411,16 @@ class Issues:
                 return 409, str(e)
         return 200, {"message": f"rebased onto {issue['base']}", "tip": new}
 
-    def discard_issue(self, name):
-        """Drop the issue: its session, worktree and branch, commits and uncommitted changes included."""
+    def discard_issue(self, name, tag=None, idle_only=False):
+        """Drop the issue: its session, worktree and branch, commits and uncommitted changes included. tag: only if
+        that plugin owns it (grovy.close_issue); idle_only: refused while Claude is mid-turn or waiting on the user."""
         with self.issue_lock:
             name, issue = self._issue(name)
-            if not issue:
+            if not issue or (tag is not None and issue.get("tag") != tag):
                 return 404, "not an issue"
+            why = self._busy(name) if idle_only else None
+            if why:
+                return 409, why
             notes = self._close(name, issue, force=True)
         return 200, {"message": "discarded" + ("; " + "; ".join(notes) if notes else "")}
 

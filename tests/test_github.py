@@ -1,0 +1,474 @@
+"""plugins/github.py (⋯ → GitHub, the PR inbox, review sessions) and the plugin Api it grew (projects, start_issue,
+close_issue, issues). gh is a fake on PATH that logs each call and answers from canned rules, so no network is used;
+git is real, with local repositories standing in for GitHub."""
+from _base import *  # noqa: F401,F403
+from _base import StoreCase, ev  # noqa: F401
+
+import importlib.util
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+d = os.environ["FAKEGH"]
+stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
+with open(os.path.join(d, "log.jsonl"), "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd()}) + "\n")
+rules = json.load(open(os.path.join(d, "rules.json")))
+for r in rules:
+    if all(m in sys.argv[1:] for m in r["match"]):
+        sys.stdout.write(r.get("out", "") if isinstance(r.get("out", ""), str) else json.dumps(r["out"]))
+        sys.stderr.write(r.get("err", ""))
+        sys.exit(r.get("code", 0))
+sys.stderr.write("fake gh: no rule for " + " ".join(sys.argv[1:]))
+sys.exit(1)
+'''
+
+HEAD = "a" * 40
+
+
+def gitc(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="Ada", GIT_AUTHOR_EMAIL="a@x", GIT_COMMITTER_NAME="Ada",
+               GIT_COMMITTER_EMAIL="a@x")
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("grovy_github_test", os.path.join(ROOT, "plugins", "github.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestGithubHelpers(unittest.TestCase):
+    def setUp(self):
+        self.m = load_module()
+
+    def test_parse_remote(self):
+        p = self.m.parse_remote
+        self.assertEqual(p("git@github.com:acme/widget.git"), ("github.com", "acme", "widget"))
+        self.assertEqual(p("https://tok@github.com/acme/widget"), ("github.com", "acme", "widget"))
+        self.assertEqual(p("ssh://git@ssh.github.com:443/acme/widget.git"), ("github.com", "acme", "widget"))
+        self.assertEqual(p("https://ghe.corp.example/team/app.git"), ("ghe.corp.example", "team", "app"))
+        for bad in ("/srv/bare.git", "file:///x/y", "https://github.com/acme", "https://github.com/a/b/c",
+                    "https://github.com/../b", "git@github.com:acme/wid get", "https://localhost/a/b"):
+            self.assertIsNone(p(bad), bad)
+
+    def test_parse_repo(self):
+        p = self.m.parse_repo
+        self.assertEqual(p("acme/widget"), {"host": "github.com", "owner": "acme", "name": "widget"})
+        self.assertEqual(p("GHE.corp.example/a/b")["host"], "ghe.corp.example")
+        for bad in ("acme", "a/b/c/d", "a/..", "-R/x", "a b/c", None, 3, "acme/wid;get"):
+            self.assertIsNone(p(bad), bad)
+
+    def test_risky(self):
+        r = self.m.risky
+        for yes in (".claude/settings.json", "sub/.claude/hooks/x.sh", ".mcp.json", "CLAUDE.md", "docs/CLAUDE.md",
+                    "CLAUDE.local.md", "claude.md", ".claude"):
+            self.assertTrue(r(yes), yes)
+        for no in ("README.md", "src/claude.py", "notclaude.md", ".claudeignore", "x/.mcp.json.bak"):
+            self.assertFalse(r(no), no)
+
+    def test_lines_in(self):
+        diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -10,3 +10,4 @@ def f():\n a\n-b\n+B\n+C\n c\n"
+                "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n"
+                "@@ -1,2 +0,0 @@\n-x\n-y\n")
+        got = self.m.lines_in(diff)
+        self.assertEqual(got["f.py"]["RIGHT"], {10, 11, 12, 13})
+        self.assertEqual(got["f.py"]["LEFT"], {10, 11, 12})
+        self.assertEqual(got["gone.txt"]["LEFT"], {1, 2})
+        self.assertEqual(got["gone.txt"]["RIGHT"], set())
+
+    def test_checks(self):
+        items, counts = self.m.checks([
+            {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
+             "detailsUrl": "https://ci/x"},
+            {"__typename": "CheckRun", "name": "lint", "status": "IN_PROGRESS", "conclusion": ""},
+            {"__typename": "CheckRun", "name": "e2e", "status": "COMPLETED", "conclusion": "FAILURE",
+             "detailsUrl": "javascript:alert(1)"},
+            {"__typename": "StatusContext", "context": "ci/legacy", "state": "SUCCESS"},
+            {"__typename": "CheckRun", "name": "opt", "status": "COMPLETED", "conclusion": "SKIPPED"}, "junk"])
+        self.assertEqual(counts, {"pass": 2, "fail": 1, "pending": 1, "skip": 1})
+        self.assertIsNone(items[2]["url"])   # only https links reach the page
+
+    def test_clean_comments(self):
+        c = self.m.clean_comments([{"path": "a.py", "line": 3, "body": "hm"}])
+        self.assertEqual((c[0]["side"], c[0]["by"]), ("RIGHT", "you"))
+        for bad in ([{"path": "a", "line": 0, "body": "x"}], [{"path": "a", "line": True, "body": "x"}],
+                    [{"path": "a", "line": 1, "body": " "}], [{"path": "a", "line": 1, "side": "UP", "body": "x"}],
+                    "nope"):
+            with self.assertRaises(self.m.BadRequest):
+                self.m.clean_comments(bad)
+
+
+class GithubCase(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.fake = tempfile.mkdtemp(dir=TMP)
+        gh = os.path.join(self.fake, "gh")
+        with open(gh, "w") as f:
+            f.write(FAKE_GH)
+        os.chmod(gh, 0o755)
+        self.rules = []
+        self.write_rules()
+        self.env = mock.patch.dict(os.environ, {"PATH": self.fake + os.pathsep + os.environ["PATH"],
+                                                "FAKEGH": self.fake})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        # GitHub's side: a bare repository with main and a PR head (refs/pull/7/head), as GitHub keeps them.
+        self.bare = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        gitc(self.bare, "init", "-q", "--bare", "-b", "main")
+        work = tempfile.mkdtemp(dir=TMP)
+        gitc(work, "clone", "-q", self.bare, ".")
+        self.write(work, "app.py", "one\ntwo\nthree\n")
+        gitc(work, "add", ".")
+        gitc(work, "commit", "-q", "-m", "first")
+        gitc(work, "push", "-q", "origin", "main")
+        self.work = work
+        # The user's project: a clone whose origin says github.com/acme/widget.
+        self.repo = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        gitc(self.repo, "clone", "-q", self.bare, ".")
+        gitc(self.repo, "remote", "set-url", "origin", "git@github.com:acme/widget.git")
+        self.started, self.killed = [], []
+        test = self
+
+        class Fake:
+            trusted_projects = staticmethod(lambda: [test.repo])
+
+            @staticmethod
+            def start(name, path, extra):
+                test.started.append((name, path, extra))
+                test.live[name] = "%9"
+
+            @staticmethod
+            def kill(name):
+                test.killed.append(name)
+                test.live.pop(name, None)
+
+        self.store.lifecycle = Fake()
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = self.repo
+            self.store.sessions["b"]["cwd"] = TMP   # not a repository
+        self.state = tempfile.mkdtemp(dir=TMP)
+        self.store.ingest("a", ev("SessionStart", sid="S"))   # idle: grovy knows nobody works in the clone
+        self.statedir = mock.patch.object(core, "state_dir", lambda: self.state)
+        self.statedir.start()
+        self.addCleanup(self.statedir.stop)
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.host = plugins.Plugins(self.store, "/nonexistent", builtin=plugins.BUILTIN_DIR).load()
+        self.mod = sys.modules["grovy_plugin_github"]
+        # Fetching "origin" must reach the bare repository standing in for GitHub, while the remote's URL (what the
+        # plugin reads) stays github.com: user_git is wrapped to swap the remote name for its path.
+        real = self.mod.user_git
+        self.fetches = []
+
+        def user_git(cwd, *args):
+            args = list(args)
+            if args and args[0] in ("fetch", "pull"):
+                self.fetches.append((cwd, args))
+                args = [self.bare if a == "origin" else a for a in args]
+            return real(cwd, *args)
+        p = mock.patch.object(self.mod, "user_git", user_git)
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def write(d, name, text):
+        os.makedirs(os.path.dirname(os.path.join(d, name)) or d, exist_ok=True)
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+
+    def write_rules(self):
+        with open(os.path.join(self.fake, "rules.json"), "w") as f:
+            json.dump(self.rules, f)
+
+    def rule(self, match, out="", code=0, err=""):
+        self.rules.insert(0, {"match": match, "out": out, "code": code, "err": err})
+        self.write_rules()
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.fake, "log.jsonl")) as f:
+                return [json.loads(l) for l in f]
+        except FileNotFoundError:
+            return []
+
+    def call(self, verb, path, **args):
+        code, body = self.host.handle(verb, "github", path, args if verb == "GET" else {},
+                                      args if verb == "POST" else None)
+        return code, json.loads(body) if isinstance(body, bytes) else body
+
+    def ok(self, verb, path, **args):
+        code, res = self.call(verb, path, **args)
+        self.assertEqual(code, 200, res)
+        return res
+
+    def push_pr(self, files, n=7):
+        """Commit files on a branch of `work` and publish it as GitHub's refs/pull/N/head; its hash."""
+        gitc(self.work, "checkout", "-q", "-B", f"pr{n}", "main")
+        for name, text in files.items():
+            self.write(self.work, name, text)
+        gitc(self.work, "add", ".")
+        gitc(self.work, "commit", "-q", "-m", "the change")
+        gitc(self.work, "push", "-q", "-f", "origin", f"HEAD:refs/pull/{n}/head")
+        return gitc(self.work, "rev-parse", "HEAD")
+
+    def pr_view(self, sha, state="OPEN", n=7):
+        self.rule(["pr", "view", str(n), "title,baseRefName,headRefOid,state"],
+                  {"title": "Make it better", "baseRefName": "main", "headRefOid": sha, "state": state})
+        self.rule(["pr", "view", str(n), "state,baseRefName"], {"state": state, "baseRefName": "main"})
+        self.rule(["pr", "view", str(n), "state"], {"state": state})
+
+
+class TestGithubRoutes(GithubCase):
+    def test_prs_uses_the_session_repo_and_runs_gh_outside_it(self):
+        self.rule(["repo", "view", "github.com/acme/widget"], {"url": "https://github.com/acme/widget"})
+        self.rule(["pr", "list"], [{"number": 3, "title": "T", "author": {"login": "bo"}, "statusCheckRollup": []}])
+        r = self.ok("GET", "prs", session="a")
+        self.assertEqual(r["repo"]["slug"], "acme/widget")
+        self.assertEqual([p["number"] for p in r["prs"]], [3])
+        call = [c for c in self.calls() if c["argv"][:2] == ["pr", "list"]][0]
+        self.assertEqual(call["argv"][-2:], ["-R", "github.com/acme/widget"])
+        self.assertNotEqual(os.path.realpath(call["cwd"]), self.repo)   # never inside the repository
+
+    def test_not_a_repo_and_unknown_session(self):
+        self.assertEqual(self.ok("GET", "prs", session="b")["repo"], False)
+        self.assertEqual(self.call("GET", "prs", session="zz")[0], 404)
+
+    def test_repo_param_is_checked(self):
+        self.assertEqual(self.call("GET", "pr", repo="acme/../x", number="1")[0], 400)
+        self.assertEqual(self.call("GET", "pr", repo="acme/widget", number="1; rm")[0], 400)
+
+    def test_gh_missing_says_so(self):
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            code, r = self.call("GET", "pr", repo="acme/widget", number="1")
+        self.assertEqual(code, 502)
+        self.assertIn("isn't installed", r["error"])
+
+    def test_review_posts_one_review_pinned_to_head_and_clears_draft(self):
+        self.ok("POST", "draft", repo="acme/widget", number=7, body="mine",
+                comments=[{"path": "app.py", "line": 2, "body": "why?"}])
+        self.rule(["api", "--method", "POST"], {"state": "APPROVED"})
+        r = self.ok("POST", "review", repo="acme/widget", number=7, event="approve", head=HEAD, body="LGTM",
+                    comments=[{"path": "app.py", "line": 2, "body": "why?"}])
+        self.assertEqual(r["state"], "APPROVED")
+        call = [c for c in self.calls() if c["argv"][0] == "api"][-1]
+        self.assertIn("repos/acme/widget/pulls/7/reviews", call["argv"])
+        payload = json.loads(call["stdin"])
+        self.assertEqual((payload["event"], payload["commit_id"], payload["body"]), ("APPROVE", HEAD, "LGTM"))
+        self.assertEqual(payload["comments"], [{"path": "app.py", "line": 2, "side": "RIGHT", "body": "why?"}])
+        with open(os.path.join(self.state, "plugins", "github", "drafts.json")) as f:
+            self.assertEqual(json.load(f), {})
+
+    def test_review_refuses_bad_input(self):
+        for args in ({"event": "approve", "head": "abc"}, {"event": "merge", "head": HEAD},
+                     {"event": "request_changes", "head": HEAD, "body": " "}):
+            self.assertEqual(self.call("POST", "review", repo="acme/widget", number=7, **args)[0], 400, args)
+        self.assertFalse([c for c in self.calls() if c["argv"][0] == "api"])
+
+    def test_merge_is_pinned_remembers_method_and_fast_forwards_local_main(self):
+        # GitHub's main moves on (the merge); the user's clone has main checked out, clean, nobody working there.
+        self.write(self.work, "app.py", "merged\n")
+        gitc(self.work, "commit", "-q", "-am", "merged")
+        gitc(self.work, "push", "-q", "origin", "HEAD:main")
+        self.rule(["pr", "merge"], "")
+        self.pr_view(HEAD, state="MERGED")
+        r = self.ok("POST", "merge", repo="acme/widget", number=7, method="squash", head=HEAD, delete_branch=True)
+        call = [c for c in self.calls() if c["argv"][:2] == ["pr", "merge"]][0]["argv"]
+        self.assertIn("--squash", call)
+        self.assertEqual(call[call.index("--match-head-commit") + 1], HEAD)
+        self.assertIn("--delete-branch", call)
+        self.assertNotIn("--auto", call)
+        self.assertIn("local main fast-forwarded", " ".join(r["notes"]))
+        self.assertEqual(gitc(self.repo, "rev-parse", "main"), gitc(self.work, "rev-parse", "HEAD"))
+        with open(os.path.join(self.state, "plugins", "github", "prefs.json")) as f:
+            self.assertEqual(json.load(f)["methods"]["github.com/acme/widget"], "squash")
+
+    def test_merge_leaves_a_dirty_or_busy_main_alone(self):
+        before = gitc(self.repo, "rev-parse", "main")
+        self.write(self.work, "app.py", "merged\n")
+        gitc(self.work, "commit", "-q", "-am", "merged")
+        gitc(self.work, "push", "-q", "origin", "HEAD:main")
+        self.rule(["pr", "merge"], "")
+        self.pr_view(HEAD, state="MERGED")
+        self.write(self.repo, "app.py", "local edit\n")
+        r = self.ok("POST", "merge", repo="acme/widget", number=7, method="merge", head=HEAD)
+        self.assertIn("uncommitted changes", " ".join(r["notes"]))
+        gitc(self.repo, "checkout", "--", "app.py")
+        self.store.ingest("a", ev("UserPromptSubmit", sid="S", prompt="go"))   # session a works in the clone
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+        r = self.ok("POST", "merge", repo="acme/widget", number=7, method="merge", head=HEAD)
+        self.assertIn("is working", " ".join(r["notes"]))
+        self.assertEqual(gitc(self.repo, "rev-parse", "main"), before)
+
+    def test_merge_when_ready_passes_auto_and_touches_nothing_local(self):
+        self.rule(["pr", "merge"], "")
+        r = self.ok("POST", "merge", repo="acme/widget", number=7, method="rebase", head=HEAD, auto=True)
+        self.assertIn("--auto", [c for c in self.calls() if c["argv"][:2] == ["pr", "merge"]][0]["argv"])
+        self.assertEqual(r["notes"], [])
+        self.assertFalse(self.fetches)
+
+    def test_merge_refuses_without_head_or_method(self):
+        self.assertEqual(self.call("POST", "merge", repo="acme/widget", number=7, method="squash")[0], 400)
+        self.assertEqual(self.call("POST", "merge", repo="acme/widget", number=7, method="yolo", head=HEAD)[0], 400)
+        self.assertFalse(self.calls())
+
+    def test_resolve_passes_repo_as_variables(self):
+        self.rule(["api", "graphql"], {"data": {"repository": {"n4": {"__typename": "PullRequest", "title": "X",
+                                                                      "state": "OPEN"},
+                                                               "n5": {"__typename": "Issue"}, "n6": None}}}, code=1)
+        r = self.ok("POST", "resolve", session="a", numbers=[4, "5", 6, "x; y"])
+        self.assertEqual(r["found"], {"4": {"title": "X", "state": "OPEN"}})
+        argv = [c for c in self.calls() if c["argv"][:2] == ["api", "graphql"]][0]["argv"]
+        self.assertIn("o=acme", argv)
+        self.assertIn("n=widget", argv)
+
+
+class TestGithubReviews(GithubCase):
+    def ask(self, sha, **kw):
+        return self.ok("POST", "ask", repo="acme/widget", number=7, head=sha, **kw)
+
+    def test_review_session_starts_at_the_pr_head_with_its_note(self):
+        sha = self.push_pr({"app.py": "one\nTWO\nthree\n"})
+        self.pr_view(sha)
+        r = self.ask(sha)
+        name = r["started"]
+        self.assertTrue(name.startswith("review-widget-7"), name)
+        issue = self.store.issues[name]
+        self.assertEqual((issue["tag"], issue["start"]), ("github", sha))
+        self.assertEqual(gitc(issue["worktree"], "rev-parse", "HEAD"), sha)
+        self.assertEqual(self.store.summary(name)["issue"]["tag"], "github")
+        with mock.patch.object(issues, "path", lambda: self.store.issues_path):
+            note = issues.context_for(name)
+        self.assertIn("pull request #7", note)
+        self.assertIn("never post to GitHub yourself", note)
+        # Finish issue can't merge a review into main
+        code, msg = self.store.finish_issue(name, tip=sha)
+        self.assertEqual(code, 409)
+
+    def test_risky_files_need_a_yes(self):
+        sha = self.push_pr({".claude/settings.json": '{"hooks": {}}', "app.py": "x\n"})
+        self.pr_view(sha)
+        r = self.ask(sha)
+        self.assertEqual(r, dict(r, started=None, risky=[".claude/settings.json"]))
+        self.assertFalse(self.started)
+        r = self.ask(sha, confirm=True)
+        self.assertTrue(r["started"])
+
+    def test_a_moved_pr_is_refused(self):
+        sha = self.push_pr({"app.py": "y\n"})
+        self.pr_view("b" * 40)   # GitHub says the head is elsewhere: the page is stale
+        code, r = self.call("POST", "ask", repo="acme/widget", number=7, head=sha)
+        self.assertEqual(code, 409)
+        self.assertIn("new commits", r["error"])
+        self.assertFalse(self.started)
+
+    def test_no_matching_project(self):
+        code, r = self.call("POST", "ask", repo="other/thing", number=7, head=HEAD)
+        self.assertEqual(code, 409)
+        self.assertIn("none of your projects", r["error"])
+
+    def test_fresh_review_closes_the_old_one_after_starting(self):
+        sha = self.push_pr({"app.py": "z\n"})
+        self.pr_view(sha)
+        first = self.ask(sha)["started"]
+        self.settle(first)
+        second = self.ask(sha)["started"]
+        self.assertNotEqual(first, second)
+        self.assertNotIn(first, self.store.issues)
+        self.assertIn(second, self.store.issues)
+        self.assertEqual(self.killed, [first])
+
+    def settle(self, name):
+        """Claude starts, gets the review request as its first message, and finishes that turn."""
+        self.store.ingest(name, ev("SessionStart", sid="S"))
+        self.wait_pasted(1)
+        self.store.ingest(name, ev("UserPromptSubmit", sid="S", prompt=self.pasted[-1][1]))
+        self.store.ingest(name, ev("Stop", sid="S", last_assistant_message="drafted"))
+        self.assertEqual(self.store.sessions[name]["state"], "idle")
+
+    def test_busy_review_session_is_not_closed_until_idle(self):
+        sha = self.push_pr({"app.py": "z\n"})
+        self.pr_view(sha)
+        name = self.ask(sha)["started"]
+        self.store.ingest(name, ev("SessionStart", sid="S"))
+        self.store.ingest(name, ev("UserPromptSubmit", sid="S", prompt="review"))   # mid-turn
+        self.pr_view(sha, state="MERGED")
+        self.rule(["search", "prs"], [])
+        self.ok("GET", "inbox")
+        self.assertIn(name, self.store.issues)   # never killed mid-turn
+        self.store.ingest(name, ev("Stop", sid="S", last_assistant_message="done"))
+        self.ok("GET", "inbox")   # the next lazy check
+        self.assertNotIn(name, self.store.issues)
+
+    def test_claude_drafts_comments_checked_against_the_reviewed_diff(self):
+        sha = self.push_pr({"app.py": "one\nTWO\nthree\n"})
+        self.pr_view(sha)
+        name = self.ask(sha)["started"]
+        def cmd(*a):
+            code, res = self.host.command("github", list(a), name, self.repo)
+            return code, res.get("out") if isinstance(res, dict) and "out" in res else str(res)
+        code, out = cmd("comment", "app.py", "2", "Why", "uppercase?")
+        self.assertEqual(code, 200, out)
+        code, out = cmd("comment", "app.py", "40", "far away")
+        self.assertNotEqual(code, 200)
+        code, out = cmd("comment", "nope.py", "1", "x")
+        self.assertNotEqual(code, 200)
+        self.assertEqual(cmd("draft", "--body", "Looks", "fine")[0], 200)
+        code, out = cmd("draft")
+        self.assertIn("Summary: Looks fine", out)
+        self.assertIn("app.py:2 (claude): Why uppercase?", out)
+        # the page sees it
+        self.rule(["pr", "view", "7", "--json"], {"number": 7, "state": "OPEN", "headRefOid": sha})
+        self.rule(["repo", "view"], {"squashMergeAllowed": True})
+        self.rule(["api", "--hostname"], [])
+        r = self.ok("GET", "pr", repo="acme/widget", number="7")
+        self.assertEqual(r["draft_review"]["body"], "Looks fine")
+        self.assertEqual(r["draft_review"]["commit"], sha)
+        self.assertEqual(r["sessions"], [name])
+        self.assertTrue(r["local"])
+        # outside a review session the command refuses
+        self.assertNotEqual(self.host.command("github", ["draft"], "a", self.repo)[0], 200)
+
+    def test_inbox_sections_dedupe_and_skip_other_hosts(self):
+        self.rule(["search", "prs", "--review-requested=@me"],
+                  [{"number": 1, "title": "R", "repository": {"nameWithOwner": "acme/widget"}}])
+        self.rule(["search", "prs", "--repo=acme/widget"],
+                  [{"number": 1, "title": "R", "repository": {"nameWithOwner": "acme/widget"}},
+                   {"number": 2, "title": "S", "repository": {"nameWithOwner": "acme/widget"}}])
+        r = self.ok("GET", "inbox")
+        self.assertEqual([x["number"] for x in r["review_requested"]], [1])
+        self.assertEqual([x["number"] for x in r["projects"]], [2])
+        self.assertEqual(r["projects"][0]["repo"], "github.com/acme/widget")
+
+
+class TestPluginIssueApi(GithubCase):
+    def test_close_issue_only_for_its_own(self):
+        code, res = self.store.create_issue(self.repo, "a normal issue")
+        self.assertEqual(code, 200)
+        api = plugins.Api(self.host, "github")
+        self.assertEqual(api.close_issue(res["name"])[0], 404)   # not the plugin's: untouched
+        self.assertIn(res["name"], self.store.issues)
+        self.assertEqual(api.issues(), {})
+
+    def test_start_issue_checks_its_arguments(self):
+        api = plugins.Api(self.host, "github")
+        self.assertEqual(api.start_issue(self.repo, "x", start="nothex")[0], 400)
+        self.assertEqual(api.start_issue(self.repo, "x", name="Bad Name")[0], 400)
+        self.assertEqual(api.start_issue(self.repo, "x", start="c" * 40)[0], 409)   # not in the repository
+        self.assertEqual(api.projects()[0]["path"], self.repo)
+
+
+class TestGithubExtensionRoutes(unittest.TestCase):
+    def test_methods_match(self):
+        with open(os.path.join(ROOT, "plugins", "github.py")) as f:
+            routes = dict((p, m) for m, p in re.findall(r'@grovy\.route\("(GET|POST)", "(\w+)"\)', f.read()))
+        with open(os.path.join(ROOT, "extensions", "github.js")) as f:
+            js = f.read()
+        used = [("GET", p) for p in re.findall(r'\bget\("(\w+)"', js)] + \
+               [("POST", p) for p in re.findall(r'\bcall\("(\w+)"', js)]
+        self.assertTrue(used)
+        for method, path in used:
+            self.assertEqual(routes.get(path), method, f"github.js calls {path} with {method}")
+
+
+if __name__ == "__main__":
+    unittest.main()

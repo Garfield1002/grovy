@@ -150,6 +150,38 @@ class Api:
         self._alive("config_dir")
         return core.config_dir()
 
+    def projects(self):
+        """The projects the phone can start an issue in (trusted folders that are git repositories): a list of
+        {path, base, recent} (base: the branch an issue starts from; recent: last used, a timestamp). Runs git: call it
+        from a route or a callback, not in a loop."""
+        self._alive("projects")
+        code, out = self._host.store.issue_projects()
+        return copy.deepcopy(out) if code == 200 else []
+
+    def start_issue(self, folder, text, start=None, name=None, note=None):
+        """Start an issue owned by this plugin, like ＋ → New issue: a session in a new git worktree of `folder` (one
+        of projects()), whose first message is `text`. start: a full commit hash to branch from (it must already be in
+        that repository; default: the tip of its default branch). name: the session/branch name to start from
+        (lowercase, digits, -). note: what Claude is told at SessionStart instead of grovy's issue note. The phone
+        doesn't offer Finish issue for it: the plugin ends it with close_issue(). Returns (status, {name} or error)."""
+        self._alive("start_issue")
+        code, res = self._host.store.create_issue(folder, text, False, start=start, stem=name, note=note,
+                                                  tag=self.name)
+        return code, copy.deepcopy(res)
+
+    def close_issue(self, name, idle_only=True):
+        """End an issue this plugin started: stop its session and delete its worktree and branch (unmerged work
+        included). idle_only (the default): refused, 409, while Claude is working or waits on the user. (status, msg)"""
+        self._alive("close_issue")
+        return self._host.store.discard_issue(name, tag=self.name, idle_only=idle_only is not False)
+
+    def issues(self):
+        """{session name: {root, base, branch, worktree, start}} of the issues this plugin started (a copy)."""
+        self._alive("issues")
+        with self._host.store.lock:
+            return {k: {f: v.get(f) for f in ("root", "base", "branch", "worktree", "start")}
+                    for k, v in self._host.store.issues.items() if v.get("tag") == self.name}
+
     def log(self, msg):
         log(f"plugin {self.name}: {msg}")
 

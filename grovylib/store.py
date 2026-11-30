@@ -438,7 +438,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s["accepts_input"] = s["state"] in states.INPUT_STATES and not s["pending_permissions"]
         issue = self.issues.get(name)
         s["issue"] = {"branch": issue["branch"], "base": issue["base"], "root": issue["root"],
-                      "worktree": issue.get("worktree")} if issue else None
+                      "worktree": issue.get("worktree"), "tag": issue.get("tag")} if issue else None   # tag: a plugin's (a PR review), not Finish-able
         s["repo"] = projects.repo_of(s.get("cwd"), cached=True)   # which repo (and worktree) it works in: for grouping the list
         s["can_force"] = self._forceable(s) and not s["pending_permissions"]
         # background work, oldest first (none once Claude has exited, even if its end went unreported)

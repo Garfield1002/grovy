@@ -22,6 +22,12 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.send(session, text)               send a message, with the phone's rules (never forced)
     grovy.trusted_projects()                 the folders a session may start in (main checkouts and worktrees), a list
     grovy.config_dir()                       the folder of your own grovy files (~/.config/grovy)
+    grovy.projects()                         the projects an issue can start in: [{path, base, recent}] (runs git)
+    grovy.start_issue(folder, text, start=None, name=None, note=None)   start an issue of your own, like ＋ → New
+                             issue: a session in a new worktree of `folder`, first message `text`; start: the commit to
+                             branch from; note: what Claude is told at SessionStart. No Finish issue for it: you end it
+                             with grovy.close_issue(name, idle_only=True) (refused while Claude works, by default).
+                             grovy.issues() lists yours. (The github plugin's review sessions are made this way.)
     grovy.log(text)                          a line in grovy's log (journalctl --user -u grovy)
     grovy.data_dir()                        a folder of the plugin's own for its files (private, kept across restarts)
 

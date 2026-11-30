@@ -101,6 +101,17 @@ normal question in the terminal is still there.
   git URL is under Overleaf → Menu → Git) into the folder you start the session in, then Pull to bring down edits made
   in the browser and Push to send yours up. The sheet lists the project's `.tex` files — tap one to edit, comment on or
   review it in the document pane — then Push. grovy never sees your Overleaf token; it uses the login you already set up.
+- **GitHub pull requests:** ⚙ → GitHub pull requests (or Alt+G) lists the PRs waiting on your review and the open PRs
+  of your projects' GitHub repos; ⋯ → GitHub lists the session's repo's. Open one for its checks, description,
+  reviews and diff; tap a line of the diff to comment on it. Your review is a draft until you post it — Approve,
+  Comment or Request changes. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own, and
+  its Claude writes into that same draft (summary and line comments): you read it, change it and post it — Claude never
+  posts. If the PR changes files Claude Code loads and can act on (`.claude/`, `.mcp.json`, `CLAUDE.md`), you're shown
+  them first and asked. **Merge** offers the methods the repo allows (it remembers your last), warns about failing checks
+  or a missing approval, and only merges the commit you were shown; **Merge when ready** lets GitHub merge it once the
+  checks pass. After a merge your local copy of the base branch is fast-forwarded when that's safe, and the PR's review
+  session closes (once Claude is idle). `#123` and PR links in Claude's replies open the PR. Needs the GitHub CLI
+  (`gh`), logged in once with `gh auth login`; grovy never sees your token.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour
   codes such as `#3e5482` show a dot of the colour.
 

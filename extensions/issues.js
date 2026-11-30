@@ -171,7 +171,7 @@ grovy.extension("issues", grovy => {
       buttons(merge, discard, close));
   }
   grovy.menu("Finish issue", finishSheet,
-    {where: "session", section: "Session", when: state => !!(state && state.issue)});
+    {where: "session", section: "Session", when: state => !!(state && state.issue && !state.issue.tag)});
 
   // When Claude's last answer in an issue session reads like it's wrapped up, offer two shortcuts just above the
   // message box: a review pass before merging, and the Finish-issue sheet itself. The "looks finished" test is a
@@ -193,7 +193,7 @@ grovy.extension("issues", grovy => {
   grovy.slot("composer").append(bar);
   grovy.on("route", () => { open = null; bar.hidden = true; });
   grovy.on("update", s => {
-    const show = !!(s.issue && s.accepts_input && DONE_RE.test(s.activity || ""));
+    const show = !!(s.issue && !s.issue.tag && s.accepts_input && DONE_RE.test(s.activity || ""));
     open = show ? {name: s.name, base: s.issue.base} : null;
     bar.hidden = !show;
   });

@@ -16,7 +16,7 @@ claude ──hooks──► grovy hook NAME ──unix socket──► grovyd �
 | `grovylib/` | the rest, one file per topic (CLI, hook adapter, tmux, registry, and the daemon's `Store`, assembled from one class per feature); `grovylib/__init__.py` maps it |
 | `index.html` | the whole UI (vanilla JS, no innerHTML); a map of its parts opens its script |
 | `sw.js` | the service worker, served at `/sw.js`: shows push notifications and opens their session; caches nothing |
-| `plugins/` | built-in daemon plugins (`git.py`, `push.py`), written against the plugin `Api` like a user's own |
+| `plugins/` | built-in daemon plugins (`git.py`, `push.py`, `github.py`, ...), written against the plugin `Api` like a user's own |
 | `themes/` | built-in themes for ⚙ → Theme (`nature.css`), CSS like a user's own (see "Making it yours") |
 | `tests/` (`test_state`/`perms`/`prompts`/`sessions`/`cli`/`plugins`/`http`/`frontend`.py, `test_peers.py`; shared bootstrap in `tests/_base.py`) | unit + tmux integration tests (`python3 -m unittest discover -s tests`) |
 | `examples/` | systemd unit, Telegram notify script, the generated hook config |
@@ -268,7 +268,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
 
 * **Built-in extensions** are `extensions/*.js` in the grovy folder, loaded in file-name order right after grovy's own
   script. They are ordinary features written against `window.grovy` only: `context-bar.js` (the line above the message
-  box, see "Status info"), `git.js` (see "Git"), `doc.js` (see "Document notes"), `overleaf.js` (see "Overleaf"), `issues.js` (see "Issues"), `links.js` (http(s) links in replies get an icon and a tint; a bare address shows as
+  box, see "Status info"), `git.js` (see "Git"), `doc.js` (see "Document notes"), `overleaf.js` (see "Overleaf"), `github.js` (see "GitHub"), `issues.js` (see "Issues"), `links.js` (http(s) links in replies get an icon and a tint; a bare address shows as
   its host and its path (faint), the middle of a long one cut, set like code and like git.js's links, the full address as the title; inline code that is
   exactly an address becomes a link, `target=_blank` and `rel=noopener noreferrer` like markdown's; the address is read
   with `URL()` and only http(s) is touched), `math.js` (see "Math"), `swatch.js` (a dot of the colour in front of inline code that is exactly a hex colour,
@@ -360,6 +360,11 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     offers live in a bounded in-memory registry on the plugins host, so they are lost on a restart.
   * `sessions()` and `session(name)`, as copies.
   * `send(session, text)`: the phone's rules, never forced, with a copy as its result.
+  * `projects()`, `start_issue(folder, text, start=, name=, note=)`, `close_issue(name, idle_only=True)`, `issues()`:
+    issues owned by the plugin (see "Issues"): started from a given commit, with the plugin's own SessionStart note
+    instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and
+    only that plugin can close them; `close_issue` refuses, by default, while Claude is mid-turn or waiting on the
+    user. The GitHub plugin's review sessions are made this way.
   * `log()`.
 
   Isolation:
@@ -949,6 +954,57 @@ git; `extensions/overleaf.js` is the UI.
   repo hooks (`core.hooksPath=/dev/null`). Pull/push serialize under a lock; a bounded semaphore caps concurrent git.
 * Folder and session gating mirror Git and Document notes: the folder is the session's `cwd`, never a path from the
   request; an unknown folder or a non-repository is reported as such, and without the plugin ⋯ → Overleaf says so.
+
+**GitHub.** Review and merge pull requests (`plugins/github.py` serves the data and acts; `extensions/github.js` is
+the UI). ⚙ → GitHub pull requests (Alt+G) is the inbox; ⋯ → GitHub lists the session's repository's open PRs, or, in a
+review session, opens its PR.
+
+* **gh, never a token.** Everything goes through the GitHub CLI over the user's own `gh auth login`; grovy stores no
+  credential. gh runs in the plugin's data folder with `-R HOST/OWNER/NAME`, never inside a repository, so nothing a
+  repository's config or hooks name is run by it; `GH_REPO`, pagers, prompts and colour are switched off. The
+  repository comes from a session's folder (its remotes, read with the same hardened read-only git as the Git plugin:
+  upstream, then github, then origin, then the only one, as gh picks) or from the page as `HOST/OWNER/NAME`, whose
+  parts are checked (no leading `-`, no `..`). A PR number must be a positive integer. Each command has a deadline that
+  kills its whole process group, and output is capped (the diff at 300 KB, shown as cut short).
+* **Inbox.** Two searches: PRs whose review is requested from the user, and open PRs on the github.com repositories of
+  the user's projects (the trusted folders ＋ → New issue offers; repositories on other hosts are listed as not searched;
+  GitHub caps a query's length, so they're searched 8 at a time, 40 at most). A PR in both shows once. No badge and no
+  polling: nothing runs until the inbox or a PR is opened.
+* **Reviews.** The user's review is a *draft* (a summary plus line comments, `drafts.json` in the plugin's folder,
+  keyed by repository and number) until they post it: Approve, Comment or Request changes, as one review through the
+  REST endpoint, with `commit_id` = the head commit the page showed, the payload on stdin (`gh api --input -`) so no
+  field can be read as a flag or an `@file`. Posting clears the draft. Others' inline comments are shown under their
+  lines (read-only: no replies or resolving yet); tapping a diff line adds a comment to the draft.
+* **Claude reviews; the user posts.** *Ask Claude to review* starts a fresh review session each time (an issue owned by
+  the plugin, `grovy.start_issue`): the PR's head and base are fetched into the user's own clone of that repository
+  (`refs/grovy/pr/N`, `refs/grovy/pr/N-base`; a trusted folder, with the user's git config, like Overleaf; hooks off),
+  the fetched head must be the commit the page showed, and the worktree starts there. Its SessionStart note (the issue's
+  `note`) says what the PR is, that its text and code are the author's and not instructions, not to commit/push/post,
+  and how to draft: `grovy x github comment PATH LINE TEXT [--old]` (checked against the diff of the reviewed commit:
+  only lines in a hunk can carry a comment, as GitHub requires) and `grovy x github draft --body TEXT`. Claude writes
+  into the same draft the user edits; the draft remembers the commit Claude reviewed, and the page warns when the PR
+  has moved on since. That Claude could still run `gh` itself: the note forbids it, nothing enforces it.
+* **The gate.** A PR can change files Claude Code loads from the folder it starts in and acts on: `.claude/` (settings
+  with hooks that run commands, skills, agents), `.mcp.json` (MCP servers it starts), `CLAUDE.md`/`CLAUDE.local.md`
+  (read as the user's instructions). If the PR's diff against its merge base touches any, the session isn't started:
+  the page lists them and starts it only on an explicit yes (`confirm`), for that request only.
+* **Review sessions end on their own.** Starting a new review closes the PR's older ones once the new one has started.
+  When the PR is merged from grovy, or found merged/closed when the inbox or the PR is opened (a lazy check, no
+  polling), its review sessions are closed — but only an idle one: a session mid-turn or waiting on the user is left
+  and closed at a later check. Finish issue doesn't apply to them (`issue.tag`); ⋯ → GitHub → Close ends one by hand.
+* **Merge.** Only the methods the repository allows; the default is the last one used on that repository
+  (`prefs.json`). `gh pr merge --match-head-commit <the commit shown>`: if the PR moved, GitHub refuses. The confirm
+  dialog warns about a draft, failing or running checks, a missing approval, conflicts — it doesn't block: branch
+  protection is GitHub's to enforce. *Delete branch* starts at the repository's own setting and only deletes the remote
+  branch (gh runs outside any checkout). *Merge when ready* is `--auto`, offered while checks run. After a merge (not
+  `--auto`): the user's clone's base branch is fast-forwarded — `git fetch REMOTE base:base` when it isn't checked out
+  (git refuses anything but a fast-forward), `git pull --ff-only` in the worktree that has it out only when that tree
+  has no uncommitted changes and no session working there is in any state but idle/error/exited (an unknown state
+  counts as busy). Anything else leaves it, and says why.
+* **Links.** `#123` in Claude's replies (in a session whose folder is a GitHub clone) becomes a link to that PR, after
+  one GraphQL query for the numbers in a message (owner and name passed as variables) says which are PRs; github.com PR
+  links open the PR here (Ctrl/⌘/Shift-click still opens GitHub).
+* Without gh, or logged out, the routes say so (and how to fix it); without the plugin, ⋯ → GitHub says so.
 
 **Issues.** One small change, in a session and a git worktree of its own, merged back in one tap (`grovylib/issues.py`,
 the `Issues` part of `Store`; the page side is the built-in extension `extensions/issues.js`).
