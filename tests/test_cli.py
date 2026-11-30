@@ -594,15 +594,29 @@ class TestSetupFlow(unittest.TestCase):
             again = setupflow.plan_trunk("127.0.0.1", 7390, False, True, install.read_record())
         self.assertEqual(again, [])                                  # same answers: nothing to change
 
+    real_addresses = staticmethod(setupflow.addresses)   # setUp stubs it; this test checks the real one
+
     def test_addresses_without_a_hostname_command(self):
-        """No `hostname` binary (Arch without inetutils): setup said the computer had no address."""
-        def run(argv, **kw):
+        """No `hostname` binary (Arch without inetutils): setup said the computer had no address and `grovy url`
+        on a 0.0.0.0 bind crashed. The `ip` fallback must not add loopback, which `hostname -I` leaves out."""
+        ip_out = ("1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n"
+                  "3: wlan0    inet 192.168.1.16/24 brd 192.168.1.255 scope global wlan0\n")
+
+        def missing(argv, **kw):
             if argv[0] == "hostname":
                 raise FileNotFoundError("hostname")
-            return subprocess.CompletedProcess(argv, 0, "1: lo    inet 127.0.0.1/8 scope host lo\n"
-                                               "3: wlan0    inet 192.168.1.16/24 brd x\n", "")
-        with mock.patch.object(install.subprocess, "run", run):
-            self.assertEqual(install.host_ips(), ["127.0.0.1", "192.168.1.16"])
+            return subprocess.CompletedProcess(argv, 0, ip_out, "")
+
+        def no_dash_i(argv, **kw):   # e.g. busybox: unknown option, usage on stdout, exit 1
+            if argv[0] == "hostname":
+                return subprocess.CompletedProcess(argv, 1, "Usage: hostname [-sf] [NAME]\n", "")
+            return subprocess.CompletedProcess(argv, 0, ip_out, "")
+
+        for run in (missing, no_dash_i):
+            with self.subTest(run.__name__), mock.patch.object(install.subprocess, "run", run):
+                self.assertEqual(install.host_ips(), ["192.168.1.16"])
+                self.assertEqual(self.real_addresses(), [("lan", "192.168.1.16")])
+                self.assertEqual(install.lan_bases("http://0.0.0.0:7333"), ["http://192.168.1.16:7333"])
 
     def test_a_changed_address_says_what_it_was(self):
         self.apply(setupflow.plan_trunk("127.0.0.1", 7390, False, True, {}))

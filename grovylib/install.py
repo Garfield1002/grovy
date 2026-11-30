@@ -11,13 +11,17 @@ from . import claude, client, core, sessions, tls, tmuxctl, tui
 
 
 def host_ips():
-    """This machine's IPv4 addresses as strings: `hostname -I`, or `ip` where there is no hostname command (Arch)."""
+    """This machine's non-loopback IPv4 addresses as strings, like `hostname -I`; from `ip` where there is no
+    hostname command (Arch without inetutils) or it has no -I (busybox)."""
     for argv in (["hostname", "-I"], ["ip", "-4", "-o", "addr"]):
         try:
-            out = subprocess.run(argv, capture_output=True, text=True, timeout=5).stdout
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             continue
-        ips = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out) if argv[0] == "ip" else out.split()
+        if r.returncode:
+            continue
+        ips = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", r.stdout) if argv[0] == "ip" else r.stdout.split()
+        ips = [a for a in ips if not a.startswith("127.")]   # `ip` lists loopback; `hostname -I` never does
         if ips:
             return ips
     return []
