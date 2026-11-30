@@ -1,4 +1,5 @@
 """The slash commands the phone offers: skills and commands from the project and the user."""
+import json
 import os
 import re
 
@@ -53,6 +54,8 @@ def _frontmatter(path):
                 break
             k, _, v = l.partition(":")
             meta[k.strip()] = v.strip().strip('"')
+            if meta[k.strip()] in (">", "|", ">-", "|-"):  # folded block (not parsed): use the body's first line
+                meta[k.strip()] = ""
     else:
         body = lines
     return meta, next((l.strip("# ").strip() for l in body if l.strip()), "")
@@ -90,6 +93,26 @@ def commands_for(cwd):
         meta, first = _frontmatter(f)  # claude.ai-synced skills are invoked with this prefix
         add("anthropic-skills:" + (meta.get("name") or os.path.basename(os.path.dirname(f))),
             meta.get("description") or first, "synced")
+    try:  # installed plugins: skills and commands are invoked as plugin:name
+        with open(os.path.join(home, "plugins", "installed_plugins.json")) as f:
+            installed = json.load(f)["plugins"]
+    except (OSError, ValueError, KeyError, TypeError):
+        installed = {}
+    for key, installs in installed.items():
+        for inst in installs if isinstance(installs, list) else []:
+            root = inst.get("installPath") if isinstance(inst, dict) else None
+            if not isinstance(root, str):
+                continue
+            plugin = key.split("@")[0]
+            pat = [("skills", "*", "SKILL.md"), ("commands", "**", "*.md")]
+            for sub, mid, leaf in pat:
+                base = os.path.join(root, sub)
+                for f in sorted(glob.glob(os.path.join(glob.escape(base), mid, leaf), recursive=True)):
+                    meta, first = _frontmatter(f)
+                    rel = os.path.relpath(f, base)
+                    n = os.path.dirname(rel) if sub == "skills" else rel[:-3]
+                    add(plugin + ":" + (meta.get("name") or n.replace(os.sep, ":")),
+                        meta.get("description") or first, "plugin")
     out = BUILTIN_COMMANDS + sorted(found.values(), key=lambda c: c["name"])
     _cmd_cache[cwd] = (core.now(), out)
     return out

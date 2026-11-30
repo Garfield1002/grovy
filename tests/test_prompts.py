@@ -41,6 +41,19 @@ class TestCommands(StoreCase):
         self.assertEqual(names["run"]["description"], "project run")   # project beats user beats bundled
         self.assertEqual(names["hello"]["description"], "says hi")
 
+    def test_plugin_skills(self):
+        home = tempfile.mkdtemp(dir=TMP)
+        root = os.path.join(home, "plugins", "cache", "tarmac")
+        os.makedirs(os.path.join(root, "skills", "linear-issue"))
+        with open(os.path.join(root, "skills", "linear-issue", "SKILL.md"), "w") as f:
+            f.write("---\nname: linear-issue\ndescription: >\n  Fix an issue\n---\n# Linear\n")
+        with open(os.path.join(home, "plugins", "installed_plugins.json"), "w") as f:
+            json.dump({"plugins": {"tarmac@tarmac": [{"installPath": root}]}}, f)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
+            names = {c["name"]: c for c in commands.commands_for(self.proj)}
+        self.assertEqual(names["tarmac:linear-issue"]["source"], "plugin")
+        self.assertNotEqual(names["tarmac:linear-issue"]["description"], ">")
+
     def test_allowlist(self):
         code, msg = self.store.enqueue("a", "/model opus")
         self.assertEqual(code, 400)
