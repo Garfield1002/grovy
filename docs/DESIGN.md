@@ -665,7 +665,8 @@ and reloads.
 * **Folders.** Pick one from a list (never a typed path) of folders where Claude won't stop at the workspace-trust
   dialog, which would hold back every hook. Verified rule (Claude Code 2.1.325): a plain folder inherits trust from a
   trusted ancestor in `~/.claude.json`. A **git repo is its own boundary**: it needs to have been trusted itself
-  (open it once in a terminal). The list is the reusable `pickList` (`index.html`, exposed to extensions as
+  (open it once in a terminal), except that a **linked worktree of a trusted repo** is trusted too (verified, 2.1.332:
+  no dialog and no entry written; `projects._main_repo`, `_linked_worktrees`). The list is the reusable `pickList` (`index.html`, exposed to extensions as
   `grovy.picker`): a search box filters it and a Recent ⇄ A–Z toggle sorts it, Recent first. "Recent" is a rough
   "last worked on" time per folder — the newest Claude transcript started there, else the folder's own mtime
   (`projects.project_mtime`, carried on each entry of `/api/projects`). Optionally tick *Ask before running tools*
