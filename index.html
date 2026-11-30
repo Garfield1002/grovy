@@ -294,6 +294,8 @@ mark { background:color-mix(in srgb, var(--warn) 35%, transparent); color:inheri
 .cmdp { display:flex; flex-direction:column; }
 .cmdp .sys { color:var(--mut); font-size:14px; padding:10px 4px; }
 .cmdrow { justify-content:space-between; }
+.item kbd.khint { font-size:11.5px; padding:1px 6px; color:var(--mut); font-weight:500; }
+#ctx .item.haskey { display:flex; }
 .cmdrow.on { background:var(--code); }
 .cmdsec { flex:none; font-size:11px; letter-spacing:.05em; text-transform:uppercase; color:var(--mut); margin-left:10px; white-space:nowrap; }
 #title.tap { cursor:pointer; } #title.tap::after { content:" ▾"; font-size:13px; color:var(--mut); }
@@ -2202,6 +2204,7 @@ const BUILTIN_SHORTCUTS = [
   {combo: "Ctrl+Enter", label: "Send message"},
   {combo: "Alt+ArrowUp", label: "Previous session"},
   {combo: "Alt+ArrowDown", label: "Next session"},
+  {combo: "Alt+S", label: "New session"},
   {combo: "Escape", label: "Close a sheet, the page viewer, or full screen"},
 ];
 
@@ -2248,7 +2251,7 @@ function sessionMenu() {
 // home screen gives both, grouped. The command palette gathers whichever apply now, plus jumps to any session or page.
 // extension items keep their own section if they set one, else fall under the button they live on, so a right-click
 // (which groups by section) keeps New session next to New issue, and the settings together.
-const newCmds = () => [{label: "New session", section: "New", run: () => { closeSheet(); newSession(); }},
+const newCmds = () => [{label: "New session", section: "New", combo: "Alt+S", run: () => { closeSheet(); newSession(); }},
   ...extCmds("new").map(c => ({...c, section: c.section || "New"}))];
 const settingsCmds = () => [...extCmds("home").map(c => ({...c, section: c.section || "grovy"})),
   themeCmd(), extensionsCmd(), shortcutsCmd(), loginCmd()].filter(Boolean);
@@ -2482,7 +2485,7 @@ function palScore(q, it) {   // null: no match; higher is better. A substring be
 function cmdRow(it, on, pick) {
   return h("button", {class: "item cmdrow" + (on ? " on" : ""), onclick: () => pick(it)},
     h("div", {style: "flex:1;min-width:0"}, it.label, it.sub ? h("div", {class: "sub"}, it.sub) : null),
-    it.section ? h("span", {class: "cmdsec"}, it.section) : null);
+    ...keyHint(it), it.section ? h("span", {class: "cmdsec"}, it.section) : null);
 }
 function palette() {
   if (document.querySelector("#sheet .cmdp")) return;   // already open (Ctrl+K again, or its own menu item)
@@ -2759,12 +2762,16 @@ function press(btn, label = btn.textContent, sub = null, danger = false) {
 }
 function copyQuiet(text) { copyText(String(text), h("span")); }
 const userCtx = text => [{label: "Copy", run: () => copyQuiet(text)}, {label: "Quote", run: () => quoteInto(text, "You")}];
+// a descriptor's shortcut (combo), drawn at the right of its row, only with a keyboard (spread it: [] or [kbd])
+const keyHint = e => e.combo && finePointer.matches ? [h("kbd", {class: "khint"}, comboLabel(e.combo))] : [];
 function ctxEntry(e) {   // -> {section, node}
   if (!e) return null;
   if (e instanceof Node) return {node: e};
   if (e.node !== undefined) return e;
-  return {section: e.section, node: h("button", {class: "item" + (e.danger ? " danger" : ""), ...(e.disabled ? {disabled: ""} : {}),
-    onclick: () => { try { e.run(); } catch (err) { showError(err); } }}, e.label, e.sub ? h("div", {class: "sub"}, e.sub) : null)};
+  const kb = keyHint(e), text = [e.label, e.sub ? h("div", {class: "sub"}, e.sub) : null];
+  return {section: e.section, node: h("button", {class: "item" + (e.danger ? " danger" : "") + (kb.length ? " haskey" : ""),
+    ...(e.disabled ? {disabled: ""} : {}), onclick: () => { try { e.run(); } catch (err) { showError(err); } }},
+    ...(kb.length ? [h("div", {style: "flex:1;min-width:0"}, ...text), ...kb] : text))};
 }
 function closeCtx() { const c = $("ctx"); if (c.classList.contains("hidden")) return; c.classList.add("hidden"); c.replaceChildren(); }
 function openCtx(x, y, title, entries) {
@@ -2875,6 +2882,9 @@ document.addEventListener("keydown", e => {
   if ((e.key === "k" || e.key === "K") && !e.altKey && !e.shiftKey && (MOD === "⌘" ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) {
     e.preventDefault(); if (!e.repeat && !sheetOpen()) palette(); return;   // not over an open sheet (don't cancel a dialog)
   }
+  // New session (the ＋ menu's own item): Alt+S, from anywhere but over an open sheet. Option+S types "ß" on a Mac,
+  // so match the physical key as combosOf does.
+  if (combos.includes("Alt+S")) { e.preventDefault(); if (!e.repeat && !sheetOpen()) newSession(); return; }
   const a = document.activeElement;
   if (e.key === "Escape") {
     if (sheetOpen()) { e.preventDefault(); return closeSheet(); }
@@ -2993,7 +3003,7 @@ function extCmds(where) {   // command descriptors for each extension grovy.menu
   const match = m => m.where === where || (m.where === "both" && where !== "new");
   return ext.menu.filter(m => match(m) &&
                              (!m.when || runExt("menu " + m.label, m.when, cur ? structuredClone(cur) : null) === true)).map(m =>
-    ({label: m.label, sub: m.sub, section: m.section,
+    ({label: m.label, sub: m.sub, section: m.section, combo: m.combo,
       run: () => { closeSheet(); runExt("menu " + m.label, m.run, view); }}));
 }
 // render {section, node} entries grouped under headers: the named sections first in order, then any others as they
@@ -3126,14 +3136,23 @@ window.grovy = Object.freeze({
   // ＋ button, for things to start) or "both" (session + home); when(state): shown only when it returns true (state:
   // the open session's, or null on the home screen); section: a header to group it under in the session menu
   // ("Conversation", "Session", or any name of your own). Every item also turns up in the command palette (Ctrl/⌘+K).
+  // key: a shortcut for it (written as for grovy.key), shown at the right of the item on a keyboard and in the
+  // shortcuts list; it runs the item only where the item would be offered (when() true; a session open for "session"),
+  // and not over an open sheet.
   math(render) {   // draws the math in replies: render(tex, display) returns a node, or throws (the TeX then shows as written)
     MATH = fnArg(render, "grovy.math");
     if (booted) { cache.clear(); refresh(); }
   },
-  menu(label, run, {where = "session", sub = "", section = "", when = null} = {}) {
+  menu(label, run, {where = "session", sub = "", section = "", when = null, key = ""} = {}) {
     if (!["session", "home", "new", "both"].includes(where)) throw new Error(`grovy.menu: where must be "session", "home", "new" or "both"`);
-    ext.menu.push({label: String(label), run: fnArg(run, "grovy.menu"), where, sub: String(sub), section: String(section),
-                   when: when == null ? null : fnArg(when, "grovy.menu when")});
+    const m = {label: String(label), run: fnArg(run, "grovy.menu"), where, sub: String(sub), section: String(section),
+               when: when == null ? null : fnArg(when, "grovy.menu when"), combo: key ? normCombo(key, {who: "grovy.menu"}) : ""};
+    ext.menu.push(m);
+    if (m.combo) ext.keys.push({combo: m.combo, label: m.label, run: () => {
+      if (sheetOpen() || (where === "session" && !view)) return;
+      if (m.when && runExt("menu " + m.label, m.when, cur ? structuredClone(cur) : null) !== true) return;
+      runExt("menu " + m.label, m.run, view);
+    }});
   },
   // right-click items for a node you drew (a mouse only): items() returns [{label, run, sub, danger, disabled}]
   contextMenu(node, items) {

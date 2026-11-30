@@ -608,8 +608,12 @@ whose label changes (Send, Full screen) set theirs from the handler that sets th
 builds get the same with `grovy.tip(node, label, {combo})` (above), the one API for the label-and-key convention.
 
 **Keyboard shortcuts** (*Settings → Keyboard shortcuts*, keyboard only) lists grovy's own (`BUILTIN_SHORTCUTS`:
-*Search commands*, *Send message*, *Previous/Next session*, *Close…*) and, under *From extensions*, every `grovy.key`
-one by its optional `label` (else *Added by an extension*). `comboLabel` writes a stored combo the platform's way —
+*Search commands*, *Send message*, *Previous/Next session*, *New session*, *Close…*) and, under *From extensions*, every `grovy.key`
+one by its optional `label` (else *Added by an extension*), and every `grovy.menu(…, {key})` one by its item's label.
+A menu item's shortcut (`key`, or the built-in *New session*'s `Alt+S`) is drawn as a small `kbd` at the right of its
+row in the menus and the palette, with a keyboard only (`keyHint`); the ＋ items have one each: *New session* `Alt+S`,
+*New issue* `Alt+N`, *New project* `Alt+P`. A menu key runs its item only where the menu would offer it (`when()`
+true, a session open for `where:"session"`) and never over an open sheet (it would resolve a pending confirmation). `comboLabel` writes a stored combo the platform's way —
 `⌘⌥⇧` with no `+` on a Mac, `Ctrl+Alt+Shift` elsewhere, arrows as symbols.
 
 **Command palette.** *Search commands* (⚡ on the session list, ⋯ in a session, or `⌘K` on a Mac / `Ctrl+K` elsewhere) opens a searchable list of everything
@@ -926,7 +930,7 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   raises the whole block (pin a nested issue and its project comes up with it). Pins are a per-device view preference,
   kept by name in `localStorage` (`grovy-pins:sessions`); a name no longer in the list is ignored, *Remove from list*
   drops it, and *Rename* carries it to the new name. Nothing server-side changes, so pins differ between devices.
-* ＋ → New issue (home screen), or the `Alt+N` shortcut (`grovy.key`, so it's listed under *Settings → Keyboard
+* ＋ → New issue (home screen), or the `Alt+N` shortcut (`grovy.menu`'s `key`, so it's listed under *Settings → Keyboard
   shortcuts → From extensions*), lists the trusted projects that are git repositories (a main checkout, not a linked
   worktree), each with its default branch: origin's HEAD if it has one locally, else `main`, else `master`. Always that
   branch, whatever is checked out: an issue is a fix for the main line. The list is the same `grovy.picker` as New

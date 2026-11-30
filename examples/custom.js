@@ -39,7 +39,9 @@
                                         "both"; add when: state => true/false to show it only sometimes (state: the
                                         open session's, null on the home screen); add section: "Conversation" |
                                         "Session" | your own name to group it under a header in the session menu.
-                                        Every item also appears in the command palette (Ctrl/⌘+K)
+                                        Every item also appears in the command palette (Ctrl/⌘+K). Add key: "Alt+J"
+                                        for a shortcut (as for grovy.key), shown at the right of the item on a
+                                        keyboard; it runs the item only where the menu would offer it
      grovy.contextMenu(node, items)     right-click items (a mouse only) for a node you drew, e.g. in render:
                                         items() returns [{label, run, sub, danger, disabled}]
      grovy.tip(node, label, {combo})    a button's hover tooltip and accessible name; with a combo (written as for

@@ -239,10 +239,13 @@ window.fetch = async () => { const d = {sessions: [{name: "alpha", cwd: "/home/u
   return {ok: true, status: 200, headers: new Headers({"content-type": "application/json"}), json: async () => d,
           text: async () => JSON.stringify(d)}; };
 window.EventSource = function () { this.close = () => {}; };
+// headless Firefox has no fine pointer: claim one, so the keyboard-only parts (the ＋ menu's key hints) are drawn
+const _mm = matchMedia.bind(window);
+window.matchMedia = q => q.includes("pointer") ? {matches: true, addEventListener() {}, addListener() {}} : _mm(q);
 </script>"""
     # a where:"new" item (belongs on the ＋ button) and a where:"both" item (session + home menus, not ＋)
     EXT = """<script>grovy.extension("rtest", g => {
-  g.menu("Startable", () => {}, {where: "new"});
+  g.menu("Startable", () => { window.startedByKey = (window.startedByKey || 0) + 1; }, {where: "new", key: "Alt+J"});
   g.menu("Dual", () => {}, {where: "both"});
 });</script>"""
 
@@ -491,8 +494,9 @@ const btnLabels = kids => { const out = [], txt = e => e.kids.map(k => typeof k 
   kids.forEach(walk); return out; };
 const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t); }, ask: async () => true,
   slot() { return slotEl; }, on(name, fn) { (onHandlers[name] ||= []).push(fn); },
-  menu(label, fn) { if (label === "New issue") newIssue = fn; },
-  key(combo, fn, opts) { keys.push({combo, fn, opts}); },   // the Alt+N shortcut; the keydown handler itself is browser-tested
+  // grovy.menu's key: index.html binds it to the item (browser-tested in palette_check.js); grovy.key for any other
+  menu(label, fn, opts = {}) { if (label === "New issue") newIssue = fn; if (opts.key) keys.push({combo: opts.key, fn, opts: {label}}); },
+  key(combo, fn, opts) { keys.push({combo, fn, opts}); },
   picker(opts) { pickOpts = opts; return new El("div"); },   // main's searchable project list
   sheet(...kids) { sheets.push(kids.flat().filter(k => k != null)); },
   api(path, body) { apiCalls.push([path, body]);
@@ -595,7 +599,7 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
         self.assertEqual(r["sheetsAfter"], r["sheetsBefore"])   # picking a project stays on the same sheet
 
     def test_new_issue_has_a_keyboard_shortcut(self):
-        """New issue is bound to Alt+N (grovy.key), opening the very same form as the ＋ menu, so it's reachable from
+        """New issue is bound to Alt+N (grovy.menu's key), opening the very same form as the ＋ menu, so it's reachable from
         the keyboard and listed under Settings → Keyboard shortcuts. Regression: it was only on the ＋ menu."""
         r = self.run_issues(r"""
 (async () => {

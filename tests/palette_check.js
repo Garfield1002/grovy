@@ -62,6 +62,36 @@ addEventListener("DOMContentLoaded", () => {
  ok("New menu has where:new item", count(newItems, "Startable") === 1);
  ok("New menu lacks where:both item", count(newItems, "Dual") === 0, texts(newItems).join(" | "));
 
+ // each ＋ item with a shortcut shows it at the right of its row, with a keyboard (New session: Alt+S; Startable: Alt+J)
+ const hint = t => { const b = newItems.find(r => r.textContent.includes(t)), k = b && b.querySelector("kbd.khint");
+   return k ? k.textContent : ""; };
+ if (finePointer.matches) {
+   ok("New session shows Alt+S", hint("New session") === comboLabel("Alt+S"), hint("New session"));
+   ok("where:new item shows its key", hint("Startable") === comboLabel("Alt+J"), hint("Startable"));
+   ok("key hint is the row's last child", newItems.filter(r => r.querySelector("kbd.khint")).every(r => r.lastChild.matches("kbd.khint")));
+ } else ok("no key hints on touch", !document.querySelector("#sheetbody kbd.khint"));
+
+ // a menu key doesn't run its item over an open sheet (it would resolve a pending confirmation) ...
+ window.startedByKey = 0;
+ key(document.body, "j", {altKey: true, code: "KeyJ"});
+ ok("menu key ignored over a sheet", window.startedByKey === 0, window.startedByKey + "");
+ // ... and runs it otherwise, once
+ closeSheet();
+ key(document.body, "j", {altKey: true, code: "KeyJ"});
+ ok("menu key runs the item", window.startedByKey === 1, window.startedByKey + "");
+ // Option+J on a Mac types "∆": the physical key still matches
+ key(document.body, "∆", {altKey: true, code: "KeyJ"});
+ ok("menu key by physical key", window.startedByKey === 2, window.startedByKey + "");
+ // Alt+S is New session's: the browser's own action is stopped
+ ok("Alt+S is taken", !key(document.body, "s", {altKey: true, code: "KeyS"}));
+ closeSheet();
+ // both are listed under Settings → Keyboard shortcuts
+ shortcutsSheet();
+ const kb = texts($$("#sheetbody .kbrow"));
+ ok("shortcuts list New session", kb.some(t => t.includes("New session") && t.includes(comboLabel("Alt+S"))), kb.join(" | "));
+ ok("shortcuts list the menu key", kb.some(t => t.includes("Startable") && t.includes(comboLabel("Alt+J"))), kb.join(" | "));
+ closeSheet();
+
  const bad = R.filter(r => !r.startsWith("PASS"));
  const v = document.createElement("pre"); v.id = "verdict";
  v.style.cssText = "position:fixed;inset:0;z-index:2147483647;margin:0;padding:8px;font-size:12px;background:" + (bad.length ? "#ff0000" : "#00ff00");

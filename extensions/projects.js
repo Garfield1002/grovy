@@ -79,7 +79,7 @@ grovy.extension("projects", grovy => {
     grovy.sheet(h("h2", {}, "New project"), kinds, urlBox, name, where,
       text, h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go));
     name.focus();
-  }, {where: "new", sub: "A blank repository, or a clone"});
+  }, {where: "new", sub: "A blank repository, or a clone", key: "Alt+P"});
 
   // A clone is only trusted once you've seen what Claude would load from it; closing this sheet deletes the clone.
   function review(made, words, asking) {
@@ -124,4 +124,4 @@ grovy.extension("projects", grovy => {
       if (!decided) discard();
     }, 500);
   }
-}, {about: "＋ → New project"});
+}, {about: "＋ → New project (Alt+P)"});

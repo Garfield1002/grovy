@@ -109,9 +109,8 @@ grovy.extension("issues", grovy => {
     valid();
     if (single) singleStep(); else if (several) projectStep(); else issueStep();
   }
-  grovy.menu("New issue", newIssue, {where: "new", sub: "A quick fix in a worktree of its own"});
-  // A keyboard shortcut for it too (wide screens): Alt+N opens the same sheet, from anywhere.
-  grovy.key("Alt+N", newIssue, {label: "New issue"});
+  // Alt+N opens the same sheet from anywhere (shown beside the item in the ＋ menu, with a keyboard)
+  grovy.menu("New issue", newIssue, {where: "new", sub: "A quick fix in a worktree of its own", key: "Alt+N"});
 
   const draftRebase = base => `Rebase this branch onto ${base}, run the tests, and fix anything that breaks.`;
   async function finishSheet(session) {

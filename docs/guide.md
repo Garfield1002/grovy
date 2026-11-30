@@ -76,7 +76,7 @@ normal question in the terminal is still there.
 - **Report (for grovy itself):** press **Alt+R**, or hold two fingers on the screen for a moment, to paint over
   anything in grovy's own UI you don't like, add a line about what's wrong, and file it as an issue in your grovy
   repo; the agent gets a screenshot with your paint on it. It paints on top of what you were doing and leaves it untouched, so cancelling puts you right back.
-- **New projects:** ＋ → New project makes a blank repository or clones one into `~/dev` and starts Claude in it.
+- **New projects:** ＋ → New project (or Alt+P) makes a blank repository or clones one into `~/dev` and starts Claude in it.
   For a clone, you see first which of its files Claude would load (some can run commands) and say whether to trust it.
 - **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
   and diff. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
@@ -109,7 +109,7 @@ On a wide screen, your sessions and pages stay in a sidebar beside the conversat
 
 - **Right-click** a session, a page, a message, a code block or the conversation for what you can do with it.
   Select text in a message for Quote and Copy. Shift+right-click gives the browser's own menu.
-- **Keys:** Ctrl+Enter sends, Alt+↑/↓ switches session, Esc closes, Tab reaches every button. Typing with nothing
+- **Keys:** Ctrl+Enter sends, Alt+↑/↓ switches session, Alt+S starts a new session, Esc closes, Tab reaches every button. Typing with nothing
   focused goes to the message box. Hover a button to see what it does and its shortcut; ⋯ → Settings → Keyboard
   shortcuts lists them all.
 
