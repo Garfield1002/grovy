@@ -594,6 +594,16 @@ class TestSetupFlow(unittest.TestCase):
             again = setupflow.plan_trunk("127.0.0.1", 7390, False, True, install.read_record())
         self.assertEqual(again, [])                                  # same answers: nothing to change
 
+    def test_addresses_without_a_hostname_command(self):
+        """No `hostname` binary (Arch without inetutils): setup said the computer had no address."""
+        def run(argv, **kw):
+            if argv[0] == "hostname":
+                raise FileNotFoundError("hostname")
+            return subprocess.CompletedProcess(argv, 0, "1: lo    inet 127.0.0.1/8 scope host lo\n"
+                                               "3: wlan0    inet 192.168.1.16/24 brd x\n", "")
+        with mock.patch.object(install.subprocess, "run", run):
+            self.assertEqual(install.host_ips(), ["127.0.0.1", "192.168.1.16"])
+
     def test_a_changed_address_says_what_it_was(self):
         self.apply(setupflow.plan_trunk("127.0.0.1", 7390, False, True, {}))
         steps = setupflow.plan_trunk("100.64.1.2", 7390, False, True, install.read_record())

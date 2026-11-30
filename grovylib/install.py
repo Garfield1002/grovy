@@ -10,14 +10,26 @@ import sys
 from . import claude, client, core, sessions, tls, tmuxctl, tui
 
 
+def host_ips():
+    """This machine's IPv4 addresses as strings: `hostname -I`, or `ip` where there is no hostname command (Arch)."""
+    for argv in (["hostname", "-I"], ["ip", "-4", "-o", "addr"]):
+        try:
+            out = subprocess.run(argv, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        ips = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out) if argv[0] == "ip" else out.split()
+        if ips:
+            return ips
+    return []
+
+
 def lan_bases(url):
     """SCHEME://HOST:PORT for each address the daemon is reachable on (all IPv4 addresses when bound to 0.0.0.0)."""
     m = re.match(r"(https?)://(.+):(\d+)/?", url or "")
     scheme, host, port = m.groups() if m else ("http", "127.0.0.1", "7333")
     hosts = [host]
     if host in ("0.0.0.0", "::"):
-        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split()
-        hosts = [h for h in out if ":" not in h] or ["127.0.0.1"]
+        hosts = [h for h in host_ips() if ":" not in h] or ["127.0.0.1"]
     return [f"{scheme}://{h}:{port}" for h in hosts]
 
 

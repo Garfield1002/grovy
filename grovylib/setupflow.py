@@ -28,12 +28,8 @@ UNIT = os.path.expanduser("~/.config/systemd/user/grovy.service")
 def addresses():
     """[(kind, address)] for this machine's IPv4 addresses: 'vpn' (the 100.64/10 range mesh VPNs use), 'lan'
     (private), 'public'."""
-    try:
-        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split()
-    except (OSError, subprocess.SubprocessError):
-        out = []
     got = []
-    for a in out:
+    for a in install.host_ips():
         try:
             ip = ipaddress.ip_address(a)
         except ValueError:
