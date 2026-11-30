@@ -20,8 +20,10 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              behind its login, always as a download. (grovy's built-in share plugin uses both of these.)
     grovy.sessions(), grovy.session(name)   the session list / one session's detail (copies)
     grovy.send(session, text)               send a message, with the phone's rules (never forced)
+    grovy.trusted_projects()                 the folders a session may start in (main checkouts and worktrees), a list
+    grovy.config_dir()                       the folder of your own grovy files (~/.config/grovy)
     grovy.log(text)                          a line in grovy's log (journalctl --user -u grovy)
-    grovy.data_dir()                         a folder of the plugin's own for its files (private, kept across restarts)
+    grovy.data_dir()                        a folder of the plugin's own for its files (private, kept across restarts)
 
 The on() callbacks run one at a time on a thread of their own; each route call on a thread of its own. on() and route()
 only work inside setup(). If setup() fails or takes over 10s, the plugin is skipped; if a callback fails, the error is

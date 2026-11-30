@@ -5,7 +5,7 @@ import os
 import threading
 from collections import deque
 
-from . import core, manage, perms, sessions, states, tasks, tmuxctl
+from . import core, manage, perms, projects, sessions, states, tasks, tmuxctl
 from .tasks import Tasks
 from .perms import Permissions
 from .prompts import Prompts
@@ -438,6 +438,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s["accepts_input"] = s["state"] in states.INPUT_STATES and not s["pending_permissions"]
         issue = self.issues.get(name)
         s["issue"] = {"branch": issue["branch"], "base": issue["base"], "root": issue["root"]} if issue else None
+        s["repo"] = projects.repo_of(s.get("cwd"))   # which repo (and worktree) it works in: for grouping the list
         s["can_force"] = self._forceable(s) and not s["pending_permissions"]
         # background work, oldest first (none once Claude has exited, even if its end went unreported)
         s["tasks"] = [] if s["state"] == "exited" else sorted(

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import stat
+import time
 
 
 def _claude_projects():
@@ -67,6 +68,33 @@ def _linked_worktrees(repo):
     except OSError:
         pass
     return out
+
+
+_repo_cache = {}   # cwd -> (when, repo_of result)
+
+
+def repo_of(cwd):
+    """Which git repo a folder is in, for grouping sessions: {"root": the main checkout (real path), "wt": True when
+    `cwd` is in a linked worktree of it, "name": the worktree's folder name when it is}, or None outside a repo.
+    Cached for a few seconds: it is read for every session each time the list is built."""
+    now = time.monotonic()
+    hit = _repo_cache.get(cwd)
+    if hit and now - hit[0] < 5:
+        return hit[1]
+    out = None
+    if isinstance(cwd, str) and os.path.isabs(cwd):
+        g = _git_root(os.path.realpath(cwd))
+        if g is not None:
+            main = _main_repo(g)
+            out = {"root": main or g, "wt": bool(main), "name": os.path.basename(g) if main else None}
+    if len(_repo_cache) > 500:
+        _repo_cache.clear()
+    _repo_cache[cwd] = (now, out)
+    return out
+
+
+def is_linked_worktree(path):
+    return _main_repo(os.path.realpath(path)) is not None
 
 
 def _trusted_roots():

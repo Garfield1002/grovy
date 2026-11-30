@@ -884,12 +884,31 @@ function toggleSessionPin(name) { const p = pinnedSessions(); if (!p.delete(name
 // session (keeping each session's sorted order). A worktree whose root project has no session falls to the end.
 // Pinned sessions float to the top: a project and its indented issues move as one block, keeping their order, so
 // a block rises whenever any session in it is pinned.
+// An extension (grovy.sessionGroup) may put sessions together by a key of its own (the Worktrees extension: one git
+// repository): those sessions form one block, in list order, the first at top level and the rest indented, each
+// with the extension's name and tag. Sessions it has no key for are placed as above.
+function groupOf(s, sessions) {
+  for (const fn of ext.groups) {
+    const g = runExt("sessionGroup", fn, s, sessions);
+    if (g && g !== FAILED && typeof g.key === "string" && g.key)
+      return {key: g.key, name: g.name ? String(g.name) : "", tag: g.tag ? String(g.tag) : ""};
+  }
+  return null;
+}
 function orderSessions(sessions) {
   const kids = {};   // root path -> its worktree sessions
   const at = (s, path) => (s.machine || "") + "\0" + path;   // the same folder on two machines isn't one project
-  for (const s of sessions) if (s.issue) (kids[at(s, s.issue.root)] ||= []).push(s);
+  const grouped = new Map(), heads = {};   // sessions an extension grouped -> their group; group key -> its block
+  if (ext.groups.length) for (const s of sessions) { const g = groupOf(s, sessions); if (g) grouped.set(s, g); }
+  for (const s of sessions) if (s.issue && !grouped.has(s)) (kids[at(s, s.issue.root)] ||= []).push(s);
   const blocks = [];   // each block: a top-level session's [s, false], then its issue sessions' [k, true]
   for (const s of sessions) {
+    const g = grouped.get(s);
+    if (g) {
+      const b = heads[at(s, g.key)];
+      if (b) b.push([s, true, g]); else blocks.push(heads[at(s, g.key)] = [[s, false, g]]);
+      continue;
+    }
     if (s.issue) continue;                             // placed under its root below, not at top level
     const block = [[s, false]];
     for (const k of kids[at(s, s.cwd)] || []) block.push([k, true]);
@@ -901,7 +920,7 @@ function orderSessions(sessions) {
   return [...blocks.filter(hot), ...blocks.filter(b => !hot(b))].flat();   // pinned blocks first, order kept otherwise
 }
 
-function sessCard(s, nested) {
+function sessCard(s, nested, group) {   // group: what an extension's grovy.sessionGroup said (name, tag), if anything
   const open = s.name === view;
   return h("button", {class: "sess" + (nested ? " nested" : "") + (open ? " cur" : ""), "data-fk": "s:" + s.name, "data-name": s.name,
       ctx: () => sessionEntries(s.name, s.name === view && cur ? cur : s),
@@ -915,7 +934,7 @@ function sessCard(s, nested) {
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
         h("span", {class: "when"}, ago(s.last_event))),
-      h("div", {class: "sub"}, base(s.cwd), " · ", LABEL[s.state] || s.state,
+      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state,
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
         s.meta && s.meta.context != null && s.state !== "exited" ? ` · context ${s.meta.context}%` : ""),
       s.activity ? h("div", {class: "prev"}, s.activity) : null),
@@ -936,7 +955,7 @@ function listNodes(sessions, all, machines) {
     all.length > shown.length ? h("button", {class: "earlier", onclick: () => { showAllPages = true; refresh(); refreshSide(true); }},
       `Show all ${all.length} pages`) : null] : [];
   const dead = sessions.filter(s => s.state === "exited").map(s => s.name);
-  return [...down, ...(sessions.length ? orderSessions(sessions).map(([s, nested]) => sessCard(s, nested))
+  return [...down, ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
     : [h("div", {class: "empty"}, "No sessions yet. Tap ＋ to start one.")]),
     ...(dead.length > 1 ? [h("button", {class: "earlier", onclick: () => removeSessions(dead)}, `Remove all ${dead.length} ended sessions`)] : []),
     ...pageSection.flat().filter(Boolean)];
@@ -2588,6 +2607,7 @@ async function newSession(state = {}) {
     let n = b, i = 2; while (taken.has(n)) n = b + "-" + i++; return n; };
   const name = h("input", {class: "field", placeholder: "name (letters, digits, - _)", autocapitalize: "off", autocorrect: "off"});
   name.value = state.name || ""; if (state.auto !== false) name.dataset.auto = "1";
+  if (picked && !name.value) name.value = unique(base(picked));   // back from an extension's step with a folder chosen
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
   // Model: ⋯ → Model's default (this machine's; a peer's own isn't known here), or one for this session only.
@@ -2617,7 +2637,9 @@ async function newSession(state = {}) {
     empty: "No trusted folders yet. On the computer, run claude once in a project folder and accept its trust "
       + "prompt; the folder then appears here.",
     ctx: (f, el) => [press(el, "Start a session here"), {label: "Copy path", sub: f.path, run: () => copyQuiet(f.path)}],
-    onPick: f => {
+    onPick: async f => {
+      // an extension (grovy.newSessionStep) may ask something about the folder first, e.g. which worktree
+      if (await folderStep(f, keep(), machine)) return;
       picked = f.path; if (!name.value || name.dataset.auto) { name.value = unique(base(f.path)); name.dataset.auto = "1"; }
       valid(); loadConvs();
     }});
@@ -2635,7 +2657,8 @@ async function newSession(state = {}) {
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
       m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
-    h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderPick, convs,
+    h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderPick,
+    ...(picked && !folders.some(f => f.path === picked) ? [h("div", {class: "note", style: "margin-top:8px"}, "Starting in " + picked)] : []), convs,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
     h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_));
 
@@ -2672,6 +2695,21 @@ async function newSession(state = {}) {
       ...(inCcs ? [] : [h("div", {class: "lbl"}, "Session name"), nm, h("label", {class: "toggle"}, ask2, "Ask before running tools")]),
       msg, h("div", {class: "row"}, ...actions));
   }
+}
+// Extensions' grovy.newSessionStep(fn): fn(folder, {machine, done, back}) runs once a folder is picked in New session.
+// Return nothing to carry on as usual, or the nodes of a step to show instead (the sheet then has a ‹ Back); done(path)
+// carries on with `path` as the folder (a worktree of it, say); back() returns to the New session sheet as it was.
+// Returns true when a step was shown.
+async function folderStep(folder, st, machine) {
+  for (const fn of ext.steps) {
+    const done = path => newSession({...st, picked: path, name: "", auto: true}), back = () => newSession(st);
+    const r = await runExt("newSessionStep", fn, folder, {machine, done, back});
+    if (r && r !== FAILED && (Array.isArray(r) ? r.length : true)) {
+      openSheet(h("button", {class: "more", onclick: back}, "‹ Back"), ...(Array.isArray(r) ? r : [r]));
+      return true;
+    }
+  }
+  return false;
 }
 $("add").onclick = newMenu;
 
@@ -3025,7 +3063,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: []}, named: [], off: new Set()};
+const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: []}, named: [], off: new Set(), steps: [], groups: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3222,6 +3260,15 @@ window.grovy = Object.freeze({
     node.title = key && finePointer.matches ? `${text} (${key})` : text;
     return node;
   },
+  // ＋ → New session: after a folder is picked, fn(folder, {machine, done, back}) may return the nodes of a step to show
+  // (e.g. which worktree to start in); done(path) then carries on with that folder, back() returns to New session.
+  // Return nothing to skip it.
+  // fn may be async; folder is {path, recent}; machine is null for this computer, else a peer's name.
+  newSessionStep(fn) { ext.steps.push(fnArg(fn, "grovy.newSessionStep")); },
+  // The session list: fn(session, sessions) returns {key, name?, tag?} to put a session in a group (sessions with the
+  // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
+  // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.
+  sessionGroup(fn) { ext.groups.push(fnArg(fn, "grovy.sessionGroup")); },
   on(name, fn) {   // render(node, event) · update(state) · route(session) · send(text) -> text | false
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
