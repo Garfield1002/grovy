@@ -1160,6 +1160,9 @@ function eventNode(e, isLatestReply, turn) {
     case "Live": return liveNode(d);
     case "Step": return stepNode(d);
     case "PermissionResult": {
+      if (d.auto && d.status === "delivered") return sysLine(d.kind === "question"   // timed out; grovy declined so the chat isn't stuck
+        ? "⏳ no answer in time — skipped so the chat isn't left waiting; send a message to answer it"
+        : "⏳ no answer in time — declined so the chat isn't left waiting; send a message to continue");
       if (d.kind === "question") return sysLine(d.status === "delivered"
         ? (d.decision === "answer" ? "✓ answered from phone: " + Object.values(d.answers || {}).join(" · ") : "skipped from phone")
         : d.status === "timeout" ? "question timed out: answer it in the terminal" : "answered in the terminal");

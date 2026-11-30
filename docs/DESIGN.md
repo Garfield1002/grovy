@@ -211,6 +211,7 @@ Settings entry disappears); point it at a fork's tags with `GROVY_UPDATE_REPO=ow
 | `GROVY_TERMINAL` | `off` | `on` = another machine (this one's trunk) may open a terminal on this machine's sessions (`grovy attach pc:NAME`, see "Other machines") |
 | `GROVY_HOME` | `$XDG_CONFIG_HOME/grovy` → `~/.config/grovy` | your own files: `custom.css`/`custom.js`, `themes/`, `instructions.md`, `plugins/`, `peers.json` (`GROVY_CONFIG_DIR` is the older name; `GROVY_HOME` wins). Passed on to sessions started from it |
 | `GROVY_PERMISSION_TIMEOUT` | `600` | seconds a permission waits for the phone (fixed per session at `grovy new`) |
+| `GROVY_PERMISSION_TIMEOUT_FALLBACK` | `park` | what a timed-out request does: `park` auto-declines (turn ends, session goes idle, phone stays in control); `terminal` hands it to Claude's terminal dialog (for users at a terminal) |
 | `GROVY_CLAUDE` | `claude` | claude executable |
 | `GROVY_PROJECTS_DIR` | `~/dev` | where ＋ → New project makes projects |
 | `GROVY_NOTIFY_CMD` | unset | command run with a short message on stdin (see below) |
@@ -441,9 +442,19 @@ socket and blocks while the phone shows the tool name and full input (Bash comma
   answer a dialog that no longer exists.
 * The first decision wins; later or concurrent ones get HTTP 409. The UI only reports `delivered`
   after the hook has actually written the decision.
-* If the daemon is down, crashes, or the request isn't answered within `GROVY_PERMISSION_TIMEOUT`, the hook
-  exits 0 **with no output**, and Claude's normal terminal dialog takes over. **Nothing is ever approved
-  by default.**
+* If the daemon is down or crashes, the hook exits 0 **with no output**, and Claude's normal terminal dialog
+  takes over. **Nothing is ever approved by default.**
+* **Timeout (`GROVY_PERMISSION_TIMEOUT`): `park` by default, so an unanswered request never leaves the chat
+  blocked.** grovy auto-declines with a message telling Claude the user is away on their phone, to not take
+  irreversible actions and to wind down — so Claude's turn can end and the session return to `idle`, where the
+  phone is in control, rather than blocking on a terminal dialog. (The decline only *asks* Claude to stop; it
+  may instead try another path and raise a fresh request — which parks the same way, so each step is a safe
+  deny, never a block.) The request stays in the transcript (shown as "no answer in time — declined/skipped"),
+  so the user reads it later and replies with an ordinary message. This matters because a grovy user often has
+  **no terminal to fall back to**, and a chat blocked overnight on a dialog nobody can reach is the worst case.
+  A decline never approves anything, so the invariant holds. `GROVY_PERMISSION_TIMEOUT_FALLBACK=terminal`
+  restores the old behaviour (no opinion → Claude's terminal dialog) for users who do sit at a terminal. The
+  "hook went away" case (answered in the terminal, or Claude moved on) is always no-opinion, never parked.
 * No "always allow" and no rule changes. Your permission rules, deny rules and mode still apply first, so the
   web page only ever sees what Claude would have asked you anyway. In auto mode that's much less.
 
@@ -452,7 +463,8 @@ structured questions. The phone shows a question card: option buttons, multi-sel
 "type your own" field. Tapping only selects; nothing is sent until **Send answer**. The answer goes back as
 `decision.behavior = "allow"` with `updatedInput.answers = {question: answer}`, and **Skip** sends a deny telling
 Claude to use its judgment. Verified with real Claude 2.1.325, in auto and default mode, including free-text answers.
-The terminal picker stays live in parallel, and whichever is answered first wins.
+The terminal picker stays live in parallel, and whichever is answered first wins. A question that times out is
+parked like any other request (above): it's auto-skipped rather than left blocking.
 
 **Prompts.** Claude Code has no input API, so grovy types into the pane. Prompts up to 20,000 characters
 are **typed** in 64-character `send-keys -l` chunks with 15ms pauses, with `C-j` for newlines and every `;` sent as a

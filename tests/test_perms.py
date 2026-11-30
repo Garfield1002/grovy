@@ -52,8 +52,60 @@ class TestPermissions(StoreCase):
         self.assertEqual(p["status"], "expired")
         self.assertEqual(self.store.decide(p["id"], "allow")[0], 409)
 
-    def test_timeout(self):
+    def test_timeout_parks_and_declines(self):
+        """Default (park): a timed-out request is auto-declined with an away-message, so Claude's turn ends
+        and the session returns to the phone's control -- never left blocked on a terminal dialog no
+        phone-only user can reach. A decline never approves anything."""
         with mock.patch.object(perms, "PERM_TIMEOUT", 0.3):
+            p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash"))
+            t.join(5)
+        self.assertEqual(res["reply"]["decision"], "deny")
+        self.assertIn("away", res["reply"]["message"])
+        self.assertEqual(p["status"], "delivered")
+        self.assertTrue(p["_auto"])
+        self.assertEqual(self.store.sessions["a"]["state"], "working")  # deny delivered; Claude's turn then winds down to idle
+        rec = [r for r in self.store.events["a"] if r["type"] == "PermissionResult"][-1]
+        self.assertTrue(rec["data"]["auto"])
+        peer.close()
+
+    def test_timeout_parks_question_as_skip(self):
+        """A question (AskUserQuestion) that times out parks like any request: deny = skip, flagged auto."""
+        q = ev("PermissionRequest", tool_name="AskUserQuestion",
+                tool_input={"questions": [{"question": "Which?", "header": "Pick"}]})
+        with mock.patch.object(perms, "PERM_TIMEOUT", 0.3):
+            p, t, res, peer = self.open_and_wait(q)
+            t.join(5)
+        self.assertEqual(p["kind"], "question")
+        self.assertEqual(res["reply"]["decision"], "deny")   # skip, never an answer/allow
+        self.assertTrue(p["_auto"])
+        rec = [r for r in self.store.events["a"] if r["type"] == "PermissionResult"][-1]
+        self.assertEqual(rec["data"]["kind"], "question")
+        self.assertTrue(rec["data"]["auto"])
+        peer.close()
+
+    def test_park_delivery_failure_not_marked_delivered(self):
+        """If the parked deny can't reach the hook (socket closed in the gap before the hook gives up), the
+        result is failed/unknown -- not delivered -- so the phone (whose auto line is gated on `delivered`)
+        never claims the chat was unblocked when it wasn't. Finding #1 of the pre-ship review."""
+        a, b = socket.socketpair()
+        with mock.patch.object(perms, "PERM_TIMEOUT", 0.3):
+            p = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash"))
+            reply = self.store.wait_permission(p, b)
+        self.assertEqual(reply["decision"], "deny")          # parked
+        self.store.complete_permission(p, delivered=False, error="broken pipe")
+        self.assertEqual(p["status"], "failed")
+        self.assertTrue(p["_auto"])                          # still flagged auto...
+        self.assertEqual(self.store.sessions["a"]["state"], "unknown")   # ...but state is uncertain, not idle
+        rec = [r for r in self.store.events["a"] if r["type"] == "PermissionResult"][-1]
+        self.assertTrue(rec["data"]["auto"])
+        self.assertEqual(rec["data"]["status"], "failed")    # UI gates the "declined" line on status=="delivered"
+        a.close(); b.close()
+
+    def test_timeout_terminal_mode(self):
+        """GROVY_PERMISSION_TIMEOUT_FALLBACK=terminal keeps the old behaviour: no opinion, so Claude's own
+        terminal dialog takes over (for users who sit at a terminal)."""
+        with mock.patch.object(perms, "PERM_TIMEOUT", 0.3), \
+                mock.patch.object(core, "PERMISSION_TIMEOUT_FALLBACK", "terminal"):
             p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash"))
             t.join(5)
         self.assertEqual(res["reply"], {"decision": None})

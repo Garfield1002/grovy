@@ -13,6 +13,15 @@ PERM_TIMEOUT = core.PERMISSION_TIMEOUT
 
 QUESTION_TOOL = "AskUserQuestion"
 
+# Sent to Claude when the phone doesn't decide in time and the fallback is "park": decline, don't work around
+# it, and wind down so the turn ends and the session goes idle (phone-answerable) rather than blocking.
+AWAY_DECLINE = (
+    "The user was asked to decide this from their phone (grovy), but they are away and did not answer in "
+    "time, and they have no terminal to answer in. grovy has automatically declined on their behalf so the "
+    "conversation is not left blocked. Do not take irreversible or destructive actions, and do not try to "
+    "work around this. Wind down safely and end your turn: your request stays in the conversation, and the "
+    "user will read it and reply when they are back.")
+
 
 def _questions(inp):
     qs = inp.get("questions") if isinstance(inp, dict) else None
@@ -110,7 +119,7 @@ class Permissions:
         p["status"] = status
         self._record(p["session"], "PermissionResult", {"id": p["id"], "status": status, "kind": p.get("kind"),
                                                     "decision": p["decision"], "answers": p.get("answers"),
-                                                    "note": note})
+                                                    "auto": bool(p.get("_auto")), "note": note})
         s = self._session(p["session"])
         if s["state"] == "needs_input" and not self._pending(p["session"]):
             if status == "delivered":
@@ -128,14 +137,30 @@ class Permissions:
             p["_note"] = note
             p["_ev"].set()
 
+    def _timeout_fallback(self, p):
+        """The phone didn't decide in time. Call with the lock held, only while still pending.
+
+        Default ("park"): auto-decline with a message, so Claude's turn ends and the session returns to idle
+        -- a phone-only user is never stranded on a terminal dialog they can't reach. "terminal": give no
+        opinion, so Claude's own terminal dialog takes over (for users who sit at one). A decline never
+        approves anything, so the "nothing approved without a decision" invariant holds either way."""
+        if core.PERMISSION_TIMEOUT_FALLBACK == "terminal":
+            p["status"], p["_note"] = "expiring", "timed out; falling back to terminal dialog"
+            return
+        p["status"], p["decision"], p["_auto"] = "deciding", "deny", True
+        p["_reply"] = {"decision": "deny", "message": AWAY_DECLINE}
+        p["_note"] = "timed out; auto-declined (user away on phone)"
+
     def wait_permission(self, p, conn):
-        """Block the hook's socket until decided, expired, or the hook goes away. Returns the reply."""
+        """Block the hook's socket until decided, timed out, or the hook goes away. Returns the reply.
+
+        On timeout the fallback is `_timeout_fallback` (park by default). The hook going away -- answered in
+        the terminal, or Claude moved on -- is always "no opinion"; only a real timeout parks."""
         while not p["_ev"].wait(0.5):
             if core.now() > p["expires"]:
                 with self.lock:
                     if p["status"] == "pending":
-                        p["status"] = "expiring"
-                        p["_note"] = "timed out; falling back to terminal dialog"
+                        self._timeout_fallback(p)
                 break
             r, _, _ = select.select([conn], [], [], 0)
             if r:
@@ -160,7 +185,7 @@ class Permissions:
         with self.lock:
             if p["status"] == "deciding":
                 if delivered:
-                    self._finish_perm(p, "delivered", f"{p['decision']} delivered to Claude")
+                    self._finish_perm(p, "delivered", p.get("_note") or f"{p['decision']} delivered to Claude")
                 else:
                     self._finish_perm(p, "failed", f"could not deliver decision: {error}")
             else:
