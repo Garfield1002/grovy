@@ -130,7 +130,8 @@ def add_worktree(root, name, base, harden=False):
             names = git(root, "config", "--name-only", "--get-regexp", r"^filter\.")
         except GitError:   # exit 1: no filter configured
             names = ""
-        drivers = {n.split(".")[1] for n in names.split("\n") if n.count(".") >= 2}
+        # filter.<driver>.<key>: the driver's own name may hold dots (filter.my.drv.smudge is driver "my.drv")
+        drivers = {n[len("filter."):n.rfind(".")] for n in names.split("\n") if n.startswith("filter.") and n.count(".") >= 2}
         for d in sorted(drivers):
             opts += ["-c", f"filter.{d}.smudge=cat", "-c", f"filter.{d}.process=", "-c", f"filter.{d}.required=false"]
         opts += ["-c", "core.hooksPath=/dev/null"]

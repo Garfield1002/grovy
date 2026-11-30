@@ -302,14 +302,14 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     async function askClaude(b, confirm) {
       say("Fetching the PR and starting a review session…");
       let r;
-      try { r = await call("ask", Object.assign({number, head: p.head_sha}, ctx, confirm ? {confirm: true} : {})); }
+      try { r = await call("ask", Object.assign({number, head: p.head_sha}, ctx, confirm ? {confirm} : {})); }
       catch (e) { return say(e.message, "bad"); }
       if (r.risky) {
         say("");
         const ok = await confirmIn(b.parentNode, "This PR changes files Claude Code loads when it starts, and can act " +
           "on:\n" + r.risky.join("\n") + "\n\nThe review session starts without the PR's project settings and MCP " +
           "servers, but CLAUDE.md-style instructions are still read, as your own. Start it anyway?");
-        return ok ? askClaude(b, true) : null;
+        return ok ? askClaude(b, r.risky) : null;   // the yes covers exactly this list
       }
       const left = r.left && r.left.length ? ` (${r.left.join(", ")} is still working: it closes once it's done.)` : "";
       await reload({text: `${r.started} is reviewing #${number}: open it from here, or wait for its draft below.` + left, tone: "ok"});
@@ -320,21 +320,27 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const staleBox = h("div", {});
     const summary = h("textarea", {class: "gh-text", placeholder: "Summary of your review (markdown)"});
     summary.value = draft.body || "";
-    let bodyTimer = null, bodySave = null;
+    let bodyTimer = null, bodySave = null, bodyFailed = false, chain = Promise.resolve();
     const takeDraft = d => {
       if (!d) return;
       draft = Object.assign({body: "", comments: [], version: 0}, d);
       if (document.activeElement !== summary && summary.value !== draft.body) summary.value = draft.body || "";
       drawDraft(); drawDiffMarks();
     };
-    const op = async args => {
-      const r = await call("draft", Object.assign({number}, ctx, args));
-      if (root.isConnected) takeDraft(r.draft_review);
-      return r;
+    // one change at a time, in order: an older summary can't land after a newer one
+    const op = args => {
+      const run = chain.then(async () => {
+        const r = await call("draft", Object.assign({number}, ctx, args));
+        if (root.isConnected) takeDraft(r.draft_review);
+        return r;
+      });
+      chain = run.catch(() => {});
+      return run;
     };
     const saveBody = () => {
       clearTimeout(bodyTimer); bodyTimer = null;
-      bodySave = op({op: "body", body: summary.value}).catch(e => say("The summary wasn't saved: " + e.message, "bad"));
+      bodySave = op({op: "body", body: summary.value}).then(() => { bodyFailed = false; },
+        e => { bodyFailed = true; say("The summary wasn't saved: " + e.message, "bad"); });
       return bodySave;
     };
     const flushBody = async () => { if (bodyTimer) await saveBody(); else if (bodySave) await bodySave; };
@@ -354,13 +360,17 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     }
     async function post(event, b) {
       await flushBody();
+      if (bodyFailed) return say("Your summary isn't saved yet, so nothing was posted: edit it to try again.", "bad");
       const n = draft.comments.length, old = stale();
       const what = {approve: "Approve", comment: "Comment on", request_changes: "Request changes on"}[event];
       if (!(await confirmIn(b.parentNode, `${what} #${number} on GitHub, as you? Posts the summary` +
         (n ? ` and ${n} line comment${n > 1 ? "s" : ""}` : "") + ` on commit ${short(p.head_sha)}.` +
         (old.length ? `\n\nCareful: some comments were written on an older commit.` : "")))) return;
       say("Posting…");
-      try { await call("review", Object.assign({number, event, head: p.head_sha, version: draft.version, stale_ok: true}, ctx)); }
+      try {   // the summary on screen goes too: the plugin refuses if the saved one differs (Claude changed it)
+        await call("review", Object.assign({number, event, head: p.head_sha, version: draft.version, body: summary.value,
+          stale_ok: true}, ctx));
+      }
       catch (e) {
         if (/changed since you looked/.test(e.message)) return reload({text: e.message, tone: "bad"});
         return say(e.message, "bad");
@@ -513,8 +523,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
           onclick: go, onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } }}, "#" + n));
         last = at + 1 + n.length;
       }
-      if (parts.length) t.replaceWith(...parts, t.data.slice(last));
-      else if (unsure) left.push(t);
+      if (parts.length) {
+        const tail = document.createTextNode(t.data.slice(last));
+        t.replaceWith(...parts, tail);
+        if (unsure) left.push(tail);   // a number in it is still being looked up
+      } else if (unsure) left.push(t);
     }
     st.waiting = left;
   }

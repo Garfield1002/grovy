@@ -977,8 +977,11 @@ review session, opens its PR.
   REST endpoint, with `commit_id` = the head commit the page showed, the payload on stdin (`gh api --input -`) so no
   field can be read as a flag or an `@file`. The page and the review session's Claude both edit the draft, so it is
   changed one edit at a time (set the summary, add a comment, remove one), each under the plugin's lock, and each bumps
-  its version (never a value used before, even after a clear). What gets posted is the *stored* draft, and only if its
-  version is still the one the page last showed; otherwise the page reloads it for the user to look at first. Each line
+  its version (a random token, never a value used before, even after a clear; a string, as a big number wouldn't
+  survive the page's JavaScript). The page's edits go one at a time, in order. What gets posted is the *stored* draft,
+  and only if its version is still the one the page last showed and its summary is the one on the user's screen
+  (Claude may change it while the user's textarea has focus, which the page doesn't overwrite); otherwise the page
+  reloads it for the user to look at first. A summary that failed to save stops the post. Each line
   comment remembers the commit its line number belongs to; comments from an older commit are flagged, and posting
   them needs the user's explicit OK. Posting clears the draft. Others' inline comments are shown under their lines
   (read-only: no replies or resolving yet); tapping a diff line adds a comment to the draft. Your own PR offers
@@ -987,7 +990,7 @@ review session, opens its PR.
   the plugin, `grovy.start_issue`): the PR's head and base are fetched into the user's own clone of that repository
   (`refs/grovy/pr/N`, `refs/grovy/pr/N-base`; a trusted folder, with the user's git config, like Overleaf; hooks off),
   the fetched head must be the commit the page showed, and the worktree is checked out there with every filter the
-  user configured turned off (git-lfs's smudge would fetch from a server the PR's `.lfsconfig` names) and no hooks.
+  user configured turned off (git-lfs's smudge would fetch from a server the PR's `.lfsconfig` names; a driver's name may contain dots) and no hooks.
   The session is restricted, whatever the PR contains: permission mode `default` (Claude asks before acting, whatever
   the user's own default is), `--setting-sources user` (the PR's `.claude/settings*.json`, with their hooks, aren't
   loaded; verified with Claude Code 2.1.333 that grovy's own `--settings` file still is), `--strict-mcp-config` (no MCP
@@ -1002,10 +1005,11 @@ review session, opens its PR.
   sessions keep their name (renaming is refused: the plugin knows them by it).
 * **The gate.** CLAUDE.md-style instructions are still read in a review session (the restriction above covers hooks
   and MCP, not instructions). So if the PR's head differs from the base branch *as it is now* (not the merge base: a
-  PR branched off an old base would bring back settings it didn't touch) in any of `.claude/` (any depth, any case),
+  PR branched off an old base would bring back settings it didn't touch), or from the user's own local default branch
+  (the base is the author's pick: any branch they could push, hostile files and all), in any of `.claude/` (any depth, any case),
   `.mcp.json`, `.claude.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` (often linked or imported from CLAUDE.md),
   with renames off (a file moved away counts), the session isn't started: the page lists them and starts it only on an
-  explicit yes (`confirm`), for that request only. git is asked for those paths only (pathspecs), and a failure or an
+  explicit yes (`confirm`: the very list shown, so a list that changed in between asks again), for that request only. git is asked for those paths only (pathspecs), and a failure or an
   answer cut at the output cap fails closed (shown as "couldn't check"). Known gap: a CLAUDE.md the PR doesn't touch can
   `@import` some other file the PR changes.
 * **Review sessions end on their own.** Starting a new review closes the PR's older ones once the new one has started.

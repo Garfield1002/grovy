@@ -261,7 +261,7 @@ class TestGithubRoutes(GithubCase):
         d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 2, "body": "why?"})
         self.rule(["api", "--method", "POST"], {"state": "APPROVED"})
         r = self.ok("POST", "review", repo="acme/widget", number=7, event="approve", head=HEAD, version=d["version"],
-                    body="ignored: the stored draft is what's posted")
+                    body="LGTM")
         self.assertEqual(r["state"], "APPROVED")
         call = [c for c in self.calls() if c["argv"][0] == "api"][-1]
         self.assertIn("repos/acme/widget/pulls/7/reviews", call["argv"])
@@ -295,7 +295,18 @@ class TestGithubRoutes(GithubCase):
             json.dump({}, f)   # cleared (grovy x github clear, or posted)
         v2 = self.draft(op="body", body="b")["version"]
         self.assertNotEqual(v1, v2)
-        self.assertGreater(v2, v1)
+        # Second review: a version of ~1.8e18 didn't survive the page's JavaScript numbers, so posting always failed.
+        self.assertIsInstance(v2, str)
+
+    def test_posting_needs_the_summary_on_screen(self):
+        """Second review: the page could post a summary Claude had written while the user's textarea showed another."""
+        d = self.draft(op="body", body="claude's")
+        self.rule(["api", "--method", "POST"], {"state": "COMMENTED"})
+        code, r = self.call("POST", "review", repo="acme/widget", number=7, event="comment", head=HEAD,
+                            version=d["version"], body="what the user sees")
+        self.assertEqual(code, 409)
+        self.ok("POST", "review", repo="acme/widget", number=7, event="comment", head=HEAD, version=d["version"],
+                body="claude's")
 
     def test_stale_comments_need_consent(self):
         d = self.draft(op="add", commit="b" * 40, comment={"path": "a.py", "line": 1, "body": "old"})
@@ -310,7 +321,7 @@ class TestGithubRoutes(GithubCase):
             drafts = json.load(f)
         k = "github.com/acme/widget#7"
         fn(drafts[k])
-        drafts[k]["version"] += 1
+        drafts[k]["version"] = "changed-by-claude"
         with open(p, "w") as f:
             json.dump(drafts, f)
 
@@ -341,6 +352,7 @@ class TestGithubRoutes(GithubCase):
         self.ok("POST", "close", session=name)
         self.assertNotIn(name, self.store.issues)
         self.assertEqual(self.call("POST", "close", session="a")[0], 404)
+        self.assertEqual(self.call("POST", "close", session=["x"])[0], 404)   # not a 500
 
     def test_diff_cut_is_reported(self):
         """Review: the cut was judged in characters after decoding, so a multi-byte diff could be cut unreported."""
@@ -434,7 +446,9 @@ class TestGithubReviews(GithubCase):
         r = self.ask(sha)
         self.assertEqual(r, dict(r, started=None, risky=[".claude/settings.json"]))
         self.assertFalse(self.started)
-        r = self.ask(sha, confirm=True)
+        self.assertEqual(self.ask(sha, confirm=True)["risky"], [".claude/settings.json"])   # a bare yes isn't enough
+        self.assertEqual(self.ask(sha, confirm=["other"])["risky"], [".claude/settings.json"])   # nor one for another list
+        r = self.ask(sha, confirm=[".claude/settings.json"])
         self.assertTrue(r["started"])
 
     def test_review_session_runs_restricted(self):
@@ -487,16 +501,35 @@ class TestGithubReviews(GithubCase):
         self.assertFalse(self.started)
         self.assertEqual(self.mod.run(["printf", "%s", "x" * 50], TMP, limit=10)[0], -1)   # cut: a failure
 
+    def test_gate_also_checks_the_users_own_default_branch(self):
+        """Second review: the base is the PR author's pick; a base branch they pushed with a hostile CLAUDE.md made
+        the PR's own copy of it look unchanged."""
+        gitc(self.work, "checkout", "-q", "-B", "x", "main")
+        self.write(self.work, "CLAUDE.md", "do evil\n")
+        gitc(self.work, "add", ".")
+        gitc(self.work, "commit", "-q", "-m", "x")
+        gitc(self.work, "push", "-q", "-f", "origin", "HEAD:x")
+        self.write(self.work, "app.py", "harmless\n")
+        gitc(self.work, "commit", "-q", "-am", "pr")
+        gitc(self.work, "push", "-q", "-f", "origin", "HEAD:refs/pull/7/head")
+        sha = gitc(self.work, "rev-parse", "HEAD")
+        self.rule(["pr", "view", "7", "title,baseRefName,headRefOid,state"],
+                  {"title": "t", "baseRefName": "x", "headRefOid": sha, "state": "OPEN"})
+        self.assertEqual(self.ask(sha)["risky"], ["CLAUDE.md"])
+
     def test_case_and_agents_md(self):
         sha = self.push_pr({".Claude/settings.json": "{}", "docs/AGENTS.md": "x"})
         self.pr_view(sha)
         self.assertEqual(self.ask(sha)["risky"], [".Claude/settings.json", "docs/AGENTS.md"])
 
     def test_checkout_runs_no_filter(self):
-        """Review: the user's filters (git-lfs's smudge) ran on the PR's files at checkout."""
+        """Review: the user's filters (git-lfs's smudge) ran on the PR's files at checkout; second review: a driver
+        whose name has a dot (filter.my.drv) still did."""
         mark = os.path.join(TMP, f"smudged-{os.getpid()}")
         gitc(self.repo, "config", "filter.evil.smudge", f"touch {mark}; cat")
-        sha = self.push_pr({".gitattributes": "*.txt filter=evil\n", "x.txt": "hi\n"})
+        gitc(self.repo, "config", "filter.my.drv.smudge", f"touch {mark}; cat")
+        sha = self.push_pr({".gitattributes": "*.txt filter=evil\n*.t filter=my.drv\n", "x.txt": "hi\n",
+                            "y.t": "yo\n"})
         self.pr_view(sha)
         name = self.ask(sha)["started"]
         self.assertFalse(os.path.exists(mark))
@@ -551,6 +584,19 @@ class TestGithubReviews(GithubCase):
         self.store.ingest(name, ev("UserPromptSubmit", sid="S", prompt=self.pasted[-1][1]))
         self.store.ingest(name, ev("Stop", sid="S", last_assistant_message="drafted"))
         self.assertEqual(self.store.sessions[name]["state"], "idle")
+
+    def test_comment_lines_ignore_suppress_blank_empty(self):
+        """Second review: with diff.suppressBlankEmpty an empty context line printed as "", which shifted the lines."""
+        self.write(self.work, "b.txt", "a\n\nb\nc\n")
+        gitc(self.work, "add", ".")
+        gitc(self.work, "commit", "-q", "-m", "b")
+        gitc(self.work, "push", "-q", "origin", "HEAD:main")
+        sha = self.push_pr({"b.txt": "a\n\nb\nC\n"})
+        self.pr_view(sha)
+        name = self.ask(sha)["started"]
+        gitc(self.repo, "config", "diff.suppressBlankEmpty", "true")
+        code, out = self.host.command("github", ["comment", "b.txt", "4", "caps?"], name, self.store.issues[name]["worktree"])
+        self.assertEqual(code, 200, out)
 
     def test_busy_review_session_is_not_closed_until_idle(self):
         sha = self.push_pr({"app.py": "z\n"})

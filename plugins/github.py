@@ -34,6 +34,7 @@ its output is capped. A plugin of your own named github.py (~/.config/grovy/plug
 import json
 import os
 import random
+import secrets
 import re
 import shutil
 import signal
@@ -498,12 +499,13 @@ def setup(grovy):
                 return None
         return logins[host]
 
-    def answer(fn, session_only=False):
+    def answer(fn, session_only=False, light=False):
+        """light: the route only touches the plugin's own files (draft edits): it doesn't take a slot of BUSY_MAX."""
         def handler(request):
             args = request.body if request.method == "POST" else request.query
             if not isinstance(args, dict):
                 return 400, {"error": "expected a JSON object"}
-            if not busy.acquire(blocking=False):
+            if not light and not busy.acquire(blocking=False):
                 return 503, {"error": f"github: {BUSY_MAX} GitHub requests are still running: try again in a moment"}
             DEADLINE.at = time.monotonic() + ROUTE_BUDGET
             try:
@@ -525,7 +527,8 @@ def setup(grovy):
                 return e.status, {"error": f"github: {e}"}
             finally:
                 DEADLINE.at = None
-                busy.release()
+                if not light:
+                    busy.release()
         handler.__name__ = fn.__name__
         return handler
 
@@ -668,8 +671,9 @@ def setup(grovy):
             drafts = load("drafts.json", {})
             d = drafts.get(k) or {"body": "", "comments": [], "commit": None, "version": 0}
             fn(d)
-            # never a version seen before, even after the draft was cleared or posted and started again
-            d["version"] = max(int(d.get("version") or 0) + 1, time.time_ns())
+            # never a version seen before, even after the draft was cleared or posted and started again; a string (a
+            # number this size wouldn't survive the page's JavaScript)
+            d["version"] = secrets.token_hex(8)
             d["updated"] = time.time()
             drafts[k] = d
             save("drafts.json", drafts)
@@ -680,7 +684,7 @@ def setup(grovy):
             return load("drafts.json", {}).get(k) or {"body": "", "comments": [], "commit": None, "version": 0}
 
     @grovy.route("POST", "draft")
-    @answer
+    @lambda fn: answer(fn, light=True)
     def draft(r, args):
         """One change to the draft review: op "body" (the summary), "add" (a line comment; `commit` is the commit its
         line number belongs to) or "remove" (a comment, by id). Returns the draft as it now stands."""
@@ -720,6 +724,8 @@ def setup(grovy):
         if args.get("version") != (d.get("version") or 0):
             raise Conflict("the draft changed since you looked (Claude may have added to it): check it, then post")
         body, comments = d.get("body") or "", d.get("comments") or []
+        if args.get("body") is not None and args.get("body") != body:   # what the page shows must be what's posted
+            raise Conflict("the draft changed since you looked: the summary saved isn't the one on your screen")
         stale = sorted({c.get("commit") for c in comments if c.get("commit") and c.get("commit") != sha})
         if stale and args.get("stale_ok") is not True:
             raise Conflict(f"some line comments were written on {', '.join(x[:7] for x in stale)}, not on the "
@@ -844,13 +850,21 @@ def setup(grovy):
             # (not from the merge base: a PR branched off an old base would bring back old settings it didn't touch).
             # --no-renames: a rename shows both names (a moved-away .claude/settings.json counts). git is asked for
             # those paths only; a failure, or an answer too long to read whole, fails closed.
-            names = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base_ref,
-                        sha, "--", *RISKY_SPECS)
-            if names is None:
-                danger = ["(grovy couldn't check which files this PR changes)"]
-            else:
-                danger = sorted(x for x in names.split("\0") if x)
-            if danger and args.get("confirm") is not True:
+            # The base is the PR author's pick (any branch they could push to), so the user's own default branch is
+            # compared too: what they have accepted locally.
+            danger = set()
+            mine = proj.get("base")
+            for against in [base_ref] + ([f"refs/heads/{mine}"] if isinstance(mine, str) and BRANCH_RE.fullmatch(mine)
+                                         else []):
+                names = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+                            against, sha, "--", *RISKY_SPECS)
+                if names is None:
+                    danger.add("(grovy couldn't check which files this PR changes)")
+                else:
+                    danger.update(x for x in names.split("\0") if x)
+            danger = sorted(danger)
+            # A yes covers exactly the list the user was shown (the base may have moved since)
+            if danger and args.get("confirm") != danger:
                 return {"risky": danger, "started": None}
             room = 26 - len(f"review--{n}")   # 32 at most for a session name, with room for a -99 after it
             slug = re.sub(r"[^a-z0-9]+", "-", r["name"].lower())[:max(room, 0)].strip("-")
@@ -887,7 +901,7 @@ def setup(grovy):
         """End a review session (the user's explicit tap). Its repository isn't looked up: the session may have
         left its folder, and only its name matters."""
         name = (request.body or {}).get("session") if isinstance(request.body, dict) else None
-        if name not in reviews():
+        if not isinstance(name, str) or name not in reviews():
             return 404, {"error": "github: not a review session"}
         code, msg = grovy.close_issue(name, idle_only=False)
         reviews()
@@ -924,6 +938,15 @@ def setup(grovy):
     # ---- `grovy x github ...`: what a review session's Claude drafts with
     @grovy.command
     def command(cmd):
+        DEADLINE.at = time.monotonic() + ROUTE_BUDGET   # the command's 30 s, shared by its git calls
+        try:
+            return command_(cmd)
+        except GhError as e:
+            return 1, str(e)
+        finally:
+            DEADLINE.at = None
+
+    def command_(cmd):
         rv = reviews().get(cmd.session) if cmd.session else None
         if not rv:
             return 1, "grovy x github works inside a review session (⋯ → GitHub → Ask Claude to review)"
@@ -981,7 +1004,8 @@ def setup(grovy):
         issue = grovy.issues().get(cmd.session) or {}
         root, sha = issue.get("root"), rv.get("head")
         mb = (git(root, "merge-base", f"refs/grovy/pr/{n}-base", sha) or "").strip() if root and sha else ""
-        diff_text = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "-U3",
+        diff_text = git(root, "-c", "diff.suppressBlankEmpty=false", "-c", "diff.noprefix=false",
+                        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "-U3",
                         "--src-prefix=a/", "--dst-prefix=b/", "--inter-hunk-context=0", "--diff-algorithm=myers",
                         mb, sha) if SHA_RE.fullmatch(mb) else None
         if diff_text is None:
