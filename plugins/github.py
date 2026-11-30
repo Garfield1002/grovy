@@ -33,6 +33,7 @@ its output is capped. A plugin of your own named github.py (~/.config/grovy/plug
 """
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -77,14 +78,25 @@ REPO_FIELDS = "nameWithOwner,url,viewerPermission,squashMergeAllowed,mergeCommit
               "deleteBranchOnMerge,defaultBranchRef"
 
 
+RISKY_NAMES = (".mcp.json", ".claude.json", "claude.md", "claude.local.md", "agents.md")
+# The same, as pathspecs for git: asked of git directly, so no list of every changed file is read (and cut).
+RISKY_SPECS = [":(glob,icase)**/.claude", ":(glob,icase)**/.claude/**"] + \
+              [f":(glob,icase)**/{n}" for n in RISKY_NAMES]
+# A review session's Claude: what it must not do even if the PR talks it into trying (defence in depth: it also runs
+# in "default" permission mode, so anything else not allowed asks the user first).
+REVIEW_DENY = ["Bash(gh pr review:*)", "Bash(gh pr merge:*)", "Bash(gh pr comment:*)", "Bash(gh pr close:*)",
+               "Bash(gh pr edit:*)", "Bash(gh pr ready:*)", "Bash(gh api:*)", "Bash(gh auth:*)", "Bash(gh issue:*)",
+               "Bash(gh release:*)", "Bash(gh repo:*)", "Bash(gh secret:*)", "Bash(git push:*)", "Bash(curl:*)",
+               "Bash(wget:*)"]
+
+
 def risky(path):
     """Whether a file a PR changes is one Claude Code loads from the folder it starts in and can act on: its project
     settings (hooks run commands), MCP servers (started as programs), skills/agents/commands, and CLAUDE.md
-    instructions (read as the user's own). A review session of such a PR starts only once the user said yes."""
-    parts = path.split("/")
-    name = parts[-1]
-    return ".claude" in parts[:-1] or name in (".mcp.json", ".claude.json") or \
-        name.upper() in ("CLAUDE.MD", "CLAUDE.LOCAL.MD") or name == ".claude"
+    instructions (read as the user's own; AGENTS.md, which CLAUDE.md often links to or imports). A review session of such a PR
+    starts only once the user said yes. Lower-cased: a case-insensitive file system loads .Claude/ as well."""
+    parts = path.lower().split("/")   # lower: a case-insensitive file system loads .Claude/ too
+    return ".claude" in parts or parts[-1] in RISKY_NAMES
 
 
 REVIEW_NOTE = """grovy: this session reviews GitHub pull request #{number} of {slug} ("{title}"). Its head commit \
@@ -135,9 +147,22 @@ def _env(git=False):
     return env
 
 
-def run(argv, cwd, stdin=None, limit=OUT_MAX, git=False):
-    """Run argv in cwd: (exit code, stdout text, stderr text), stdout at most `limit` bytes (cut, and the program
-    stopped). It runs in a process group of its own, which the deadline kills whole."""
+DEADLINE = threading.local()   # .at: when the route running on this thread must have answered (time.monotonic())
+ROUTE_BUDGET = 27              # seconds of a route's 30 that its commands may use together
+
+
+def time_left():
+    at = getattr(DEADLINE, "at", None)
+    return TIMEOUT if at is None else min(TIMEOUT, at - time.monotonic())
+
+
+def run(argv, cwd, stdin=None, limit=OUT_MAX, git=False, allow_cut=False):
+    """Run argv in cwd: (exit code, stdout text, stderr text, cut), stdout at most `limit` bytes. Past that the program
+    is stopped and, unless allow_cut, the call fails (exit -1): a cut list must never pass for a whole one. It runs in a
+    process group of its own, killed whole at its deadline: TIMEOUT, or less if the route's own time runs out first."""
+    budget = time_left()
+    if budget < 1:
+        raise GhError("this took too long: try again")
     with tempfile.TemporaryFile() as err:
         try:
             p = subprocess.Popen(argv, cwd=cwd, env=_env(git), start_new_session=True,
@@ -151,7 +176,7 @@ def run(argv, cwd, stdin=None, limit=OUT_MAX, git=False):
                 os.killpg(p.pid, signal.SIGKILL)
             except OSError:
                 pass
-        timer = threading.Timer(TIMEOUT, kill)
+        timer = threading.Timer(budget, kill)
         timer.start()
         try:
             if stdin is not None:
@@ -171,21 +196,27 @@ def run(argv, cwd, stdin=None, limit=OUT_MAX, git=False):
             timer.cancel()
             p.stdout.close()
         if timed_out:
-            raise GhError(f"{os.path.basename(argv[0])} took longer than {TIMEOUT}s")
+            raise GhError(f"{os.path.basename(argv[0])} took longer than {round(budget)}s")
         err.seek(0)
-        return (0 if cut else code), out.decode("utf-8", "replace"), err.read(4096).decode("utf-8", "replace").strip()
+        if cut and not allow_cut:
+            return -1, "", f"{os.path.basename(argv[0])}: more output than grovy reads ({limit} bytes)", True
+        return ((0 if cut else code), out.decode("utf-8", "replace"),
+                err.read(4096).decode("utf-8", "replace").strip(), cut)
 
 
 def git(cwd, *args):
     """Hardened read-only git: its output, or None if it failed."""
-    code, out, _ = run(GIT + list(args), cwd, git=True)
+    try:
+        code, out, _, _ = run(GIT + list(args), cwd, git=True)
+    except GhError:   # out of time: as a failure, which every caller treats as "don't know"
+        return None
     return out if code == 0 else None
 
 
 def user_git(cwd, *args):
     """git with the user's own config (credentials, ssh) in one of their trusted projects, hooks off: its output, or
     Conflict with git's message."""
-    code, out, err = run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd, git=True)
+    code, out, err, _ = run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd, git=True)
     if code != 0:
         raise Conflict((err or out).strip()[-400:] or f"git {args[0]} failed")
     return out
@@ -267,24 +298,49 @@ def checks(rollup):
     return out, counts
 
 
+def diff_path(text):
+    """A path as a `---`/`+++` line names it: without the tab git adds after a name with a space, and with git's
+    C-style quoting ("a/\\303\\251.txt", for a non-ASCII or odd name) undone. Its a/ or b/ prefix is kept."""
+    text = text[:-1] if text.endswith("\t") else text
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        out, i, body = bytearray(), 0, text[1:-1]
+        while i < len(body):
+            c = body[i]
+            if c == "\\" and i + 1 < len(body):
+                n = body[i + 1]
+                if n in "01234567" and re.fullmatch(r"[0-7]{3}", body[i + 1:i + 4]):
+                    out.append(int(body[i + 1:i + 4], 8))
+                    i += 4
+                    continue
+                out += {"t": b"\t", "n": b"\n", '"': b'"', "\\": b"\\", "a": b"\a", "b": b"\b", "f": b"\f",
+                        "v": b"\v", "r": b"\r"}.get(n, n.encode())
+                i += 2
+                continue
+            out += c.encode()
+            i += 1
+        text = out.decode("utf-8", "replace")
+    return text
+
+
 def lines_in(diff):
     """{path: {"RIGHT": {lines}, "LEFT": {lines}}}: the lines of a unified diff a review comment can be put on (the
     lines of its hunks, context included), numbered in the new file (RIGHT) or the old one (LEFT)."""
-    out, path, old, new = {}, None, 0, 0
+    out, path, old, new, header = {}, None, 0, 0, False
     for l in diff.split("\n"):
         if l.startswith("diff --git "):
-            path = None
-        elif l.startswith("--- ") and path is None:
-            p = l[4:]
+            path, header = None, True   # ---/+++ name the file only here, before the first @@
+        elif header and l.startswith("--- ") and path is None:
+            p = diff_path(l[4:])
             if p.startswith("a/"):   # the old name: a deleted file's comments go on its old lines
                 path = p[2:]
-        elif l.startswith("+++ "):
-            p = l[4:]
+        elif header and l.startswith("+++ "):
+            p = diff_path(l[4:])
             if p.startswith("b/"):   # the new name ("+++ /dev/null" for a deleted file keeps the old one)
                 path = p[2:]
             if path is not None:
                 out.setdefault(path, {"RIGHT": set(), "LEFT": set()})
         elif l.startswith("@@"):
+            header = False
             m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", l)
             if m:
                 old, new = int(m.group(1)), int(m.group(2))
@@ -348,19 +404,19 @@ def setup(grovy):
             json.dump(value, f)
         os.replace(p + ".tmp", p)
 
-    def gh(repo, *args, stdin=None, limit=OUT_MAX, as_json=True):
+    def gh(repo, *args, stdin=None, limit=OUT_MAX, as_json=True, allow_cut=False, with_cut=False):
         exe = shutil.which("gh")
         if not exe:
             raise GhError("the GitHub CLI (gh) isn't installed on this computer: install it, then run `gh auth login`")
         argv = [exe, *args] + (["-R", full(repo)] if repo else [])
-        code, out, err = run(argv, home, stdin=stdin, limit=limit)
+        code, out, err, cut = run(argv, home, stdin=stdin, limit=limit, allow_cut=allow_cut)
         if code != 0:
             msg = err or out.strip() or f"gh {args[0]} failed"
             if "auth login" in msg or "not logged" in msg.lower():
                 msg = f"gh isn't logged in to {repo['host'] if repo else 'GitHub'}: run `gh auth login` on this computer"
             raise GhError(msg[:500])
         if not as_json:
-            return out
+            return (out, cut) if with_cut else out
         try:
             return json.loads(out) if out.strip() else None
         except ValueError:
@@ -400,8 +456,8 @@ def setup(grovy):
     # ---- review sessions: {session name: {repo, number, head}}, for the issues this plugin started
     def reviews():
         """The review sessions that still exist (entries whose issue is gone are dropped)."""
-        mine = grovy.issues()
-        with lock:
+        with lock:   # the issue list is read under the lock too, so a session `ask` just saved can't be dropped
+            mine = grovy.issues()
             rv = load("reviews.json", {})
             live = {k: v for k, v in rv.items() if k in mine and isinstance(v, dict)}
             if live != rv:
@@ -430,6 +486,18 @@ def setup(grovy):
                 return dict(p, remote=r["remote"])
         return None
 
+    logins = {}
+
+    def viewer(host):
+        """The login gh uses on that host (cached): the page doesn't offer approving your own PR."""
+        if host not in logins:
+            try:
+                u = gh(None, "api", "--hostname", host, "user")
+                logins[host] = u.get("login") if isinstance(u, dict) else None
+            except GhError:
+                return None
+        return logins[host]
+
     def answer(fn, session_only=False):
         def handler(request):
             args = request.body if request.method == "POST" else request.query
@@ -437,6 +505,7 @@ def setup(grovy):
                 return 400, {"error": "expected a JSON object"}
             if not busy.acquire(blocking=False):
                 return 503, {"error": f"github: {BUSY_MAX} GitHub requests are still running: try again in a moment"}
+            DEADLINE.at = time.monotonic() + ROUTE_BUDGET
             try:
                 r = None if session_only else parse_repo(args.get("repo")) if args.get("repo") else None
                 if r is None and not session_only and args.get("repo"):
@@ -455,6 +524,7 @@ def setup(grovy):
             except GhError as e:
                 return e.status, {"error": f"github: {e}"}
             finally:
+                DEADLINE.at = None
                 busy.release()
         handler.__name__ = fn.__name__
         return handler
@@ -470,8 +540,11 @@ def setup(grovy):
     def check_reviews():
         """The lazy check: review sessions whose PR has been merged or closed are ended (an idle one now, a busy one
         at a later check). No polling: this runs when the user opens the inbox."""
-        rv = reviews()
-        for name, v in list(rv.items())[:CHECK_MAX]:
+        rv = list(reviews().items())
+        random.shuffle(rv)   # more than CHECK_MAX: a different few each time
+        for name, v in rv[:CHECK_MAX]:
+            if time_left() < 15:   # leave the inbox's own searches their time
+                break
             r = parse_repo(v.get("repo"))
             if not r:
                 continue
@@ -545,8 +618,8 @@ def setup(grovy):
         closed = []
         if state in ("MERGED", "CLOSED"):   # the lazy check, for this PR
             closed, _ = close_reviews(r, n)
+        draft = read_draft(key(r, n))
         with lock:
-            draft = load("drafts.json", {}).get(key(r, n)) or {"body": "", "comments": []}
             prefs = load("prefs.json", {})
         methods = [m for m, k in (("squash", "squashMergeAllowed"), ("merge", "mergeCommitAllowed"),
                                   ("rebase", "rebaseMergeAllowed")) if info.get(k)]
@@ -578,34 +651,61 @@ def setup(grovy):
                 "merged": p.get("mergedAt"), "closed": p.get("closedAt"),
                 "draft_review": draft, "methods": methods, "method": last if last in methods else
                 (methods[0] if methods else None), "delete_branch": bool(info.get("deleteBranchOnMerge")),
-                "permission": info.get("viewerPermission"), "sessions": sessions_of(r, n), "closed_sessions": closed,
+                "permission": info.get("viewerPermission"), "viewer": viewer(r["host"]), "sessions": sessions_of(r, n), "closed_sessions": closed,
                 "local": bool(project_for(r))}
 
     @grovy.route("GET", "diff")
     @answer
     def diff(r, args):
-        out = gh(r, "pr", "diff", number(args), "--color=never", limit=DIFF_MAX + 1, as_json=False)
-        cut = len(out) > DIFF_MAX
-        return {"diff": out[:DIFF_MAX].rstrip("�") if cut else out, "truncated": cut}
+        out, cut = gh(r, "pr", "diff", number(args), "--color=never", limit=DIFF_MAX, as_json=False, allow_cut=True,
+                      with_cut=True)
+        return {"diff": out.rstrip("\ufffd") if cut else out, "truncated": cut}
+
+    def change_draft(k, fn):
+        """Apply fn(draft) to the stored draft under the lock, bump its version, and return it. The page and the
+        review session's Claude both edit it, one change at a time, so neither overwrites the other's."""
+        with lock:
+            drafts = load("drafts.json", {})
+            d = drafts.get(k) or {"body": "", "comments": [], "commit": None, "version": 0}
+            fn(d)
+            # never a version seen before, even after the draft was cleared or posted and started again
+            d["version"] = max(int(d.get("version") or 0) + 1, time.time_ns())
+            d["updated"] = time.time()
+            drafts[k] = d
+            save("drafts.json", drafts)
+            return dict(d)
+
+    def read_draft(k):
+        with lock:
+            return load("drafts.json", {}).get(k) or {"body": "", "comments": [], "commit": None, "version": 0}
 
     @grovy.route("POST", "draft")
     @answer
     def draft(r, args):
-        n = number(args)
-        body = args.get("body") or ""
-        if not isinstance(body, str) or len(body) > BODY_MAX:
-            raise BadRequest("body must be text")
-        comments = clean_comments(args.get("comments") or [])
-        with lock:
-            drafts = load("drafts.json", {})
-            if body.strip() or comments:
-                commit = args.get("commit") if isinstance(args.get("commit"), str) and SHA_RE.fullmatch(
-                    args.get("commit")) else None
-                drafts[key(r, n)] = {"body": body, "comments": comments, "commit": commit, "updated": time.time()}
-            else:
-                drafts.pop(key(r, n), None)
-            save("drafts.json", drafts)
-        return {"ok": True}
+        """One change to the draft review: op "body" (the summary), "add" (a line comment; `commit` is the commit its
+        line number belongs to) or "remove" (a comment, by id). Returns the draft as it now stands."""
+        n, op = number(args), args.get("op")
+        if op == "body":
+            body = args.get("body")
+            if not isinstance(body, str) or len(body) > BODY_MAX:
+                raise BadRequest("body must be text")
+            fn = lambda d: d.__setitem__("body", body)
+        elif op == "add":
+            c = clean_comments([args.get("comment")])[0]
+            commit = args.get("commit")
+            if not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
+                raise BadRequest("commit: the commit the line number is from")
+
+            def fn(d):
+                if len(d["comments"]) >= DRAFT_COMMENTS_MAX:
+                    raise BadRequest(f"the draft already has {DRAFT_COMMENTS_MAX} comments")
+                d["comments"].append(dict(c, commit=commit))
+        elif op == "remove":
+            cid = args.get("id")
+            fn = lambda d: d.__setitem__("comments", [c for c in d["comments"] if c.get("id") != cid])
+        else:
+            raise BadRequest("op must be body, add or remove")
+        return {"draft_review": change_draft(key(r, n), fn)}
 
     @grovy.route("POST", "review")
     @answer
@@ -614,10 +714,16 @@ def setup(grovy):
         event = EVENTS.get(args.get("event"))
         if not event:
             raise BadRequest("event must be approve, comment or request_changes")
-        body = args.get("body") or ""
-        if not isinstance(body, str) or len(body) > BODY_MAX:
-            raise BadRequest("body must be text")
-        comments = clean_comments(args.get("comments") or [])
+        # What is posted is the stored draft, and only the version the page last showed: if Claude (or another
+        # page) changed it since, the user looks again first.
+        d = read_draft(key(r, n))
+        if args.get("version") != (d.get("version") or 0):
+            raise Conflict("the draft changed since you looked (Claude may have added to it): check it, then post")
+        body, comments = d.get("body") or "", d.get("comments") or []
+        stale = sorted({c.get("commit") for c in comments if c.get("commit") and c.get("commit") != sha})
+        if stale and args.get("stale_ok") is not True:
+            raise Conflict(f"some line comments were written on {', '.join(x[:7] for x in stale)}, not on the "
+                           f"PR's current head {sha[:7]}: their lines may have moved")
         if event == "REQUEST_CHANGES" and not body.strip():
             raise BadRequest("asking for changes needs a summary")
         if event == "COMMENT" and not body.strip() and not comments:
@@ -629,10 +735,11 @@ def setup(grovy):
                                 for c in comments]}
         res = gh(None, "api", "--method", "POST", "--hostname", r["host"],
                  f"repos/{r['owner']}/{r['name']}/pulls/{n}/reviews", "--input", "-", stdin=json.dumps(payload))
-        with lock:   # posted: the draft is done
+        with lock:   # posted: the draft is done (unless it changed during the post: then it stays, to look at)
             drafts = load("drafts.json", {})
-            drafts.pop(key(r, n), None)
-            save("drafts.json", drafts)
+            if (drafts.get(key(r, n)) or {}).get("version") == d.get("version"):
+                drafts.pop(key(r, n), None)
+                save("drafts.json", drafts)
         return {"ok": True, "state": res.get("state") if isinstance(res, dict) else None}
 
     def fast_forward_base(repo, base):
@@ -682,15 +789,23 @@ def setup(grovy):
         extra = (["--delete-branch"] if args.get("delete_branch") is True else []) + (["--auto"] if auto else [])
         # --match-head-commit: GitHub refuses if commits landed after the user looked. gh runs outside any checkout
         # (with -R), so --delete-branch deletes only the remote branch, never a local one.
-        out = gh(r, "pr", "merge", n, flag, "--match-head-commit", sha, *extra, as_json=False)
+        try:
+            out = gh(r, "pr", "merge", n, flag, "--match-head-commit", sha, *extra, as_json=False)
+        except GhError as e:
+            # gh fails when the merge went through but deleting the branch didn't: carry on from the real state
+            p = (gh(r, "pr", "view", n, "--json", "state") or {}) if not auto else {}
+            if p.get("state") != "MERGED":
+                raise
+            out = f"merged, but: {e}"
         with lock:
             prefs = load("prefs.json", {})
             prefs.setdefault("methods", {})[full(r).lower()] = method
             save("prefs.json", prefs)
-        notes = []
+        notes, merged = [], False
         if not auto:
             p = gh(r, "pr", "view", n, "--json", "state,baseRefName") or {}
-            if p.get("state") == "MERGED":
+            merged = p.get("state") == "MERGED"   # not yet with a merge queue: gh queued it
+            if merged:
                 note = fast_forward_base(r, p.get("baseRefName"))
                 if note:
                     notes.append(note)
@@ -699,7 +814,7 @@ def setup(grovy):
                     notes.append("review session closed")
                 if left:
                     notes.append(f"{', '.join(left)} is still working: it closes once it's done and you look again")
-        return {"ok": True, "output": out.strip()[:2000], "notes": notes, "auto": auto}
+        return {"ok": True, "output": out.strip()[:2000], "notes": notes, "auto": auto, "merged": merged}
 
     @grovy.route("POST", "ask")
     @answer
@@ -725,23 +840,36 @@ def setup(grovy):
             got = (git(root, "rev-parse", "--verify", "--quiet", f"{pr_ref}^{{commit}}") or "").strip()
             if got != sha:
                 raise Conflict("the PR moved while it was being fetched: reload it and try again")
-            mb = (git(root, "merge-base", base_ref, sha) or "").strip()
-            if not SHA_RE.fullmatch(mb):
-                raise Conflict(f"the PR has no common history with {base}")
-            names = (git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", mb, sha) or "")
-            danger = sorted(x for x in names.split("\0") if x and risky(x))
+            # The gate: the risky files whose content at the PR's head differs from the base branch as it is now
+            # (not from the merge base: a PR branched off an old base would bring back old settings it didn't touch).
+            # --no-renames: a rename shows both names (a moved-away .claude/settings.json counts). git is asked for
+            # those paths only; a failure, or an answer too long to read whole, fails closed.
+            names = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base_ref,
+                        sha, "--", *RISKY_SPECS)
+            if names is None:
+                danger = ["(grovy couldn't check which files this PR changes)"]
+            else:
+                danger = sorted(x for x in names.split("\0") if x)
             if danger and args.get("confirm") is not True:
                 return {"risky": danger, "started": None}
-            slug = re.sub(r"[^a-z0-9]+", "-", r["name"].lower()).strip("-")[:20] or "pr"
+            room = 26 - len(f"review--{n}")   # 32 at most for a session name, with room for a -99 after it
+            slug = re.sub(r"[^a-z0-9]+", "-", r["name"].lower())[:max(room, 0)].strip("-")
             title = (p.get("title") or "")[:200].replace("\n", " ")
             note = REVIEW_NOTE.format(number=n, slug=f"{r['owner']}/{r['name']}", title=title.replace('"', "'"),
                                       head=sha, base=base, base_ref=base_ref)
-            text = (f"Review pull request #{n} of {r['owner']}/{r['name']}: \"{title}\". Read its diff "
+            # The typed prompt names the PR by number only: its title is the author's text, and a typed prompt reads as
+            # the user's own words. (The SessionStart note quotes it, framed as the author's.)
+            text = (f"Review pull request #{n} of {r['owner']}/{r['name']}. Read its diff "
                     f"(`git diff {base_ref}...HEAD`) and the PR's description (`gh pr view {n}`), then write your "
                     "review as a draft with `grovy x github comment` and `grovy x github draft --body`, as your "
                     "instructions say. Don't post it.")
             old = sessions_of(r, n)
-            code, res = grovy.start_issue(root, text, start=sha, name=f"review-{slug}-{n}", note=note)
+            # The PR's own project settings (hooks), MCP servers and plugins aren't loaded (--setting-sources user,
+            # --strict-mcp-config), whatever the gate said; Claude asks before acting; posting is denied outright.
+            code, res = grovy.start_issue(root, text, start=sha, name=f"review-{slug}-{n}" if slug else f"review-{n}",
+                                          note=note, ask=True,
+                                          claude_args=["--setting-sources", "user", "--strict-mcp-config",
+                                                       "--disallowedTools", *REVIEW_DENY])
             if code != 200:
                 raise Conflict(res if isinstance(res, str) else "couldn't start the review session")
             name = res["name"]
@@ -755,16 +883,15 @@ def setup(grovy):
             ask_lock.release()
 
     @grovy.route("POST", "close")
-    @lambda fn: answer(fn, session_only=True)
-    def close(r, args):
-        name = args.get("session")
+    def close(request):
+        """End a review session (the user's explicit tap). Its repository isn't looked up: the session may have
+        left its folder, and only its name matters."""
+        name = (request.body or {}).get("session") if isinstance(request.body, dict) else None
         if name not in reviews():
-            raise NotFound("not a review session")
-        code, msg = grovy.close_issue(name, idle_only=False)   # the user's explicit tap
-        if code != 200:
-            raise Conflict(msg)
+            return 404, {"error": "github: not a review session"}
+        code, msg = grovy.close_issue(name, idle_only=False)
         reviews()
-        return {"ok": True}
+        return {"ok": True} if code == 200 else (409, {"error": f"github: {msg}"})
 
     @grovy.route("POST", "resolve")
     @lambda fn: answer(fn, session_only=True)
@@ -782,7 +909,7 @@ def setup(grovy):
         query = f"query($o: String!, $n: String!) {{ repository(owner: $o, name: $n) {{ {fields} }} }}"
         argv = [shutil.which("gh") or "gh", "api", "graphql", "--hostname", r["host"], "-f", f"query={query}",
                 "-f", f"o={r['owner']}", "-f", f"n={r['name']}"]
-        code, out, err = run(argv, home)   # nonzero when a number doesn't exist: the rest is still in the answer
+        code, out, err, _ = run(argv, home)   # nonzero when a number doesn't exist: the rest is still in the answer
         try:
             data = ((json.loads(out) or {}).get("data") or {}).get("repository") or {}
         except ValueError:
@@ -803,19 +930,16 @@ def setup(grovy):
         r, n = parse_repo(rv.get("repo")), rv.get("number")
         if not r:
             return 1, "this review session's repository is unknown"
+        # The session name comes from the caller's environment: it must at least be run from that session's worktree,
+        # so another session can't casually write into this PR's draft (a determined one could still cd there).
+        wt = os.path.realpath((grovy.issues().get(cmd.session) or {}).get("worktree") or "/nonexistent")
+        here = os.path.realpath(cmd.cwd or "/nonexistent")
+        if here != wt and not here.startswith(wt + "/"):
+            return 1, "run grovy x github from inside the review session's worktree"
         k = key(r, n)
         a = cmd.args
 
-        def get():
-            with lock:
-                return load("drafts.json", {}).get(k) or {"body": "", "comments": []}
-
-        def put(d):
-            with lock:
-                drafts = load("drafts.json", {})
-                d["updated"] = time.time()
-                drafts[k] = d
-                save("drafts.json", drafts)
+        get = lambda: read_draft(k)
 
         def show(d):
             lines = [f"Draft review of #{n} ({len(d['comments'])} line comment(s)):", "",
@@ -833,9 +957,8 @@ def setup(grovy):
                 return show(get())
             if rest[0] != "--body" or len(rest) < 2:
                 return 1, "usage: grovy x github draft --body TEXT"
-            d = get()
-            d["body"] = " ".join(rest[1:])[:BODY_MAX]
-            put(d)
+            body = " ".join(rest[1:])[:BODY_MAX]
+            change_draft(k, lambda d: d.__setitem__("body", body))
             return "Summary saved. The user reads and posts the review from grovy."
         if verb == "clear":
             with lock:
@@ -844,12 +967,9 @@ def setup(grovy):
                 save("drafts.json", drafts)
             return "Draft cleared."
         if verb == "uncomment":
-            d = get()
-            keep = [c for c in d["comments"] if c["id"] not in rest]
-            if len(keep) == len(d["comments"]):
+            if not any(c.get("id") in rest for c in get()["comments"]):
                 return 1, "no comment with that ID (see `grovy x github draft`)"
-            d["comments"] = keep
-            put(d)
+            change_draft(k, lambda d: d.__setitem__("comments", [c for c in d["comments"] if c.get("id") not in rest]))
             return "Removed."
         old = "--old" in rest
         rest = [x for x in rest if x != "--old"]
@@ -861,7 +981,9 @@ def setup(grovy):
         issue = grovy.issues().get(cmd.session) or {}
         root, sha = issue.get("root"), rv.get("head")
         mb = (git(root, "merge-base", f"refs/grovy/pr/{n}-base", sha) or "").strip() if root and sha else ""
-        diff_text = git(root, "diff", "--no-ext-diff", "--no-textconv", "-U3", mb, sha) if SHA_RE.fullmatch(mb) else None
+        diff_text = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "-U3",
+                        "--src-prefix=a/", "--dst-prefix=b/", "--inter-hunk-context=0", "--diff-algorithm=myers",
+                        mb, sha) if SHA_RE.fullmatch(mb) else None
         if diff_text is None:
             return 1, "can't read the PR's diff here to check the line"
         ok = lines_in(diff_text).get(path)
@@ -871,11 +993,12 @@ def setup(grovy):
             near = sorted(ok[side], key=lambda x: abs(x - line))[:1]
             return 1, (f"line {line} of {path} isn't in the PR's diff{' (old side)' if old else ''}: a comment must "
                        f"go on a line of a hunk" + (f"; the nearest is {near[0]}" if near else ""))
-        d = get()
-        if len(d["comments"]) >= DRAFT_COMMENTS_MAX:
+        if len(get()["comments"]) >= DRAFT_COMMENTS_MAX:
             return 1, f"the draft already has {DRAFT_COMMENTS_MAX} comments"
-        c = clean_comments([{"path": path, "line": line, "side": side, "body": text[:BODY_MAX]}], by="claude")[0]
-        d["comments"].append(c)
-        d["commit"] = sha   # the line numbers are this commit's: the page warns if the PR has moved on since
-        put(d)
+        try:
+            c = clean_comments([{"path": path, "line": line, "side": side, "body": text[:BODY_MAX]}], by="claude")[0]
+        except BadRequest as e:
+            return 1, str(e)
+        c["commit"] = sha   # the line numbers are this commit's: the page warns if the PR has moved on since
+        change_draft(k, lambda d: d["comments"].append(c))
         return f"Comment {c['id']} added on {path}:{line}."

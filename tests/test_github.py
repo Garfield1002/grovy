@@ -67,6 +67,16 @@ class TestGithubHelpers(unittest.TestCase):
         for no in ("README.md", "src/claude.py", "notclaude.md", ".claudeignore", "x/.mcp.json.bak"):
             self.assertFalse(r(no), no)
 
+    def test_lines_in_header_only_before_hunks(self):
+        """Review: an added line starting with "++ " was read as a file header."""
+        got = self.m.lines_in("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,3 @@\n+++ x\n q\n+r\n")
+        self.assertEqual(got["f"]["RIGHT"], {1, 2, 3})
+
+    def test_diff_path(self):
+        """Review: a name with a space ends with a tab, and an odd name is C-quoted."""
+        self.assertEqual(self.m.diff_path("b/sp ace.txt\t"), "b/sp ace.txt")
+        self.assertEqual(self.m.diff_path('"b/\\303\\251.txt"'), "b/é.txt")
+
     def test_lines_in(self):
         diff = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -10,3 +10,4 @@ def f():\n a\n-b\n+B\n+C\n c\n"
                 "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n"
@@ -243,12 +253,15 @@ class TestGithubRoutes(GithubCase):
         self.assertEqual(code, 502)
         self.assertIn("isn't installed", r["error"])
 
-    def test_review_posts_one_review_pinned_to_head_and_clears_draft(self):
-        self.ok("POST", "draft", repo="acme/widget", number=7, body="mine",
-                comments=[{"path": "app.py", "line": 2, "body": "why?"}])
+    def draft(self, **args):
+        return self.ok("POST", "draft", repo="acme/widget", number=7, **args)["draft_review"]
+
+    def test_review_posts_the_stored_draft_pinned_to_head_and_clears_it(self):
+        self.draft(op="body", body="LGTM")
+        d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 2, "body": "why?"})
         self.rule(["api", "--method", "POST"], {"state": "APPROVED"})
-        r = self.ok("POST", "review", repo="acme/widget", number=7, event="approve", head=HEAD, body="LGTM",
-                    comments=[{"path": "app.py", "line": 2, "body": "why?"}])
+        r = self.ok("POST", "review", repo="acme/widget", number=7, event="approve", head=HEAD, version=d["version"],
+                    body="ignored: the stored draft is what's posted")
         self.assertEqual(r["state"], "APPROVED")
         call = [c for c in self.calls() if c["argv"][0] == "api"][-1]
         self.assertIn("repos/acme/widget/pulls/7/reviews", call["argv"])
@@ -258,11 +271,82 @@ class TestGithubRoutes(GithubCase):
         with open(os.path.join(self.state, "plugins", "github", "drafts.json")) as f:
             self.assertEqual(json.load(f), {})
 
-    def test_review_refuses_bad_input(self):
-        for args in ({"event": "approve", "head": "abc"}, {"event": "merge", "head": HEAD},
-                     {"event": "request_changes", "head": HEAD, "body": " "}):
-            self.assertEqual(self.call("POST", "review", repo="acme/widget", number=7, **args)[0], 400, args)
+    def test_page_and_claude_edits_dont_overwrite_each_other(self):
+        """Review: the page sent its whole copy of the draft back on every keystroke, wiping comments Claude had added
+        since the pane opened; and posting sent the page's stale copy."""
+        seen = self.draft(op="add", commit=HEAD, comment={"path": "a.py", "line": 1, "body": "mine"})
+        # Claude adds one meanwhile (as its command does)
+        self.mod_change(lambda d: d["comments"].append({"id": "c1", "path": "b.py", "line": 2, "side": "RIGHT",
+                                                        "body": "claude's", "by": "claude", "commit": HEAD}))
+        d = self.draft(op="body", body="summary")
+        self.assertEqual([c["body"] for c in d["comments"]], ["mine", "claude's"])
+        # posting what the page last saw (`seen`) is refused: the draft changed since
+        code, r = self.call("POST", "review", repo="acme/widget", number=7, event="comment", head=HEAD,
+                            version=seen["version"])
+        self.assertEqual(code, 409)
+        self.assertIn("changed since you looked", r["error"])
         self.assertFalse([c for c in self.calls() if c["argv"][0] == "api"])
+
+    def test_versions_never_repeat_after_a_clear(self):
+        """Review: a cleared draft restarted at version 0, so an old page's version could match unseen content."""
+        v1 = self.draft(op="body", body="a")["version"]
+        self.ok("POST", "draft", repo="acme/widget", number=7, op="remove", id="x")
+        with open(os.path.join(self.state, "plugins", "github", "drafts.json"), "w") as f:
+            json.dump({}, f)   # cleared (grovy x github clear, or posted)
+        v2 = self.draft(op="body", body="b")["version"]
+        self.assertNotEqual(v1, v2)
+        self.assertGreater(v2, v1)
+
+    def test_stale_comments_need_consent(self):
+        d = self.draft(op="add", commit="b" * 40, comment={"path": "a.py", "line": 1, "body": "old"})
+        code, r = self.call("POST", "review", repo="acme/widget", number=7, event="comment", head=HEAD,
+                            version=d["version"])
+        self.assertEqual(code, 409)
+        self.assertIn("bbbbbbb", r["error"])
+
+    def mod_change(self, fn):
+        p = os.path.join(self.state, "plugins", "github", "drafts.json")
+        with open(p) as f:
+            drafts = json.load(f)
+        k = "github.com/acme/widget#7"
+        fn(drafts[k])
+        drafts[k]["version"] += 1
+        with open(p, "w") as f:
+            json.dump(drafts, f)
+
+    def test_review_refuses_bad_input(self):
+        for args in ({"event": "approve", "head": "abc", "version": 0}, {"event": "merge", "head": HEAD},
+                     {"event": "request_changes", "head": HEAD, "version": 0}):
+            self.assertEqual(self.call("POST", "review", repo="acme/widget", number=7, **args)[0], 400, args)
+        for args in ({"op": "nope"}, {"op": "add", "comment": {"path": "a", "line": 1, "body": "x"}},
+                     {"op": "body", "body": 3}):
+            self.assertEqual(self.call("POST", "draft", repo="acme/widget", number=7, **args)[0], 400, args)
+        self.assertFalse([c for c in self.calls() if c["argv"][0] == "api"])
+
+    def test_merge_reported_when_only_the_branch_deletion_failed(self):
+        """Review: gh fails when the merge went through but deleting the branch didn't; that was shown as an error."""
+        self.rule(["pr", "merge"], code=1, err="failed to delete remote branch")
+        self.pr_view(HEAD, state="MERGED")
+        r = self.ok("POST", "merge", repo="acme/widget", number=7, method="merge", head=HEAD, delete_branch=True)
+        self.assertTrue(r["merged"])
+        self.assertIn("failed to delete", r["output"])
+
+    def test_close_needs_no_repository(self):
+        """Review: close looked up the session's repository first, and silently did nothing when it couldn't."""
+        sha = self.push_pr({"app.py": "z\n"})
+        self.pr_view(sha)
+        name = self.ok("POST", "ask", repo="acme/widget", number=7, head=sha)["started"]
+        with self.store.lock:
+            self.store.sessions[name]["cwd"] = "/nonexistent"
+        self.ok("POST", "close", session=name)
+        self.assertNotIn(name, self.store.issues)
+        self.assertEqual(self.call("POST", "close", session="a")[0], 404)
+
+    def test_diff_cut_is_reported(self):
+        """Review: the cut was judged in characters after decoding, so a multi-byte diff could be cut unreported."""
+        self.rule(["pr", "diff"], "é" * (self.mod.DIFF_MAX))   # twice DIFF_MAX bytes
+        r = self.ok("GET", "diff", repo="acme/widget", number="7")
+        self.assertTrue(r["truncated"])
 
     def test_merge_is_pinned_remembers_method_and_fast_forwards_local_main(self):
         # GitHub's main moves on (the merge); the user's clone has main checked out, clean, nobody working there.
@@ -353,6 +437,89 @@ class TestGithubReviews(GithubCase):
         r = self.ask(sha, confirm=True)
         self.assertTrue(r["started"])
 
+    def test_review_session_runs_restricted(self):
+        """Review: the session ran in the user's own permission mode with the PR's project settings and MCP live."""
+        sha = self.push_pr({"app.py": "q\n"})
+        self.pr_view(sha)
+        self.ask(sha)
+        extra = self.started[-1][2]
+        self.assertEqual(extra[:2], ["--permission-mode", "default"])
+        self.assertIn("--strict-mcp-config", extra)
+        self.assertEqual(extra[extra.index("--setting-sources") + 1], "user")
+        self.assertIn("Bash(gh pr review:*)", extra[extra.index("--disallowedTools"):])
+        # the PR's title isn't typed as the user's words
+        self.assertNotIn("Make it better", self.store.prompts[-1]["text"])
+
+    def test_gate_sees_a_rename_away_and_an_old_base(self):
+        """Review: a rename only listed the new name; a PR off an old base revived settings the base had removed."""
+        self.write(self.work, ".mcp.json", "{}")
+        gitc(self.work, "add", ".")
+        gitc(self.work, "commit", "-q", "-m", "mcp")
+        gitc(self.work, "push", "-q", "origin", "HEAD:main")
+        gitc(self.work, "checkout", "-q", "-B", "pr7", "main")
+        gitc(self.work, "mv", ".mcp.json", "harmless.json")
+        gitc(self.work, "commit", "-q", "-m", "move it")
+        gitc(self.work, "push", "-q", "-f", "origin", "HEAD:refs/pull/7/head")
+        sha = gitc(self.work, "rev-parse", "HEAD")
+        self.pr_view(sha)
+        self.assertEqual(self.ask(sha)["risky"], [".mcp.json"])
+        # old base: main drops .mcp.json; a PR branched before that brings it back without touching it
+        gitc(self.work, "checkout", "-q", "main")
+        gitc(self.work, "rm", "-q", ".mcp.json")
+        gitc(self.work, "commit", "-q", "-m", "drop mcp")
+        gitc(self.work, "push", "-q", "origin", "HEAD:main")
+        gitc(self.work, "checkout", "-q", "-B", "pr8", "HEAD~1")
+        self.write(self.work, "app.py", "new\n")
+        gitc(self.work, "commit", "-q", "-am", "unrelated")
+        gitc(self.work, "push", "-q", "-f", "origin", "HEAD:refs/pull/8/head")
+        sha8 = gitc(self.work, "rev-parse", "HEAD")
+        self.pr_view(sha8, n=8)
+        self.assertEqual(self.ok("POST", "ask", repo="acme/widget", number=8, head=sha8)["risky"], [".mcp.json"])
+
+    def test_gate_fails_closed(self):
+        """Review: a git failure, or a file list cut at the output cap, let the session start with no question."""
+        sha = self.push_pr({".claude/settings.json": "{}"})
+        self.pr_view(sha)
+        real = self.mod.git
+        with mock.patch.object(self.mod, "git", lambda cwd, *a: None if "diff" in a else real(cwd, *a)):
+            r = self.ask(sha)
+        self.assertTrue(r["risky"])
+        self.assertFalse(self.started)
+        self.assertEqual(self.mod.run(["printf", "%s", "x" * 50], TMP, limit=10)[0], -1)   # cut: a failure
+
+    def test_case_and_agents_md(self):
+        sha = self.push_pr({".Claude/settings.json": "{}", "docs/AGENTS.md": "x"})
+        self.pr_view(sha)
+        self.assertEqual(self.ask(sha)["risky"], [".Claude/settings.json", "docs/AGENTS.md"])
+
+    def test_checkout_runs_no_filter(self):
+        """Review: the user's filters (git-lfs's smudge) ran on the PR's files at checkout."""
+        mark = os.path.join(TMP, f"smudged-{os.getpid()}")
+        gitc(self.repo, "config", "filter.evil.smudge", f"touch {mark}; cat")
+        sha = self.push_pr({".gitattributes": "*.txt filter=evil\n", "x.txt": "hi\n"})
+        self.pr_view(sha)
+        name = self.ask(sha)["started"]
+        self.assertFalse(os.path.exists(mark))
+        with open(os.path.join(self.store.issues[name]["worktree"], "x.txt")) as f:
+            self.assertEqual(f.read(), "hi\n")
+
+    def test_long_names_fit(self):
+        """Review: review-<repo>-<number> could pass grovy's 32-character session name limit."""
+        gitc(self.repo, "remote", "set-url", "origin", "git@github.com:acme/cluster-api-provider-aws.git")
+        sha = self.push_pr({"app.py": "w\n"}, n=51234)
+        self.pr_view(sha, n=51234)
+        first = self.ok("POST", "ask", repo="acme/cluster-api-provider-aws", number=51234, head=sha)["started"]
+        self.settle(first)
+        second = self.ok("POST", "ask", repo="acme/cluster-api-provider-aws", number=51234, head=sha)["started"]
+        self.assertTrue(core.valid_name(first) and core.valid_name(second), (first, second))
+
+    def test_review_sessions_keep_their_name(self):
+        """Review: renaming one orphaned it (its plugin knows it by name) with no way to close it."""
+        sha = self.push_pr({"app.py": "v\n"})
+        self.pr_view(sha)
+        name = self.ask(sha)["started"]
+        self.assertEqual(self.store.rename(name, "other")[0], 409)
+
     def test_a_moved_pr_is_refused(self):
         sha = self.push_pr({"app.py": "y\n"})
         self.pr_view("b" * 40)   # GitHub says the head is elsewhere: the page is stale
@@ -403,8 +570,10 @@ class TestGithubReviews(GithubCase):
         sha = self.push_pr({"app.py": "one\nTWO\nthree\n"})
         self.pr_view(sha)
         name = self.ask(sha)["started"]
+        wt = self.store.issues[name]["worktree"]
+
         def cmd(*a):
-            code, res = self.host.command("github", list(a), name, self.repo)
+            code, res = self.host.command("github", list(a), name, wt)
             return code, res.get("out") if isinstance(res, dict) and "out" in res else str(res)
         code, out = cmd("comment", "app.py", "2", "Why", "uppercase?")
         self.assertEqual(code, 200, out)
@@ -422,11 +591,13 @@ class TestGithubReviews(GithubCase):
         self.rule(["api", "--hostname"], [])
         r = self.ok("GET", "pr", repo="acme/widget", number="7")
         self.assertEqual(r["draft_review"]["body"], "Looks fine")
-        self.assertEqual(r["draft_review"]["commit"], sha)
+        self.assertEqual(r["draft_review"]["comments"][0]["commit"], sha)   # the commit its line number is from
         self.assertEqual(r["sessions"], [name])
         self.assertTrue(r["local"])
-        # outside a review session the command refuses
+        # outside a review session the command refuses; claiming a review session's name from elsewhere too
         self.assertNotEqual(self.host.command("github", ["draft"], "a", self.repo)[0], 200)
+        self.assertNotEqual(self.host.command("github", ["draft", "--body", "x"], name, self.repo)[0], 200)
+        self.assertNotEqual(cmd("comment", "app.py", "2", "   ")[0], 200)   # no crash on empty text
 
     def test_inbox_sections_dedupe_and_skip_other_hosts(self):
         self.rule(["search", "prs", "--review-requested=@me"],

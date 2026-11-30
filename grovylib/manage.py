@@ -115,6 +115,8 @@ class SessionLifecycle:
                 return 404, "unknown session"
             if new in self.sessions and new != old:
                 return 409, f"the name {new} is already taken"
+            if (self.issues.get(old) or {}).get("tag") and new != old:   # its plugin knows it by this name
+                return 409, f"{old} belongs to the {self.issues[old]['tag']} plugin: it keeps its name"
             try:
                 self.lifecycle.rename(old, new)
             except (ValueError, RuntimeError) as e:
@@ -181,6 +183,8 @@ class SessionLifecycle:
         if name in self.tmux_live():
             return 409, f"{name} is still running; stop it first"
         if name in self.issues:   # its worktree and branch would be left with no way to finish or discard them
+            if self.issues[name].get("tag"):
+                return 409, f"{name} belongs to the {self.issues[name]['tag']} plugin: close it from there"
             return 409, f"{name} is an issue: open it and use ⋯ → Finish issue (or Discard) instead"
         with sessions.registry_locked() as reg:
             if reg.pop(name, None) is None and name not in self.sessions:

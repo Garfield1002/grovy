@@ -26,10 +26,14 @@ grovy.extension("github", grovy => {
 .gh-head h2 { margin:0 0 4px; font-size:17px; overflow-wrap:anywhere; }
 .gh-meta { font-size:13px; color:var(--mut); margin:0 0 10px; overflow-wrap:anywhere; }
 .gh-meta code { font-size:12px; }
-.gh-meta a { color:var(--acc); }
+.gh-meta a, .gh-flash a { color:var(--acc); }
+.gh-flash { border-radius:10px; padding:8px 10px; margin:0 0 10px; font-size:13.5px; overflow-wrap:anywhere; white-space:pre-wrap;
+  border:1px solid var(--line); background:var(--card); }
+.gh-flash.ok { border-color:var(--ok); } .gh-flash.bad { border-color:var(--bad); }
 .gh-box { border:1px solid var(--line); border-radius:10px; background:var(--card); padding:8px 10px; margin:0 0 10px; }
 .gh-box > summary { font-size:13.5px; font-weight:650; cursor:pointer; }
 .gh-box .gh-body { font-size:14px; overflow-wrap:anywhere; margin-top:6px; }
+.gh-label { font-weight:650; font-size:13.5px; margin-bottom:6px; }
 .gh-check { display:flex; gap:6px; font-size:13px; padding:2px 0; } .gh-check a { color:var(--acc); }
 .gh-btns { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; align-items:center; }
 .gh-btn { border:1px solid var(--line); background:var(--card); border-radius:99px; padding:7px 14px; font-size:13px;
@@ -37,6 +41,8 @@ grovy.extension("github", grovy => {
 .gh-btn:active { background:var(--code); } .gh-btn:disabled { opacity:.5; }
 .gh-btn.pri { border-color:var(--acc); color:var(--acc); } .gh-btn.ok { border-color:var(--ok); color:var(--ok); }
 .gh-btn.bad { border-color:var(--bad); color:var(--bad); }
+.gh-ask { border:1px solid var(--acc); border-radius:10px; padding:8px 10px; margin:6px 0; font-size:13.5px; white-space:pre-wrap;
+  overflow-wrap:anywhere; background:color-mix(in srgb, var(--acc) 6%, var(--card)); }
 .gh-text { width:100%; box-sizing:border-box; font:inherit; font-size:14px; color:inherit; background:var(--bg);
   border:1px solid var(--line); border-radius:8px; padding:7px 8px; min-height:70px; resize:vertical; }
 .gh-sel { font:inherit; font-size:13px; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:8px; padding:5px 6px; }
@@ -50,11 +56,12 @@ grovy.extension("github", grovy => {
 .gh-file > summary { font:12.5px ui-monospace,monospace; padding:6px 8px; cursor:pointer; overflow-wrap:anywhere; background:var(--card); }
 .gh-file > summary .a { color:var(--ok); } .gh-file > summary .d { color:var(--bad); }
 .gh-diff { font:12px/1.45 ui-monospace,monospace; background:var(--code); overflow-x:auto; }
-.gh-ln { display:flex; white-space:pre; min-width:max-content; cursor:pointer; }
+.gh-ln { display:flex; white-space:pre; min-width:max-content; }
+.gh-ln.tap { cursor:pointer; }
 .gh-ln .n { flex:none; width:3.2em; text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
 .gh-ln .c { padding-right:10px; }
 .gh-ln.a { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
-.gh-ln.h { color:var(--busy); cursor:default; }
+.gh-ln.h { color:var(--busy); }
 .gh-under { padding:2px 8px 4px 6.8em; background:var(--bg); }
 a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }`);
 
@@ -76,7 +83,6 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   };
   const safeUrl = u => typeof u === "string" && /^https:\/\//.test(u) ? u : null;
   const ext = (url, text) => safeUrl(url) ? h("a", {href: url, target: "_blank", rel: "noopener noreferrer"}, text) : null;
-  const pane = (...nodes) => grovy.sheet({pane: true}, ...nodes);
   const on = (cond, name) => cond ? {[name]: ""} : {};   // h() sets any attribute it's given, false included
   const chip = (text, tone) => h("span", {class: "gh-chip" + (tone ? " " + tone : "")}, text);
   const checkChip = c => !c ? null : c.fail ? chip("✗ " + c.fail + " failing", "bad")
@@ -84,9 +90,19 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   const reviewChip = r => r === "APPROVED" ? chip("approved", "ok") : r === "CHANGES_REQUESTED" ? chip("changes requested", "bad")
     : r === "REVIEW_REQUIRED" ? chip("review required", "warn") : null;
   const openSession = name => { grovy.closeSheet(); location.hash = "#/s/" + name; };
+  const short = sha => (sha || "").slice(0, 7);
+
+  // A pane that loads: its "Loading…" node stands for it. If that node is gone by the time the answer comes (the user
+  // closed the pane or opened something else), the answer is dropped instead of popping up over whatever is there.
+  function loading(title) {
+    const n = note("Loading…");
+    grovy.sheet({pane: true}, title, n);
+    return n;
+  }
+  const show = (marker, ...nodes) => { if (marker.isConnected) grovy.sheet({pane: true}, ...nodes); };
 
   function prRow(p, ctx) {
-    return h("button", {class: "gh-row", onclick: () => openPR(ctx(p), p.number)},
+    return h("button", {class: "gh-row", onclick: () => openPR(ctx(p), p.number, {url: p.url})},
       h("div", {class: "t"}, "#" + p.number + " " + p.title),
       h("div", {class: "s"}, p.draft ? chip("draft") : null, checkChip(p.checks), reviewChip(p.review),
         (p.sessions || []).length ? chip("Claude reviewing", "busy") : null,
@@ -96,14 +112,17 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   // ---- the inbox (⚙ → GitHub pull requests, Alt+G)
   async function openInbox() {
     const title = h("h2", {}, "Pull requests");
-    if (Date.now() < pluginOff) return pane(title, note("The GitHub plugin isn't available."));
-    pane(title, note("Loading…"));
+    if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."));
+    const marker = loading(title);
     let r;
-    try { r = await get("inbox", {}); } catch (e) { return pane(title, note(offMsg(e), "gh-warn")); }
+    try { r = await get("inbox", {}); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
     const byRepo = p => ({repo: p.repo});
-    const sec = (name, list, empty) => [h("div", {class: "gh-sec"}, name + (list.length ? " · " + list.length : "")),
-      list.length ? h("div", {class: "gh-list"}, ...list.map(p => prRow(p, byRepo))) : note(empty)];
-    pane(title, ...sec("Review requested", r.review_requested, "Nothing waits on your review."),
+    const sec = (name, list, empty) => {
+      list = (list || []).filter(p => p.repo);
+      return [h("div", {class: "gh-sec"}, name + (list.length ? " · " + list.length : "")),
+        list.length ? h("div", {class: "gh-list"}, ...list.map(p => prRow(p, byRepo))) : note(empty)];
+    };
+    show(marker, title, ...sec("Review requested", r.review_requested, "Nothing waits on your review."),
       ...sec("On your projects' repos", r.projects,
         r.repos.length ? "No open pull requests on " + r.repos.length + (r.repos.length > 1 ? " repositories." : " repository.")
           : "None of your projects has a github.com remote."),
@@ -112,34 +131,56 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   }
 
   // ---- the session's repository (⋯ → GitHub)
+  const NO_FOLDER = "grovy doesn't know this session's folder yet — once Claude has run, try again.";
+  const NO_REPO = "This session's folder isn't a clone of a GitHub repository.";
   async function openRepo() {
     const s = grovy.session;
     if (!s) return;
     const title = h("h2", {}, "GitHub");
-    if (Date.now() < pluginOff) return pane(title, note("The GitHub plugin isn't available."));
-    pane(title, note("Loading…"));
+    if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."));
+    const marker = loading(title);
     let r;
-    try { r = await get("prs", {session: s}); } catch (e) { return pane(title, note(offMsg(e), "gh-warn")); }
-    if (r.repo === null) return pane(title, note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
-    if (r.repo === false) return pane(title, note("This session's folder isn't a clone of a GitHub repository."));
+    try { r = await get("prs", {session: s}); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
+    if (!marker.isConnected) return;
+    if (r.repo === null) return show(marker, title, note(NO_FOLDER));
+    if (r.repo === false) return show(marker, title, note(NO_REPO));
     if (r.review_of) return openPR({session: s}, r.review_of);
-    pane(h("h2", {}, r.repo.slug), h("div", {class: "gh-meta"}, ext(r.url, "Open on GitHub")),
+    show(marker, h("h2", {}, r.repo.slug), h("div", {class: "gh-meta"}, ext(r.url, "Open on GitHub")),
       r.prs.length ? h("div", {class: "gh-list"}, ...r.prs.map(p => prRow(p, () => ({session: s}))))
         : note("No open pull requests."),
       h("div", {class: "gh-btns"}, h("button", {class: "gh-btn", onclick: openRepo}, "Refresh"),
         h("button", {class: "gh-btn", onclick: openInbox}, "All pull requests")));
   }
 
-  // ---- one pull request
+  // ---- the diff
+  // A path as git prints it on a ---/+++ line or after "rename to": the tab git adds after a name with a space removed,
+  // and its C-style quoting ("a/\303\251.txt") undone.
+  function gitPath(t) {
+    if (t.endsWith("\t")) t = t.slice(0, -1);
+    if (t.length < 2 || t[0] !== '"' || t[t.length - 1] !== '"') return t;
+    const bytes = [], body = t.slice(1, -1), esc = {t: 9, n: 10, r: 13, a: 7, b: 8, f: 12, v: 11, '"': 34, "\\": 92};
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === "\\" && /^[0-7]{3}$/.test(body.slice(i + 1, i + 4))) { bytes.push(parseInt(body.slice(i + 1, i + 4), 8)); i += 3; }
+      else if (body[i] === "\\" && body[i + 1] in esc) { bytes.push(esc[body[i + 1]]); i++; }
+      else bytes.push(...new TextEncoder().encode(body[i]));
+    }
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  }
   function parseDiff(text) {
     const files = [];
     let f = null, old = 0, nw = 0, header = false;
     for (const l of text.split("\n")) {
-      if (l.startsWith("diff --git ")) { f = {path: null, oldPath: null, lines: []}; files.push(f); header = true; continue; }
+      if (l.startsWith("diff --git ")) {
+        // the name, for a file with no ---/+++ lines (binary, mode-only, a pure rename): "a/X b/X" when it's simple
+        const m = l.slice(11).match(/^a\/(.+) b\/(.+)$/);
+        f = {path: null, guess: m && m[1] === m[2] ? m[2] : null, lines: [], commentable: false};
+        files.push(f); header = true; continue;
+      }
       if (!f) continue;
       if (header) {
-        if (l.startsWith("--- ")) f.oldPath = l.startsWith("--- a/") ? l.slice(6) : null;
-        else if (l.startsWith("+++ ")) f.path = l.startsWith("+++ b/") ? l.slice(6) : f.oldPath;
+        if (l.startsWith("rename to ")) f.guess = gitPath(l.slice(10));
+        else if (l.startsWith("--- ")) { const p = gitPath(l.slice(4)); f.oldPath = p.startsWith("a/") ? p.slice(2) : null; }
+        else if (l.startsWith("+++ ")) { const p = gitPath(l.slice(4)); f.path = p.startsWith("b/") ? p.slice(2) : f.oldPath; }
         else if (l.startsWith("@@")) header = false;
         if (header) continue;
       }
@@ -149,175 +190,253 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       else if (l[0] === "-") f.lines.push({k: "d", text: l, o: old++, side: "LEFT"});
       else if (l[0] === " ") f.lines.push({k: "c", text: l, o: old++, n: nw++, side: "RIGHT"});
     }
-    for (const x of files) if (!x.path) x.path = x.oldPath || "?";
+    for (const x of files) {
+      x.commentable = !!x.path;   // only a file whose name git spelled out on its ---/+++ lines takes comments
+      x.path = x.path || x.guess || "(unnamed file)";
+    }
     return files;
   }
 
-  async function openPR(ctx, number) {
+  // ---- one pull request
+  async function openPR(ctx, number, opts = {}) {
     const title = h("h2", {}, "#" + number);
-    pane(title, note("Loading…"));
+    if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."),
+      ext(opts.url, "Open on GitHub") || "");
+    const marker = loading(title);
     let p;
-    try { p = await get("pr", Object.assign({number}, ctx)); } catch (e) { return pane(title, note(offMsg(e), "gh-warn")); }
-    if (!p.repo || !p.repo.full) return pane(title, note("This session's folder isn't a clone of a GitHub repository."));
-    ctx = {repo: p.repo.full};   // from here on the repository is named outright (a review session can end meanwhile)
-    const draft = Object.assign({body: "", comments: []}, p.draft_review || {});
-    let saveTimer = null;
-    const saveDraft = () => {
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => call("draft", Object.assign({number, body: draft.body, comments: draft.comments,
-        commit: draft.commit || undefined}, ctx)).catch(e => grovy.say("The draft wasn't saved: " + e.message)), 500);
-    };
+    try { p = await get("pr", Object.assign({number}, ctx)); }
+    catch (e) { return show(marker, title, note(offMsg(e), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
+    if (p.repo === null) return show(marker, title, note(NO_FOLDER));
+    if (!p.repo || !p.repo.full) return show(marker, title, note(NO_REPO));
+    if (!marker.isConnected) return;
+    drawPR({repo: p.repo.full}, number, p, opts.flash);
+  }
+
+  function drawPR(ctx, number, p, flash) {
+    // ctx names the repository outright from here on (a review session can end while the pane is open)
+    let draft = Object.assign({body: "", comments: [], version: 0}, p.draft_review || {});
     const open = p.state === "OPEN";
-    const reload = () => openPR(ctx, number);
+    const canWrite = ["WRITE", "MAINTAIN", "ADMIN"].includes(p.permission);
+    const mine = p.viewer && p.author === p.viewer;
+    const flashBox = h("div", {});
+    const say = (text, tone) => {
+      flashBox.replaceChildren(...(text ? [h("div", {class: "gh-flash" + (tone ? " " + tone : "")}, text)] : []));
+      if (text) flashBox.scrollIntoView({block: "nearest"});
+    };
+    if (flash) say(flash.text, flash.tone);
+    // Re-read the PR and redraw this pane, if it is still the one showing.
+    const root = h("div", {});
+    const reload = async message => {
+      let q;
+      try { q = await get("pr", Object.assign({number}, ctx)); } catch (e) { return root.isConnected && say(e.message, "bad"); }
+      if (root.isConnected) drawPR(ctx, number, q, message);
+    };
+    // Buttons that act are disabled while one action runs.
+    const actions = [];
+    const act = (label, cls, run) => {
+      const b = h("button", {class: "gh-btn" + (cls ? " " + cls : ""), onclick: async () => {
+        if (actions.some(x => x.disabled)) return;
+        actions.forEach(x => { x.disabled = true; });
+        try { await run(b); } finally { actions.forEach(x => { x.disabled = false; }); }
+      }}, label);
+      actions.push(b);
+      return b;
+    };
+    // A yes/no inside the pane, under the button that asked (grovy.ask would replace the pane).
+    const confirmIn = (anchor, text) => new Promise(resolve => {
+      const box = h("div", {class: "gh-ask"}, text, h("div", {class: "gh-btns"},
+        h("button", {class: "gh-btn pri", onclick: () => { box.remove(); resolve(true); }}, "Yes"),
+        h("button", {class: "gh-btn", onclick: () => { box.remove(); resolve(false); }}, "Cancel")));
+      anchor.after(box);
+      box.scrollIntoView({block: "nearest"});
+    });
 
     // header
     const stateChip = p.state === "MERGED" ? chip("merged", "busy") : p.state === "CLOSED" ? chip("closed", "bad")
       : p.draft ? chip("draft") : chip("open", "ok");
     const head = h("div", {class: "gh-head"}, h("h2", {}, "#" + p.number + " " + p.title),
       h("div", {class: "gh-meta"}, stateChip, reviewChip(p.review), checkChip(p.check_counts),
-        p.repo.slug + " · " + (p.author || "?") + " · ", h("code", {}, (p.fork ? p.fork + ":" : "") + p.head),
-        " → ", h("code", {}, p.base), " · +" + (p.additions || 0) + " −" + (p.deletions || 0) + " · ",
+        p.repo.slug + " · " + (p.author || "?") + " · ", h("code", {}, (p.fork ? p.fork + ":" : "") + (p.head || "?")),
+        " → ", h("code", {}, p.base || "?"), " · +" + (p.additions || 0) + " −" + (p.deletions || 0) + " · ",
         ext(p.url, "GitHub")));
 
     // checks, description, conversation
-    const checks = p.checks.length ? h("details", Object.assign({class: "gh-box"}, on(p.check_counts.fail > 0, "open")),
-      h("summary", {}, "Checks: " + ["pass", "fail", "pending", "skip"].filter(k => p.check_counts[k])
-        .map(k => p.check_counts[k] + " " + {pass: "passed", fail: "failing", pending: "running", skip: "skipped"}[k]).join(", ")),
+    const counts = p.check_counts || {};
+    const checks = (p.checks || []).length ? h("details", Object.assign({class: "gh-box"}, on(counts.fail > 0, "open")),
+      h("summary", {}, "Checks: " + ["pass", "fail", "pending", "skip"].filter(k => counts[k])
+        .map(k => counts[k] + " " + {pass: "passed", fail: "failing", pending: "running", skip: "skipped"}[k]).join(", ")),
       ...p.checks.map(c => h("div", {class: "gh-check"},
         h("span", {}, {pass: "✓", fail: "✗", pending: "●", skip: "–"}[c.state]),
         c.url ? ext(c.url, c.name) : h("span", {}, c.name)))) : null;
     const desc = h("details", Object.assign({class: "gh-box"}, on(p.body && p.body.length < 1500, "open")),
       h("summary", {}, "Description"), h("div", {class: "gh-body"}, p.body ? grovy.md(p.body) : note("No description.")));
-    const talk = (p.reviews.length || p.comments.length) ? h("details", {class: "gh-box"},
-      h("summary", {}, "Reviews and comments (" + (p.reviews.length + p.comments.length + p.more_comments) + ")"),
-      ...p.reviews.map(v => h("div", {class: "gh-cmt"}, h("span", {class: "who"}, (v.author || "?") + " · " +
+    const reviews = p.reviews || [], comments = p.comments || [];
+    const talk = (reviews.length || comments.length) ? h("details", {class: "gh-box"},
+      h("summary", {}, "Reviews and comments (" + (reviews.length + comments.length + (p.more_comments || 0)) + ")"),
+      ...reviews.map(v => h("div", {class: "gh-cmt"}, h("span", {class: "who"}, (v.author || "?") + " · " +
         (v.state || "").toLowerCase().replace(/_/g, " ")), v.body ? grovy.md(v.body) : null)),
       p.more_comments ? note(p.more_comments + " older comments on GitHub") : null,
-      ...p.comments.map(c => h("div", {class: "gh-cmt"}, h("span", {class: "who"}, (c.author || "?") + " · " + ago(c.at)),
-        grovy.md(c.body)))) : null;
+      ...comments.map(c => h("div", {class: "gh-cmt"}, h("span", {class: "who"}, (c.author || "?") + " · " + ago(c.at)),
+        grovy.md(c.body || "")))) : null;
 
     // Claude
-    const claudeBox = h("div", {class: "gh-box"});
-    const drawClaude = () => {
-      const kids = [h("div", {style: "font-weight:650;font-size:13.5px"}, "Claude")];
-      for (const name of p.sessions) kids.push(h("div", {class: "gh-btns"}, h("code", {}, name),
+    const claudeKids = [h("div", {class: "gh-label"}, "Claude")];
+    for (const name of p.sessions || []) {
+      const row = h("div", {class: "gh-btns"}, h("code", {}, name),
         h("button", {class: "gh-btn", onclick: () => openSession(name)}, "Open"),
-        h("button", {class: "gh-btn bad", onclick: async () => {
-          if (!(await grovy.ask(`Close ${name}? Its session and worktree go; the draft review stays.`))) return;
-          try { await call("close", {session: name}); } catch (e) { return grovy.say(e.message); }
-          reload();
-        }}, "Close")));
-      if (p.closed_sessions && p.closed_sessions.length) kids.push(note("Closed now that the PR is " + p.state.toLowerCase() + ": " + p.closed_sessions.join(", ")));
-      if (open && p.local) kids.push(h("div", {class: "gh-btns"}, h("button", {class: "gh-btn pri", onclick: askClaude},
-        p.sessions.length ? "Review again (fresh session)" : "Ask Claude to review")));
-      else if (open) kids.push(note("To have Claude review it, clone " + p.repo.slug + " as one of your projects (＋ → New project)."));
-      claudeBox.replaceChildren(...kids);
-    };
-    async function askClaude(confirm) {
+        act("Close", "bad", async () => {
+          if (!(await confirmIn(row, `Close ${name}? Its session and worktree go; the draft review stays.`))) return;
+          try { await call("close", {session: name}); } catch (e) { return say(e.message, "bad"); }
+          await reload({text: name + " closed.", tone: "ok"});
+        }));
+      claudeKids.push(row);
+    }
+    if ((p.closed_sessions || []).length)
+      claudeKids.push(note("Closed now that the PR is " + (p.state || "").toLowerCase() + ": " + p.closed_sessions.join(", ")));
+    if (open && p.local && p.head_sha) {
+      const askBtn = act(p.sessions && p.sessions.length ? "Review again (fresh session)" : "Ask Claude to review", "pri",
+        b => askClaude(b, false));
+      claudeKids.push(h("div", {class: "gh-btns"}, askBtn));
+    } else if (open) claudeKids.push(note("To have Claude review it, clone " + p.repo.slug + " as one of your projects (＋ → New project)."));
+    const claudeBox = h("div", {class: "gh-box"}, ...claudeKids);
+    async function askClaude(b, confirm) {
+      say("Fetching the PR and starting a review session…");
       let r;
-      try { r = await call("ask", Object.assign({number, head: p.head_sha}, ctx, confirm === true ? {confirm: true} : {})); }
-      catch (e) { return grovy.say(e.message); }
+      try { r = await call("ask", Object.assign({number, head: p.head_sha}, ctx, confirm ? {confirm: true} : {})); }
+      catch (e) { return say(e.message, "bad"); }
       if (r.risky) {
-        const ok = await grovy.ask("This PR changes files Claude Code loads when it starts, and can act on: " +
-          r.risky.join(", ") + ". Hooks and MCP servers in them run commands on this computer; CLAUDE.md is read as " +
-          "your own instructions. Start the review session anyway?");
-        return ok ? askClaude(true) : null;
+        say("");
+        const ok = await confirmIn(b.parentNode, "This PR changes files Claude Code loads when it starts, and can act " +
+          "on:\n" + r.risky.join("\n") + "\n\nThe review session starts without the PR's project settings and MCP " +
+          "servers, but CLAUDE.md-style instructions are still read, as your own. Start it anyway?");
+        return ok ? askClaude(b, true) : null;
       }
-      if (r.started && await grovy.ask(`${r.started} is reviewing #${number}. Open it now?` +
-        (r.left && r.left.length ? ` (${r.left.join(", ")} is still working: it closes once it's done.)` : "")))
-        return openSession(r.started);
-      reload();
+      const left = r.left && r.left.length ? ` (${r.left.join(", ")} is still working: it closes once it's done.)` : "";
+      await reload({text: `${r.started} is reviewing #${number}: open it from here, or wait for its draft below.` + left, tone: "ok"});
     }
 
-    // the draft review
+    // the draft review: edited one change at a time (the plugin keeps it; Claude may be adding to it meanwhile)
     const lineComments = h("div", {});
+    const staleBox = h("div", {});
     const summary = h("textarea", {class: "gh-text", placeholder: "Summary of your review (markdown)"});
     summary.value = draft.body || "";
-    summary.addEventListener("input", () => { draft.body = summary.value; saveDraft(); });
-    const drawDraft = () => {
-      lineComments.replaceChildren(...draft.comments.map(c => h("div", {class: "gh-cmt mine"},
-        h("button", {class: "x", "aria-label": "Remove", onclick: () => removeComment(c.id)}, "✕"),
-        h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · " + c.path + ":" + c.line +
-          (c.side === "LEFT" ? " (old)" : "")), c.body)));
+    let bodyTimer = null, bodySave = null;
+    const takeDraft = d => {
+      if (!d) return;
+      draft = Object.assign({body: "", comments: [], version: 0}, d);
+      if (document.activeElement !== summary && summary.value !== draft.body) summary.value = draft.body || "";
+      drawDraft(); drawDiffMarks();
     };
-    const removeComment = id => { draft.comments = draft.comments.filter(c => c.id !== id); saveDraft(); drawDraft(); drawDiffMarks(); };
-    async function post(event) {
-      const n = draft.comments.length;
-      const what = {approve: "Approve", comment: "Comment on", request_changes: "Request changes on"}[event];
-      if (!(await grovy.ask(`${what} #${number} on GitHub, as you? Posts the summary` +
-        (n ? ` and ${n} line comment${n > 1 ? "s" : ""}` : "") + ` on commit ${p.head_sha.slice(0, 7)}.`))) return;
-      try { await call("review", Object.assign({number, event, head: p.head_sha, body: draft.body, comments: draft.comments}, ctx)); }
-      catch (e) { return grovy.say(e.message); }
-      clearTimeout(saveTimer);
-      reload();
+    const op = async args => {
+      const r = await call("draft", Object.assign({number}, ctx, args));
+      if (root.isConnected) takeDraft(r.draft_review);
+      return r;
+    };
+    const saveBody = () => {
+      clearTimeout(bodyTimer); bodyTimer = null;
+      bodySave = op({op: "body", body: summary.value}).catch(e => say("The summary wasn't saved: " + e.message, "bad"));
+      return bodySave;
+    };
+    const flushBody = async () => { if (bodyTimer) await saveBody(); else if (bodySave) await bodySave; };
+    summary.addEventListener("input", () => { clearTimeout(bodyTimer); bodyTimer = setTimeout(saveBody, 600); });
+    summary.addEventListener("blur", () => { if (bodyTimer) saveBody(); });
+    const stale = () => [...new Set(draft.comments.map(c => c.commit).filter(c => c && c !== p.head_sha))];
+    function drawDraft() {
+      lineComments.replaceChildren(...draft.comments.map(c => h("div", {class: "gh-cmt mine"},
+        open ? h("button", {class: "x", "aria-label": "Remove", onclick: () =>
+          op({op: "remove", id: c.id}).catch(e => say(e.message, "bad"))}, "✕") : null,
+        h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · " + c.path + ":" + c.line +
+          (c.side === "LEFT" ? " (old)" : "") + (c.commit && c.commit !== p.head_sha ? " · on " + short(c.commit) : "")), c.body)));
+      const old = stale();
+      staleBox.replaceChildren(...(old.length ? [h("p", {class: "gh-warn"}, "Some comments were written on " +
+        old.map(short).join(", ") + "; the PR is now at " + short(p.head_sha) + ", so their lines may have moved. " +
+        "Remove them, or review again for a fresh look.")] : []));
     }
-    const stale = draft.commit && draft.commit !== p.head_sha;
-    const reviewBox = open ? h("div", {class: "gh-box"},
-      h("div", {style: "font-weight:650;font-size:13.5px;margin-bottom:6px"}, "Your review (draft until you post it)"),
-      stale ? h("p", {class: "gh-warn"}, `Claude's comments are on ${draft.commit.slice(0, 7)}; the PR has moved to ` +
-        `${p.head_sha.slice(0, 7)} since, so some lines may have shifted. Review again for a fresh look.`) : null,
-      summary, lineComments,
-      note("Tap a line in the diff below to comment on it."),
+    async function post(event, b) {
+      await flushBody();
+      const n = draft.comments.length, old = stale();
+      const what = {approve: "Approve", comment: "Comment on", request_changes: "Request changes on"}[event];
+      if (!(await confirmIn(b.parentNode, `${what} #${number} on GitHub, as you? Posts the summary` +
+        (n ? ` and ${n} line comment${n > 1 ? "s" : ""}` : "") + ` on commit ${short(p.head_sha)}.` +
+        (old.length ? `\n\nCareful: some comments were written on an older commit.` : "")))) return;
+      say("Posting…");
+      try { await call("review", Object.assign({number, event, head: p.head_sha, version: draft.version, stale_ok: true}, ctx)); }
+      catch (e) {
+        if (/changed since you looked/.test(e.message)) return reload({text: e.message, tone: "bad"});
+        return say(e.message, "bad");
+      }
+      await reload({text: {approve: "Approved.", comment: "Review posted.", request_changes: "Changes requested."}[event], tone: "ok"});
+    }
+    const canReview = open && !!p.head_sha;
+    const reviewBox = canReview ? h("div", {class: "gh-box"},
+      h("div", {class: "gh-label"}, "Your review (draft until you post it)"),
+      staleBox, summary, lineComments, note("Tap a line in the diff below to comment on it."),
       h("div", {class: "gh-btns"},
-        h("button", {class: "gh-btn ok", onclick: () => post("approve")}, "Approve"),
-        h("button", {class: "gh-btn", onclick: () => post("comment")}, "Comment"),
-        h("button", {class: "gh-btn bad", onclick: () => post("request_changes")}, "Request changes"))) : null;
+        mine ? null : act("Approve", "ok", b => post("approve", b)),
+        act("Comment", "", b => post("comment", b)),
+        mine ? null : act("Request changes", "bad", b => post("request_changes", b))),
+      mine ? note("It's your own PR: GitHub only lets you comment on it.") : null) : null;
 
     // merge
     let mergeBox = null;
-    if (open && p.methods.length) {
+    if (open && canWrite && (p.methods || []).length && p.head_sha) {
       const sel = h("select", {class: "gh-sel"}, ...p.methods.map(m => h("option", {value: m},
         {squash: "Squash and merge", merge: "Merge commit", rebase: "Rebase and merge"}[m])));
       if (p.method) sel.value = p.method;
       const del = h("input", {type: "checkbox"});
       del.checked = !!p.delete_branch;
-      const warnings = () => [p.draft && "it's a draft", p.check_counts.fail && p.check_counts.fail + " check(s) failing",
-        p.check_counts.pending && p.check_counts.pending + " check(s) still running",
-        p.review !== "APPROVED" && p.review && "it isn't approved", p.mergeable === "CONFLICTING" && "it has conflicts"].filter(Boolean);
-      async function merge(auto) {
+      const warnings = () => [p.draft && "it's a draft", counts.fail && counts.fail + " check(s) failing",
+        counts.pending && counts.pending + " check(s) still running",
+        p.review && p.review !== "APPROVED" && "it isn't approved", p.mergeable === "CONFLICTING" && "it has conflicts"].filter(Boolean);
+      async function merge(auto, b) {
         const w = warnings().filter(x => !(auto && /running/.test(x)));
-        if (!(await grovy.ask((auto ? `Merge #${number} when its checks pass` : `Merge #${number} now`) +
+        if (!(await confirmIn(b.parentNode, (auto ? `Merge #${number} when its checks pass` : `Merge #${number} now`) +
           ` (${sel.selectedOptions[0].textContent.toLowerCase()}, ${p.head} → ${p.base}), only if it's still at ` +
-          `${p.head_sha.slice(0, 7)}?` + (del.checked ? " The branch is deleted on GitHub." : "") +
+          `${short(p.head_sha)}?` + (del.checked ? " The branch is deleted on GitHub." : "") +
           (w.length ? "\n\nCareful: " + w.join("; ") + "." : "")))) return;
+        say("Merging…");
         let r;
         try { r = await call("merge", Object.assign({number, method: sel.value, head: p.head_sha, delete_branch: del.checked, auto}, ctx)); }
-        catch (e) { return grovy.say(e.message); }
-        grovy.say((auto ? "GitHub merges it once the checks pass." : "Merged.") + (r.notes.length ? " " + r.notes.join("; ") + "." : ""));
-        reload();
+        catch (e) { return say(e.message, "bad"); }
+        const head = auto ? "GitHub merges it once the checks pass." : r.merged ? "Merged."
+          : "GitHub took the merge but hasn't merged it yet (a merge queue?)" + (r.output ? ": " + r.output : ".");
+        await reload({text: head + (r.notes && r.notes.length ? "\n" + r.notes.join("\n") : ""), tone: "ok"});
       }
-      mergeBox = h("div", {class: "gh-box"}, h("div", {style: "font-weight:650;font-size:13.5px"}, "Merge"),
+      mergeBox = h("div", {class: "gh-box"}, h("div", {class: "gh-label"}, "Merge"),
         p.auto_merge ? note("Merge when ready is on: GitHub merges it once its checks pass.") : null,
         warnings().length ? h("p", {class: "gh-warn"}, "Careful: " + warnings().join("; ") + ".") : null,
         h("div", {class: "gh-btns"}, sel, h("label", {class: "gh-dim"}, del, " delete branch")),
-        h("div", {class: "gh-btns"}, h("button", {class: "gh-btn pri", onclick: () => merge(false)}, "Merge"),
-          p.check_counts.pending && !p.auto_merge ? h("button", {class: "gh-btn", onclick: () => merge(true)}, "Merge when ready") : null));
+        h("div", {class: "gh-btns"}, act("Merge", "pri", b => merge(false, b)),
+          counts.pending && !p.auto_merge ? act("Merge when ready", "", b => merge(true, b)) : null));
     }
 
     // files and diff
     const others = new Map();   // "path:SIDE:line" -> [inline comments by others]
-    for (const c of p.inline) { const k = c.path + ":" + c.side + ":" + c.line; if (!others.has(k)) others.set(k, []); others.get(k).push(c); }
+    for (const c of p.inline || []) { const k = c.path + ":" + c.side + ":" + c.line; if (!others.has(k)) others.set(k, []); others.get(k).push(c); }
     const diffBox = h("div", {});
-    const rows = new Map();   // "path:SIDE:line" -> the row's "under" container
+    const rows = new Map();   // "path:SIDE:line" -> the marks container under that row (a composer sits beside it)
     function drawDiffMarks() {
-      for (const [k, under] of rows) {
-        const mine = draft.comments.filter(c => c.path + ":" + c.side + ":" + c.line === k);
-        under.replaceChildren(...(others.get(k) || []).map(c => h("div", {class: "gh-cmt"},
+      for (const [k, marks] of rows) {
+        const own = draft.comments.filter(c => c.path + ":" + c.side + ":" + c.line === k && (!c.commit || c.commit === p.head_sha));
+        marks.replaceChildren(...(others.get(k) || []).map(c => h("div", {class: "gh-cmt"},
           h("span", {class: "who"}, c.author || "?"), c.body)),
-          ...mine.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft"), c.body)));
-        under.hidden = !under.children.length;
+          ...own.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft"), c.body)));
+        marks.parentNode.hidden = !marks.parentNode.querySelector(".gh-cmt, textarea");
       }
     }
     function composer(under, path, side, line) {
       if (under.querySelector("textarea")) return;
       const t = h("textarea", {class: "gh-text", placeholder: `Comment on ${path}:${line}`});
       const box = h("div", {}, t, h("div", {class: "gh-btns"},
-        h("button", {class: "gh-btn pri", onclick: () => {
+        h("button", {class: "gh-btn pri", onclick: async e => {
           if (!t.value.trim()) return;
-          draft.comments.push({id: Math.random().toString(36).slice(2, 10), path, line, side, body: t.value.trim(), by: "you"});
-          saveDraft(); drawDraft(); drawDiffMarks();
+          e.target.disabled = true;
+          try {
+            await op({op: "add", commit: p.head_sha, comment: {path, line, side, body: t.value.trim()}});
+            box.remove(); drawDiffMarks();
+          } catch (err) { e.target.disabled = false; say(err.message, "bad"); }
         }}, "Add to review"),
-        h("button", {class: "gh-btn", onclick: () => { box.remove(); under.hidden = !under.children.length; }}, "Cancel")));
+        h("button", {class: "gh-btn", onclick: () => { box.remove(); drawDiffMarks(); }}, "Cancel")));
       under.hidden = false;
       under.append(box);
       t.focus();
@@ -329,15 +448,17 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       d.addEventListener("toggle", () => {
         if (!d.open || d.children.length > 1) return;
         const box = h("div", {class: "gh-diff"});
+        if (!f.lines.length) box.append(h("div", {class: "gh-ln h"}, h("span", {class: "c"}, " (no text changes to show: binary, renamed or mode only)")));
+        const tappable = canReview && f.commentable;
         for (const l of f.lines) {
           if (l.k === "h") { box.append(h("div", {class: "gh-ln h"}, h("span", {class: "n"}, ""), h("span", {class: "n"}, ""), h("span", {class: "c"}, l.text))); continue; }
           const line = l.side === "LEFT" ? l.o : l.n, k = f.path + ":" + l.side + ":" + line;
-          const under = h("div", {class: "gh-under", hidden: ""});
-          rows.set(k, under);
-          const row = h("div", {class: "gh-ln " + l.k, onclick: () => open && composer(under, f.path, l.side, line)},
+          const marks = h("div", {});
+          const under = h("div", {class: "gh-under", hidden: ""}, marks);
+          rows.set(k, marks);
+          box.append(h("div", {class: "gh-ln " + l.k + (tappable ? " tap" : ""), onclick: () => tappable && composer(under, f.path, l.side, line)},
             h("span", {class: "n"}, l.o != null ? String(l.o) : ""), h("span", {class: "n"}, l.n != null ? String(l.n) : ""),
-            h("span", {class: "c"}, l.text));
-          box.append(row, under);
+            h("span", {class: "c"}, l.text)), under);
         }
         d.append(box);
         drawDiffMarks();
@@ -350,25 +471,71 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       diffBox.replaceChildren(note("Loading the diff…"));
       let r;
       try { r = await get("diff", Object.assign({number}, ctx)); } catch (e) { return diffBox.replaceChildren(note(e.message, "gh-warn")); }
-      const files = parseDiff(r.diff);
+      if (!root.isConnected) return;
+      const files = parseDiff(r.diff || "");
       diffBox.replaceChildren(h("div", {class: "gh-sec"}, "Files · " + (p.changed_files || files.length)),
         ...(r.truncated ? [h("p", {class: "gh-warn"}, "The diff is too long to show whole: the rest is on GitHub.")] : []),
         ...files.map(fileNode));
     }
 
-    drawClaude(); drawDraft();
-    pane(head, open ? null : note(p.state === "MERGED" ? "Merged " + ago(p.merged) + "." : "Closed " + ago(p.closed) + "."),
-      checks, desc, talk, claudeBox, reviewBox, mergeBox, diffBox,
-      h("div", {class: "gh-btns"}, h("button", {class: "gh-btn", onclick: reload}, "Refresh"),
+    drawDraft();
+    root.append(flashBox, head, open ? "" : note(p.state === "MERGED" ? "Merged " + ago(p.merged) + "." : "Closed " + ago(p.closed) + "."),
+      checks || "", desc, talk || "", claudeBox, reviewBox || "", mergeBox || "",
+      open && !canWrite && p.permission ? note("You can't merge here (your access: " + p.permission.toLowerCase() + ").") : "",
+      diffBox, h("div", {class: "gh-btns"}, h("button", {class: "gh-btn", onclick: () => reload()}, "Refresh"),
         h("button", {class: "gh-btn", onclick: openInbox}, "All pull requests")));
+    grovy.sheet({pane: true}, root);
     loadDiff();
   }
 
   // ---- #123 and PR links in Claude's replies
   const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#].*)?$/;
   const NUM = /(^|[\s(\[,;:])#(\d{1,6})(?=$|[\s).,;:!?\]])/g;
-  const known = new Map();   // session -> Map(number -> {title, state} | null); forgotten when another session opens
-  grovy.on("route", () => known.clear());   // a #number that wasn't a PR yet may be one by the time you come back
+  const SKIP = "pre, code, a, button, textarea, svg, math, .katex, .ghpr";
+  const MISS_TTL = 5 * 60000, FAIL_TTL = 60000;
+  // session -> {cache: Map(number -> {info, at}), queue: Set, waiting: [text nodes], timer, busy}
+  const per = new Map();
+  grovy.on("route", () => per.clear());   // a #number that wasn't a PR yet may be one by the time you come back
+  const state = s => { if (!per.has(s)) per.set(s, {cache: new Map(), queue: new Set(), waiting: [], timer: null, busy: false}); return per.get(s); };
+  function linkNodes(s, st) {
+    const left = [];
+    for (const t of st.waiting) {
+      if (!t.parentNode) continue;
+      const parts = [];
+      let last = 0, unsure = false;
+      for (const m of t.data.matchAll(NUM)) {
+        const c = st.cache.get(m[2]);
+        if (!c) { unsure = true; continue; }
+        if (!c.info) continue;
+        const at = m.index + m[1].length, n = m[2];
+        const go = () => openPR({session: s}, n);
+        parts.push(t.data.slice(last, at), h("span", {class: "ghpr", title: c.info.title, role: "link", tabindex: "0",
+          onclick: go, onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } }}, "#" + n));
+        last = at + 1 + n.length;
+      }
+      if (parts.length) t.replaceWith(...parts, t.data.slice(last));
+      else if (unsure) left.push(t);
+    }
+    st.waiting = left;
+  }
+  // The numbers of every message drawn in a moment go to the plugin together, 30 at a time, one request at a time.
+  async function flush(s) {
+    const st = state(s);
+    st.timer = null;
+    if (st.busy || !st.queue.size) return;
+    const nums = [...st.queue].slice(0, 30);
+    nums.forEach(n => st.queue.delete(n));
+    st.busy = true;
+    try {
+      const r = await call("resolve", {session: s, numbers: nums});
+      for (const n of nums) st.cache.set(n, {info: (r.found || {})[n] || null, at: Date.now()});
+    } catch (e) {
+      for (const n of nums) st.cache.set(n, {info: null, at: Date.now() - MISS_TTL + FAIL_TTL});   // try again in a minute
+    } finally { st.busy = false; }
+    if (per.get(s) !== st) return;
+    linkNodes(s, st);
+    if (st.queue.size) st.timer = setTimeout(() => flush(s), 50);
+  }
   grovy.on("render", node => {
     if (Date.now() < pluginOff) return;
     for (const a of node.querySelectorAll("a[href]")) {
@@ -379,46 +546,32 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       a.addEventListener("click", e => {
         if (e.ctrlKey || e.metaKey || e.shiftKey) return;   // still opens on GitHub when asked to
         e.preventDefault();
-        openPR({repo: `github.com/${m[1]}/${m[2]}`}, m[3]);
+        openPR({repo: `github.com/${m[1]}/${m[2]}`}, m[3], {url: a.href});   // its pane links to GitHub if it fails
       });
     }
     const s = grovy.session;
     if (!s) return;
-    const hits = [];   // [text node, [numbers]]
+    const st = state(s);
     const walk = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {acceptNode: t =>
-      t.parentElement && t.parentElement.closest("pre, a, button, .ghpr, textarea") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT});
+      t.parentElement && t.parentElement.closest(SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT});
+    let found = false;
     for (let t; (t = walk.nextNode());) {
       const nums = [...t.data.matchAll(NUM)].map(m => m[2]);
-      if (nums.length) hits.push([t, nums]);
-    }
-    if (!hits.length) return;
-    if (!known.has(s)) known.set(s, new Map());
-    const cache = known.get(s);
-    const want = [...new Set(hits.flatMap(x => x[1]))].filter(n => !cache.has(n));
-    const apply = () => {
-      for (const [t, _] of hits) {
-        if (!t.parentNode) continue;
-        const parts = [];
-        let last = 0;
-        for (const m of t.data.matchAll(NUM)) {
-          const info = cache.get(m[2]);
-          if (!info) continue;
-          const at = m.index + m[1].length;
-          parts.push(t.data.slice(last, at), h("span", {class: "ghpr", title: info.title, role: "link", tabindex: "0",
-            onclick: () => openPR({session: s}, m[2])}, "#" + m[2]));
-          last = at + 1 + m[2].length;
-        }
-        if (parts.length) t.replaceWith(...parts, t.data.slice(last));
+      if (!nums.length) continue;
+      found = true;
+      st.waiting.push(t);
+      for (const n of nums) {
+        const c = st.cache.get(n);
+        if (!c || (!c.info && Date.now() - c.at > MISS_TTL)) { st.cache.delete(n); st.queue.add(n); }
       }
-    };
-    if (!want.length) return apply();
-    call("resolve", {session: s, numbers: want}).then(r => {
-      for (const n of want) cache.set(n, (r.found || {})[n] || null);
-      apply();
-    }).catch(() => {});
+    }
+    if (!found) return;
+    if (!st.queue.size) return linkNodes(s, st);
+    if (!st.timer && !st.busy) st.timer = setTimeout(() => flush(s), 100);
   });
 
-  grovy.menu("GitHub", openRepo, {section: "Conversation", sub: "Pull requests: review and merge"});
-  grovy.menu("GitHub pull requests", openInbox, {where: "home", sub: "Waiting on your review, and on your projects"});
-  grovy.key("Alt+G", openInbox, {label: "GitHub pull requests"});
+  grovy.menu("GitHub", openRepo, {section: "Conversation", sub: "This repository's pull requests"});
+  // where "both" with a key: Alt+G works on the home screen and in a session, but not over an open dialog
+  grovy.menu("GitHub pull requests", openInbox, {where: "both", section: "Conversation", key: "Alt+G",
+    sub: "Waiting on your review, and on your projects"});
 }, {about: "Review and merge GitHub pull requests: ⚙ → GitHub pull requests (Alt+G), ⋯ → GitHub; Claude can draft the review."});

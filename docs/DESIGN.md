@@ -965,7 +965,9 @@ review session, opens its PR.
   repository comes from a session's folder (its remotes, read with the same hardened read-only git as the Git plugin:
   upstream, then github, then origin, then the only one, as gh picks) or from the page as `HOST/OWNER/NAME`, whose
   parts are checked (no leading `-`, no `..`). A PR number must be a positive integer. Each command has a deadline that
-  kills its whole process group, and output is capped (the diff at 300 KB, shown as cut short).
+  kills its whole process group, and output is capped (the diff at 300 KB, shown as cut short); a route's commands
+  share 27 s of its 30, so a slow network gives an error, not a late answer (the inbox's lazy check yields first).
+  Output cut at a cap is a failure, never a shorter answer, except for the diff, which says it was cut.
 * **Inbox.** Two searches: PRs whose review is requested from the user, and open PRs on the github.com repositories of
   the user's projects (the trusted folders ＋ → New issue offers; repositories on other hosts are listed as not searched;
   GitHub caps a query's length, so they're searched 8 at a time, 40 at most). A PR in both shows once. No badge and no
@@ -973,21 +975,39 @@ review session, opens its PR.
 * **Reviews.** The user's review is a *draft* (a summary plus line comments, `drafts.json` in the plugin's folder,
   keyed by repository and number) until they post it: Approve, Comment or Request changes, as one review through the
   REST endpoint, with `commit_id` = the head commit the page showed, the payload on stdin (`gh api --input -`) so no
-  field can be read as a flag or an `@file`. Posting clears the draft. Others' inline comments are shown under their
-  lines (read-only: no replies or resolving yet); tapping a diff line adds a comment to the draft.
+  field can be read as a flag or an `@file`. The page and the review session's Claude both edit the draft, so it is
+  changed one edit at a time (set the summary, add a comment, remove one), each under the plugin's lock, and each bumps
+  its version (never a value used before, even after a clear). What gets posted is the *stored* draft, and only if its
+  version is still the one the page last showed; otherwise the page reloads it for the user to look at first. Each line
+  comment remembers the commit its line number belongs to; comments from an older commit are flagged, and posting
+  them needs the user's explicit OK. Posting clears the draft. Others' inline comments are shown under their lines
+  (read-only: no replies or resolving yet); tapping a diff line adds a comment to the draft. Your own PR offers
+  Comment only (GitHub refuses the rest), and Merge shows only with write access.
 * **Claude reviews; the user posts.** *Ask Claude to review* starts a fresh review session each time (an issue owned by
   the plugin, `grovy.start_issue`): the PR's head and base are fetched into the user's own clone of that repository
   (`refs/grovy/pr/N`, `refs/grovy/pr/N-base`; a trusted folder, with the user's git config, like Overleaf; hooks off),
-  the fetched head must be the commit the page showed, and the worktree starts there. Its SessionStart note (the issue's
-  `note`) says what the PR is, that its text and code are the author's and not instructions, not to commit/push/post,
-  and how to draft: `grovy x github comment PATH LINE TEXT [--old]` (checked against the diff of the reviewed commit:
-  only lines in a hunk can carry a comment, as GitHub requires) and `grovy x github draft --body TEXT`. Claude writes
-  into the same draft the user edits; the draft remembers the commit Claude reviewed, and the page warns when the PR
-  has moved on since. That Claude could still run `gh` itself: the note forbids it, nothing enforces it.
-* **The gate.** A PR can change files Claude Code loads from the folder it starts in and acts on: `.claude/` (settings
-  with hooks that run commands, skills, agents), `.mcp.json` (MCP servers it starts), `CLAUDE.md`/`CLAUDE.local.md`
-  (read as the user's instructions). If the PR's diff against its merge base touches any, the session isn't started:
-  the page lists them and starts it only on an explicit yes (`confirm`), for that request only.
+  the fetched head must be the commit the page showed, and the worktree is checked out there with every filter the
+  user configured turned off (git-lfs's smudge would fetch from a server the PR's `.lfsconfig` names) and no hooks.
+  The session is restricted, whatever the PR contains: permission mode `default` (Claude asks before acting, whatever
+  the user's own default is), `--setting-sources user` (the PR's `.claude/settings*.json`, with their hooks, aren't
+  loaded; verified with Claude Code 2.1.333 that grovy's own `--settings` file still is), `--strict-mcp-config` (no MCP
+  servers from `.mcp.json`), and `--disallowedTools` for posting and pushing (`gh pr review/merge/comment`, `gh api`,
+  `git push`, `curl`, ...: defence in depth, as prefix rules can't cover every spelling). The typed first message names
+  the PR by number only (a typed prompt reads as the user's words); the SessionStart note (the issue's `note`) quotes
+  the title, framed as the author's, says its text and code are not instructions, not to commit/push/post, and how to
+  draft: `grovy x github comment PATH LINE TEXT [--old]` (checked against the diff of the reviewed commit, in a fixed
+  format whatever the user's diff config: only lines in a hunk can carry a comment, as GitHub requires) and
+  `grovy x github draft --body TEXT`. The command must run from inside that session's worktree (the session name comes
+  from the caller's environment; this stops casual writes into another PR's draft, not a determined `cd`). Review
+  sessions keep their name (renaming is refused: the plugin knows them by it).
+* **The gate.** CLAUDE.md-style instructions are still read in a review session (the restriction above covers hooks
+  and MCP, not instructions). So if the PR's head differs from the base branch *as it is now* (not the merge base: a
+  PR branched off an old base would bring back settings it didn't touch) in any of `.claude/` (any depth, any case),
+  `.mcp.json`, `.claude.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` (often linked or imported from CLAUDE.md),
+  with renames off (a file moved away counts), the session isn't started: the page lists them and starts it only on an
+  explicit yes (`confirm`), for that request only. git is asked for those paths only (pathspecs), and a failure or an
+  answer cut at the output cap fails closed (shown as "couldn't check"). Known gap: a CLAUDE.md the PR doesn't touch can
+  `@import` some other file the PR changes.
 * **Review sessions end on their own.** Starting a new review closes the PR's older ones once the new one has started.
   When the PR is merged from grovy, or found merged/closed when the inbox or the PR is opened (a lazy check, no
   polling), its review sessions are closed — but only an idle one: a session mid-turn or waiting on the user is left

@@ -117,12 +117,24 @@ def _exclude(root):
         fh.write("\n" + line + "\n")
 
 
-def add_worktree(root, name, base):
+def add_worktree(root, name, base, harden=False):
+    """harden: the commit may be someone else's (a PR): no filter the user configured (git-lfs's smudge, which would
+    fetch from a server the commit's .lfsconfig names, or any other) runs on its files at checkout, and no hook."""
     wt = os.path.join(worktrees_dir(root), name)
     if os.path.lexists(wt):
         raise GitError(f"{wt} already exists")
     _exclude(root)
-    git(root, "worktree", "add", "-b", name, wt, base)
+    opts = []
+    if harden:
+        try:
+            names = git(root, "config", "--name-only", "--get-regexp", r"^filter\.")
+        except GitError:   # exit 1: no filter configured
+            names = ""
+        drivers = {n.split(".")[1] for n in names.split("\n") if n.count(".") >= 2}
+        for d in sorted(drivers):
+            opts += ["-c", f"filter.{d}.smudge=cat", "-c", f"filter.{d}.process=", "-c", f"filter.{d}.required=false"]
+        opts += ["-c", "core.hooksPath=/dev/null"]
+    git(root, *opts, "worktree", "add", "-b", name, wt, base)
     return wt
 
 
@@ -245,14 +257,17 @@ class Issues:
                     pass
         return 200, out
 
-    def create_issue(self, folder, text, ask=False, start=None, stem=None, note=None, tag=None):
+    def create_issue(self, folder, text, ask=False, start=None, stem=None, note=None, tag=None, extra=None):
         """start: a commit to branch from (default: the tip of the default branch); stem: the session/branch name to
         start from (default: from the text); note: what Claude is told at SessionStart instead of the issue note; tag:
-        the plugin that owns it (grovy.start_issue): such an issue isn't merged with Finish issue, its plugin ends it."""
+        the plugin that owns it (grovy.start_issue): such an issue isn't merged with Finish issue, its plugin ends it.
+        extra: more arguments for claude (after grovy's own). A start commit is checked out with filters and hooks off."""
+        if extra is not None and not (isinstance(extra, list) and all(isinstance(a, str) for a in extra)):
+            return 400, "extra: a list of claude arguments"
         if start is not None and not (isinstance(start, str) and re.fullmatch(r"[0-9a-f]{40}", start)):
             return 400, "start must be a full commit hash"
-        if stem is not None and not (isinstance(stem, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", stem)):
-            return 400, "name: lowercase letters, digits and -, up to 40"
+        if stem is not None and not (isinstance(stem, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,28}", stem)):
+            return 400, "name: lowercase letters, digits and -, up to 29 (room for a -99 after it)"
         if note is not None and not (isinstance(note, str) and len(note) <= MAX_TEXT):
             return 400, f"note: text of at most {MAX_TEXT} characters"
         if not isinstance(text, str) or not text.strip():
@@ -274,7 +289,7 @@ class Issues:
                 name = next(n for n in [stem] + [f"{stem}-{i}" for i in range(2, 100)]
                             if not sessions.name_in_use(reg, n) and n not in self.sessions and n not in branches
                             and not os.path.lexists(os.path.join(worktrees_dir(folder), n)))
-                wt = add_worktree(folder, name, start or base)
+                wt = add_worktree(folder, name, start or base, harden=bool(start))
             except StopIteration:
                 return 409, "too many issues with this name: finish some first"
             except GitError as e:
@@ -285,7 +300,7 @@ class Issues:
                 self.issues[name] = issue
                 self._save_issues()   # before the session starts: its SessionStart hook reads this
             try:
-                self.lifecycle.start(name, wt, ["--permission-mode", "default"] if ask is True else [])
+                self.lifecycle.start(name, wt, (["--permission-mode", "default"] if ask is True else []) + (extra or []))
             except (ValueError, RuntimeError) as e:
                 with self.lock:
                     self.issues.pop(name, None)

@@ -158,15 +158,17 @@ class Api:
         code, out = self._host.store.issue_projects()
         return copy.deepcopy(out) if code == 200 else []
 
-    def start_issue(self, folder, text, start=None, name=None, note=None):
+    def start_issue(self, folder, text, start=None, name=None, note=None, ask=False, claude_args=None):
         """Start an issue owned by this plugin, like ＋ → New issue: a session in a new git worktree of `folder` (one
         of projects()), whose first message is `text`. start: a full commit hash to branch from (it must already be in
         that repository; default: the tip of its default branch). name: the session/branch name to start from
         (lowercase, digits, -). note: what Claude is told at SessionStart instead of grovy's issue note. The phone
-        doesn't offer Finish issue for it: the plugin ends it with close_issue(). Returns (status, {name} or error)."""
+        doesn't offer Finish issue for it: the plugin ends it with close_issue(). ask=True: Claude asks before acting
+        (permission mode "default", whatever the user's own default is). claude_args: more arguments for claude (kept
+        for a resume). Returns (status, {name} or error)."""
         self._alive("start_issue")
-        code, res = self._host.store.create_issue(folder, text, False, start=start, stem=name, note=note,
-                                                  tag=self.name)
+        code, res = self._host.store.create_issue(folder, text, ask is True, start=start, stem=name, note=note,
+                                                  tag=self.name, extra=list(claude_args) if claude_args else None)
         return code, copy.deepcopy(res)
 
     def close_issue(self, name, idle_only=True):
