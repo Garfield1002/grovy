@@ -102,7 +102,7 @@ def check_started(name, cwd, extra_args, wait=2.0):
     """claude errors (bad flag, unknown conversation...) kill the tmux session and its message with it."""
     time.sleep(wait)
     if not tmuxctl.tmux_alive(name):
-        cmd = " ".join(claude._shquote(a) for a in [claude.claude_cmd(), *extra_args])
+        cmd = " ".join(claude._shquote(a) for a in [claude.claude_cmd(), *claude.model_args(extra_args), *extra_args])
         raise RuntimeError(f"claude exited immediately; to see why run: cd {claude._shquote(cwd)} && {cmd}")
 
 

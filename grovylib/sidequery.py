@@ -81,7 +81,7 @@ def run(transcript, question, timeout=TIMEOUT):
             _copy_transcript(transcript, base, sid, os.path.join(proj, sid + ".jsonl"))
         except OSError as e:
             raise RuntimeError(f"couldn't read the conversation: {e}")
-        cmd = [claude.claude_cmd(), "-p", "--resume", sid, "--strict-mcp-config",
+        cmd = [claude.claude_cmd(), "-p", "--resume", sid, "--strict-mcp-config", *claude.model_args(()),   # ⚙ → Model
                "--allowedTools", "GrovySideNoop",   # a tool that does not exist: nothing is pre-approved
                "--disallowedTools", *DENY_TOOLS,    # deny the built-ins outright (deny beats the user's allow list)
                "--append-system-prompt", SYSTEM]

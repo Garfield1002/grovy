@@ -210,6 +210,11 @@ class TestSideQuestion(StoreCase):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.dir}), \
                 mock.patch.object(sidequery.subprocess, "run", fake_subprocess_run):
             ans = sidequery.run(src, "a question?")
+            self.assertNotIn("--model", seen["cmd"])               # no ⚙ → Model: Claude Code's own choice
+            with mock.patch.object(claude, "default_model", lambda: "claude-opus-5-5"):
+                sidequery.run(src, "a question?")
+            self.assertEqual(seen["cmd"][seen["cmd"].index("--model") + 1], "claude-opus-5-5")   # review: it had none
+            sidequery.run(src, "a question?")
         self.assertEqual(ans, "the answer")
         self.assertEqual(seen["original"], before)             # the live transcript was never touched
         self.assertNotEqual(seen["copy"]["cwd"], "/real")      # the copy points at the throwaway cwd

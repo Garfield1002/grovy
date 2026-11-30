@@ -43,7 +43,8 @@ own choice. `GET`/`POST /api/model` read and save it to `model.json` in the stat
 `args`, so a resume or ⋯ → Update session starts with whatever the default is then; this covers the phone, `grovy
 new`, issues and new projects alike. *New session* also has a Model select (`POST /api/sessions {model}`) for one
 session: that `--model` is remembered with the session's args and wins over the default, as does a `--model` given
-to `grovy new`. A peer's sessions use the peer's own default (the select offers the hub's list, and only "Default" by
+to `grovy new`. Side questions (`sidequery.run`, its own `claude -p`) take the default too, not a session's own
+pick. A peer's sessions use the peer's own default (the select offers the hub's list, and only "Default" by
 name). `/model` typed in the terminal changes a running session until it restarts.
 
 ## Network access and the token
