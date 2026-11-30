@@ -1482,3 +1482,49 @@ class TestSetupAndCustomCss(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestModel(unittest.TestCase):
+    """⋯ → Model: the model grovy starts sessions with (`claude --model`), kept in the state dir."""
+
+    def setUp(self):
+        p = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP), "GROVY_CLAUDE": sys.executable})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def argv(self, extra=()):
+        """The command line start_session runs claude with (tmux faked)."""
+        calls = []
+
+        def tmux(*a, check=True, **k):
+            calls.append(a)
+            return mock.Mock(returncode=1 if a[0] == "has-session" else 0, stdout="%1\n")
+        with mock.patch.object(tmuxctl, "tmux", tmux), mock.patch.object(client, "notify_daemon", lambda *a: None):
+            sessions.start_session("m1", TMP, list(extra))
+        new = next(c for c in calls if c[0] == "new-session")
+        return list(new[new.index("--") + 1:])
+
+    def test_default_is_saved_and_validated(self):
+        self.assertIsNone(claude.default_model())
+        self.assertEqual(claude.model_info()["model"], None)
+        self.assertIn("claude-opus-5-5", [c["id"] for c in claude.model_info()["choices"]])
+        self.assertEqual(claude.set_default_model("claude-opus-5-5")[0], 200)
+        self.assertEqual(claude.default_model(), "claude-opus-5-5")
+        for bad in ("-x", "--dangerously-skip-permissions", "a b", "x;y", 5, "a" * 101):
+            self.assertEqual(claude.set_default_model(bad)[0], 400, bad)
+        self.assertEqual(claude.default_model(), "claude-opus-5-5")
+        self.assertEqual(claude.set_default_model("claude-opus-5-5[1m]")[0], 200)   # an alias with a suffix is fine
+        self.assertEqual(claude.set_default_model("")[0], 200)                       # back to Claude Code's choice
+        self.assertIsNone(claude.default_model())
+
+    def test_sessions_start_with_it_unless_they_pick_their_own(self):
+        settings = claude.hook_settings("m1")
+        self.assertEqual(self.argv(), [sys.executable, "--settings", settings])      # none set: claude decides
+        claude.set_default_model("claude-opus-5-5")
+        self.assertEqual(self.argv(["--permission-mode", "default"]),
+                         [sys.executable, "--settings", settings, "--model", "claude-opus-5-5",
+                          "--permission-mode", "default"])
+        # Not remembered with the session's own args: a resume or Update takes whatever the default is then.
+        self.assertEqual(sessions.registry()["m1"]["args"], ["--permission-mode", "default"])
+        for own in (["--model", "sonnet"], ["--model=sonnet"]):
+            self.assertEqual(self.argv(own), [sys.executable, "--settings", settings, *own])

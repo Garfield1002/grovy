@@ -2254,7 +2254,7 @@ function sessionMenu() {
 const newCmds = () => [{label: "New session", section: "New", combo: "Alt+S", run: () => { closeSheet(); newSession(); }},
   ...extCmds("new").map(c => ({...c, section: c.section || "New"}))];
 const settingsCmds = () => [...extCmds("home").map(c => ({...c, section: c.section || "grovy"})),
-  themeCmd(), extensionsCmd(), shortcutsCmd(), loginCmd()].filter(Boolean);
+  modelCmd(), themeCmd(), extensionsCmd(), shortcutsCmd(), loginCmd()].filter(Boolean);
 // ⋯ → Settings → Keyboard shortcuts: grovy's own, plus any an extension added with grovy.key (its label, else the
 // combo alone). Only worth offering with a keyboard, so it's left off the menu on a touch screen.
 const shortcutsCmd = () => finePointer.matches
@@ -2310,6 +2310,32 @@ function themeSheet() {
       name || "default")),
     h("p", {class: "sub", style: "color:var(--mut);font-size:13px"},
       "For every device. Add your own as ~/.config/grovy/themes/NAME.css (see docs/customize.md)."));
+}
+// ⋯ → Model: the model grovy starts sessions with on this machine (`claude --model`), or Claude Code's own choice.
+// New session can pick another for one session. Kept for every device; running sessions get it on ⋯ → Update session.
+const modelCmd = () => ({label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet});
+const modelName = (m, choices) => { const c = (choices || []).find(c => c.id === m); return c ? c.label : m; };
+async function modelSheet() {
+  let info;
+  try { info = await api("/api/model"); } catch (e) { return say(e.message); }
+  const cur = info.model || null;
+  const save = async model => {
+    try { await api("/api/model", {model}); modelSheet(); }   // drawn again, with the choice marked
+    catch (e) { say("Couldn't change it: " + e.message); }
+  };
+  const known = info.choices.some(c => c.id === cur);
+  const other = h("input", {class: "field", placeholder: "another model, e.g. opus or claude-opus-5-5[1m]",
+    autocapitalize: "off", autocorrect: "off", spellcheck: "false"});
+  if (cur && !known) other.value = cur;
+  const opt = (id, label, sub) => h("button", {class: "opt" + (id === cur ? " sel" : ""), onclick: () => save(id)},
+    label, sub ? h("div", {class: "sub"}, sub) : null);
+  openSheet(h("h2", {}, "Model"),
+    opt(null, "Claude Code's default", "What your Claude Code settings pick"),
+    ...info.choices.map(c => opt(c.id, c.label, c.id)),
+    h("div", {class: "lbl"}, "Other"), h("div", {style: "display:flex;gap:10px"}, other,
+      h("button", {class: "btn allow", onclick: () => other.value.trim() && save(other.value.trim())}, "Use")),
+    h("p", {class: "sub", style: "color:var(--mut);font-size:13px"},
+      "For sessions started from now on, on this machine. A running session switches on ⋯ → Update session."));
 }
 const extensionsCmd = () => ({label: "Extensions", section: "grovy", sub: "Turn parts of grovy on or off", run: extensionsSheet});
 function extensionsSheet() {   // the switches save at once (for every device); they apply when the page reloads
@@ -2552,9 +2578,16 @@ async function newSession(state = {}) {
   name.value = state.name || ""; if (state.auto !== false) name.dataset.auto = "1";
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
+  // Model: ⋯ → Model's default (this machine's; a peer's own isn't known here), or one for this session only.
+  let minfo = {model: null, choices: []};
+  if (!machine) try { minfo = await api("/api/model"); } catch (e) { /* the picker still offers the default */ }
+  const model = h("select", {class: "field", "aria-label": "Model"},
+    h("option", {value: ""}, "Default" + (machine ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
+    ...minfo.choices.map(c => h("option", {value: c.id}, c.label)));
+  model.value = state.model && [...model.options].some(o => o.value === state.model) ? state.model : "";
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
-  const keep = () => ({picked, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, machine});
+  const keep = () => ({picked, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine});
   const valid = () => { go_.disabled = !(picked && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name.value) && !taken.has(name.value)); };
   const loadConvs = async () => {
     convs.replaceChildren(h("div", {class: "sub", style: "color:var(--mut);font-size:13px;margin:0 0 10px"}, "Loading conversations…"));
@@ -2579,18 +2612,19 @@ async function newSession(state = {}) {
   name.oninput = () => { delete name.dataset.auto; valid(); };
   go_.onclick = async () => {
     go_.disabled = true; note.textContent = "Starting Claude…";
-    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked}); closeSheet(); go("#/s/" + full(name.value)); }
+    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(model.value ? {model: model.value} : {})});
+          closeSheet(); go("#/s/" + full(name.value)); }
     catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
   };
   valid(); if (picked) loadConvs();
-  const pick = m => { if (m !== machine) newSession({ask: ask.checked, machine: m}); };
+  const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m}); };
   const where = machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
     h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
       m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
     h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderPick, convs,
-    h("div", {class: "lbl"}, "Name"), name,
+    h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
     h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_));
 
   // ---- preview of one past conversation, then continue / fork / jump
@@ -2604,7 +2638,7 @@ async function newSession(state = {}) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(nm.value)) return fail("Name: letters, digits, - and _ only.");
       if (taken.has(nm.value)) return fail(`A session named "${nm.value}" already exists: pick another name.`);
       msg.className = "note"; msg.textContent = fork ? "Forking…" : "Starting Claude…";
-      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork}); closeSheet(); go("#/s/" + full(nm.value)); }
+      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
       catch (e) { fail(e.message); }
     };
     const inCcs = c.open_in && c.open_in.startsWith("grovy:"), inTerm = c.open_in === "terminal";

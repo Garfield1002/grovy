@@ -52,7 +52,9 @@ def start_session(name, cwd, extra_args=()):
     if not shutil.which(claude.claude_cmd()):
         raise ValueError(f"{claude.claude_cmd()!r} not found on PATH (set GROVY_CLAUDE)")
     settings = claude.hook_settings(name)
-    argv = [claude.claude_cmd(), "--settings", settings, *extra_args]
+    # The ⚙ → Model default is added here, not remembered in the registry's args: a resume or Update then starts with
+    # whatever it is at that moment. A session's own --model (picked in New session) is remembered and wins.
+    argv = [claude.claude_cmd(), "--settings", settings, *claude.model_args(extra_args), *extra_args]
     # Multiple trailing args => tmux execs them directly, no shell, so paths/names are never interpolated.
     r = tmuxctl.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxctl.tmux_name(name), "-c", cwd,
                      "-x", "200", "-y", "50", "-e", f"GROVY_SESSION={name}",

@@ -19,6 +19,9 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
   *Restart grovy* there reloads grovy's daemon (after you change grovy itself); your sessions keep running.
 - **Background work:** subagents and commands Claude left running show as "idle · 2 running"; tap the strip above
   the message box to see each one, how long it has run and what it is doing.
+- **Model:** ⚙ → Model picks the Claude model new sessions start with (Opus 5.5, Sonnet 5.5, … or any name `claude
+  --model` takes), or leaves it to your Claude Code settings. *New session* can pick another for one session. A
+  running session switches on ⋯ → Update session.
 - **Updating a session:** after `grovy update`, ⋯ → Update session gives a running session the newest grovy
   (Claude restarts and resumes the same conversation). Some features below need it on older sessions.
 - **Up to date?** grovy checks GitHub once a day for a newer release and shows it under ⚙ ("Update available", or

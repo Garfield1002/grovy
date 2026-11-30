@@ -35,6 +35,17 @@ with the user's settings, so existing hooks keep working. Claude processes not s
 The SessionStart hook adds the widget/page guide (`WIDGET_GUIDE`, about 450 tokens) as `additionalContext`, followed
 by the user's own `~/.config/grovy/instructions.md` if there is one (see "Making it yours").
 
+**Model.** ⚙ → *Model* picks the model grovy starts sessions with on this machine: `claude --model NAME`, from a short
+list (`claude.MODELS`, full ids, so a stale `"model": "opus"` alias in the user's settings can't pick an older one) or
+any name typed in (`claude.MODEL_RE`: never starting with `-`, so it can't become a flag), or none for Claude Code's
+own choice. `GET`/`POST /api/model` read and save it to `model.json` in the state dir (under a lock), for every device.
+`sessions.start_session` adds it to the command line (`claude.model_args`) without remembering it in the registry's
+`args`, so a resume or ⋯ → Update session starts with whatever the default is then; this covers the phone, `grovy
+new`, issues and new projects alike. *New session* also has a Model select (`POST /api/sessions {model}`) for one
+session: that `--model` is remembered with the session's args and wins over the default, as does a `--model` given
+to `grovy new`. A peer's sessions use the peer's own default (the select offers the hub's list, and only "Default" by
+name). `/model` typed in the terminal changes a running session until it restarts.
+
 ## Network access and the token
 
 The daemon binds to **127.0.0.1 by default**. To reach it from the phone, bind it to the
@@ -597,7 +608,7 @@ emits no hook, so grovy records the interrupt itself and sets the state to `unkn
 palette and **⚙** grovy's own settings (the sidebar's header has the same three on a wide screen; ⋯ is only in a
 session). ＋ opens a short *New* menu — *New session* plus any extension that registers `grovy.menu(…, {where:"new"})`
 (the built-in *New issue* and *New project*); when only one exists it runs straight away, no menu. ⚙ opens *Settings*, one
-sheet gathering *Notifications* (when on), *Theme*, *Extensions*, *Keyboard shortcuts* (keyboard only) and *Login link*. A
+sheet gathering *Notifications* (when on), *Model*, *Theme*, *Extensions*, *Keyboard shortcuts* (keyboard only) and *Login link*. A
 right-click on the empty list gives everything at once, grouped (settings not nested), and the command palette still
 reaches each setting by name.
 
@@ -641,7 +652,8 @@ and reloads.
   `grovy.picker`): a search box filters it and a Recent ⇄ A–Z toggle sorts it, Recent first. "Recent" is a rough
   "last worked on" time per folder — the newest Claude transcript started there, else the folder's own mtime
   (`projects.project_mtime`, carried on each entry of `/api/projects`). Optionally tick *Ask before running tools*
-  (`--permission-mode default`); resume remembers it.
+  (`--permission-mode default`); resume remembers it. The *Model* select defaults to ⚙ → Model's choice (see "Session
+  settings and context"); another pick is for this session only and is remembered too.
 * **Continue a conversation.** Picking a folder also lists Claude's saved conversations for it (from
   `~/.claude/projects/`), newest first, by AI title, size and age. Tapping one shows a preview (first message,
   Claude's last reply), then:

@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import re
 import shlex
+import threading
 import sys
 
 from . import core, projects
@@ -18,6 +20,56 @@ SUBAGENT_EVENTS = ("PermissionRequest", "Notification", "SubagentStart", "Subage
 
 def claude_cmd():
     return core.env("CLAUDE", "claude")
+
+
+# ⚙ → Model: the model grovy starts sessions with (`claude --model`), kept in the state dir for every device. None
+# means Claude Code's own choice (the user's settings.json, or its default). The list is what the phone offers; any
+# name `claude --model` accepts can be typed instead (an alias like "opus", a full name, a provider's id).
+MODELS = (("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"),
+          ("claude-haiku-5-5", "Haiku 5.5"), ("claude-fable-5-2", "Fable 5.2"))
+MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,99}")   # never starts with "-": it can't become a flag
+model_lock = threading.Lock()
+
+
+def model_path():
+    return os.path.join(core.state_dir(), "model.json")
+
+
+def default_model():
+    """The model chosen in ⚙ → Model, or None (Claude Code's own choice)."""
+    try:
+        with open(model_path(), encoding="utf-8") as f:
+            m = json.load(f).get("model")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return m if isinstance(m, str) and MODEL_RE.fullmatch(m) else None
+
+
+def set_default_model(model):
+    """⚙ → Model: a model name, or None/"" for Claude Code's own choice. It applies to sessions started from now on
+    (and to running ones on ⋯ → Update session, unless they were started with a model of their own)."""
+    if model == "":
+        model = None
+    if model is not None and (not isinstance(model, str) or not MODEL_RE.fullmatch(model)):
+        return 400, {"error": "not a model name (letters, digits and . _ - : / @ [ ])"}
+    try:
+        with model_lock:
+            core.atomic_write_json(model_path(), {"model": model})
+    except OSError as e:
+        return 500, {"error": f"couldn't save it: {e}"}
+    return 200, model_info()
+
+
+def model_info():
+    return {"model": default_model(), "choices": [{"id": i, "label": label} for i, label in MODELS]}
+
+
+def model_args(extra_args):
+    """`--model NAME` for a session about to start, unless its own arguments already pick one."""
+    m = default_model()
+    if not m or any(a == "--model" or a.startswith("--model=") for a in extra_args):
+        return []
+    return ["--model", m]
 
 
 def grovy_cmd():

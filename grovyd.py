@@ -566,6 +566,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._send(200, {"permissions": store.permissions()})
         if path == "/api/events":
             return self._sse()
+        if path == "/api/model":   # ⚙ → Model
+            return self._send(200, claude.model_info())
         if path == "/api/projects":
             # each folder with a rough "last worked on" time, so the picker can offer a most-recent sort
             return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p)}
@@ -844,7 +846,9 @@ class Http(http.server.BaseHTTPRequestHandler):
             return 200, {"token": self.server.token or ""}
         if path == "/api/sessions":
             return wrap(*store.create(body.get("name"), body.get("path"), body.get("ask"),
-                                      body.get("resume"), body.get("fork")))
+                                      body.get("resume"), body.get("fork"), body.get("model")))
+        if path == "/api/model":   # ⚙ → Model: what new sessions start with
+            return claude.set_default_model(body.get("model"))
         if path == "/api/extensions":   # ⚙ → Extensions
             return appearance.set_extension(body.get("name"), body.get("on"))
         if path == "/api/theme":   # ⚙ → Theme

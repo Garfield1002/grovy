@@ -66,9 +66,10 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False):
+    def create(self, name, path, ask, resume=None, fork=False, model=None):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
-        With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder."""
+        With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
+        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's."""
         if not core.valid_name(name):
             return 400, "name: letters, digits, - and _ (max 32)"
         if not isinstance(path, str) or path not in self.lifecycle.trusted_projects():
@@ -76,6 +77,10 @@ class SessionLifecycle:
         if sessions.name_in_use(sessions.registry(), name):
             return 409, f"the name {name} is taken (by a session or a renamed session's old name)"
         extra = ["--permission-mode", "default"] if ask is True else []
+        if model not in (None, ""):
+            if not isinstance(model, str) or not claude.MODEL_RE.fullmatch(model):
+                return 400, "not a model name"
+            extra += ["--model", model]
         if resume is not None:
             if not isinstance(resume, str) or resume not in {c["id"] for c in self.lifecycle.conversations(path)}:
                 return 400, "unknown conversation for this folder"

@@ -190,6 +190,13 @@ class TestLifecycle(StoreCase):
         self.assertEqual(self.store.create("a", "/ok", False)[0], 409)        # name taken (registry)
         self.assertEqual(self.store.create("x", "/ok", True)[0], 200)
         self.assertEqual(started, [("x", "/ok", ["--permission-mode", "default"])])
+        # New session's model picker: remembered with the session (--model), checked so it can't be a flag
+        self.assertEqual(self.store.create("y", "/ok", False, model="--dangerously-skip-permissions")[0], 400)
+        self.assertEqual(self.store.create("y", "/ok", False, model=["opus"])[0], 400)
+        self.assertEqual(self.store.create("y", "/ok", False, model="claude-opus-5-5")[0], 200)
+        self.assertEqual(started[-1], ("y", "/ok", ["--model", "claude-opus-5-5"]))
+        self.assertEqual(self.store.create("z", "/ok", False, model="")[0], 200)   # "" is the default: no flag
+        self.assertEqual(started[-1], ("z", "/ok", []))
 
     def test_history_and_search(self):
         self.store.ingest("a", ev("SessionStart"))

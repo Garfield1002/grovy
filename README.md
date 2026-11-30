@@ -19,7 +19,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **Talk to Claude:** queue messages while it works, steer it mid-task, follow its steps live, quote its replies,
   attach photos and files, run `/` skills, set a `/goal`, ask a `/btw` side question. [guide →](docs/guide.md)
 - **Rich answers:** tables, code, math, charts, checklists, and full HTML pages Claude publishes for you.
-- **Start, resume and stop** sessions in any trusted folder; continue or fork past conversations.
+- **Start, resume and stop** sessions in any trusted folder, with the model you pick; continue or fork past conversations.
 - **Small fixes on the side:** an issue gets its own git worktree and branch, merged back in one tap.
 - **Review a document together:** open a Markdown or LaTeX file Claude's working on, highlight a passage and leave notes (Claude reads yours and adds its own), and edit `.tex` right there.
 - **Overleaf:** sync the session's folder with an Overleaf project over git — Pull and Push from your phone, edit and review the `.tex` files; your token stays with git, never grovy.
