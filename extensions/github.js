@@ -22,6 +22,9 @@ grovy.extension("github", grovy => {
 .gh-chip { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:0 7px; font-size:11.5px; font-weight:600;
   margin-right:4px; vertical-align:1px; }
 .gh-chip.ok { border-color:var(--ok); color:var(--ok); } .gh-chip.bad { border-color:var(--bad); color:var(--bad); }
+.gh-pr { width:1.05em; height:1.05em; vertical-align:-.15em; margin-right:.3em; fill:none; stroke:var(--mut); stroke-width:2;
+  stroke-linecap:round; stroke-linejoin:round; flex:none; }
+.gh-pr.ok { stroke:var(--ok); } .gh-pr.busy { stroke:var(--busy); } .gh-pr.bad { stroke:var(--bad); }
 .gh-chip.warn { border-color:var(--warn); color:var(--warn); } .gh-chip.busy { border-color:var(--busy); color:var(--busy); }
 .gh-head h2 { margin:0 0 4px; font-size:17px; overflow-wrap:anywhere; }
 .gh-meta { font-size:13px; color:var(--mut); margin:0 0 10px; overflow-wrap:anywhere; }
@@ -84,6 +87,19 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   const safeUrl = u => typeof u === "string" && /^https:\/\//.test(u) ? u : null;
   const ext = (url, text) => safeUrl(url) ? h("a", {href: url, target: "_blank", rel: "noopener noreferrer"}, text) : null;
   const on = (cond, name) => cond ? {[name]: ""} : {};   // h() sets any attribute it's given, false included
+  // A pull-request glyph (drawn here, not GitHub's logo), coloured by state: open, merged, closed, or grey for a draft.
+  function prGlyph(p) {
+    const NS = "http://www.w3.org/2000/svg", el = (tag, a) => {
+      const e = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(a)) e.setAttribute(k, v);
+      return e;
+    };
+    const tone = p.state === "MERGED" ? "busy" : p.state === "CLOSED" ? "bad" : p.draft ? "" : "ok";
+    const svg = el("svg", {viewBox: "0 0 24 24", class: "gh-pr" + (tone ? " " + tone : ""), "aria-hidden": "true"});
+    svg.append(el("circle", {cx: 6, cy: 5.5, r: 2.5}), el("circle", {cx: 6, cy: 18.5, r: 2.5}), el("path", {d: "M6 8v8"}),
+      el("circle", {cx: 18, cy: 18.5, r: 2.5}), el("path", {d: "M18 16V9.5a3 3 0 0 0-3-3h-4.5M13 4l-2.5 2.5L13 9"}));
+    return svg;
+  }
   const chip = (text, tone) => h("span", {class: "gh-chip" + (tone ? " " + tone : "")}, text);
   const checkChip = c => !c ? null : c.fail ? chip("✗ " + c.fail + " failing", "bad")
     : c.pending ? chip("● " + c.pending + " running", "warn") : c.pass ? chip("✓ checks", "ok") : null;
@@ -103,7 +119,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   function prRow(p, ctx) {
     return h("button", {class: "gh-row", onclick: () => openPR(ctx(p), p.number, {url: p.url})},
-      h("div", {class: "t"}, "#" + p.number + " " + p.title),
+      h("div", {class: "t"}, prGlyph(p), "#" + p.number + " " + p.title),
       h("div", {class: "s"}, p.draft ? chip("draft") : null, checkChip(p.checks), reviewChip(p.review),
         (p.sessions || []).length ? chip("Claude reviewing", "busy") : null,
         [p.slug, p.author, p.updated && ago(p.updated)].filter(Boolean).join(" · ")));
@@ -254,7 +270,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     // header
     const stateChip = p.state === "MERGED" ? chip("merged", "busy") : p.state === "CLOSED" ? chip("closed", "bad")
       : p.draft ? chip("draft") : chip("open", "ok");
-    const head = h("div", {class: "gh-head"}, h("h2", {}, "#" + p.number + " " + p.title),
+    const head = h("div", {class: "gh-head"}, h("h2", {}, prGlyph(p), "#" + p.number + " " + p.title),
       h("div", {class: "gh-meta"}, stateChip, reviewChip(p.review), checkChip(p.check_counts),
         p.repo.slug + " · " + (p.author || "?") + " · ", h("code", {}, (p.fork ? p.fork + ":" : "") + (p.head || "?")),
         " → ", h("code", {}, p.base || "?"), " · +" + (p.additions || 0) + " −" + (p.deletions || 0) + " · ",
