@@ -588,8 +588,8 @@ Only `/goal <condition>` fires `UserPromptSubmit`; **`/goal clear` (and the othe
 hook at all** (unlike `/clear`/`/compact`, which confirm via `SessionStart`). Claude Code handles them synchronously, so
 nothing would ever confirm the injected prompt: left alone, delivery kept the session falsely "working" until the
 confirm-timeout reaper flipped it to "unknown" with an error, jamming the **Clear** button and any goal queued behind it.
-`Prompts._goal_no_turn` recognises these, so `_paste` treats the Enter it pressed as the receipt — marks the prompt
-submitted, returns the session to idle, and delivers whatever was queued behind it.
+`Prompts._no_turn` recognises these (and `/reload-plugins`, `/reload-skills`), so `_paste` treats the Enter it pressed as the receipt — marks the prompt
+submitted, returns the session to idle (only if that prompt is still the one being typed, so a dialog or turn that took over isn't overwritten), and delivers whatever was queued behind it.
 
 **Side questions (`/btw`).** Claude Code's `/btw` answers a question about the session from its conversation without
 adding anything to the history — but it's interactive-only and its answer lives in an in-memory terminal overlay that

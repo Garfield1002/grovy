@@ -1,7 +1,7 @@
 """Start, resume, rename, restart, stop and forget sessions; reconcile with tmux."""
 import sys
 
-from . import claude, core, newproject, projects, sessions, states
+from . import claude, commands, core, newproject, projects, sessions, states
 
 
 CONFIRM_TIMEOUT = 30     # seconds for UserPromptSubmit to confirm an injected prompt
@@ -256,7 +256,12 @@ class SessionLifecycle:
                     changed.add(p["session"])
                     s = self.sessions.get(p["session"])
                     if s and s["state"] == "working" and s.get("injecting") == p["id"]:
-                        self._set(p["session"], "unknown", "prompt not confirmed")
+                        # A bundled skill this Claude Code lacks prints "Unknown command" with no hook (verified
+                        # 2.1.332) and leaves it idle; anything else unconfirmed is a real unknown.
+                        if p.get("command") in commands.BUNDLED_SKILLS:
+                            self._set(p["session"], "idle", "command not recognised")
+                        else:
+                            self._set(p["session"], "unknown", "prompt not confirmed")
                 elif p["status"] == "queued" and p["session"] not in live:  # incl. forgotten sessions: never
                     # deliver into a future session that merely reuses the name
                     p["status"], p["error"], p["updated"] = "failed", "session not running", core.now()

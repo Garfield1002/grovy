@@ -123,6 +123,36 @@ class TestGoalCommand(StoreCase):
         self.wait_pasted(4)
         self.assertEqual(self.pasted[-1], ("a", "/code-review"))
 
+    def test_reload_clears_the_command_cache(self):
+        self.idle()
+        commands._cmd_cache["x"] = (time.time(), [])
+        self.store.enqueue("a", "/reload-skills")
+        self._wait_status("/reload-skills", "submitted")
+        self.assertNotIn("x", commands._cmd_cache)
+
+    def test_reload_does_not_overwrite_a_state_that_took_over(self):
+        """A dialog (or turn) that took over while /reload-* was typed must not be guessed back to idle."""
+        self.idle()
+        orig = self.store.paste
+        def paste(n, t, command=False, **k):
+            orig(n, t, command, **k)
+            self.store.sessions[n]["state"], self.store.sessions[n]["injecting"] = "needs_input", None
+        self.store.paste = paste
+        self.store.enqueue("a", "/reload-plugins")
+        self._wait_status("/reload-plugins", "submitted")
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")
+
+    def test_unrecognised_bundled_skill_leaves_the_session_idle(self):
+        """A bundled name this Claude Code lacks prints "Unknown command" with no hook: not an unknown state."""
+        self.idle()
+        self.store.enqueue("a", "/run")
+        self.wait_pasted(1)
+        for p in self.store.prompts:
+            p["updated"] -= manage.CONFIRM_TIMEOUT + 1
+        self.store.reconcile()
+        self.assertEqual(self.store.prompts[0]["status"], "unconfirmed")
+        self.assertEqual(self.store.sessions["a"]["state"], "idle")
+
     def test_goal_clear_confirms_itself_and_does_not_jam_the_queue(self):
         """Regression: /goal clear (and bare /goal) fire NO hook in Claude Code, so nothing used to confirm
         the injected prompt: the session stayed falsely "working" until the reaper flipped it to "unknown",
