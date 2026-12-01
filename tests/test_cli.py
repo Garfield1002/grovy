@@ -1050,12 +1050,19 @@ class TestUpdate(unittest.TestCase):
         """Regression: tmux shows a pane's start command shell-quoted; passed back to respawn-pane as one string, a
         pane started from one string ran a program named after the whole line, died, and took the daemon's tmux
         session with it. Real tmux, private server: both ways a pane can have been started."""
-        sock = f"grovy-respawn-{os.getpid()}"
-        self.addCleanup(subprocess.run, ["tmux", "-L", sock, "kill-server"], capture_output=True)
         mark = os.path.join(TMP, f"respawned-{os.getpid()}")
-        for how in (["sh -c \"echo one >> " + mark + "; exec sleep 60\""],          # one string (a shell runs it)
-                    ["sh", "-c", "echo two >> " + mark + "; exec sleep 60"]):        # an argument array
+        for n, how in enumerate((["sh -c \"echo one >> " + mark + "; exec sleep 60\""],     # one string (a shell runs it)
+                                 ["sh", "-c", "echo two >> " + mark + "; exec sleep 60"])):   # an argument array
+            sock = f"grovy-respawn-{os.getpid()}-{n}"   # one server each: a new one started while the last is exiting fails
+            self.addCleanup(subprocess.run, ["tmux", "-L", sock, "kill-server"], capture_output=True)
             subprocess.run(["tmux", "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "d", *how], check=True)
+
+            def ran(k):   # the pane's command has run k times in all (it starts asynchronously: never a fixed sleep)
+                for _ in range(100):
+                    if os.path.exists(mark) and len(open(mark).read().split()) >= k:
+                        return
+                    time.sleep(0.1)
+            ran(2 * n + 1)
             pid = subprocess.run(["tmux", "-L", sock, "list-panes", "-t", "=d:", "-F", "#{pane_pid}"],
                                  capture_output=True, text=True).stdout.strip()
             real = subprocess.run
@@ -1063,7 +1070,7 @@ class TestUpdate(unittest.TestCase):
                                    lambda argv, **k: real(argv[:1] + ["-L", sock] + argv[1:], **k)):
                 target, argv = update.daemon_pane(int(pid))
                 update._run(["tmux", "respawn-pane", "-k", "-t", target, *argv])
-            time.sleep(0.5)
+            ran(2 * n + 2)
             alive = subprocess.run(["tmux", "-L", sock, "has-session", "-t", "=d"], capture_output=True).returncode
             self.assertEqual(alive, 0, f"the pane died after respawning {how}")
             subprocess.run(["tmux", "-L", sock, "kill-session", "-t", "=d"], capture_output=True)
