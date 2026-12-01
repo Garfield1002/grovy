@@ -49,7 +49,8 @@ header h1 { flex:1 1 auto; min-width:min(4.5em, 34vw); }
 #ptext { overflow:hidden; text-overflow:ellipsis; min-width:0; }
 /* grovy.slot("header"): extensions' buttons beside the status pill */
 #slot-header { display:flex; gap:6px; align-items:center; flex:none; }
-#slot-header:not(:has(> :not([hidden]))), body.home #slot-header { display:none; }
+body.home #slot-header { display:none; }
+#slot-header:not(:has(> :not([hidden]))) { display:none; }   /* on its own: a browser without :has drops only this rule */
 .kv2 { display:flex; justify-content:space-between; gap:12px; padding:11px 2px; border-bottom:1px solid var(--line); }
 .kv2 span:first-child { color:var(--mut); }
 #live { font-size:12px; font-weight:600; color:var(--warn); white-space:nowrap; flex:none; }

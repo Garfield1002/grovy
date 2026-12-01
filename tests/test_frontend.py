@@ -983,6 +983,7 @@ const top = () => slots.header.kids[0], quick = () => slots.composer.kids[0];
 const go = name => { session = name; on.route.forEach(f => f(name)); };
 const update = s => { cur = s; return Promise.all(on.update.map(f => f(s))); };
 const tick = () => new Promise(r => setTimeout(r, 0));
+let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Date.now
 """
 
     def run_gh(self, body):
@@ -1050,6 +1051,15 @@ const tick = () => new Promise(r => setTimeout(r, 0));
   reply = {review_of: {repo: "github.com/acme/widget", number: "9"}};
   await update(rv("review-c"));   // asked again only after a pause
   out.retriedAtOnce = !top().hidden;
+  clock += 30001; await update(rv("review-c"));
+  out.retriedLater = !top().hidden;
+  // a failure that comes back after you've moved on doesn't hold back the next session's lookup
+  reply = new Error("busy"); gate = new Promise(r => { open = r; });
+  go("review-e"); const failing = update(rv("review-e"));
+  reply = {review_of: {repo: "github.com/acme/widget", number: "5"}};
+  go("review-f"); open(); await failing;
+  await update(rv("review-f"));
+  out.nextSessionAsked = !top().hidden && top().text === "#5";
   go("review-d"); await update(rv("review-d"));
   calls.length = 0; top().click(); await tick();
   out.prCalled = calls.some(c => c.startsWith("/api/x/github/pr?"));
@@ -1058,6 +1068,8 @@ const tick = () => new Promise(r => setTimeout(r, 0));
         self.assertFalse(r["lateShown"])
         self.assertTrue(r["afterFailure"])
         self.assertFalse(r["retriedAtOnce"])
+        self.assertTrue(r["retriedLater"])
+        self.assertTrue(r["nextSessionAsked"])
         self.assertTrue(r["prCalled"])
 
 

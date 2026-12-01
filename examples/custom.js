@@ -20,7 +20,8 @@
      grovy.css(text)                    add styles of your own
      grovy.slot("composer")             an element above the message box (below the reply buttons) to add things to
      grovy.slot("header")               an element in the top bar, beside the session's status pill (hidden on the
-                                        home screen): for a small button or two
+                                        home screen): for a small button or two. Add elements, and hide one with
+                                        its hidden attribute (el.hidden = true): the bar takes no room when all are hidden
      grovy.session, grovy.state         the open session's name (null on the home screen) / a copy of its state
      grovy.draft(text)                  put text in the message box for you to send
      grovy.send(text)                   send now, like the Send button (send hooks apply; false if one stopped it)

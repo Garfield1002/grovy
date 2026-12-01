@@ -304,7 +304,8 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     keeps the last word).
   * `slot("composer")`: the place above the message box (below the reply buttons), where the context bar sits.
   * `slot("header")`: the top bar, beside the session's status pill (hidden on the home screen), where the GitHub
-    extension puts a review session's PR button.
+    extension puts a review session's PR button. It takes no room when every element in it has `hidden` (a `:has`
+    rule; elements hidden another way, or bare text, count as shown).
   * The open session: `session`, and `state` as a copy.
   * `draft(text)`, and `send(text)`: the Send button's request, never forced, through the send hooks.
   * `widget(type, render)`: adds or replaces a widget renderer.
@@ -1058,7 +1059,7 @@ review session, opens its PR.
   polling), its review sessions are closed — but only an idle one: a session mid-turn or waiting on the user is left
   and closed at a later check. Finish issue doesn't apply to them (`issue.tag`); ⋯ → GitHub → Close ends one by hand.
 * **Review session shortcuts.** In a session the plugin started (`issue.tag` "github"), the page asks `review_of`
-  (the plugin's own `reviews.json`, no gh call) once per visit (again after 30 s if that failed; its "not found",
+  (the plugin's own `reviews.json`, no gh call) once per visit (asked again at an update at least 30 s after a failure, so within about a minute; its "not found",
   from a daemon still running an older plugin, doesn't mark the plugin missing): a `#N` button in the header slot opens the PR, and
   while Claude is idle (`accepts_input`) Post review / Merge above the message box open the PR pane scrolled to that
   box. They only open the pane: posting and merging still go through its confirms.
