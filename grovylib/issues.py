@@ -307,6 +307,15 @@ class Issues:
                 return "Claude is still working on it: wait until it's done"
         return None
 
+    def _others_in(self, name, worktree):
+        """Other live sessions working in the issue's worktree, now (`cwd`) or from their start (`start_cwd`)."""
+        with self.lock:
+            cand = [(n, s.get("cwd"), s.get("start_cwd")) for n, s in self.sessions.items()
+                    if n != name and s.get("state") != "exited"]
+        live, wt = self.tmux_live(), os.path.realpath(worktree)   # paths resolved outside the lock
+        return sorted(n for n, *cwds in cand if n in live and any(
+            c and (os.path.realpath(c) == wt or os.path.realpath(c).startswith(wt + "/")) for c in cwds))
+
     def _close(self, name, issue, force):
         """After the merge (or to discard): stop the session, remove its worktree and branch, forget it."""
         notes = []
@@ -316,10 +325,15 @@ class Issues:
             except (ValueError, RuntimeError) as e:
                 notes.append(f"couldn't stop the session: {e}")
         self.reconcile()
-        try:
-            remove_worktree(issue, force=force)
-        except GitError as e:
-            notes.append(f"the worktree or branch is still there ({e})")
+        others = self._others_in(name, issue["worktree"])
+        if others:   # another session (started from ＋ in the issue's worktree) works there: never pull it away
+            notes.append(f"the worktree and branch stay: {', '.join(others)} {'is' if len(others) == 1 else 'are'} "
+                         "working in it")
+        else:
+            try:
+                remove_worktree(issue, force=force)
+            except GitError as e:
+                notes.append(f"the worktree or branch is still there ({e})")
         with self.lock:
             self.issues.pop(name, None)
             self._save_issues()

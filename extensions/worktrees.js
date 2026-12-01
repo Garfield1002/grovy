@@ -123,6 +123,8 @@ grovy.extension("worktrees", grovy => {
     else if (k.uncommitted) lost.push(`${n(k.uncommitted, "uncommitted file is", "uncommitted files are")} deleted for good`);
     if (k.ignored === "unknown") lost.push("git can't list the ignored files (.env, local data...) here: they are deleted too");
     else if (k.ignored) lost.push(`${n(k.ignored, "ignored file or folder (.env, node_modules...) is", "ignored files or folders (.env, node_modules...) are")} deleted for good`);
+    if (k.submodules === "unknown") lost.push("git can't list the submodules here: work inside them is deleted too");
+    else if (k.submodules) lost.push(`${n(k.submodules, "submodule is", "submodules are")} checked out here: whatever is uncommitted inside them is deleted too`);
     if (k.detached) lost.push(`${n(k.detached, "commit exists", "commits exist")} only here, on a detached HEAD: no branch keeps them, they are lost`);
     if (k.unmerged) lost.push(`${n(k.unmerged, "commit exists", "commits exist")} only here (kept on the branch ${c.branch}, which stays)`);
     for (const s of c.sessions) lost.push(`session ${s} is running here and will be stopped`);
@@ -133,6 +135,13 @@ grovy.extension("worktrees", grovy => {
     go.onclick = async () => {
       go.disabled = true; note.className = "note"; note.textContent = "Removing…";
       try {
+        if (c.sessions.length) {   // look again before stopping anything: a refused removal must not cost the sessions
+          const again = await api("remove", {path: w.path, check: true});
+          if (again.seen !== c.seen || JSON.stringify(again.risks) !== JSON.stringify(c.risks)) {
+            go.disabled = false; note.className = "errline"; note.textContent = "What would be lost has changed: look again.";
+            return;
+          }
+        }
         for (const s of c.sessions) await grovy.api(`/api/sessions/${encodeURIComponent(s)}/kill`, {});
         const r = await api("remove", {path: w.path, confirm: c.risks, seen: c.seen, delete_branch: canDelete && tick.checked});
         grovy.say(`Removed ${w.name}.` + (canDelete && tick.checked && r.branch_kept ? ` The branch ${r.branch} was kept: ${r.branch_kept}` : ""));

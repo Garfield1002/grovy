@@ -25,8 +25,10 @@ import threading
 import time
 
 GIT_TIMEOUT = 60
-COPY_SECONDS = 20            # .worktreeinclude copying stops after this long (the route answers within 30s)
-# Settings a repository's own .git/config could use to make these commands run a program: off (as plugins/git.py does).
+CREATE_SECONDS = 25          # making a worktree plus copying .worktreeinclude stops after this long (routes get 30s)
+# Settings a repository's own .git/config could use to make the reading commands (list, status) run a program: off,
+# as plugins/git.py does. `git worktree add` still runs the repo's checkout hooks and filters, as any checkout of a
+# trusted repo does.
 GIT = ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "color.ui=false"]
 OUT_MAX = 64 * 1024 * 1024   # a big .worktreeinclude pattern (a whole .venv) lists many files; no cap on what is copied
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -49,8 +51,7 @@ def _env():
 
 
 def git(cwd, *args, ok=(0,), stdin=None, timeout=GIT_TIMEOUT):
-    """git in `cwd` (argument array, no credential prompt, nothing the repo's config names is run): stdout, or Fail with
-    git's own message. It runs in a process group of its own that the deadline kills whole."""
+    """git in `cwd` (argument array, no credential prompt, no fsmonitor; see GIT): stdout, or Fail with git's own message. It runs in a process group of its own that the deadline kills whole."""
     try:
         p = subprocess.Popen(GIT + ["-C", cwd, *args], env=_env(), start_new_session=True, text=True,
                              stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -64,7 +65,10 @@ def git(cwd, *args, ok=(0,), stdin=None, timeout=GIT_TIMEOUT):
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
-        p.communicate()
+        try:   # a grandchild that left the group may still hold the pipes: don't wait on it for ever
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         raise Fail(504, f"git {args[0]} took more than {timeout}s") from None
     if p.returncode not in ok:
         raise Fail(409, (err or out).strip()[-600:] or f"git {args[0]} failed")
@@ -182,9 +186,9 @@ def _make_parents(real_dest, rel):
     return True
 
 
-def copy_included(repo, dest, seconds=COPY_SECONDS):
+def copy_included(repo, dest, seconds=CREATE_SECONDS):
     """Copy those files into the new worktree (never over a file that is there, never through a link, for at most
-    `seconds`). Returns (copied, [problems])."""
+    `seconds`; one file already being copied isn't cut short). Returns (copied, [problems])."""
     copied, problems = 0, []
     real_repo, real_dest = os.path.realpath(repo), os.path.realpath(dest)
     deadline = time.monotonic() + seconds
@@ -274,6 +278,16 @@ def setup(grovy):
                 if e[0] in "RC" or e[1] in "RC":
                     i += 1
         return names
+
+    def submodules(path):
+        """Submodules checked out in the worktree: their own uncommitted work isn't looked at (`git status` here skips
+        them, as plugins/git.py does) and `--force` deletes it, so each counts as a risk. None when not known."""
+        try:
+            out = git(path, "ls-files", "-z", "--stage", timeout=15)
+        except Fail:
+            return None
+        mods = [e.split("\t", 1)[1] for e in out.split("\0") if e.startswith("160000 ") and "\t" in e]
+        return [m for m in mods if os.path.lexists(os.path.join(path, m, ".git"))]
 
     def ignored(repo, path):
         """Git-ignored files and folders in the worktree (they are deleted with it, `git worktree remove` or not), not
@@ -375,7 +389,21 @@ def setup(grovy):
         name, base = args.get("name"), args.get("base")
         if not isinstance(name, str) or not NAME_RE.fullmatch(name) or ".." in name or name.endswith(".lock"):
             raise Fail(400, "name: letters, digits, . _ - only, starting with a letter or digit")
+        started = time.monotonic()
         dest = fill(template_for(load_config(grovy), repo), repo, name)
+        # grovy never offers a folder under $TMPDIR or the home folder itself (projects.trusted_projects): a worktree
+        # put there by worktrees.json could be made but never started in
+        tmp = os.path.realpath(os.environ.get("TMPDIR", "/tmp"))
+        real = os.path.realpath(dest)
+        if (inside(real, tmp) and not inside(repo, tmp)) or real == os.path.realpath(os.path.expanduser("~")):
+            raise Fail(400, f"{dest}: sessions aren't started under {tmp} or in your home folder itself; "
+                            "choose another place in worktrees.json")
+        if inside(dest, repo):   # a folder the repo tracks as a link (.claude -> /elsewhere) must not move the worktree
+            p = repo
+            for part in os.path.relpath(dest, repo).split(os.sep)[:-1]:
+                p = os.path.join(p, part)
+                if os.path.islink(p):
+                    raise Fail(409, f"{p} is a link: a worktree inside the repository isn't made through one")
         with lock:
             heads = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/").split()
             if name in heads:   # resume an existing branch (git refuses if another worktree has it checked out)
@@ -391,8 +419,13 @@ def setup(grovy):
             dest = os.path.realpath(dest)   # trusted folders are compared as realpaths
             if inside(dest, repo):
                 exclude_in_repo(repo, dest)
+            left = CREATE_SECONDS - (time.monotonic() - started)
             try:
-                copied, problems = copy_included(repo, dest)
+                if left < 1:
+                    copied, problems = 0, [f"making the worktree took {int(time.monotonic() - started)}s: "
+                                           ".worktreeinclude's files were not copied"]
+                else:
+                    copied, problems = copy_included(repo, dest, left)
             except Fail as e:   # the worktree is made; only the extras failed
                 copied, problems = 0, [str(e)]
         return {"path": dest, "branch": name, "created_branch": name not in heads, "copied": copied, "problems": problems}
@@ -415,6 +448,8 @@ def setup(grovy):
         with lock:
             if path in issue_paths():
                 raise Fail(409, "this worktree belongs to an issue: use that issue's Discard (or Finish) instead")
+            if row["locked"]:   # git refuses it without a double --force: grovy never gives that
+                raise Fail(409, f"this worktree is locked: unlock it first (git worktree unlock {path})")
             sess = running_in(path)
             if sess and not args.get("check"):   # even a confirmed removal never pulls a folder out from under a session
                 raise Fail(409, "a session is running in it: stop it first", sessions=sess)
@@ -426,11 +461,19 @@ def setup(grovy):
             ign = ignored(repo, path)
             if ign is None or ign:
                 risks["ignored"] = "unknown" if ign is None else len(ign)
-            if default:   # commits that are on no branch of the repo's main line and on no remote: only here
+            mods = submodules(path)
+            if mods is None or mods:
+                risks["submodules"] = "unknown" if mods is None else len(mods)
+            born = git(path, "rev-parse", "--verify", "--quiet", "HEAD", ok=(0, 1)).strip()   # a new branch has no commit yet
+            if born and row["detached"]:   # commits no branch (and no remote) keeps: gone for good with the worktree
+                ahead = git(path, "rev-list", "--count", "HEAD", "--not", "--branches", "--remotes").strip()
+                if ahead.isdigit() and int(ahead):
+                    risks["detached"] = int(ahead)
+            elif born and default:   # commits on no branch of the repo's main line and on no remote: only on this branch
                 ahead = git(path, "rev-list", "--count", "HEAD", "--not", default, "--remotes").strip()
-                if ahead.isdigit() and int(ahead):   # on a detached HEAD no branch keeps them: they are gone for good
-                    risks["detached" if row["detached"] else "unmerged"] = int(ahead)
-            digest = seen(git(path, "rev-parse", "HEAD", ok=(0, 128)).strip(), unc, ign)
+                if ahead.isdigit() and int(ahead):
+                    risks["unmerged"] = int(ahead)
+            digest = seen(born, unc, [ign, mods])
             if args.get("check"):   # what removing it would put at risk, changing nothing
                 return {"risks": risks, "seen": digest, "sessions": sess, "branch": row["branch"], "default": default}
             # the consent is for exactly the risks the user was shown (the same files, not just as many): anything that

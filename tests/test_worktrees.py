@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -272,6 +273,34 @@ class TestCreate(WorktreesCase):
         self.assertFalse(os.path.exists(os.path.join(res["path"], ".env")))
 
 
+class TestCreateGuards(WorktreesCase):
+    def test_a_tracked_link_on_the_way_doesnt_move_the_worktree_out(self):
+        outside = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        os.symlink(outside, os.path.join(self.repo, ".claude"))
+        self.git("add", ".claude"); self.git("commit", "-q", "-m", "link")
+        code, res = self.call("POST", "create", {"path": self.repo, "name": "feat"})
+        self.assertEqual(code, 409, res)
+        self.assertIn("is a link", res["error"])
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_a_place_grovy_would_never_offer_is_refused(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        self.config(path=os.path.join(tmp, "{name}"))
+        with mock.patch.dict(os.environ, {"TMPDIR": tmp}):
+            code, res = self.call("POST", "create", {"path": self.repo, "name": "feat"})
+        self.assertEqual(code, 400, res)
+        self.assertEqual(os.listdir(tmp), [])
+
+    def test_no_time_left_skips_the_copy_and_says_so(self):
+        self.write(".worktreeinclude", ".env\n")
+        self.write(".env", "SECRET=1")
+        mod = sys.modules[next(m for m in sys.modules if m.endswith("worktrees") and hasattr(sys.modules[m], "CREATE_SECONDS"))]
+        with mock.patch.object(mod, "CREATE_SECONDS", 0):
+            res = self.make("feat")
+        self.assertEqual(res["copied"], 0)
+        self.assertIn("not copied", res["problems"][0])
+
+
 class TestRemove(WorktreesCase):
     def remove(self, path, **kw):
         return self.call("POST", "remove", dict({"path": path}, **kw))
@@ -439,6 +468,39 @@ class TestRemove(WorktreesCase):
         self.make("aaa")                                          # sorts before trunk: must not become the default
         self.assertEqual(self.call("GET", "list", {"path": self.repo})[1]["default"], "trunk")
 
+    def test_a_checked_out_submodule_is_a_risk(self):
+        sub = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        self.git("init", "-q", "-b", "main", cwd=sub)
+        self.write("s.txt", "s", root=sub)
+        self.git("add", ".", cwd=sub); self.git("commit", "-q", "-m", "s", cwd=sub)
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "mod")
+        self.git("commit", "-q", "-m", "mod")
+        wt = self.make("feat")["path"]
+        self.git("-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", cwd=wt)
+        self.write("mod/s.txt", "work in the submodule", root=wt)
+        self.write(".env", "x", root=wt)                           # another risk would make the removal forced
+        self.assertEqual(self.remove(wt, check=True)[1]["risks"], {"ignored": 1, "submodules": 1})
+
+    def test_a_locked_worktree_is_refused_not_called_safe(self):
+        wt = self.make("feat")["path"]
+        self.git("worktree", "lock", wt)
+        code, res = self.remove(wt, check=True)
+        self.assertEqual(code, 409)
+        self.assertIn("locked", res["error"])
+
+    def test_a_branch_with_no_commit_yet_can_be_checked(self):
+        wt = self.make("feat")["path"]
+        self.git("checkout", "-q", "--orphan", "fresh", cwd=wt)
+        code, res = self.remove(wt, check=True)
+        self.assertEqual(code, 200, res)
+
+    def test_a_detached_commit_another_branch_keeps_is_not_lost(self):
+        wt = self.make("feat")["path"]
+        self.git("checkout", "-q", "--detach", cwd=wt)
+        self.write("c.txt", "c", root=wt); self.git("add", ".", cwd=wt); self.git("commit", "-q", "-m", "c", cwd=wt)
+        self.git("branch", "keeper", cwd=wt)
+        self.assertEqual(self.remove(wt, check=True)[1]["risks"], {})
+
     def test_the_default_branch_is_never_deleted(self):
         far = os.path.join(tempfile.mkdtemp(dir=TMP), "w")
         self.git("checkout", "-q", "-b", "side")
@@ -555,6 +617,26 @@ class TestReviewFixes(WorktreesCase):
             plugins.Api(self.host, "t").sessions()
         self.assertTrue(held)
         self.assertEqual([h for h in held if not h[0] and h[1]], [])   # no uncached read under the lock
+
+
+class TestListNeverHangs(StoreCase):
+    def test_a_hung_folder_costs_the_list_half_a_second_once(self):
+        release = threading.Event()
+        calls = []
+
+        def hung(cwds):
+            calls.append(1)
+            release.wait(10)
+        self.addCleanup(release.set)
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = "/hung/mount"
+        with mock.patch.object(projects, "refresh_repos", hung):
+            t0 = time.monotonic()
+            self.store.list_sessions()
+            self.store.list_sessions()
+            took = time.monotonic() - t0
+        self.assertLess(took, 3)
+        self.assertEqual(len(calls), 1)                            # no second stuck thread
 
 
 class TestPeerSummary(unittest.TestCase):

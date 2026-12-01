@@ -446,11 +446,21 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             (dict(x) for x in (s.get("tasks") or {}).values()), key=lambda x: x.get("since") or 0)
         return s
 
+    _warmer = None
+    WARM_WAIT = 0.5
+
     def _warm_repos(self):
-        """Read each session's repo from disk, outside the lock: summary() only uses what this has cached."""
+        """Read each session's repo from disk, outside the lock: summary() only uses what this has cached. On a worker
+        thread, waited for at most WARM_WAIT: a folder on a hung mount leaves that one thread stuck (no second one is
+        started meanwhile) and the list answers with what is cached, instead of hanging every request."""
         with self.lock:
             cwds = [s.get("cwd") for s in self.sessions.values()]
-        projects.refresh_repos(cwds)
+            t = self._warmer
+            if t is None or not t.is_alive():
+                t = self._warmer = threading.Thread(target=projects.refresh_repos, args=(cwds,), daemon=True,
+                                                    name="grovy-repos")
+                t.start()
+        t.join(self.WARM_WAIT)
 
     def list_sessions(self, warm=True):
         if warm:   # a caller already holding the lock warms the cache itself, before taking it

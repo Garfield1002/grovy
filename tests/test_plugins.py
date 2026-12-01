@@ -1557,6 +1557,18 @@ class TestIssues(StoreCase):
         self.assertEqual(self.finish(name)[0], 404)
         self.assertEqual(self.store.finish_issue("a")[0], 404)                        # not an issue
 
+    def test_discard_leaves_a_worktree_another_session_works_in(self):
+        """Its worktree is a trusted place, so a plain session can be started there from ＋: Discard must not force the
+        folder out from under it."""
+        name, issue = self.start_issue()
+        with self.store.lock:
+            self.store.sessions["b"].update(state="idle", cwd=os.path.join(issue["worktree"], "sub"))
+        code, res = self.store.discard_issue(name)
+        self.assertEqual(code, 200)
+        self.assertIn("b is working in it", res["message"])
+        self.assertTrue(os.path.exists(issue["worktree"]))
+        self.assertNotIn(name, self.store.issues)
+
     def test_rename_keeps_the_issue(self):
         name, issue = self.start_issue()
         with mock.patch.object(self.store.lifecycle, "rename", lambda o, n: None, create=True):
