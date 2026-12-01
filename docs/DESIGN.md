@@ -808,29 +808,40 @@ lookup that failed is tried again twice, 5s apart, since a message is drawn only
 
 Push (⋯ → Git, `POST /api/x/git/push`). The graph also says how many commits the current branch has that the branch
 Push would update lacks (`ahead`/`behind`, as of the last fetch: it never fetches), or, when that isn't its upstream
-yet, that no remote branch has (`unpushed`), lists the newest 20 of them (`outgoing`) and where they would go
-(`push_to`). When there are any, the header shows **⬆ Push N commits**; the page lists them and asks first. A
-repository without a remote shows nothing; one Push refuses (below) shows the count and why (`push_error`), no button.
-The request names the branch and the commit the user saw, and the plugin refuses (400) unless that branch is checked
-out at exactly that commit, so a commit Claude made after the page was drawn is never pushed along unseen; it then
-pushes that hash, never the branch's moving tip. The destination is always a branch of the **same name**: the upstream
-when it is one (`branch.B.remote` a remote of the repo, `branch.B.merge` = `refs/heads/B`); otherwise (no upstream, or
+yet or its upstream has no remote-tracking ref (a single-branch or shallow clone, a deleted remote branch), that no
+remote branch has (`unpushed`); it lists the newest 20 of them (`outgoing`), and says where they would go: the branch
+(`push_to`), the URL (`push_url`, `url.insteadOf` applied, without user name or password) and whether the upstream
+will be set (`sets_upstream`). When there are any, the header shows **⬆ Push N commits**; the page lists them, with the
+URL, and asks first. A repository without a remote shows nothing; one Push refuses (below) shows the count and why
+(`push_error`), no button. These fields are left out when any of their git commands fails (the graph still shows), or
+when the rest of the graph already took 10s.
+
+The request echoes what the user saw: the branch, the commit, `push_to` and `push_url`. The plugin refuses (400) unless
+that branch is checked out at exactly that commit and would still go to that branch at that URL: a commit Claude made,
+or a remote URL it changed, after the page was drawn never rides along on the user's tap. It then pushes that hash,
+never the branch's moving tip. The destination is always a branch of the **same name**: the upstream when it is one
+(`branch.B.remote` a remote of the repo, `branch.B.merge` = `refs/heads/B`); otherwise (no upstream, or
 `checkout -b fix origin/main`, whose upstream is another branch: pushing there would land the work on main, past any
 review) the branch's remote, else `origin`, else the only remote, after which that becomes the upstream, as `push -u`
 would. `push.default`, `pushRemote` and refspec configs are not consulted: the explicit `HASH:refs/heads/B` means one
-branch only. Never `--force` of any kind: if the remote moved on, git rejects it and its message is shown (502).
+branch only, and `push.followTags`/`push.pushOption` are pinned off (`-c`), even the user's own: no tags, and no server
+options (GitLab's `merge_request.merge_when_pipeline_succeeds`) the user didn't confirm. Never `--force` of any kind:
+if the remote moved on, git rejects it and its message is shown (502).
 
 Unlike the read-only routes, push runs the user's own git config and environment (credential helper, ssh,
 `GIT_SSH_COMMAND`/`GIT_ASKPASS`: that is how it authenticates). The repository's own config is another matter: it may
 have come with the folder (an archive, a clone's `.git/` a prompt-injected Claude edited). So a push is refused while
-the local or worktree config sets anything that would run a program or redirect it (`core.sshCommand`, `askPass`,
-`gitProxy`, `credential.*`, `url.*`, `protocol.*`, `gpg.*`, `include*`, a remote's `receivepack`/`uploadpack`/`vcs`/
-`proxy`/`pushurl`); set those in `~/.gitconfig` instead, which is the user's. A remote that is a local path or
-`file://` is refused (`protocol.file.allow=never`): pushing there runs `git-receive-pack` in that other repository,
-with its hooks and config. Repository hooks are off (`core.hooksPath=/dev/null`), submodules aren't pushed along, nothing
-is signed, `GIT_TERMINAL_PROMPT=0` makes a missing credential fail at once, the deadline is 25s (under the 30s route
-deadline), `user:token@` is scrubbed from any URL in an error, and one push runs at a time. If any of the push fields'
-git commands fails, they are left out and the graph still shows.
+the local or worktree config sets anything that would run a program, redirect the push or hand the credential to
+someone else (`core.sshCommand`, `askPass`, `gitProxy`, `credential.*`, `url.*`, `http.*` (a proxy, `sslVerify`,
+`curloptResolve`), `protocol.*`, `gpg.*`, `include*`, `push.pushOption`, a remote's `receivepack`/`uploadpack`/`vcs`/
+`proxy`/`pushurl`); set those in `~/.gitconfig` instead, which is the user's. That check reads the config with the
+push's own command and environment, so it sees what the push will. A remote that is a path on this computer or
+`file://` is refused (`local_url()`, and `protocol.file.allow=never` should that miss one): pushing there runs
+`git-receive-pack` in that other repository, with its hooks and config. A remote's URL itself can still be changed by
+Claude: that is why it is shown and must match. Repository hooks are off (`core.hooksPath=/dev/null`), submodules
+aren't pushed along, nothing is signed, `GIT_TERMINAL_PROMPT=0` makes a missing credential fail at once, the push gets
+what is left of 25s once the checks ran (under the 30s route deadline), `user:token@` is scrubbed from any URL in an
+error (a config key included), and one push runs at a time.
 
 Limitations: the graph keeps a lane's column for its whole length (no compaction); with many lanes they are drawn
 closer together, so the graph stays under about 180px. `--topo-order` walks the whole history unless the repo has a

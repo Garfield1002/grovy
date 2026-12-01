@@ -143,7 +143,8 @@ def scrub_urls(text):
 # repository, with its hooks and config, which may have come in the same archive. Submodules aren't pushed along (each
 # has a config of its own), and nothing is signed (gpg.program).
 PUSH_GIT = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "color.ui=false", "-c", "core.hooksPath=/dev/null",
-            "-c", "protocol.file.allow=never", "-c", "push.recurseSubmodules=no", "-c", "push.gpgSign=false"]
+            "-c", "protocol.file.allow=never", "-c", "push.recurseSubmodules=no", "-c", "push.gpgSign=false",
+            "-c", "push.followTags=false", "-c", "push.pushOption="]   # one branch, and nothing asked of the server
 
 
 def _push_env():
@@ -190,18 +191,36 @@ class NoRemote(BadRequest):
 # Settings in the repository's own config (local or worktree scope: what a cloned or unpacked .git/ brings) that would
 # make a push run a program, or send it somewhere other than the remote's URL says: a push is refused while any is set.
 # Set them in your global config instead (~/.gitconfig), which is yours.
-PUSH_UNSAFE_RE = re.compile(r"(core\.(sshcommand|askpass|gitproxy)|credential\..*|url\..*|protocol\..*|gpg\..*"
-                            r"|include\..*|includeif\..*|remote\..*\.(receivepack|uploadpack|vcs|proxy|pushurl))")
+# http.*: a proxy, a pinned address (curloptResolve) or sslVerify=false would hand the credential to someone else.
+PUSH_UNSAFE_RE = re.compile(r"(core\.(sshcommand|askpass|gitproxy)|credential\..*|url\..*|protocol\..*|gpg\..*|http\..*"
+                            r"|include\..*|includeif\..*|push\.pushoption"
+                            r"|remote\..*\.(receivepack|uploadpack|vcs|proxy|pushurl|proxyauthmethod))")
 
 
 def push_safety(cwd):
-    """Raise BadRequest if the repository's own config sets anything in PUSH_UNSAFE_RE. -z: "scope\0key\nvalue\0"."""
-    found = git(cwd, "config", "-z", "--show-scope", "--list").split("\0")
+    """Raise BadRequest if the repository's own config sets anything in PUSH_UNSAFE_RE. -z: "scope\0key\nvalue\0".
+    Read with the push's own command and environment, so it sees the config the push will (GIT_CONFIG_GLOBAL too)."""
+    found = git(cwd, "config", "-z", "--show-scope", "--list", prefix=PUSH_GIT, env=_push_env()).split("\0")
     for scope, entry in zip(found[0:-1:2], found[1::2]):
         key = entry.split("\n", 1)[0].lower()
         if scope not in ("global", "system", "command") and PUSH_UNSAFE_RE.fullmatch(key):
-            raise BadRequest(f"the repository's own config sets {key[:80]}, which a push could run: "
-                             "push from the terminal")
+            raise BadRequest(f"the repository's own config sets {scrub_urls(key)[:80]}, which a push could run or "
+                             "redirect: push from the terminal")
+
+
+def local_url(url):
+    """Whether a remote URL is a path on this computer (or file://): pushing there runs git-receive-pack in that
+    repository, with its hooks and config. Anything else is ssh, scp-style, http(s), git:// or a remote helper."""
+    return url.startswith(("/", ".", "~", "file:")) or ("://" not in url and not SCP_RE.fullmatch(url))
+
+
+def push_url(cwd, remote_name):
+    """Where a push to that remote goes (url.insteadOf applied), without user name or password: shown before pushing.
+    Raises BadRequest for a local one."""
+    url = git(cwd, "remote", "get-url", "--push", "--", remote_name, prefix=PUSH_GIT, env=_push_env()).strip()
+    if not url or local_url(url):
+        raise BadRequest(f"{remote_name} is a folder on this computer: push from the terminal")
+    return scrub_urls(url)[:300]
 
 
 def push_target(cwd, branch):
@@ -345,18 +364,24 @@ def push_state(cwd, branch, local):
     try:
         try:
             remote_name, dest, new = push_target(cwd, branch)
-            push_safety(cwd)
-            push_safety(cwd)
-            st = {"push_to": f"{remote_name}/{dest[len('refs/heads/'):]}"}
         except NoRemote:
             return {}
         except BadRequest as e:
-            st, new = {"push_to": None, "push_error": str(e)}, not local.get("upstream")
+            remote_name, new, st = None, not local.get("upstream"), {"push_to": None, "push_error": str(e)}
+        if remote_name:
+            try:
+                push_safety(cwd)
+                st = {"push_to": f"{remote_name}/{dest[len('refs/heads/'):]}", "push_url": push_url(cwd, remote_name),
+                      "sets_upstream": new}
+            except BadRequest as e:
+                st = {"push_to": None, "push_error": str(e)}
+        n = None
         if not new:
             ahead, behind = ahead_behind(cwd, branch)
-            st.update(ahead=ahead, behind=behind)
-            n, other = ahead, ["--not", upstream_ref(cwd, branch)]
-        else:
+            if ahead is not None:   # None: the upstream isn't fetched (a single-branch clone) or is gone: count below
+                st.update(ahead=ahead, behind=behind)
+                n, other = ahead, ["--not", upstream_ref(cwd, branch)]
+        if n is None:
             n = st["unpushed"] = count(cwd, full, "--not", "--remotes")
             other = ["--not", "--remotes"]
         if n:
@@ -585,7 +610,8 @@ def setup(grovy):
                                    key=lambda r: (r["kind"] != "branch", r["name"])),
                 "upstream": local.get("upstream") if local else None,
                 "track": track(cwd, f"refs/heads/{branch}") if local and local.get("upstream") else None,
-                **push_state(cwd, branch, local),
+                # skipped, like the changed-file count, when the rest already took long (the route has 30s)
+                **(push_state(cwd, branch, local) if time.monotonic() - started < TIMEOUT else {}),
                 # status is the slowest part on a big tree: skipped when the rest took long (the route has 30s)
                 "changes": changes(cwd) if time.monotonic() - started < TIMEOUT else None,
                 "remote": remote(cwd, branch)}
@@ -596,9 +622,10 @@ def setup(grovy):
     @grovy.route("POST", "push")
     @lambda fn: answer(fn, heavy=True)
     def push(cwd, args):
-        branch, want = args.get("branch"), args.get("head")
-        if not isinstance(branch, str) or not isinstance(want, str) or not HEX_RE.fullmatch(want):
-            raise BadRequest("branch and head are required")
+        started = time.monotonic()
+        branch, want, to, url = (args.get(k) for k in ("branch", "head", "to", "url"))
+        if not all(isinstance(x, str) for x in (branch, want, to, url)) or not HEX_RE.fullmatch(want):
+            raise BadRequest("branch, head, to and url are required")
         if not push_lock.acquire(blocking=False):
             raise GitError("a push is already running")
         try:
@@ -609,11 +636,14 @@ def setup(grovy):
                 raise BadRequest("the branch has changed since you looked: reopen Git and check again")
             remote_name, dest, new = push_target(cwd, branch)
             push_safety(cwd)
+            # ... and to where they were shown it would go (Claude may have changed the remote's URL since)
+            if f"{remote_name}/{dest[len('refs/heads/'):]}" != to or push_url(cwd, remote_name) != url:
+                raise BadRequest("where this would push has changed since you looked: reopen Git and check again")
             # Exactly the confirmed commit is pushed, even if Claude commits meanwhile. --end-of-options: a remote name
             # from the repo's config is never an option. No --force of any kind: a remote that moved on rejects the
             # push, with git's own message.
             git(cwd, "push", "--end-of-options", remote_name, f"{h}:{dest}",
-                timeout=PUSH_TIMEOUT, prefix=PUSH_GIT, env=_push_env(), limit=64 * 1024)
+                timeout=max(1, PUSH_TIMEOUT - (time.monotonic() - started)), prefix=PUSH_GIT, env=_push_env(), limit=64 * 1024)
             if new:   # what `push -u` does, without pushing whatever the branch points at by then
                 git(cwd, "config", f"branch.{branch}.remote", remote_name)
                 git(cwd, "config", f"branch.{branch}.merge", dest)

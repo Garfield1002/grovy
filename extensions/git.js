@@ -304,15 +304,15 @@ button.gref { cursor:pointer; background:none; }
   const toPush = d => d.push_to ? count(d) : 0;   // no push_to: no remote, or one it mustn't push to (push_error says why)
   async function pushNow(session, d, back) {
     const n = toPush(d), list = d.outgoing || [], to = d.push_to || "its remote";
-    const msg = `Push ${plural(n, "commit")} of ${d.branch} to ${to}?`
-      + (d.unpushed != null ? `\n${d.branch} will track ${to} from now on.` : "")
+    const msg = `Push ${plural(n, "commit")} of ${d.branch} to ${to}?\n${d.push_url}`
+      + (d.sets_upstream ? `\n${d.branch} will track ${to} from now on.` : "")
       + (d.behind ? `\n${to} has ${plural(d.behind, "commit")} you don't have: the push will be refused until they are pulled.` : "")
       + "\n\n" + list.map(c => `• ${short(c.h)} ${c.s}`).join("\n") + (n > list.length ? `\n…and ${n - list.length} more` : "");
     if (!await grovy.ask(msg, "Push")) return back();
     const working = h("p", {class: "gg-note"}, `Pushing to ${to}…`);
     grovy.sheet(h("h2", {}, "Git"), working);
     let r;
-    try { r = await call("push", {session, branch: d.branch, head: d.head}); }
+    try { r = await call("push", {session, branch: d.branch, head: d.head, to: d.push_to, url: d.push_url}); }
     catch (e) {
       return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, "Push failed: " + e.message),
         h("button", {class: "chip", onclick: () => back()}, "Back to Git"));
