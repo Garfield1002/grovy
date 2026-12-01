@@ -480,6 +480,49 @@ class TestPage(unittest.TestCase):
         self.assertIn("PASS clustered", r.stdout)
 
 
+class TestReviewFixes(WorktreesCase):
+    def test_create_returns_a_realpath_even_through_a_symlink(self):
+        real = tempfile.mkdtemp(dir=TMP)
+        link = os.path.join(tempfile.mkdtemp(dir=TMP), "link")
+        os.symlink(real, link)
+        self.config(path=link + "/{name}")
+        self.assertEqual(self.make("sym")["path"], os.path.join(os.path.realpath(real), "sym"))
+
+    def test_a_refused_create_leaves_the_repo_untouched(self):
+        self.git("branch", "taken")
+        wt = self.make("other")["path"]
+        self.git("checkout", "-q", "taken", cwd=wt)          # `taken` is now checked out elsewhere
+        before = self.read(self.repo, ".git", "info", "exclude")
+        self.config(path=self.repo + "/wt-{name}")   # a new in-repo location, so an exclude line would be new
+        code, _ = self.call("POST", "create", {"path": self.repo, "name": "taken"})
+        self.assertNotEqual(code, 200)
+        self.assertEqual(self.read(self.repo, ".git", "info", "exclude"), before)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "wt-taken")))
+
+    def test_per_repo_keys_are_normalised(self):
+        other = tempfile.mkdtemp(dir=TMP)
+        self.config(repos={self.repo + "/": other + "/{name}"})
+        self.assertEqual(self.make("k")["path"], os.path.join(os.path.realpath(other), "k"))
+
+    def test_main_of_worktree(self):
+        wt = self.make("m")["path"]
+        self.assertEqual(projects.main_of_worktree(wt), self.repo)
+        self.assertIsNone(projects.main_of_worktree(self.repo))
+
+    def test_plugin_api_reads_the_disk_before_taking_the_lock(self):
+        projects._repo_cache.clear()
+        self.store.sessions["a"]["cwd"] = self.repo
+        held = []
+        real = projects.repo_of
+        def spy(cwd, cached=False):
+            held.append((cached, self.store.lock._is_owned()))
+            return real(cwd, cached=cached)
+        with mock.patch.object(projects, "repo_of", spy):
+            plugins.Api(self.host, "t").sessions()
+        self.assertTrue(held)
+        self.assertEqual([h for h in held if not h[0] and h[1]], [])   # no uncached read under the lock
+
+
 class TestPeerSummary(unittest.TestCase):
     def test_a_peers_repo_field_is_validated(self):
         from grovylib import peers

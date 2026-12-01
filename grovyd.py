@@ -572,9 +572,12 @@ class Http(http.server.BaseHTTPRequestHandler):
             # each folder with a rough "last worked on" time, so the picker can offer a most-recent sort
             # ?main=1 (asked by a page whose Worktrees extension chooses a worktree after its repo): main checkouts only
             only_main = parse_qs(url.query).get("main") == ["1"]
+            trusted = store.lifecycle.trusted_projects()
+            have = {os.path.realpath(p) for p in trusted}
+            # a worktree is hidden only when its main checkout is listed too (else it is the only way in)
             return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p)}
-                                                 for p in store.lifecycle.trusted_projects()
-                                                 if not (only_main and projects.is_linked_worktree(p))]})
+                                                 for p in trusted
+                                                 if not (only_main and projects.main_of_worktree(p) in have)]})
         if path == "/api/projects/new":   # where ⋯ → New project makes them
             return self._send(200, {"dir": newproject.projects_dir()})
         if path == "/api/update":   # is grovy up to date? (extensions/update.js) — from the daily cached check, no network

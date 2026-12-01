@@ -107,6 +107,11 @@ def is_linked_worktree(path):
     return _main_repo(os.path.realpath(path)) is not None
 
 
+def main_of_worktree(path):
+    """The main checkout's realpath when `path` is a linked worktree, else None."""
+    return _main_repo(os.path.realpath(path))
+
+
 def _trusted_roots():
     """The realpaths of the folders the user has accepted Claude's workspace-trust dialog for."""
     return {os.path.realpath(k) for k, v in _claude_projects().items()

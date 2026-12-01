@@ -1029,8 +1029,8 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     admin directory it names exists and its `gitdir` points back at that very folder (a forged `gitdir:` line in any
     folder would otherwise borrow a trusted repo's name, and Claude would still show its dialog there). `.git` is read
     only if it is a regular file (`_first_line`): a FIFO of that name must not block the daemon. `/api/projects?main=1`,
-    which a page asks for when an extension's folder step is registered (and never for a peer's list), leaves linked
-    worktrees out (`projects.is_linked_worktree`); without it the list is complete. Starting a session in a worktree
+    which a page asks for when an extension's folder step is registered (and never for a peer's list), leaves out a linked
+    worktree whose main checkout is listed too (`projects.main_of_worktree`), so one trusted on its own stays reachable; without it the list is complete. Starting a session in a worktree
     works either way, because the path is checked against `trusted_projects`.
   * *New session.* After a folder is picked, `grovy.newSessionStep` (index.html `folderStep`) lets the extension show a
     step instead: the main checkout (default), each existing worktree (`git worktree list`, so any location), *＋ New
@@ -1066,7 +1066,7 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   * *Session list.* Each session summary carries `repo` (`{root: the main checkout, wt, name}` from `projects.repo_of`,
     cached 5s; peers' copies are validated in `peers.rewrite_summary`). `summary()` runs under the lock and only reads that
     cache (`repo_of(cwd, cached=True)`); `Store._warm_repos` fills it first, outside the lock, so a hung mount can't
-    freeze the daemon. Sessions also carry `start_cwd`, where they were started. `grovy.sessionGroup` (index.html `groupOf`,
+    freeze the daemon. The plugin `Api.sessions()`/`session()` warm it before taking the lock and pass `warm=False`. Sessions also carry `start_cwd`, where they were started. `grovy.sessionGroup` (index.html `groupOf`,
     `orderSessions`) lets the extension put a repository's sessions in one block (the first at top level, the rest
     indented, a pin raising the block): a worktree's session is tagged `⎇ NAME` after the repository's name, a main
     checkout `⎇ main` only when the repo has other sessions. Sessions with no `repo` keep the Issues nesting.

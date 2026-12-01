@@ -2634,6 +2634,9 @@ async function newSession(state = {}) {
           h("div", {class: "sub"}, `${c.messages} message${c.messages === 1 ? "" : "s"} · ${ago(c.mtime) || "now"}`,
             c.open_in ? " · open " + (c.open_in === "terminal" ? "in a terminal" : "in " + c.open_in.slice("grovy:".length)) : "")))))] : []));
   };
+  const startNote = h("div", {class: "note", style: "margin-top:8px"});   // names a worktree chosen outside the list
+  const showStart = () => { startNote.textContent = picked && !folders.some(f => f.path === picked) ? "Starting in " + picked : ""; };
+  showStart();
   const folderPick = pickList({
     items: folders, title: f => base(f.path), sub: f => f.path, recent: f => f.recent,
     selected: folders.find(f => f.path === picked) || null, placeholder: "Filter folders…",
@@ -2646,7 +2649,7 @@ async function newSession(state = {}) {
       const shown = await folderStep(f, keep(), machine);
       if (ext.steps.length) note.textContent = "";
       if (shown) return;
-      picked = f.path; if (!name.value || name.dataset.auto) { name.value = unique(base(f.path)); name.dataset.auto = "1"; }
+      picked = f.path; showStart(); if (!name.value || name.dataset.auto) { name.value = unique(base(f.path)); name.dataset.auto = "1"; }
       valid(); loadConvs();
     }});
   name.oninput = () => { delete name.dataset.auto; valid(); };
@@ -2664,7 +2667,7 @@ async function newSession(state = {}) {
       m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
     h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderPick,
-    ...(picked && !folders.some(f => f.path === picked) ? [h("div", {class: "note", style: "margin-top:8px"}, "Starting in " + picked)] : []), convs,
+    startNote, convs,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
     h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_));
 
@@ -2712,7 +2715,9 @@ async function folderStep(folder, st, machine) {
   for (const fn of ext.steps) {
     // a name the user already typed stays; an automatic one follows the folder
     const done = path => newSession({...st, picked: path, name: st.auto ? "" : st.name}), back = () => newSession(st);
-    const r = await runExt("newSessionStep", fn, folder, {machine, done, back});
+    let r;
+    try { r = await runExt("newSessionStep", fn, folder, {machine, done, back}); }   // runExt only catches a sync throw
+    catch (e) { showError(new Error(`extension (newSessionStep): ${e && e.message || e}`), true); r = FAILED; }
     if (mine !== stepSeq) return true;
     if (r && r !== FAILED && (Array.isArray(r) ? r.length : true)) {
       openSheet(h("button", {class: "more", onclick: back}, "‹ Back"), ...(Array.isArray(r) ? r : [r]));

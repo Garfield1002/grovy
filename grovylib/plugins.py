@@ -120,14 +120,16 @@ class Api:
     def sessions(self):
         """The session list, as the home screen gets it (a copy)."""
         self._alive("sessions")
+        self._host.store._warm_repos()   # disk reads, so before the lock
         with self._host.store.lock:
-            return copy.deepcopy(self._host.store.list_sessions())
+            return copy.deepcopy(self._host.store.list_sessions(warm=False))
 
     def session(self, name):
         """One session's detail (state, recent events, permissions, prompts), or None."""
         self._alive("session")
+        self._host.store._warm_repos()
         with self._host.store.lock:
-            return copy.deepcopy(self._host.store.detail(name))
+            return copy.deepcopy(self._host.store.detail(name, warm=False))
 
     def send(self, session, text):
         """Send a message to a session, with exactly the rules of the phone's Send button (queued while Claude is busy,

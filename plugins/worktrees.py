@@ -123,8 +123,8 @@ def load_config(grovy):
 
 
 def template_for(cfg, repo):
-    t = (cfg.get("repos") or {}).get(repo) or cfg.get("path") or DEFAULT_TEMPLATE
-    return t
+    repos = {os.path.realpath(os.path.expanduser(k)): v for k, v in (cfg.get("repos") or {}).items()}
+    return repos.get(repo) or cfg.get("path") or DEFAULT_TEMPLATE
 
 
 def fill(template, repo, name):
@@ -359,10 +359,10 @@ def setup(grovy):
                 make = ["worktree", "add", "-b", name, dest, base]
             if os.path.lexists(dest):
                 raise Fail(409, f"{dest} already exists")
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            git(repo, *make)   # git makes the parent folders; nothing is touched if it refuses
+            dest = os.path.realpath(dest)   # trusted folders are compared as realpaths
             if inside(dest, repo):
                 exclude_in_repo(repo, dest)
-            git(repo, *make)
             try:
                 copied, problems = copy_included(repo, dest)
             except Fail as e:   # the worktree is made; only the extras failed

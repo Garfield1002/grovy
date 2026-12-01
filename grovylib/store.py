@@ -452,15 +452,17 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             cwds = [s.get("cwd") for s in self.sessions.values()]
         projects.refresh_repos(cwds)
 
-    def list_sessions(self):
-        self._warm_repos()
+    def list_sessions(self, warm=True):
+        if warm:   # a caller already holding the lock warms the cache itself, before taking it
+            self._warm_repos()
         with self.lock:
             out = [self.summary(n) for n in self.sessions]
         out.sort(key=session_order)
         return out
 
-    def detail(self, name, limit=100):
-        self._warm_repos()
+    def detail(self, name, limit=100, warm=True):
+        if warm:
+            self._warm_repos()
         with self.lock:
             if name not in self.sessions:
                 return None
