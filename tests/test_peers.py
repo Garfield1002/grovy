@@ -521,8 +521,10 @@ class TestRemoteCli(PeerLink):
     def test_shell_opens_a_login_shell_in_its_own_tmux_session_and_rejoins_it(self):
         # sent at once (no wait for a prompt: whatever yours looks like); the pty keeps it until the shell reads it.
         # A bare shell: a real login shell's startup files (e.g. mise's "trust this config?" question, asked because
-        # the sandbox hides its trust state) can read the typed line instead of the shell.
+        # the sandbox hides its trust state) can read the typed line instead of the shell. Not a login shell either:
+        # tmux starts default-shell as one, and even /bin/sh would then read the real ~/.profile.
         tmuxctl.tmux("set-option", "-g", "default-shell", "/bin/sh")
+        tmuxctl.tmux("set-option", "-g", "default-command", "exec /bin/sh")
         out, code = self.attach_in_pty([b"echo shell-$((6*7))\r", b"\x02d"], b"", name=None)
         self.assertEqual(code, 0, out[-400:])
         self.assertTrue(wait_for(lambda: "shell-42" in tmuxctl.tmux(   # the shell ran it, and it's still there

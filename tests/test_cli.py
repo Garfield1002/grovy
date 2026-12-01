@@ -1061,9 +1061,12 @@ class TestUpdate(unittest.TestCase):
 
             def ran(k):   # the pane's command has run k times in all (it starts asynchronously: never a fixed sleep)
                 for _ in range(100):
-                    if os.path.exists(mark) and len(open(mark).read().split()) >= k:
-                        return
+                    if os.path.exists(mark):
+                        with open(mark) as f:
+                            if len(f.read().split()) >= k:
+                                return
                     time.sleep(0.1)
+                self.fail(f"the pane's command didn't run (wanted {k} runs in all, with {how})")
             ran(2 * n + 1)
             pid = subprocess.run(["tmux", "-L", sock, "list-panes", "-t", "=d:", "-F", "#{pane_pid}"],
                                  capture_output=True, text=True).stdout.strip()
