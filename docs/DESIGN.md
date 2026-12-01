@@ -1026,8 +1026,9 @@ review session, opens its PR.
   has no uncommitted changes and no session working there is in any state but idle/error/exited (an unknown state
   counts as busy). Anything else leaves it, and says why.
 * **Links.** `#123` in Claude's replies (in a session whose folder is a GitHub clone) becomes a link to that PR, after
-  one GraphQL query for the numbers in a message (owner and name passed as variables) says which are PRs; github.com PR
-  links open the PR here (Ctrl/⌘/Shift-click still opens GitHub).
+  one GraphQL query for the numbers in a message (owner and name passed as variables) says which are PRs. Code spans aren't
+  searched, and a number starting with 0 or right after a colour word ("background #333") is taken for a colour code.
+  github.com PR links open the PR here (Ctrl/⌘/Shift-click still opens GitHub).
 * Without gh, or logged out, the routes say so (and how to fix it); without the plugin, ⋯ → GitHub says so.
 
 **Issues.** One small change, in a session and a git worktree of its own, merged back in one tap (`grovylib/issues.py`,

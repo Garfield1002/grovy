@@ -955,5 +955,30 @@ fire("touchstart", [[100, 100]]); tick();                                       
 console.log(opened);"""), 0)
 
 
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestGithubNumbers(unittest.TestCase):
+    """extensions/github.js links #123 in Claude's replies, but not colour codes."""
+
+    def numbers(self, text):
+        with open(os.path.join(ROOT, "extensions", "github.js")) as f:
+            src = f.read()
+        lines = [l for l in src.splitlines() if l.lstrip().startswith(("const NUM =", "const COLOUR =", "const prNumbers ="))]
+        self.assertEqual(len(lines), 3)
+        js = "\n".join(lines) + "\nconsole.log(JSON.stringify(prNumbers(%s).map(m => m[2])));" % json.dumps(text)
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_pr_numbers_are_found(self):
+        self.assertEqual(self.numbers("Fixed in #123, see also (#45) and #6."), ["123", "45", "6"])
+        self.assertEqual(self.numbers("The background bug is #12"), ["12"])
+
+    def test_colour_codes_are_not(self):
+        self.assertEqual(self.numbers("Set the background to #333 and the border: #000000."), [])
+        self.assertEqual(self.numbers("colours: #111111, #222 and #fff then #444"), [])
+        self.assertEqual(self.numbers("color: #123; see #77"), ["77"])
+        self.assertEqual(self.numbers("Black is #000 or #0"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

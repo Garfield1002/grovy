@@ -500,7 +500,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   // ---- #123 and PR links in Claude's replies
   const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#].*)?$/;
-  const NUM = /(^|[\s(\[,;:])#(\d{1,6})(?=$|[\s).,;:!?\]])/g;
+  // A PR number never starts with 0 (so #000, #000000 aren't one), and one right after a colour word is a colour code:
+  // "background #333", "colours: #111111 and #222", "set the fill to #456". Code spans are skipped (SKIP).
+  const NUM = /(^|[\s(\[,;:])#([1-9]\d{0,5})(?=$|[\s).,;:!?\]])/g;
+  const COLOUR = /\b(?:colou?rs?|background|foreground|bg|fg|fill|stroke|border|outline|shadow|hex|rgba?|palette|shades?|tint|hue)\b(?:[\s:=,]|\b(?:is|was|to|of|from|and|or|like|as|then)\b|#[0-9a-f]{3,8}\b)*$/i;
+  const prNumbers = text => [...text.matchAll(NUM)].filter(m => !COLOUR.test(text.slice(0, m.index + m[1].length)));
   const SKIP = "pre, code, a, button, textarea, svg, math, .katex, .ghpr";
   const MISS_TTL = 5 * 60000, FAIL_TTL = 60000;
   // session -> {cache: Map(number -> {info, at}), queue: Set, waiting: [text nodes], timer, busy}
@@ -513,7 +517,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (!t.parentNode) continue;
       const parts = [];
       let last = 0, unsure = false;
-      for (const m of t.data.matchAll(NUM)) {
+      for (const m of prNumbers(t.data)) {
         const c = st.cache.get(m[2]);
         if (!c) { unsure = true; continue; }
         if (!c.info) continue;
@@ -569,7 +573,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       t.parentElement && t.parentElement.closest(SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT});
     let found = false;
     for (let t; (t = walk.nextNode());) {
-      const nums = [...t.data.matchAll(NUM)].map(m => m[2]);
+      const nums = prNumbers(t.data).map(m => m[2]);
       if (!nums.length) continue;
       found = true;
       st.waiting.push(t);
