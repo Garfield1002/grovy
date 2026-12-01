@@ -1220,6 +1220,12 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     locked one (`git worktree unlock` first: grovy never passes the double `--force` git wants for it). With sessions
     to stop, the sheet checks again first, so a removal refused for changed risks doesn't cost them. The branch is deleted only if ticked, never the default branch, and only with
     `git branch -d`: unmerged commits stay on it.
+  * *Iteration 2.* (1) A step's `done(path)` returns to the New session sheet with the place chosen; because `picked` is
+    set, the folder list is folded behind *Change folder…* (it took most of a phone screen). (2) `grovy.on("remove", sessions)`
+    is emitted by `removeSessions` (index.html) after *Remove from list* forgot sessions, with their last summaries; the
+    extension then runs the same `confirmRemoval` sheet (check, risks, consent, optional branch delete) for the worktree
+    they started in (`start_cwd`, when `repo.wt`), skipping issue, peer and main-checkout sessions and ones whose check
+    fails (already gone). Stopping a session doesn't offer it. Covered by `tests/worktrees_check.js`.
   * *Session list.* Each session summary carries `repo` (`{root: the main checkout, wt, name}` from `projects.repo_of`,
     cached 5s; peers' copies are validated in `peers.rewrite_summary`). `summary()` runs under the lock and only reads that
     cache (`repo_of(cwd, cached=True)`); `Store._warm_repos` fills it first, outside the lock, so a hung mount can't

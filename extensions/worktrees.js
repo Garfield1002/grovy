@@ -2,7 +2,7 @@
 // you choose where in it to start: the main checkout, one of its worktrees (wherever it lives), or a new worktree
 // (named, from a base branch, with the git-ignored files that .worktreeinclude lists copied in). The session list
 // puts a repository's sessions together and tags each with its worktree. Worktrees can be removed from the same
-// place, asking first about anything that would be lost.
+// place, or when their session is removed from the list, asking first about anything that would be lost.
 //
 // A built-in extension that uses only window.grovy; the work is done by plugins/worktrees.py (/api/x/worktrees/...).
 // Where new worktrees go: ~/.config/grovy/worktrees.json (see the plugin's docstring). To turn it off:
@@ -113,9 +113,11 @@ grovy.extension("worktrees", grovy => {
         recent: w => w.mtime, placeholder: "Filter worktrees…", onPick: w => confirmRemoval(folder, w, ctx)}));
   }
 
-  async function confirmRemoval(folder, w, ctx) {
+  // ctx: back to the step's list afterwards; without it (after a session was removed) the sheet just closes
+  async function confirmRemoval(folder, w, ctx, quiet) {
     let c;
-    try { c = await api("remove", {path: w.path, check: true}); } catch (e) { return grovy.say(e.message); }
+    try { c = await api("remove", {path: w.path, check: true}); } catch (e) { return quiet ? null : grovy.say(e.message); }
+    const finish = () => ctx ? reshow(folder, ctx) : grovy.closeSheet();
     const lost = [];
     const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
     const k = c.risks;
@@ -145,7 +147,7 @@ grovy.extension("worktrees", grovy => {
         for (const s of c.sessions) await grovy.api(`/api/sessions/${encodeURIComponent(s)}/kill`, {});
         const r = await api("remove", {path: w.path, confirm: c.risks, seen: c.seen, delete_branch: canDelete && tick.checked});
         grovy.say(`Removed ${w.name}.` + (canDelete && tick.checked && r.branch_kept ? ` The branch ${r.branch} was kept: ${r.branch_kept}` : ""));
-        reshow(folder, ctx);
+        finish();
       } catch (e) { go.disabled = false; note.className = "errline"; note.textContent = e.message; }
     };
     grovy.sheet(h("h2", {}, `Remove ${w.name}?`),
@@ -153,6 +155,17 @@ grovy.extension("worktrees", grovy => {
       lost.length ? h("div", {class: "warnline"}, ...lost.flatMap((t, i) => i ? [h("br"), t] : [t]))
         : h("p", {style: "margin:0 0 12px"}, "Nothing is lost: no uncommitted work, no ignored files, and every commit is in another branch."),
       canDelete ? h("label", {class: "toggle"}, tick, `Also delete the branch ${c.branch} if it is fully merged`) : null,
-      note, h("div", {class: "row"}, h("button", {class: "btn", onclick: () => reshow(folder, ctx)}, "Cancel"), go));
+      note, h("div", {class: "row"}, h("button", {class: "btn", onclick: finish}, "Cancel"), go));
   }
+
+  // ---- removing a worktree's session from the list: offer to delete its worktree (and branch) too, asking as above
+  grovy.on("remove", async ss => {
+    const seen = new Set();
+    for (const s of ss) {
+      const p = s.start_cwd;
+      if (s.machine || s.issue || !s.repo || !s.repo.wt || !p || seen.has(p)) continue;
+      seen.add(p);
+      await confirmRemoval(s.repo.root, {path: p, name: s.repo.name || base(p)}, null, true);
+    }
+  });
 }, {about: "Git worktrees: choose or make one when starting a session; a repository's sessions listed together."});
