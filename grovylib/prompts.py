@@ -45,7 +45,7 @@ class Prompts:
                 if not command or command.lower() in commands.RESERVED_COMMANDS - commands.PHONE_SAFE or \
                         command not in {c["name"] for c in commands.commands_for(self.sessions[name].get("cwd"))}:
                     return 400, (f"{lead.split()[0]} can't be run from the phone (only skills, custom commands, "
-                                 f"/clear, /compact and /goal). Use the terminal: grovy attach {name}.")
+                                 f"/clear, /compact, /goal and /reload-*). Use the terminal: grovy attach {name}.")
             p = {"id": uuid.uuid4().hex, "session": name, "text": text, "status": "queued", "force": force is True,
                  "command": command, "created": core.now(), "updated": core.now(), "error": None}
             self.prompts.append(p)
@@ -198,7 +198,9 @@ class Prompts:
                 p["typed"] = core.now()  # Enter pressed: Claude Code has it; its hook (the read receipt) may come much later
                 if self._goal_no_turn(p):   # no hook will ever confirm it: the Enter is the receipt, go back to idle
                     p["status"], p["updated"], no_turn = "submitted", core.now(), True
-                    self._set(p["session"], "idle", "goal cleared" if goal_arg(p["text"]) else "goal status")
+                    done = ("goal cleared" if goal_arg(p["text"]) else "goal status") if p["command"] == "goal" \
+                        else "ran /" + p["command"]
+                    self._set(p["session"], "idle", done)
             if err and p["status"] == "injected":
                 p["status"], p["updated"] = "failed", core.now()
                 p["error"] = (err + ". Enter was not pressed; part of it may be left in the terminal input "
@@ -232,6 +234,8 @@ class Prompts:
         one. Left to the normal path grovy keeps the prompt "injected" and the session falsely "working"
         until the confirm-timeout reaper flips it to "unknown" with an error -- jamming the Clear button and
         any goal queued behind it. The Enter we press is the only receipt there will be."""
+        if p.get("command") in commands.NO_TURN:
+            return True
         if p.get("command") != "goal":
             return False
         arg = goal_arg(p["text"])

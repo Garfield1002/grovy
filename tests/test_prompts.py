@@ -93,6 +93,15 @@ class TestGoalCommand(StoreCase):
         self.fail(f"{text_prefix!r} never reached {status!r} "
                   f"(got {p['status'] if p else None})")
 
+    def test_reload_commands_and_bundled_skills_are_sendable(self):
+        """Regression: /reload-plugins, /reload-skills and bundled skills like /code-review were refused."""
+        self.idle()
+        self.assertEqual(self.store.enqueue("a", "/model")[0], 400)   # menu-openers stay refused
+        self.assertEqual(self.store.enqueue("a", "/reload-plugins")[0], 200)
+        self._wait_status("/reload-plugins", "submitted")   # no hook confirms it: the Enter is the receipt
+        self.assertEqual(self.store.enqueue("a", "/code-review")[0], 200)
+        self.wait_pasted(2)
+
     def test_goal_clear_confirms_itself_and_does_not_jam_the_queue(self):
         """Regression: /goal clear (and bare /goal) fire NO hook in Claude Code, so nothing used to confirm
         the injected prompt: the session stayed falsely "working" until the reaper flipped it to "unknown",
