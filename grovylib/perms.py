@@ -12,6 +12,11 @@ MAX_REVIEW = 512 * 1024   # bytes of tool input shown for approval; beyond that,
 PERM_TIMEOUT = core.PERMISSION_TIMEOUT
 
 QUESTION_TOOL = "AskUserQuestion"
+PLAN_TOOL = "ExitPlanMode"
+# Claude Code's "ready to execute?" dialog (verified 2.1.325) is not closed by a hook allow: it must be answered in the
+# terminal. Its options are numbered, so the phone answers by pressing the number.
+PLAN_CHOICES = {"auto": "1", "manual": "2"}  # "Yes, and use auto mode" / "Yes, manually approve edits"
+MESSAGE_MAX = 2000  # characters of feedback a phone may attach to a deny
 
 # Sent to Claude when the phone doesn't decide in time and the fallback is "park": decline, don't work around
 # it, and wind down so the turn ends and the session goes idle (phone-answerable) rather than blocking.
@@ -78,7 +83,7 @@ class Permissions:
         self._notify(name, "input", what)
         return p
 
-    def decide(self, pid, decision, answers=None):
+    def decide(self, pid, decision, answers=None, message=None):
         """Browser decision. First valid decision wins; anything else is rejected.
 
         Permissions take allow/deny. Questions (AskUserQuestion) take "answer" with
@@ -109,10 +114,39 @@ class Permissions:
                                         "Continue with your best judgment.")
             elif decision == "answer":
                 return 400, "not a question"
+            elif decision == "deny" and isinstance(message, str) and message.strip():
+                # the user's own words (e.g. plan feedback); capped, and never an approval
+                reply["message"] = "The user rejected this from their phone: " + message.strip()[:MESSAGE_MAX]
             p["status"], p["decision"], p["_reply"] = "deciding", decision, reply
             p["_ev"].set()
         self.publish(p["session"])
         return 200, "sent to Claude"
+
+    def choose_plan(self, pid, choice):
+        """Approve a plan from the phone: press the option's number in the terminal dialog that is open while the
+        ExitPlanMode hook waits, then close the request (no opinion; the dialog was answered)."""
+        key = PLAN_CHOICES.get(choice)
+        if not key:
+            return 400, "choice must be " + " or ".join(PLAN_CHOICES)
+        with self.lock:  # held across the key press, so the request can't be decided in between
+            p = self.perms.get(pid)
+            if not p:
+                return 404, "unknown permission request"
+            if p["tool_name"] != PLAN_TOOL:
+                return 400, "not a plan"
+            if p["status"] != "pending" or core.now() > p["expires"]:
+                return 409, f"already {p['status']}" if p["status"] != "pending" else "expired"
+            try:
+                self.key(p["session"], key)
+            except Exception as e:
+                return 409, str(e)
+            self._record(p["session"], "PlanChoice", {"id": pid, "choice": choice})
+            # Claude Code doesn't end the hook when this dialog is answered (verified 2.1.325), so end the request
+            # here: no opinion to Claude, which has already moved on, and the card goes away.
+            p["decision"], p["status"], p["_note"] = None, "expiring", f"plan approved from the phone ({choice})"
+            p["_ev"].set()
+        self.publish(p["session"])
+        return 200, "sent to the terminal"
 
     def _finish_perm(self, p, status, note):
         """Final state of a request; called with the lock held."""

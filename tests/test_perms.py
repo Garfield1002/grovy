@@ -30,6 +30,42 @@ class TestPermissions(StoreCase):
         self.assertEqual(self.store.sessions["a"]["state"], "working")
         peer.close()
 
+    def test_deny_with_feedback(self):
+        p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="ExitPlanMode",
+                                                tool_input={"plan": "# P"}))
+        self.assertEqual(self.store.decide(p["id"], "deny", message="x" * 5000)[0], 200)
+        t.join(5)
+        self.assertEqual(res["reply"]["decision"], "deny")
+        self.assertTrue(res["reply"]["message"].startswith("The user rejected this from their phone: xxx"))
+        self.assertLessEqual(len(res["reply"]["message"]), 60 + perms.MESSAGE_MAX)
+        peer.close()
+
+    def test_choose_plan_presses_the_option_number(self):
+        keys = []
+        self.store.key = lambda n, k: keys.append((n, k))
+        p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="ExitPlanMode",
+                                                tool_input={"plan": "# P"}))
+        bash = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        self.assertEqual(self.store.choose_plan(p["id"], "yolo")[0], 400)
+        self.assertEqual(self.store.choose_plan(bash["id"], "auto")[0], 400)     # only a plan
+        self.assertEqual(self.store.choose_plan("0" * 32, "auto")[0], 404)
+        self.assertEqual(keys, [])
+        self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 200)
+        self.assertEqual(keys, [("a", "2")])
+        t.join(5)                                                                 # the hook ends: no opinion
+        self.assertEqual(res["reply"], {"decision": None})
+        self.assertEqual(p["status"], "expired")
+        self.assertEqual(self.store.choose_plan(p["id"], "auto")[0], 409)         # closed: no second key press
+        self.assertEqual(keys, [("a", "2")])
+        peer.close()
+
+    def test_feedback_never_approves(self):
+        p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        self.assertEqual(self.store.decide(p["id"], "allow", message="hi")[0], 200)
+        t.join(5)
+        self.assertEqual(res["reply"], {"decision": "allow"})
+        peer.close()
+
     def test_concurrent_decisions_single_winner(self):
         p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Edit"))
         codes, barrier = [], threading.Barrier(8)

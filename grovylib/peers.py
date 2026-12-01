@@ -757,7 +757,7 @@ XFILE_GET = re.compile(r"/xfile/([^/]+)")
 PLUGIN = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")
 SESSION_POST = re.compile(r"/api/sessions/([^/]+)/(prompts|rename|restart|resume|kill|forget|interrupt)")
 ISSUE_POST = re.compile(r"/api/issues/([^/]+)/(finish|rebase|discard)")
-ID_POST = re.compile(r"/api/(permissions/([^/]+)/decision|prompts/([^/]+)/cancel|pages/([^/]+)/(?:share|delete))")
+ID_POST = re.compile(r"/api/(permissions/([^/]+)/(?:decision|choose)|prompts/([^/]+)/cancel|pages/([^/]+)/(?:share|delete))")
 UPLOAD = re.compile(r"/api/sessions/([^/]+)/attachments")
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
 

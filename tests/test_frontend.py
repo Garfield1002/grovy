@@ -708,6 +708,51 @@ console.log(JSON.stringify({
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestPlanMode(unittest.TestCase):
+    """extensions/plan-mode.js, run in node on a minimal DOM: the ExitPlanMode card."""
+    HARNESS = r"""
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.hidden = attrs.hidden !== undefined; }
+  append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); } focus() {}
+  set textContent(t) { this.kids = [t]; } }
+const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
+const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "string" ? n : "");
+const click = n => (n.onclick || n.attrs.onclick)();
+const find = (n, tag, label) => { if (!(n instanceof El)) return null; if (n.tag === tag && text(n).includes(label)) return n;
+  for (const k of n.kids) { const r = find(k, tag, label); if (r) return r; } return null; };
+let render = null;
+const grovy = {h, css() {}, md: s => h("div", {}, s), permission(t, fn) { grovy.tool = t; render = fn; },
+  extension(name, setup) { setup(grovy); }};
+"""
+    def run_js(self, body):
+        with open(os.path.join(ROOT, "extensions", "plan-mode.js"), encoding="utf-8") as f:
+            src = f.read()
+        out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_plan_card_approves_and_rejects_with_feedback(self):
+        r = self.run_js(r"""
+const calls = [];
+const chose = [];
+const nodes = render({tool_input: {plan: "# Do it"}}, {decide: (...a) => calls.push(a), choose: c => chose.push(c), deciding: false});
+const card = h("div", {}, ...nodes);
+click(find(card, "button", "auto mode")); click(find(card, "button", "review edits"));
+const rej = find(card, "button", "Reject");
+click(rej);                                // first tap opens the feedback box, sends nothing
+const sent = calls.length;
+find(card, "textarea", "").value = "use a queue";
+click(find(card, "button", "feedback"));
+let err = null; try { render({tool_input: {}}, {}); } catch (e) { err = e.message; }
+console.log(JSON.stringify({tool: grovy.tool, plan: text(card).includes("# Do it"), calls, chose, sent, err}));""")
+        self.assertEqual(r["tool"], "ExitPlanMode")
+        self.assertTrue(r["plan"])
+        self.assertEqual(r["sent"], 0)                                   # the first Reject tap only opens the feedback box
+        self.assertEqual(r["calls"], [["deny", "use a queue"]])
+        self.assertEqual(r["chose"], ["auto", "manual"])
+        self.assertTrue(r["err"])                                        # no plan: throws, the generic card shows
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestMath(unittest.TestCase):
     """LaTeX in replies: index.html's inline() finds it, extensions/math.js draws it as MathML (run in node, fake DOM)."""
     HARNESS = r"""

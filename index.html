@@ -801,6 +801,7 @@ function fillComposer(text) {   // interactive widgets only ever propose a messa
   else go();
 }
 
+const PERM_RENDER = {};   // tool name -> render(p, {decide}), added with grovy.permission
 const WIDGETS = {};   // type -> render(spec, live), added with grovy.widget (the built-in ones: extensions/widgets.js)
 function md(src, opts = {}) {   // opts.widgets === false: ```widget stays code (the user's own messages)
   const lines = String(src).replace(/\r\n?/g, "\n").split("\n"), root = h("div", {class: "md"});
@@ -1346,6 +1347,24 @@ function questionNode(p) {
 function permNode(p) {
   if (p.kind === "question") return questionNode(p);
   const deciding = p.status !== "pending";
+  if (PERM_RENDER[p.tool_name] && !p.truncated) {   // an extension draws this tool's card
+    const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");
+    if (deciding) waitingNote(note, Date.now());
+    const decide = async (d, message) => {
+      note.textContent = "Sending…";
+      try { await api(`/api/permissions/${encodeURIComponent(p.id)}/decision`, {decision: d, message}); note.textContent = "Sent, waiting for Claude…"; waitingNote(note, Date.now()); }
+      catch (err) { note.textContent = "Failed: " + err.message; }
+      refresh();
+    };
+    const choose = async choice => {   // a numbered option of Claude Code's own dialog, pressed in the terminal
+      note.textContent = "Sending…";
+      try { await api(`/api/permissions/${encodeURIComponent(p.id)}/choose`, {choice}); note.textContent = "Sent to the terminal…"; }
+      catch (err) { note.textContent = "Failed: " + err.message; }
+      refresh();
+    };
+    try { return h("div", {class: "perm"}, PERM_RENDER[p.tool_name](structuredClone(p), {decide, choose, deciding}), note); }
+    catch (e) { showError(new Error(`extension (permission ${p.tool_name}): ${e && e.message || e}`), true); }   // falls back to the generic card
+  }
   const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");
   if (deciding) waitingNote(note, Date.now());
   const allow = h("button", {class: "btn allow"}, "Allow once"), deny = h("button", {class: "btn deny"}, "Deny");
@@ -3248,6 +3267,14 @@ window.grovy = Object.freeze({
     await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text: t, force: false});
     refresh();
     return true;
+  },
+  // a card of your own for a tool's permission request: render(p, {decide, choose, deciding}) returns a node (or an array);
+  // p is the request ({tool_name, tool_input, status}); decide("allow"|"deny", message?) sends the decision (a deny
+  // message is passed to Claude). Requests too large to show completely keep the generic card.
+  permission(tool, render) {
+    if (!/^[A-Za-z][\w-]{0,60}$/.test(tool)) throw new Error(`grovy.permission: bad tool name "${tool}"`);
+    PERM_RENDER[tool] = fnArg(render, "grovy.permission");
+    if (booted) { cache.clear(); refresh(); }
   },
   widget(type, render) {   // a ```widget type Claude can use: render(spec, live) returns a node (or an array of them)
     if (!/^[a-z][a-z0-9-]{0,30}$/.test(type)) throw new Error(`grovy.widget: bad type name "${type}"`);

@@ -61,6 +61,9 @@ When Claude wants to run a command or edit a file, you see the full command or d
 Questions Claude asks you show up as cards you answer with a tap. If you don't answer on the phone, Claude's
 normal question in the terminal is still there.
 
+When Claude finishes a plan (plan mode), you get a "Claude's plan" card with the plan to read. Tap Approve (auto mode, or
+review each edit) to let it go ahead, or Reject, add what should change, and Claude revises the plan.
+
 ## What Claude can show you
 
 - **Math:** formulas Claude writes in LaTeX (`$x^2$`, `$$\sum_i x_i$$`) show as real math.

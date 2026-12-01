@@ -839,7 +839,10 @@ class Http(http.server.BaseHTTPRequestHandler):
             return code, (res if code == 200 else {"error": res})
         m = re.fullmatch(r"/api/permissions/([^/]+)/decision", path)
         if m and core.ID_RE.match(m.group(1)):
-            return wrap(*store.decide(m.group(1), body.get("decision"), body.get("answers")))
+            return wrap(*store.decide(m.group(1), body.get("decision"), body.get("answers"), body.get("message")))
+        m = re.fullmatch(r"/api/permissions/([^/]+)/choose", path)
+        if m and core.ID_RE.match(m.group(1)):
+            return wrap(*store.choose_plan(m.group(1), body.get("choice")))
         if path == "/api/client-error":  # the phone reports render errors it would otherwise swallow
             if core.now() - self.server.last_client_error > 5:
                 self.server.last_client_error = core.now()

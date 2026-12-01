@@ -273,7 +273,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   exactly an address becomes a link, `target=_blank` and `rel=noopener noreferrer` like markdown's; the address is read
   with `URL()` and only http(s) is touched), `math.js` (see "Math"), `voice.js` (see "Voice mode"), `swatch.js` (a dot of the colour in front of inline code that is exactly a hex colour,
   `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`: the only thing put in its `style`, after that check; code blocks are left
-  alone), `widgets.js` (the widget types, see "Widgets") and `help.js` (⚙ → Help: short reading-pane guides to grovy's
+  alone), `plan-mode.js` (see "Plan mode"), `widgets.js` (the widget types, see "Widgets") and `help.js` (⚙ → Help: short reading-pane guides to grovy's
   features drawn from markdown with `grovy.md`, one entry per topic, starting with the issue loop). Each registers with `grovy.extension(name, setup, {about})`; the setups run at start-up,
   after `custom.js`, so `grovy.disable(name)` there turns one off (or replace it: disable it and copy it under another
   name).
@@ -475,6 +475,24 @@ structured questions. The phone shows a question card: option buttons, multi-sel
 Claude to use its judgment. Verified with real Claude 2.1.325, in auto and default mode, including free-text answers.
 The terminal picker stays live in parallel, and whichever is answered first wins. A question that times out is
 parked like any other request (above): it's auto-skipped rather than left blocking.
+
+**Plan mode.** Claude's `ExitPlanMode` arrives as an ordinary `PermissionRequest` whose input is `{plan}`.
+`extensions/plan-mode.js` draws it through `grovy.permission("ExitPlanMode", render)` (`PERM_RENDER` in
+`index.html`; `permNode` asks it first, and falls back to the generic card if the renderer throws or the input is
+truncated, so Approve is never offered for a plan not shown in full).
+
+* **Reject** takes optional feedback: `decide(pid, "deny", message=...)` (HTTP `{decision:"deny", message}`) passes
+  `"The user rejected this from their phone: <message>"` (capped at `perms.MESSAGE_MAX` = 2000 chars) as the deny message,
+  and Claude revises the plan (verified with Claude Code 2.1.325). The message is ignored on allow and never turns a
+  deny into an approval.
+* **Approve** can't be a hook `allow`: verified (2.1.325) that Claude Code still shows its own "ready to execute?"
+  dialog afterwards and waits there. So Approve is `Store.choose_plan` (`POST /api/permissions/ID/choose`
+  `{choice: "auto"|"manual"}`): it presses the dialog's option number in the pane (`PLAN_CHOICES`: 1 "use auto mode",
+  2 "manually approve edits"), only for a pending `ExitPlanMode` request of that session, under the lock, then closes
+  the request as no-opinion (Claude Code doesn't end the hook when the dialog is answered, so it would stay pending).
+  Limitation: it relies on the dialog's option order; if Claude Code renumbers it the wrong option is chosen
+  (both approve, they differ in how edits are then confirmed). Entering plan mode (Shift+Tab) isn't controlled from
+  the phone: no hook reports the mode, so grovy would be guessing.
 
 **Prompts.** Claude Code has no input API, so grovy types into the pane. Prompts up to 20,000 characters
 are **typed** in 64-character `send-keys -l` chunks with 15ms pauses, with `C-j` for newlines and every `;` sent as a

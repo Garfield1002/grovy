@@ -35,6 +35,11 @@
      grovy.widget(type, render)         a ```widget type Claude can draw: render(spec) returns nodes, and throws an
                                         Error with a readable message for bad input. Tell Claude about it in
                                         ~/.config/grovy/instructions.md (added to every session's instructions).
+     grovy.permission(tool, render)     your own card for a tool's permission request: render(p, {decide, choose, deciding})
+                                        returns nodes; p is {tool_name, tool_input, status}; decide("allow"|"deny",
+                                        message?) sends the decision (a deny message goes to Claude); choose("auto"|"manual") answers
+                                        Claude Code's plan dialog in the terminal (plan requests only: it presses that option of Claude Code's dialog). Too-large
+                                        requests keep the generic card. plan-mode.js uses it for ExitPlanMode.
      grovy.math(render)                 draw the LaTeX in replies yourself: render(tex, display) returns a node,
                                         or throws (the TeX then shows as written)
      grovy.menu(label, run, {where})    a menu item: where "session" (default, the open session's ⋯ menu), "home"
