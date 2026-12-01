@@ -16,10 +16,12 @@ BUILTIN_COMMANDS = [{"name": "clear", "description": "Start a new conversation (
                     {"name": "reload-plugins", "description": "Reload plugins, skills and hooks without restarting",
                      "source": "built-in"},
                     {"name": "reload-skills", "description": "Reload skills without restarting", "source": "built-in"}]
-# Skills Claude Code ships with: not on disk, so they'd otherwise be refused. Like any skill they fire UserPromptSubmit.
+# Skills Claude Code ships with: not on disk, so they'd otherwise be refused. Each fires UserPromptSubmit (verified in
+# 2.1.332). Not keybindings-help: it is Claude-only (refused locally, no hook). A name this Claude Code lacks just
+# prints "Unknown command" with no hook, and ends "unconfirmed" via the reaper.
 BUNDLED_SKILLS = {"code-review": "Review the current diff or a PR for bugs", "simplify": "Review changed code for "
                   "reuse and simplification, then fix it", "loop": "Run a prompt on a recurring interval",
-                  "run": "Launch the app to see a change working", "keybindings-help": "Customize keyboard shortcuts",
+                  "run": "Launch the app to see a change working",
                   "fewer-permission-prompts": "Allowlist common read-only commands"}
 _cmd_cache = {}
 # Claude Code built-ins (and common aliases) that open menus or act outside the conversation.
@@ -69,7 +71,8 @@ def commands_for(cwd):
     def add(name, desc, source):
         if name.lower() in RESERVED_COMMANDS:  # a repo's SKILL.md named "model"/"Model" must not unlock /model
             return
-        if name and re.fullmatch(r"[A-Za-z0-9][\w:.-]*", name) and found.get(name, {}).get("source", "bundled") == "bundled":
+        taken = found.get(name, {}).get("source") not in (None, "bundled")  # first on-disk one wins; it beats a bundled one
+        if name and re.fullmatch(r"[A-Za-z0-9][\w:.-]*", name) and not taken:
             found[name] = {"name": name, "description": desc[:140], "source": source}
 
     roots = [(os.path.join(cwd, ".claude"), "project")] if cwd else []

@@ -25,6 +25,22 @@ class TestCommands(StoreCase):
         self.assertEqual(names["hello"]["description"], "says hi")
         self.assertEqual(names["git:pr"]["description"], "Open a pull request")
 
+    def test_bundled_skills_and_precedence(self):
+        names = {c["name"]: c for c in commands.commands_for(self.proj)}
+        self.assertEqual(names["code-review"]["source"], "bundled")
+        self.assertNotIn("keybindings-help", names)   # Claude-only: refused locally, no hook
+        home = tempfile.mkdtemp(dir=TMP)
+        for root, name, desc in ((self.proj + "/.claude", "run", "project run"), (home, "run", "user run"),
+                                 (home, "hello", "user hello")):
+            os.makedirs(os.path.join(root, "skills", name), exist_ok=True)
+            with open(os.path.join(root, "skills", name, "SKILL.md"), "w") as f:
+                f.write(f"---\nname: {name}\ndescription: {desc}\n---\n")
+        commands._cmd_cache.clear()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
+            names = {c["name"]: c for c in commands.commands_for(self.proj)}
+        self.assertEqual(names["run"]["description"], "project run")   # project beats user beats bundled
+        self.assertEqual(names["hello"]["description"], "says hi")
+
     def test_allowlist(self):
         code, msg = self.store.enqueue("a", "/model opus")
         self.assertEqual(code, 400)
@@ -97,10 +113,15 @@ class TestGoalCommand(StoreCase):
         """Regression: /reload-plugins, /reload-skills and bundled skills like /code-review were refused."""
         self.idle()
         self.assertEqual(self.store.enqueue("a", "/model")[0], 400)   # menu-openers stay refused
+        for cmd in ("/reload-plugins", "/reload-skills"):
+            self.assertEqual(self.store.enqueue("a", cmd)[0], 200)
+            self._wait_status(cmd, "submitted")   # no hook confirms it: the Enter is the receipt
+            self.assertEqual(self.store.sessions["a"]["state"], "idle")
+        # a prompt queued behind a reload is delivered, not stuck
         self.assertEqual(self.store.enqueue("a", "/reload-plugins")[0], 200)
-        self._wait_status("/reload-plugins", "submitted")   # no hook confirms it: the Enter is the receipt
         self.assertEqual(self.store.enqueue("a", "/code-review")[0], 200)
-        self.wait_pasted(2)
+        self.wait_pasted(4)
+        self.assertEqual(self.pasted[-1], ("a", "/code-review"))
 
     def test_goal_clear_confirms_itself_and_does_not_jam_the_queue(self):
         """Regression: /goal clear (and bare /goal) fire NO hook in Claude Code, so nothing used to confirm

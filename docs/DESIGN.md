@@ -563,8 +563,8 @@ treated as a command, and only phone-safe ones are
 accepted:
 * skills and custom commands from `PROJECT/.claude/{skills,commands}` and `~/.claude/{skills,commands}`
 * claude.ai-synced skills, as `anthropic-skills:NAME` (not yet verified by typing one)
-* Claude Code's bundled skills (`commands.BUNDLED_SKILLS`: `/code-review`, `/simplify`, `/loop`, ...), which aren't on disk
-* `/reload-plugins` and `/reload-skills` (`commands.NO_TURN`: synchronous, no hook, so like `/goal clear` the Enter is the receipt)
+* Claude Code's bundled skills (`commands.BUNDLED_SKILLS`: `/code-review`, `/simplify`, `/loop`, `/run`, `/fewer-permission-prompts`; verified to fire `UserPromptSubmit` in 2.1.332, and a name a Claude Code lacks ends `unconfirmed` via the reaper), which aren't on disk
+* `/reload-plugins` and `/reload-skills` (`commands.NO_TURN`: synchronous, no hook, verified 2.1.332, so like `/goal clear` the Enter is the receipt)
 * `/clear`, `/compact` and `/goal` (the phone-safe built-ins, `commands.PHONE_SAFE`: they're reserved so a skill
   can't shadow them, but unlike menu-openers they produce a conversational effect that works when typed)
 
