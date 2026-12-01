@@ -1183,7 +1183,8 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   * *New session.* After a folder is picked, `grovy.newSessionStep` (index.html `folderStep`) lets the extension show a
     step instead: the main checkout (default), each existing worktree (`git worktree list`, so any location), *＋ New
     worktree…* and *Remove a worktree…*. Choosing a place continues into the usual screen for that path (its own
-    conversations, Continue/Fork, Start). A place with a running grovy session offers *Open session X* and *Start another
+    conversations, Continue/Fork, Start), with the folder list folded behind *Change folder…* (a place was chosen, and the
+    list took most of a phone screen; `newSession` folds it whenever `picked` is set). A place with a running grovy session offers *Open session X* and *Start another
     here*. Skipped for a peer's folders, and when the folder isn't a main checkout of a git repo (list fails: start as
     before).
   * *New worktree.* A name (the folder name and the branch) and a base branch (default branch first). A branch of that
@@ -1220,12 +1221,10 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     locked one (`git worktree unlock` first: grovy never passes the double `--force` git wants for it). With sessions
     to stop, the sheet checks again first, so a removal refused for changed risks doesn't cost them. The branch is deleted only if ticked, never the default branch, and only with
     `git branch -d`: unmerged commits stay on it.
-  * *Iteration 2.* (1) A step's `done(path)` returns to the New session sheet with the place chosen; because `picked` is
-    set, the folder list is folded behind *Change folder…* (it took most of a phone screen). (2) `grovy.on("remove", sessions)`
-    is emitted by `removeSessions` (index.html) after *Remove from list* forgot sessions, with their last summaries; the
-    extension then runs the same `confirmRemoval` sheet (check, risks, consent, optional branch delete) for the worktree
-    they started in (`start_cwd`, when `repo.wt`), skipping issue, peer and main-checkout sessions and ones whose check
-    fails (already gone). Stopping a session doesn't offer it. Covered by `tests/worktrees_check.js`.
+    The same sheet is offered when a worktree's session is removed from the list: `removeSessions` (index.html) emits
+    `grovy.on("remove", sessions)` with the forgotten sessions' last summaries, and the extension runs it for the folder
+    each started in (`start_cwd`, when `repo.wt`), once per folder, skipping issue, peer and main-checkout sessions and
+    ones whose check fails (already gone). Stopping a session doesn't offer it.
   * *Session list.* Each session summary carries `repo` (`{root: the main checkout, wt, name}` from `projects.repo_of`,
     cached 5s; peers' copies are validated in `peers.rewrite_summary`). `summary()` runs under the lock and only reads that
     cache (`repo_of(cwd, cached=True)`); `Store._warm_repos` fills it first, outside the lock, so a hung mount can't
