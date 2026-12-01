@@ -3,6 +3,7 @@ import json
 import os
 import re
 import stat
+import time
 
 
 def _claude_projects():
@@ -25,6 +26,92 @@ def _git_root(path):
         p = parent
 
 
+def _first_line(path):
+    """First line of a regular file, else None. Never opens a FIFO or device: a `.git` the project controls must not
+    be able to block the daemon."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with open(path) as f:
+            return f.readline(4096).strip()
+    except OSError:
+        return None
+
+
+def _main_repo(path):
+    """The main checkout of the repo that the linked worktree `path` really belongs to, else None. A worktree's `.git`
+    is a file `gitdir: <main>/.git/worktrees/<name>`, and that admin directory's `gitdir` points back at it: both
+    must agree, or a forged `.git` file could borrow a trusted repo's name."""
+    line = _first_line(os.path.join(path, ".git"))
+    if not line or not line.startswith("gitdir:"):
+        return None
+    d = os.path.realpath(os.path.join(path, line[7:].strip()))
+    wt = os.path.dirname(d)
+    if os.path.basename(wt) != "worktrees" or os.path.basename(os.path.dirname(wt)) != ".git" or not os.path.isdir(d):
+        return None
+    back = _first_line(os.path.join(d, "gitdir"))
+    if not back or os.path.realpath(os.path.dirname(os.path.join(d, back))) != os.path.realpath(path):
+        return None
+    return os.path.dirname(os.path.dirname(wt))
+
+
+def _linked_worktrees(repo):
+    """Existing linked worktrees of the main checkout `repo` (from `.git/worktrees/*/gitdir`)."""
+    out = []
+    try:
+        for e in os.scandir(os.path.join(repo, ".git", "worktrees")):
+            back = _first_line(os.path.join(e.path, "gitdir"))
+            if back:
+                wt = os.path.dirname(os.path.join(e.path, back))  # a relative backlink is against the entry
+                if os.path.isdir(wt):
+                    out.append(os.path.realpath(wt))
+    except OSError:
+        pass
+    return out
+
+
+_repo_cache = {}   # cwd -> (when, repo_of result)
+
+
+def repo_of(cwd, cached=False):
+    """Which git repo a folder is in, for grouping sessions: {"root": the main checkout (real path), "wt": True when
+    `cwd` is in a linked worktree of it, "name": the worktree's folder name when it is}, or None outside a repo.
+    Cached for a few seconds: it is read for every session each time the list is built. cached=True never touches the
+    disk (an answer up to any age, or None): for callers holding Store.lock, where a hung mount must not freeze the
+    daemon; refresh_repos() fills the cache from outside the lock."""
+    now = time.monotonic()
+    hit = _repo_cache.get(cwd)
+    if cached:
+        return hit[1] if hit else None
+    if hit and now - hit[0] < 5:
+        return hit[1]
+    out = None
+    if isinstance(cwd, str) and os.path.isabs(cwd):
+        g = _git_root(os.path.realpath(cwd))
+        if g is not None:
+            main = _main_repo(g)
+            out = {"root": main or g, "wt": bool(main), "name": os.path.basename(g) if main else None}
+    if len(_repo_cache) > 500:
+        _repo_cache.clear()
+    _repo_cache[cwd] = (now, out)
+    return out
+
+
+def refresh_repos(cwds):
+    """Bring repo_of's cache up to date for these folders (reads the disk: never call it under Store.lock)."""
+    for c in set(cwds):
+        repo_of(c)
+
+
+def is_linked_worktree(path):
+    return _main_repo(os.path.realpath(path)) is not None
+
+
+def main_of_worktree(path):
+    """The main checkout's realpath when `path` is a linked worktree, else None."""
+    return _main_repo(os.path.realpath(path))
+
+
 def _trusted_roots():
     """The realpaths of the folders the user has accepted Claude's workspace-trust dialog for."""
     return {os.path.realpath(k) for k, v in _claude_projects().items()
@@ -34,10 +121,12 @@ def _trusted_roots():
 def _trusted(path, explicit):
     """The workspace-trust rule, verified with Claude Code 2.1.325: inside a git repo only the repo root being
     explicitly trusted counts (a trusted parent does not); outside any repo, the folder or any trusted ancestor is
-    enough. `explicit` is the set from _trusted_roots(); `path` must already be a realpath."""
+    enough. A genuine linked worktree of a trusted repo counts too (2.1.332). `explicit` is the set from
+    _trusted_roots(); `path` must already be a realpath."""
     g = _git_root(path)
     if g is not None:
-        return g in explicit
+        # a linked worktree of a trusted repo starts without the dialog too (verified with Claude Code 2.1.332)
+        return g in explicit or _main_repo(g) in explicit
     return any(path == r or path.startswith(r.rstrip("/") + "/") for r in explicit)
 
 
@@ -53,6 +142,8 @@ def trusted_projects():
     projects = _claude_projects()
     explicit = _trusted_roots()
     cands = {os.path.realpath(k) for k in projects}
+    for r in explicit:
+        cands.update(_linked_worktrees(r))
     for r in explicit:
         try:
             for e in os.scandir(r):

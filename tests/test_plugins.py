@@ -1336,7 +1336,7 @@ class TestIssues(StoreCase):
         with open(self.store.issues_path) as f:
             self.assertIn(name, json.load(f))                                 # saved before Claude starts
         self.assertEqual([p["text"] for p in self.store.prompts if p["session"] == name], ["Fix the time shown twice!"])
-        self.assertEqual(self.store.summary(name)["issue"], {"branch": name, "base": "main", "root": self.repo})
+        self.assertEqual(self.store.summary(name)["issue"], {"branch": name, "base": "main", "root": self.repo, "worktree": wt})
         self.assertIsNone(self.store.summary("a")["issue"])
         self.assertEqual(self.start_issue()[0], name + "-2")                 # same words: a name of its own
 
@@ -1556,6 +1556,18 @@ class TestIssues(StoreCase):
         self.assertNotIn(name, self.store.issues)
         self.assertEqual(self.finish(name)[0], 404)
         self.assertEqual(self.store.finish_issue("a")[0], 404)                        # not an issue
+
+    def test_discard_leaves_a_worktree_another_session_works_in(self):
+        """Its worktree is a trusted place, so a plain session can be started there from ＋: Discard must not force the
+        folder out from under it."""
+        name, issue = self.start_issue()
+        with self.store.lock:
+            self.store.sessions["b"].update(state="idle", cwd=os.path.join(issue["worktree"], "sub"))
+        code, res = self.store.discard_issue(name)
+        self.assertEqual(code, 200)
+        self.assertIn("b is working in it", res["message"])
+        self.assertTrue(os.path.exists(issue["worktree"]))
+        self.assertNotIn(name, self.store.issues)
 
     def test_rename_keeps_the_issue(self):
         name, issue = self.start_issue()

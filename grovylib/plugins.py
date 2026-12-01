@@ -120,14 +120,16 @@ class Api:
     def sessions(self):
         """The session list, as the home screen gets it (a copy)."""
         self._alive("sessions")
+        self._host.store._warm_repos()   # disk reads, so before the lock
         with self._host.store.lock:
-            return copy.deepcopy(self._host.store.list_sessions())
+            return copy.deepcopy(self._host.store.list_sessions(warm=False))
 
     def session(self, name):
         """One session's detail (state, recent events, permissions, prompts), or None."""
         self._alive("session")
+        self._host.store._warm_repos()
         with self._host.store.lock:
-            return copy.deepcopy(self._host.store.detail(name))
+            return copy.deepcopy(self._host.store.detail(name, warm=False))
 
     def send(self, session, text):
         """Send a message to a session, with exactly the rules of the phone's Send button (queued while Claude is busy,
@@ -136,6 +138,17 @@ class Api:
         with self._host.store.lock:
             code, res = self._host.store.enqueue(session, text, False)
             return code, copy.deepcopy(res)
+
+    def trusted_projects(self):
+        """Folders a session may start in (the ones Claude won't stop at the workspace-trust dialog), as ＋ New
+        session needs them: main checkouts and linked worktrees of trusted repos alike. A list of paths."""
+        self._alive("trusted_projects")
+        return list(self._host.store.lifecycle.trusted_projects())
+
+    def config_dir(self):
+        """The folder of the user's own grovy files (~/.config/grovy, or what GROVY_CONFIG_DIR points to)."""
+        self._alive("config_dir")
+        return core.config_dir()
 
     def log(self, msg):
         log(f"plugin {self.name}: {msg}")

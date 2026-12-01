@@ -6,6 +6,11 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
 
 - **Extensions:** ⚙ → Extensions on the home screen switches built-in parts on or off (math, widgets, git,
   issues, help...) for all your devices; reload to apply.
+- **Where new worktrees go:** `~/.config/grovy/worktrees.json`, for example
+  `{"path": "~/Documents/worktrees/{repo}/{name}"}`. `{repo}` is the project's folder name, `{repo_path}` its full
+  path, `{name}` what you called the worktree. Add `"repos": {"/path/to/project": "/elsewhere/{name}"}` to differ for
+  one project. Without the file they go in `<project>/.claude/worktrees/NAME`. Worktrees you made yourself, anywhere,
+  are found anyway.
 - **Themes:** ⚙ → Theme on the home screen picks a look for all your devices (grovy comes with *nature*: ink on
   paper, serif titles). To make your own, copy [`themes/nature.css`](../themes/nature.css) to
   `~/.config/grovy/themes/NAME.css` and change it; it shows up in the list.

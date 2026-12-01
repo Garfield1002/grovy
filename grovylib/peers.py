@@ -645,6 +645,9 @@ def rewrite_summary(peer, s):
                  "context": _num(m.get("context"))} if isinstance(m, dict) else None
     i = s.get("issue")
     s["issue"] = {k: _str(i.get(k)) for k in ("branch", "base", "root")} if isinstance(i, dict) else None
+    r = s.get("repo")
+    s["repo"] = {"root": _str(r.get("root")), "wt": r.get("wt") is True, "name": _str(r.get("name"))} \
+        if isinstance(r, dict) and _str(r.get("root")) else None
     return s
 
 

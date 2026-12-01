@@ -665,7 +665,9 @@ and reloads.
 * **Folders.** Pick one from a list (never a typed path) of folders where Claude won't stop at the workspace-trust
   dialog, which would hold back every hook. Verified rule (Claude Code 2.1.325): a plain folder inherits trust from a
   trusted ancestor in `~/.claude.json`. A **git repo is its own boundary**: it needs to have been trusted itself
-  (open it once in a terminal). The list is the reusable `pickList` (`index.html`, exposed to extensions as
+  (open it once in a terminal), except that a **linked worktree of a trusted repo** is trusted too (verified, 2.1.332:
+  no dialog and no entry written; `projects._main_repo`, `_linked_worktrees`); the list shows main checkouts only, and
+  the Worktrees extension adds a step for choosing a worktree (see *Worktrees* below). The list is the reusable `pickList` (`index.html`, exposed to extensions as
   `grovy.picker`): a search box filters it and a Recent ⇄ A–Z toggle sorts it, Recent first. "Recent" is a rough
   "last worked on" time per folder — the newest Claude transcript started there, else the folder's own mtime
   (`projects.project_mtime`, carried on each entry of `/api/projects`). Optionally tick *Ask before running tools*
@@ -1017,6 +1019,70 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   (naming the base branch, asking for a subagent review of the diff) into the message box for you to send — it never
   sends on its own. On a route change, or any update that no longer meets the test, the bar hides. Covered by
   `TestIssuesExtension`.
+* **Worktrees** (the built-in extension `extensions/worktrees.js` and plugin `plugins/worktrees.py`; both off with the
+  extension). Git worktrees as places to start a session in, apart from Issues (which keeps making its own, always under
+  `<repo>/.claude/worktrees/`; its worktrees simply appear in these lists, marked *issue*).
+  * *Trust.* A linked worktree of a trusted repo is trusted without an entry of its own (verified, Claude Code 2.1.332:
+    it starts with no dialog and writes none), so `projects.folder_trusted` and `trusted_projects` accept it
+    (`_main_repo` reads its `.git` file; `_linked_worktrees` lists them from `<repo>/.git/worktrees/*/gitdir`, so ones
+    anywhere on disk are found, a relative backlink resolved against its entry). A `.git` file is believed only if the
+    admin directory it names exists and its `gitdir` points back at that very folder (a forged `gitdir:` line in any
+    folder would otherwise borrow a trusted repo's name, and Claude would still show its dialog there). `.git` is read
+    only if it is a regular file (`_first_line`): a FIFO of that name must not block the daemon. `/api/projects?main=1`,
+    which a page asks for when an extension's folder step is registered (and never for a peer's list), leaves out a linked
+    worktree whose main checkout is listed too (`projects.main_of_worktree`), so one trusted on its own stays reachable; without it the list is complete. Starting a session in a worktree
+    works either way, because the path is checked against `trusted_projects`.
+  * *New session.* After a folder is picked, `grovy.newSessionStep` (index.html `folderStep`) lets the extension show a
+    step instead: the main checkout (default), each existing worktree (`git worktree list`, so any location), *＋ New
+    worktree…* and *Remove a worktree…*. Choosing a place continues into the usual screen for that path (its own
+    conversations, Continue/Fork, Start). A place with a running grovy session offers *Open session X* and *Start another
+    here*. Skipped for a peer's folders, and when the folder isn't a main checkout of a git repo (list fails: start as
+    before).
+  * *New worktree.* A name (the folder name and the branch) and a base branch (default branch first). A branch of that
+    name that exists is checked out instead (git refuses if another worktree has it). The folder comes from
+    `~/.config/grovy/worktrees.json` (`path`, and `repos` for per-repository overrides; `{repo}`, `{repo_path}`,
+    `{name}`; default `{repo_path}/.claude/worktrees/{name}`, which is added to `.git/info/exclude`, as are other
+    in-repo places), read at every create (no restart); a bad file or an unknown placeholder is an error shown in the
+    sheet, and nothing is made. Also refused, before anything is made: an in-repo place reached through a folder the
+    repo tracks as a link (`.claude -> /elsewhere` would let the repo choose where its checkout lands), and a place
+    under `$TMPDIR` (unless the repo is there too) or the home folder itself, which `trusted_projects` never offers. Then `.worktreeinclude` (gitignore syntax) is applied: the files it matches that git
+    also ignores (`git ls-files --others --ignored --exclude-from`, intersected with `git check-ignore`) are copied in,
+    never over a file already there (`ls-files --exclude-from` lists what the file matches, intersected with
+    `--exclude-standard`). Nothing is written through a link: each folder on the way is made one by one and a link
+    among them skips the file (`_make_parents`; a tracked `conf -> /elsewhere` must not take a copy out), links that
+    leave the repo are skipped and an absolute one into the main checkout is rewritten to the worktree. No preview and
+    no size cap, but a time cap (`CREATE_SECONDS`, 25s counted from the start of the request, `git worktree add`
+    included; then the rest is reported as not copied, as routes get 30s; one file being copied isn't cut short); a copy
+    that fails is reported, and the worktree stays. Every `git` here (`git()`) is hardened as `plugins/git.py` is: no
+    `GIT_*`, no optional locks, `core.fsmonitor` off, its own process group killed at the deadline; `dirty()` also
+    refuses to run `git status` in a repo whose own config defines a filter.
+  * *Removing.* `check` lists what is at risk (`risks`): uncommitted files (`git status`; `"unknown"` when git fails or
+    the repo has its own filter: unknown is never clean), ignored files and folders, which removal deletes too (`ignored`,
+    `ls-files --directory` so a wholly ignored `node_modules/` counts once; minus the untouched copies of
+    `.worktreeinclude`'s files, a copied folder being walked for what changed in it; also `"unknown"` on failure),
+    checked-out submodules (`submodules`: `git status` skips them, so their own uncommitted work isn't counted and
+    `--force` deletes it), commits that are on no branch of the main line and no remote (`unmerged`; on a detached HEAD
+    `detached`: the commits no branch and no remote keeps; none on a branch with no commit yet), and sessions
+    running there (by their current folder or the one they started in). The sheet shows them; a tap on *Remove* is the
+    consent, for that one removal only: it stops the sessions (`kill`), then sends back the very `risks` it showed as
+    `confirm`, with `seen`: a hash of HEAD and the exact uncommitted and ignored paths. The plugin re-reads them and
+    refuses (409, with the new ones) unless both are equal (another file in place of the one shown is not consented to), then removes with
+    `git worktree remove --force` if there were any, plain otherwise. It also refuses while a session runs there, and
+    for a worktree an issue made (Issues' Discard removes those; the sessions' `issue.worktree` says which), and for a
+    locked one (`git worktree unlock` first: grovy never passes the double `--force` git wants for it). With sessions
+    to stop, the sheet checks again first, so a removal refused for changed risks doesn't cost them. The branch is deleted only if ticked, never the default branch, and only with
+    `git branch -d`: unmerged commits stay on it.
+  * *Session list.* Each session summary carries `repo` (`{root: the main checkout, wt, name}` from `projects.repo_of`,
+    cached 5s; peers' copies are validated in `peers.rewrite_summary`). `summary()` runs under the lock and only reads that
+    cache (`repo_of(cwd, cached=True)`); `Store._warm_repos` fills it first, outside the lock, so a hung mount can't
+    freeze the daemon; on one worker thread waited for at most `WARM_WAIT` (0.5s), so a session on a hung mount
+    leaves that thread stuck (no second is started meanwhile) and the list answers with what is cached. The plugin `Api.sessions()`/`session()` warm it before taking the lock and pass `warm=False`. Sessions also carry `start_cwd`, where they were started. `grovy.sessionGroup` (index.html `groupOf`,
+    `orderSessions`) lets the extension put a repository's sessions in one block (the first at top level, the rest
+    indented, a pin raising the block): a worktree's session is tagged `⎇ NAME` after the repository's name, a main
+    checkout `⎇ main` only when the repo has other sessions. Sessions with no `repo` keep the Issues nesting.
+  * *Limits.* Local sessions only (a peer's sessions are grouped by their own `repo`, but peers' worktrees can't be
+    listed, created or removed). Removing a worktree is by name from a list; creating and removing aren't in the
+    session ⋯ menu. A worktree whose folder was deleted by hand (`git worktree prune` pending) is left out of the lists.
 * **Report** (the built-in extension `extensions/report.js`, for bootstrapping grovy on itself) files an issue in
   grovy's *own* repo straight from a picture of the screen. `Alt+R`, or a two-finger press-and-hold anywhere (~0.55s; a
   finger moving over 12px, lifting, or the browser cancelling the touch drops it: fingers always jitter a little), opens a
@@ -1093,7 +1159,8 @@ the `NewProjects` part of `Store`; the page side is `extensions/projects.js`).
   deleted from under a Claude that may be running in it.
 * The first message is optional, and queued like an issue's (a `/` or `!` start is refused before anything is made).
 * Discard stops the session and deletes the worktree and branch with their commits and changes (`--force`, `-D`),
-  after you confirm. An issue's session can't be removed from the list (⋯ → Remove): that would leave its worktree
+  after you confirm. Finish and Discard leave both alone while another live session works in the worktree (one
+  started there from ＋, now or at its start: it is a trusted place) and say so. An issue's session can't be removed from the list (⋯ → Remove): that would leave its worktree
   and branch with no way to finish or discard them. What a cleanup couldn't do (stop the session, remove the worktree
   or branch) is said, never hidden.
 * git runs with argument arrays, a 60s deadline and no credential prompt, in your own trusted repository: its hooks
