@@ -1,17 +1,22 @@
 """grovy's built-in git plugin: read-only answers about the git repository a session works in, for extensions/git.js
-(the ⋯ → Git graph, and branch names and commit hashes in Claude's replies turned into links).
+(the ⋯ → Git graph, and branch names and commit hashes in Claude's replies turned into links), and one write: pushing
+the current branch's commits, when the user taps Push and confirms.
 
 Routes (behind grovy's login, called with grovy.api() from the page):
     POST /api/x/git/resolve  {session, names: [..]}  -> which names are branches, tags, commits or files of that repo
     GET  /api/x/git/graph?session=S[&ref=R][&limit=N] -> recent commits with parents and refs, HEAD, upstream, changes
     GET  /api/x/git/commit?session=S&hash=H          -> one commit: message, author, files changed, its diff (capped)
     GET  /api/x/git/file?session=S&path=P            -> the current contents of a file in that repo (capped)
+    POST /api/x/git/push     {session, branch, head}  -> push that branch (at that commit) to its upstream, or to the
+                                                        remote with the same name and set it as upstream; never forced
 
 Safety (docs/DESIGN.md, "Git", has the reasons): git only runs in the folder Claude last reported working in, never a
 path from the request, with argument arrays. A ref from the request is used only if it is one of the repo's own ref
 names, and a hash only if it is hexadecimal; both come after --end-of-options. That folder may hold a hostile repo:
 nothing its config names is run (pager, fsmonitor, diff and textconv drivers, gpg, lazy fetch, its own clean filters).
 Each command has a deadline that kills its whole process group, and its output is capped.
+Push is the exception: it runs the user's own git config (credential helper, ssh), like plugins/overleaf.py, since
+that is how it authenticates, but no repository hooks, and only after the user confirmed exactly that branch and commit.
 A plugin of your own named git.py (~/.config/grovy/plugins/) replaces this one.
 """
 import os
@@ -31,12 +36,14 @@ GIT = ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
 # in a partial clone, so they are refused there; and `git status` is skipped (its --show-scope needs 2.26).
 MIN_GIT = (2, 44)
 TIMEOUT = 10                  # seconds per git command
+PUSH_TIMEOUT = 25             # seconds for a push: below the daemon's 30s route deadline (grovylib/plugins.py)
 OUT_MAX = 4 * 1024 * 1024     # bytes read from one git command
 DIFF_MAX = 200 * 1024         # characters of diff sent to the page
 FILE_MAX = 256 * 1024         # bytes of a file's contents sent to the page
 FILES_MAX = 300               # files listed for one commit
 NAMES_MAX = 200               # names in one resolve request
 LIMIT_MAX = 400               # commits in one graph
+OUTGOING_MAX = 20             # commits listed before a push
 BUSY_MAX = 3                  # graphs and commits being read at once
 HEX_RE = re.compile(r"[0-9a-f]{7,40}")
 NAME_RE = re.compile(r"[A-Za-z0-9][\w./+-]{0,99}")
@@ -74,15 +81,17 @@ def _env():
     return env
 
 
-def git(cwd, *args, stdin=None, limit=OUT_MAX, ok=(0,), raw=False):
+def git(cwd, *args, stdin=None, limit=OUT_MAX, ok=(0,), raw=False, timeout=None, prefix=None, env=None):
     """Run git in cwd; its output as text (at most `limit` bytes: the rest is dropped and git stopped).
     git runs in a process group of its own, and the deadline kills the whole group: anything git started (a filter,
     gpg, ssh) would otherwise hold the output pipe open past it. stderr goes to a file, so it can't fill a pipe that
-    nobody reads while stdout is being read. raw=True: (bytes, whether they were cut at `limit`)."""
-    env = _env()
+    nobody reads while stdout is being read. raw=True: (bytes, whether they were cut at `limit`).
+    prefix and env replace GIT and _env() (push uses its own: see push_git())."""
+    env = env or _env()
+    timeout = timeout or TIMEOUT
     with tempfile.TemporaryFile() as err:
         try:
-            p = subprocess.Popen(GIT + list(args), cwd=cwd, env=env, start_new_session=True,
+            p = subprocess.Popen((prefix or GIT) + list(args), cwd=cwd, env=env, start_new_session=True,
                                  stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=err)
         except OSError as e:
@@ -93,7 +102,7 @@ def git(cwd, *args, stdin=None, limit=OUT_MAX, ok=(0,), raw=False):
                 os.killpg(p.pid, signal.SIGKILL)
             except OSError:
                 pass
-        timer = threading.Timer(TIMEOUT, kill)
+        timer = threading.Timer(timeout, kill)
         timer.start()
         try:
             if stdin:
@@ -113,11 +122,80 @@ def git(cwd, *args, stdin=None, limit=OUT_MAX, ok=(0,), raw=False):
             timer.cancel()
             p.stdout.close()
         if timed_out:
-            raise GitError(f"git {args[0]} took longer than {TIMEOUT}s")
+            raise GitError(f"git {args[0]} took longer than {timeout}s")
         if code not in ok and not cut:
             err.seek(0)
-            raise GitError(err.read(4096).decode("utf-8", "replace").strip()[:300] or f"git {args[0]} failed")
+            raise GitError(scrub_urls(err.read(4096).decode("utf-8", "replace")).strip()[:300] or f"git {args[0]} failed")
     return (out, cut) if raw else out.decode("utf-8", "replace")
+
+
+# A `user:token@` in a URL git echoes (a failed push names the remote) never reaches the page.
+USERINFO_RE = re.compile(r"\b([a-z][a-z0-9+.-]*://)[^\s/@]*@", re.I)
+
+
+def scrub_urls(text):
+    return USERINFO_RE.sub(r"\1", text)
+
+
+# Push talks to the network with the user's own git config (credential helper, ssh, url.insteadOf): that is how it
+# authenticates. Repository hooks (pre-push) are off, and nothing waits on a terminal prompt.
+PUSH_GIT = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "color.ui=false", "-c", "core.hooksPath=/dev/null"]
+
+
+def _push_env():
+    """The daemon's environment minus what points git at another repository; GIT_SSH_COMMAND, GIT_ASKPASS and the like
+    stay (they may be how the user authenticates)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                                                            "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR")}
+    env.update(GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    return env
+
+
+def count(cwd, *args):
+    """`git rev-list --count ARGS` as an int, or None if git fails."""
+    try:
+        n = git(cwd, "rev-list", "--count", *args).strip()
+    except GitError:
+        return None
+    return int(n) if n.isdigit() else None
+
+
+def upstream_ref(cwd, branch):
+    """The full ref of a local branch's upstream (refs/remotes/origin/main), or ""."""
+    return git(cwd, "for-each-ref", "--format=%(upstream)", "--end-of-options", f"refs/heads/{branch}").strip()
+
+
+def ahead_behind(cwd, branch):
+    """(ahead, behind) of a local branch against its upstream, as of the last fetch; (None, None) if git fails."""
+    try:
+        up = upstream_ref(cwd, branch)
+        if not up:
+            return None, None
+        parts = git(cwd, "rev-list", "--left-right", "--count", "--end-of-options", f"refs/heads/{branch}...{up}").split()
+    except GitError:
+        return None, None
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return None, None
+    return int(parts[0]), int(parts[1])   # left: only on the branch (ahead); right: only upstream
+
+
+def push_target(cwd, branch):
+    """(remote, destination ref, whether to set it as upstream) for pushing `branch`, or raise. Its upstream when it has
+    one on a remote; else the remote remote() picks, to a branch of the same name. Read from the repo's config."""
+    names = [n for n in git(cwd, "remote").split("\n") if n]
+    tracked = git(cwd, "config", "--get", f"branch.{branch}.remote", ok=(0, 1)).strip()
+    merge = git(cwd, "config", "--get", f"branch.{branch}.merge", ok=(0, 1)).strip()
+    if tracked and merge:
+        if tracked not in names:
+            raise BadRequest(f"{branch} tracks {tracked}, which isn't a remote of this repository")
+        if not merge.startswith("refs/heads/"):
+            raise BadRequest(f"{branch} tracks {merge}, which isn't a branch")
+        return tracked, merge, False
+    name = "origin" if "origin" in names else names[0] if len(names) == 1 else None
+    if not name:
+        raise BadRequest("this repository has no remote to push to" if not names
+                         else "this branch has no upstream, and there is no origin to push it to")
+    return name, f"refs/heads/{branch}", True
 
 
 def refs(cwd):
@@ -229,6 +307,34 @@ def remote(cwd, branch):
     except GitError:
         return None
     return {"name": name, "url": page} if page else None
+
+
+def push_state(cwd, branch, local):
+    """What the page needs for its Push button: how many commits the current branch has that its upstream lacks
+    (`ahead`, as of the last fetch; `behind` the other way), or, with no upstream, that no remote branch has
+    (`unpushed`); the newest of them (`outgoing`, at most OUTGOING_MAX); and where Push would send them (`push_to`)."""
+    if not local:
+        return {}
+    full = f"refs/heads/{branch}"
+    if local.get("upstream"):
+        ahead, behind = ahead_behind(cwd, branch)
+        st, n, other = {"ahead": ahead, "behind": behind}, ahead, ["--not", upstream_ref(cwd, branch)]
+    else:
+        n = count(cwd, full, "--not", "--remotes")
+        st, other = {"unpushed": n}, ["--not", "--remotes"]
+    try:
+        remote_name, dest, _ = push_target(cwd, branch)
+        st["push_to"] = f"{remote_name}/{dest[len('refs/heads/'):]}"
+    except GitError:
+        st["push_to"] = None
+    if n:
+        try:
+            # no --end-of-options (it would make --not a revision): `full` starts with refs/, never an option
+            st["outgoing"] = parse_log(git(cwd, "log", "-z", f"--max-count={OUTGOING_MAX}", LOG_FORMAT, full, *other,
+                                           "--"))
+        except GitError:
+            pass
+    return st
 
 
 def changes(cwd):
@@ -448,9 +554,40 @@ def setup(grovy):
                                    key=lambda r: (r["kind"] != "branch", r["name"])),
                 "upstream": local.get("upstream") if local else None,
                 "track": track(cwd, f"refs/heads/{branch}") if local and local.get("upstream") else None,
+                **push_state(cwd, branch, local),
                 # status is the slowest part on a big tree: skipped when the rest took long (the route has 30s)
                 "changes": changes(cwd) if time.monotonic() - started < TIMEOUT else None,
                 "remote": remote(cwd, branch)}
+
+    # Two taps, or two pages, must not push at once.
+    push_lock = threading.Lock()
+
+    @grovy.route("POST", "push")
+    @lambda fn: answer(fn, heavy=True)
+    def push(cwd, args):
+        branch, want = args.get("branch"), args.get("head")
+        if not isinstance(branch, str) or not isinstance(want, str) or not HEX_RE.fullmatch(want):
+            raise BadRequest("branch and head are required")
+        if not push_lock.acquire(blocking=False):
+            raise GitError("a push is already running")
+        try:
+            # What the user confirmed: this branch, checked out, at this commit. Anything else (Claude committed or
+            # switched branch since the page was drawn) is refused, so they can look again.
+            h, current = head(cwd)
+            if current != branch or h != want:
+                raise BadRequest("the branch has changed since you looked: reopen Git and check again")
+            remote_name, dest, new = push_target(cwd, branch)
+            # Exactly the confirmed commit is pushed, even if Claude commits meanwhile. --end-of-options: a remote name
+            # from the repo's config is never an option. No --force of any kind: a remote that moved on rejects the
+            # push, with git's own message.
+            git(cwd, "push", "--end-of-options", remote_name, f"{h}:{dest}",
+                timeout=PUSH_TIMEOUT, prefix=PUSH_GIT, env=_push_env(), limit=64 * 1024)
+            if new:   # what `push -u` does, without pushing whatever the branch points at by then
+                git(cwd, "config", f"branch.{branch}.remote", remote_name)
+                git(cwd, "config", f"branch.{branch}.merge", dest)
+        finally:
+            push_lock.release()
+        return {"ok": True, "remote": remote_name, "dest": dest[len("refs/heads/"):]}
 
     @grovy.route("GET", "commit")
     @lambda fn: answer(fn, heavy=True)

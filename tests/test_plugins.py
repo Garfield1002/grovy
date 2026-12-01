@@ -625,6 +625,73 @@ class TestGitPlugin(StoreCase):
         self.assertEqual(self.call("GET", "file", {"session": "a", "path": "peek_git"})[0], 404)
         self.assertEqual(self.call("GET", "file", {"session": "a", "path": ".env"})[0], 404)   # not offered directly
 
+    def add_remote(self):
+        bare = tempfile.mkdtemp(dir=TMP)
+        self.git("init", "-q", "--bare", "-b", "main", cwd=bare)
+        self.git("remote", "add", "origin", bare)
+        return bare
+
+    def test_graph_counts_commits_to_push(self):
+        bare = self.add_remote()
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual((d["unpushed"], d["push_to"]), (4, "origin/main"))   # no upstream: nothing is on a remote
+        self.assertEqual(d["outgoing"][0]["s"], "Merge feature/x")
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "One")
+        self.git("commit", "-q", "--allow-empty", "-m", "Two")
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual((d["ahead"], d["behind"], d["push_to"]), (2, 0, "origin/main"))
+        self.assertEqual([c["s"] for c in d["outgoing"]], ["Two", "One"])
+        self.assertNotIn("unpushed", d)
+        self.assertTrue(bare)
+
+    def test_push(self):
+        bare = self.add_remote()
+        head = self.git("rev-parse", "HEAD")
+        # no upstream yet: pushed to origin under the same name, and set as its upstream (like push -u)
+        code, r = self.call("POST", "push", {"session": "a", "branch": "main", "head": head})
+        self.assertEqual((code, r["remote"], r["dest"]), (200, "origin", "main"))
+        self.assertEqual(self.git("rev-parse", "main", cwd=bare), head)
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "main@{upstream}"), "origin/main")
+        self.git("commit", "-q", "--allow-empty", "-m", "Next")
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual(d["ahead"], 1)
+        # only what the user saw: a stale head, another branch, or a non-hash is refused, and nothing is pushed
+        for bad in ({"branch": "main", "head": head}, {"branch": "feature/x", "head": d["head"]},
+                    {"branch": "main", "head": "HEAD"}, {"branch": "main"}):
+            self.assertEqual(self.call("POST", "push", dict(bad, session="a"))[0], 400, bad)
+        self.assertEqual(self.git("rev-parse", "main", cwd=bare), head)
+        code, r = self.call("POST", "push", {"session": "a", "branch": "main", "head": d["head"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.git("rev-parse", "main", cwd=bare), d["head"])
+        self.assertEqual(self.call("GET", "graph", {"session": "a"})[1]["ahead"], 0)
+        # never forced: a remote that moved on refuses it, with git's reason
+        other = tempfile.mkdtemp(dir=TMP)
+        self.git("clone", "-q", bare, other, cwd=TMP)
+        self.git("commit", "-q", "--allow-empty", "-m", "Theirs", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        self.git("commit", "-q", "--allow-empty", "-m", "Mine")
+        mine = self.git("rev-parse", "HEAD")
+        code, r = self.call("POST", "push", {"session": "a", "branch": "main", "head": mine})
+        self.assertEqual(code, 502)
+        self.assertIn("rejected", r["error"])
+        self.assertNotEqual(self.git("rev-parse", "main", cwd=bare), mine)
+
+    def test_push_needs_a_remote_and_no_hooks(self):
+        head = self.git("rev-parse", "HEAD")
+        code, r = self.call("POST", "push", {"session": "a", "branch": "main", "head": head})
+        self.assertEqual(code, 400)
+        self.assertIn("no remote", r["error"])
+        bare = self.add_remote()
+        hook = os.path.join(self.repo, ".git", "hooks", "pre-push")
+        mark = os.path.join(TMP, "pre-push-ran")
+        with open(hook, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {mark}\nexit 1\n")
+        os.chmod(hook, 0o755)
+        self.assertEqual(self.call("POST", "push", {"session": "a", "branch": "main", "head": head})[0], 200)
+        self.assertFalse(os.path.exists(mark))                   # the repository's hooks don't run
+        self.assertEqual(self.git("rev-parse", "main", cwd=bare), head)
+
     def test_graph(self):
         code, g = self.call("GET", "graph", {"session": "a"})
         self.assertEqual(code, 200)

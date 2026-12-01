@@ -69,7 +69,9 @@ button.gref { cursor:pointer; background:none; }
 .gc-file .bold { font-weight:600; } .gc-file .italic { font-style:italic; }
 /* in a reading pane on a wide screen the file runs edge to edge (the body's 20px padding is cancelled) */
 @media (min-width: 1000px) { #sheet.pane .gc-code { border-radius:0; margin:6px -20px 0; } }
-.gg-note { color:var(--mut); font-size:13px; margin:10px 0; }`);
+.gg-note { color:var(--mut); font-size:13px; margin:10px 0; } .gg-note.gg-bad { color:var(--bad); white-space:pre-wrap; }
+.gg-note.gg-ok { color:var(--ok); }
+.gg-head .gg-push { font-size:13px; }`);
 
   // ---- data
   let pluginOff = 0;   // the daemon said the git plugin isn't there: don't ask again before this time (it may be loading)
@@ -251,7 +253,7 @@ button.gref { cursor:pointer; background:none; }
   const noRepo = d => d.repo === null ? "Claude hasn't said which folder it works in yet: try again once it has replied."
     : "The folder Claude works in isn't in a git repository.";
 
-  async function showGraph(session, ref = "", limit = 80) {
+  async function showGraph(session, ref = "", limit = 80, notice = "") {   // notice: what just happened (a push)
     if (!session) return grovy.say("Open a session first: Git shows the repository it works in.");
     const loading = h("p", {class: "gg-note"}, "Loading…");
     grovy.sheet(h("h2", {}, "Git"), loading);
@@ -275,12 +277,16 @@ button.gref { cursor:pointer; background:none; }
         ? h("option", {value: d.ref, selected: ""}, d.ref.replace(/^refs\/(tags\/|heads\/|remotes\/)/, (m, k) => k === "tags/" ? "Tag " : "")) : null);
     const head = h("div", {class: "gg-head"},
       d.branch ? h("span", {}, "On ", h("b", {}, d.branch)) : d.head ? h("span", {}, "Detached at ", h("b", {}, short(d.head))) : null,
-      d.upstream ? h("span", {}, d.track ? `${d.track} ${d.upstream}` : `up to date with ${d.upstream}`) : null,
+      d.upstream ? h("span", {}, d.track ? `${d.track} ${d.upstream}` : `up to date with ${d.upstream}`)
+        : d.unpushed ? h("span", {}, "not pushed yet") : null,
+      toPush(d) ? h("button", {class: "chip gg-push", title: `Push to ${d.push_to || "its remote"}`,
+        onclick: () => pushNow(session, d, note => showGraph(session, ref, limit, note))}, `⬆ Push ${plural(toPush(d), "commit")}`) : null,
       d.remote && /^https?:\/\//.test(d.remote.url) ? h("a", {class: "gg-remote", href: d.remote.url, target: "_blank",
         rel: "noopener noreferrer", title: d.remote.url}, d.remote.url.replace(/^https?:\/\//, "") + " ↗") : null,
       d.changes ? h("span", {}, `${d.changes} changed file${d.changes > 1 ? "s" : ""}`) : d.changes === 0 ? h("span", {}, "clean") : null,
       pick);
-    if (!d.commits.length) return grovy.sheet(h("h2", {}, "Git"), head, h("p", {class: "gg-note"}, "No commits yet."));
+    const done = notice ? h("p", {class: "gg-note gg-ok"}, notice) : null;
+    if (!d.commits.length) return grovy.sheet(h("h2", {}, "Git"), head, done, h("p", {class: "gg-note"}, "No commits yet."));
     const lay = layout(d.commits), g = drawGraph(lay);
     const rows = lay.rows.map(({c}) => h("button", {class: "gg-row", style: `padding-left:${g.width + 4}px`,
       onclick: () => showCommit(session, c.h, () => showGraph(session, ref, limit))},
@@ -288,7 +294,29 @@ button.gref { cursor:pointer; background:none; }
       h("div", {class: "m"}, h("code", {}, short(c.h)), " · ", age(c.t), " · ", c.a)));
     const more = d.commits.length >= d.limit && limit < 400
       ? h("button", {class: "chip", style: "margin-top:10px", onclick: () => showGraph(session, ref, limit * 2)}, "Show more") : null;
-    grovy.sheet(h("h2", {}, "Git"), head, h("div", {class: "gg"}, g.node, ...rows), more);
+    grovy.sheet(h("h2", {}, "Git"), head, done, h("div", {class: "gg"}, g.node, ...rows), more);
+  }
+
+  // ---- push: the current branch's commits that aren't on its remote yet (as of the last fetch)
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const toPush = d => d.branch && d.head ? (d.upstream ? d.ahead : d.unpushed) || 0 : 0;
+  async function pushNow(session, d, back) {
+    const n = toPush(d), list = d.outgoing || [], to = d.push_to || "its remote";
+    const msg = `Push ${plural(n, "commit")} of ${d.branch} to ${to}?`
+      + (!d.upstream ? `\n${d.branch} will track ${to} from now on.` : "")
+      + (d.behind ? `\n${to} has ${plural(d.behind, "commit")} you don't have: the push will be refused until they are pulled.` : "")
+      + "\n\n" + list.map(c => `• ${short(c.h)} ${c.s}`).join("\n") + (n > list.length ? `\n…and ${n - list.length} more` : "");
+    if (!await grovy.ask(msg, "Push")) return back();
+    const working = h("p", {class: "gg-note"}, `Pushing to ${to}…`);
+    grovy.sheet(h("h2", {}, "Git"), working);
+    let r;
+    try { r = await call("push", {session, branch: d.branch, head: d.head}); }
+    catch (e) {
+      return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, "Push failed: " + e.message),
+        h("button", {class: "chip", onclick: () => back()}, "Back to Git"));
+    }
+    if (!r.repo) return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, noRepo(r)));
+    if (working.isConnected) back(`Pushed ${plural(n, "commit")} to ${r.remote}/${r.dest}.`);
   }
 
   // ---- one commit

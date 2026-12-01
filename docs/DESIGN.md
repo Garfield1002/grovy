@@ -719,7 +719,8 @@ session's own project folder, never in the folder Claude happens to be in: a clo
 must not get its command run without Claude's trust dialog. Sessions started before this existed report it after
 their next start.
 
-**Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in.
+**Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
+and does one write: pushing the current branch when the user asks (below).
 The built-in extension `extensions/git.js` uses it:
 * ⋯ → Git: a graph of recent commits (all branches, or one), with the current branch, its upstream (ahead/behind) and
   the number of changed files, and a link to the remote's web page when there is one (the remote the branch tracks,
@@ -804,6 +805,25 @@ commits are read at once (503 past that): every route holds one of the daemon's 
 plugins, until it ends, even once the page has given up on it. The changed-file count is skipped when the rest of the
 graph already took 10s. A git that fails or times out is an error (502), never "not a repository". On the page, a
 lookup that failed is tried again twice, 5s apart, since a message is drawn only once.
+
+Push (⋯ → Git, `POST /api/x/git/push`). The graph also says how many commits the current branch has that its
+upstream lacks (`ahead`/`behind`, as of the last fetch: it never fetches), or, with no upstream, that no remote branch
+has (`unpushed`), lists the newest 20 of them (`outgoing`) and where they would go (`push_to`). When there are any, the
+header shows **⬆ Push N commits**; the page lists them and asks first. The request names the branch and the commit the
+user saw, and the plugin refuses (400) unless that branch is checked out at exactly that commit, so a commit Claude made
+after the page was drawn is never pushed along unseen; it then pushes that hash, never the branch's moving tip. The
+destination comes from the repository: the branch's upstream (`branch.B.remote`/`.merge`, which must be a remote of the
+repo and a `refs/heads/` ref), else `origin` (or the only remote) under the same name, after which the upstream is
+recorded, as `push -u` would. `push.default`, `pushRemote` and refspec configs are not consulted: the explicit
+`HASH:refs/heads/DEST` means one branch only. Never `--force` of any kind: if the remote moved on, git rejects it and
+its message is shown (502). Unlike the read-only routes, push runs the user's own git config and environment (credential
+helper, ssh, `GIT_SSH_COMMAND`/`GIT_ASKPASS`: that is how it authenticates), like Overleaf below and with the same
+reasoning: it only runs in the session's folder and only on an explicit tap. Repository hooks are off
+(`core.hooksPath=/dev/null`), `GIT_TERMINAL_PROMPT=0` makes a missing credential fail at once, its deadline is 25s
+(under the 30s route deadline), `user:token@` is scrubbed from any URL in an error, and one push runs at a time. A
+hostile repository config could still name a program for the push to run (`core.sshCommand`, a remote's
+`receivepack`, a credential helper); that is accepted for a push the user asked for in a folder Claude's shell already
+runs in, as for Overleaf.
 
 Limitations: the graph keeps a lane's column for its whole length (no compaction); with many lanes they are drawn
 closer together, so the graph stays under about 180px. `--topo-order` walks the whole history unless the repo has a
@@ -945,8 +965,9 @@ git; `extensions/overleaf.js` is the UI.
   in the document pane to edit/comment/review. The two extensions stay decoupled: `overleaf.js` dispatches a window
   `grovy:open-doc` `CustomEvent` that `doc.js` listens for (there is no cross-extension call), and it only makes the
   list tappable when the doc extension is actually on (`grovy.extensions`); otherwise it points to ⋯ → Document notes.
-* **Why this plugin talks to the network and the read-only Git plugin (`plugins/git.py`) doesn't.** Git display runs
-  against any repo the user browses to, so it strips everything a hostile `.git/config` could run and never fetches.
+* **Why this plugin talks to the network and the Git plugin's display (`plugins/git.py`) doesn't.** Git display runs
+  against any repo the user browses to, so it strips everything a hostile `.git/config` could run and never fetches
+  (its one network action, Push, follows the reasoning here).
   Overleaf runs only in the session's own folder — a directory the user trusted when they started the session, the same
   trust Claude's shell already has there — so it runs the user's real git config (that's how it authenticates). It
   still runs git in a process group with a deadline that kills the whole group (a hung fetch, a waiting askpass), caps
