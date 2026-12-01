@@ -48,17 +48,55 @@ def _frontmatter(path):
     except OSError:
         return meta, ""
     if lines and lines[0].strip() == "---":
-        for i, l in enumerate(lines[1:], 1):
+        i = 1
+        while i < len(lines):
+            l = lines[i]
+            i += 1
             if l.strip() == "---":
-                body = lines[i + 1:]
+                body = lines[i:]
                 break
             k, _, v = l.partition(":")
-            meta[k.strip()] = v.strip().strip('"')
-            if meta[k.strip()] in (">", "|", ">-", "|-"):  # folded block (not parsed): use the body's first line
-                meta[k.strip()] = ""
+            v = v.strip()
+            if re.fullmatch(r"[>|][+-]?\d?[+-]?", v):  # block scalar: the indented lines that follow
+                parts = []
+                while i < len(lines) and (not lines[i].strip() or lines[i][:1] in " \t"):
+                    parts.append(lines[i].strip())
+                    i += 1
+                v = (" " if v[0] == ">" else "\n").join(p for p in parts if p)
+            meta[k.strip()] = v.strip('"')
     else:
         body = lines
     return meta, next((l.strip("# ").strip() for l in body if l.strip()), "")
+
+
+def _json(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _disabled_plugins(home, cwd):
+    """Plugins switched off in settings; project and local settings override the user's, as in Claude Code."""
+    files = [os.path.join(home, "settings.json")]
+    if cwd:
+        files += [os.path.join(cwd, ".claude", n) for n in ("settings.json", "settings.local.json")]
+    state = {}
+    for f in files:
+        ep = _json(f).get("enabledPlugins")
+        if isinstance(ep, dict):
+            state.update({k: v for k, v in ep.items() if isinstance(v, bool)})
+    return {k for k, v in state.items() if not v}
+
+
+def _plugin_applies(inst, cwd):
+    """Project/local installs only count in that project (or below it); user installs everywhere."""
+    if inst.get("scope") in (None, "user"):
+        return True
+    pp = inst.get("projectPath")
+    return bool(cwd and isinstance(pp, str) and os.path.commonpath([os.path.realpath(cwd), os.path.realpath(pp)]) == os.path.realpath(pp))
 
 
 def commands_for(cwd):
@@ -98,10 +136,13 @@ def commands_for(cwd):
             installed = json.load(f)["plugins"]
     except (OSError, ValueError, KeyError, TypeError):
         installed = {}
+    off = _disabled_plugins(home, cwd)
     for key, installs in installed.items():
+        if key in off:
+            continue
         for inst in installs if isinstance(installs, list) else []:
             root = inst.get("installPath") if isinstance(inst, dict) else None
-            if not isinstance(root, str):
+            if not isinstance(root, str) or not _plugin_applies(inst, cwd):
                 continue
             plugin = key.split("@")[0]
             pat = [("skills", "*", "SKILL.md"), ("commands", "**", "*.md")]

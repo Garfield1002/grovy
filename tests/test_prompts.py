@@ -41,18 +41,60 @@ class TestCommands(StoreCase):
         self.assertEqual(names["run"]["description"], "project run")   # project beats user beats bundled
         self.assertEqual(names["hello"]["description"], "says hi")
 
-    def test_plugin_skills(self):
+
+    def _plugins(self, installs, desc="  Fix an issue\n"):
         home = tempfile.mkdtemp(dir=TMP)
-        root = os.path.join(home, "plugins", "cache", "tarmac")
-        os.makedirs(os.path.join(root, "skills", "linear-issue"))
-        with open(os.path.join(root, "skills", "linear-issue", "SKILL.md"), "w") as f:
-            f.write("---\nname: linear-issue\ndescription: >\n  Fix an issue\n---\n# Linear\n")
+        plug = {}
+        for key, inst in installs.items():
+            root = os.path.join(home, "plugins", "cache", key)
+            os.makedirs(os.path.join(root, "skills", "linear-issue"))
+            with open(os.path.join(root, "skills", "linear-issue", "SKILL.md"), "w") as f:
+                f.write("---\nname: linear-issue\ndescription: >\n" + desc + "---\n# Linear\n")
+            plug[key] = [dict(inst, installPath=root)]
         with open(os.path.join(home, "plugins", "installed_plugins.json"), "w") as f:
-            json.dump({"plugins": {"tarmac@tarmac": [{"installPath": root}]}}, f)
+            json.dump({"plugins": plug}, f)
+        return home
+
+    def _names(self, home, cwd=None):
+        commands._cmd_cache.clear()
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
-            names = {c["name"]: c for c in commands.commands_for(self.proj)}
+            return {c["name"]: c for c in commands.commands_for(cwd or self.proj)}
+
+    def test_plugin_skills(self):
+        names = self._names(self._plugins({"tarmac@m": {"scope": "user"}}))
         self.assertEqual(names["tarmac:linear-issue"]["source"], "plugin")
-        self.assertNotEqual(names["tarmac:linear-issue"]["description"], ">")
+        self.assertEqual(names["tarmac:linear-issue"]["description"], "Fix an issue")
+
+    def test_plugin_block_scalars(self):
+        for style in (">+", "|-", ">2"):
+            meta = os.path.join(tempfile.mkdtemp(dir=TMP), "SKILL.md")
+            with open(meta, "w") as f:
+                f.write("---\ndescription: %s\n  one\n  two\nname: x\n---\n# H\n" % style)
+            m, _ = commands._frontmatter(meta)
+            self.assertEqual(m["description"].split(), ["one", "two"], style)
+            self.assertEqual(m["name"], "x")
+
+    def test_plugin_project_scope(self):
+        other = tempfile.mkdtemp(dir=TMP)
+        home = self._plugins({"p@m": {"scope": "project", "projectPath": self.proj}, "q@m": {"scope": "local", "projectPath": other}})
+        names = self._names(home)
+        self.assertIn("p:linear-issue", names)
+        self.assertNotIn("q:linear-issue", names)
+        sub = os.path.join(self.proj, "sub")
+        os.makedirs(sub, exist_ok=True)
+        self.assertIn("p:linear-issue", self._names(home, sub))
+
+    def test_plugin_disabled(self):
+        home = self._plugins({"off@m": {"scope": "user"}, "on@m": {"scope": "user"}})
+        with open(os.path.join(home, "settings.json"), "w") as f:
+            json.dump({"enabledPlugins": {"off@m": False}}, f)
+        names = self._names(home)
+        self.assertNotIn("off:linear-issue", names)
+        self.assertIn("on:linear-issue", names)
+        os.makedirs(os.path.join(self.proj, ".claude"), exist_ok=True)  # a project can re-enable it
+        with open(os.path.join(self.proj, ".claude", "settings.json"), "w") as f:
+            json.dump({"enabledPlugins": {"off@m": True}}, f)
+        self.assertIn("off:linear-issue", self._names(home))
 
     def test_allowlist(self):
         code, msg = self.store.enqueue("a", "/model opus")
