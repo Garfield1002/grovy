@@ -328,7 +328,8 @@ class TestCompletion(unittest.TestCase):
         for content, removed in ((completion.SCRIPT, True), ("# someone's own grovy completion\n", False)):
             with open(path, "w") as f:
                 f.write(content)
-            with mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError)):
+            with mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError)), \
+                    mock.patch.object(cleanup, "_unit_path", lambda n: os.path.join(TMP, n + ".service")):   # not the real ~
                 steps, why = cleanup.plan({}, False, state_existed=False)
             labels = [l for l, _ in steps]
             self.assertEqual(any("tab completion" in (l or "") for l in labels), removed, labels)
@@ -943,7 +944,8 @@ class TestGraft(unittest.TestCase):
             open(p, "w").close()
         rec = {"graft": {"trunk": "hub", "name": "pc", "key": graft.KEY}}
         with mock.patch.object(graft, "remove_on_trunk") as rm, mock.patch.object(client, "sock_request",
-                                                                                 mock.Mock(side_effect=OSError)):
+                                                                                 mock.Mock(side_effect=OSError)), \
+                mock.patch.object(cleanup, "_unit_path", lambda n: os.path.join(TMP, n + ".service")):   # not the real ~
             steps, _ = cleanup.plan(rec, False)
             labels = [l for l, _ in steps]
             self.assertIn("on hub: remove this computer (pc) and its tunnel key line", labels)
