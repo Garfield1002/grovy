@@ -84,6 +84,49 @@ class TestCommands(StoreCase):
         os.makedirs(sub, exist_ok=True)
         self.assertIn("p:linear-issue", self._names(home, sub))
 
+    def test_plugin_managed_scope_and_old_format(self):
+        home = self._plugins({"corp@m": {"scope": "managed"}, "old@m": {}})
+        path = os.path.join(home, "plugins", "installed_plugins.json")
+        with open(path) as f:
+            d = json.load(f)
+        d["plugins"]["old@m"] = d["plugins"]["old@m"][0]  # v1: a dict, not a list
+        with open(path, "w") as f:
+            json.dump(d, f)
+        names = self._names(home)
+        self.assertIn("corp:linear-issue", names)
+        self.assertIn("old:linear-issue", names)
+
+    def test_plugin_most_specific_install_wins(self):
+        home = self._plugins({"p@m": {"scope": "user"}})
+        path = os.path.join(home, "plugins", "installed_plugins.json")
+        with open(path) as f:
+            d = json.load(f)
+        proj_root = os.path.join(home, "v2")
+        os.makedirs(os.path.join(proj_root, "skills", "linear-issue"))
+        with open(os.path.join(proj_root, "skills", "linear-issue", "SKILL.md"), "w") as f:
+            f.write("---\ndescription: v2\n---\n")
+        d["plugins"]["p@m"].append({"scope": "project", "projectPath": self.proj, "installPath": proj_root})
+        with open(path, "w") as f:
+            json.dump(d, f)
+        self.assertEqual(self._names(home)["p:linear-issue"]["description"], "v2")
+
+    def test_plugin_command_named_by_path_and_literal_one_line(self):
+        home = self._plugins({"p@m": {"scope": "user"}})
+        with open(os.path.join(home, "plugins", "installed_plugins.json")) as f:
+            root = json.load(f)["plugins"]["p@m"][0]["installPath"]
+        os.makedirs(os.path.join(root, "commands"))
+        with open(os.path.join(root, "commands", "review.md"), "w") as f:
+            f.write("---\nname: cr\ndescription: |\n  a\n  b\n---\n")
+        c = self._names(home)["p:review"]
+        self.assertEqual(c["description"], "a b")
+        self.assertNotIn("p:cr", self._names(home))
+
+    def test_plugin_disabled_in_user_local_settings(self):
+        home = self._plugins({"off@m": {"scope": "user"}})
+        with open(os.path.join(home, "settings.local.json"), "w") as f:
+            json.dump({"enabledPlugins": {"off@m": False}}, f)
+        self.assertNotIn("off:linear-issue", self._names(home))
+
     def test_plugin_disabled(self):
         home = self._plugins({"off@m": {"scope": "user"}, "on@m": {"scope": "user"}})
         with open(os.path.join(home, "settings.json"), "w") as f:

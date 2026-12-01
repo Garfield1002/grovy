@@ -62,7 +62,7 @@ def _frontmatter(path):
                 while i < len(lines) and (not lines[i].strip() or lines[i][:1] in " \t"):
                     parts.append(lines[i].strip())
                     i += 1
-                v = (" " if v[0] == ">" else "\n").join(p for p in parts if p)
+                v = " ".join(p for p in parts if p)
             meta[k.strip()] = v.strip('"')
     else:
         body = lines
@@ -80,7 +80,7 @@ def _json(path):
 
 def _disabled_plugins(home, cwd):
     """Plugins switched off in settings; project and local settings override the user's, as in Claude Code."""
-    files = [os.path.join(home, "settings.json")]
+    files = [os.path.join(home, n) for n in ("settings.json", "settings.local.json")]
     if cwd:
         files += [os.path.join(cwd, ".claude", n) for n in ("settings.json", "settings.local.json")]
     state = {}
@@ -93,7 +93,7 @@ def _disabled_plugins(home, cwd):
 
 def _plugin_applies(inst, cwd):
     """Project/local installs only count in that project (or below it); user installs everywhere."""
-    if inst.get("scope") in (None, "user"):
+    if inst.get("scope") not in ("project", "local"):  # user, managed, anything newer: everywhere
         return True
     pp = inst.get("projectPath")
     return bool(cwd and isinstance(pp, str) and os.path.commonpath([os.path.realpath(cwd), os.path.realpath(pp)]) == os.path.realpath(pp))
@@ -140,8 +140,12 @@ def commands_for(cwd):
     for key, installs in installed.items():
         if key in off:
             continue
-        for inst in installs if isinstance(installs, list) else []:
-            root = inst.get("installPath") if isinstance(inst, dict) else None
+        if isinstance(installs, dict):  # older file format: one install per plugin
+            installs = [installs]
+        installs = [i for i in installs if isinstance(i, dict)] if isinstance(installs, list) else []
+        installs.sort(key=lambda i: {"local": 0, "project": 1}.get(i.get("scope"), 2))  # most specific wins
+        for inst in installs:
+            root = inst.get("installPath")
             if not isinstance(root, str) or not _plugin_applies(inst, cwd):
                 continue
             plugin = key.split("@")[0]
@@ -151,9 +155,9 @@ def commands_for(cwd):
                 for f in sorted(glob.glob(os.path.join(glob.escape(base), mid, leaf), recursive=True)):
                     meta, first = _frontmatter(f)
                     rel = os.path.relpath(f, base)
-                    n = os.path.dirname(rel) if sub == "skills" else rel[:-3]
-                    add(plugin + ":" + (meta.get("name") or n.replace(os.sep, ":")),
-                        meta.get("description") or first, "plugin")
+                    n = (meta.get("name") or os.path.dirname(rel)) if sub == "skills" else rel[:-3]  # commands: by path
+                    add(plugin + ":" + n.replace(os.sep, ":"), meta.get("description") or first, "plugin")
+            break  # one install per plugin
     out = BUILTIN_COMMANDS + sorted(found.values(), key=lambda c: c["name"])
     _cmd_cache[cwd] = (core.now(), out)
     return out
