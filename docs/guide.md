@@ -87,7 +87,8 @@ normal question in the terminal is still there.
 - **New projects:** ＋ → New project (or Alt+P) makes a blank repository or clones one into `~/dev` and starts Claude in it.
   For a clone, you see first which of its files Claude would load (some can run commands) and say whether to trust it.
 - **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
-  and diff. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
+  and diff. On a computer, a chip at the top says how your branch compares with the remote's main branch
+  (`↑3 ↓1 origin/main`: 3 commits ahead, 1 behind, as of the last fetch); tap it for the graph. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
   a link too — tap it to read that file's current contents. When the current branch has commits that aren't on its
   remote yet, the top says how many, and **⬆ Push N commits** sends them (you see the list first and confirm). A branch
   that was never pushed goes to `origin` under the same name (never onto another branch). It never force-pushes: if

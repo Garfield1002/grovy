@@ -187,6 +187,55 @@ button.gref { cursor:pointer; background:none; }
 
   grovy.menu("Git", () => showGraph(grovy.session), {sub: "Branches and recent commits", section: "Conversation"});
 
+  // ---- on a wide screen, a chip in the top bar: how HEAD relates to origin/HEAD (origin's default branch), as of the
+  // last fetch: "↑3 ↓1 origin/main", "= origin/main". Asked when a session opens and each time Claude stops working
+  // (it may have committed); tap it for the graph. Not on a phone: the top bar has no room there.
+  grovy.css(`
+.gg-top { display:inline-flex; align-items:center; gap:6px; min-height:32px; padding:0 10px; border:1px solid var(--line);
+  border-radius:99px; background:var(--card); color:var(--fg); font:13px ui-monospace,monospace; white-space:nowrap;
+  cursor:pointer; }
+.gg-top[hidden] { display:none; }
+.gg-top .up { color:var(--ok); } .gg-top .down { color:var(--warn); } .gg-top .base { color:var(--mut); }`);
+  const wide = window.matchMedia("(min-width: 1000px)");
+  const topBtn = h("button", {class: "gg-top", hidden: "", onclick: () => showGraph(grovy.session)});
+  grovy.slot("header").append(topBtn);
+  let topFor = null, topData = null, topWas = null;   // the session asked about, its answer, its last state
+  const drawTop = () => {
+    const d = topData;
+    topBtn.hidden = !(wide.matches && d && d.repo && d.base && topFor === grovy.session);
+    if (topBtn.hidden) return;
+    const where = d.branch || (d.head ? short(d.head) : "HEAD");
+    topBtn.replaceChildren(
+      ...(d.ahead ? [h("span", {class: "up"}, "↑" + d.ahead)] : []),
+      ...(d.behind ? [h("span", {class: "down"}, "↓" + d.behind)] : []),
+      ...(!d.ahead && !d.behind ? [h("span", {}, "=")] : []),
+      h("span", {class: "base"}, d.base));
+    const what = !d.ahead && !d.behind ? `is at ${d.base}`
+      : [d.ahead ? `${plural(d.ahead, "commit")} ahead of` : "", d.behind ? `${plural(d.behind, "commit")} behind` : ""]
+        .filter(Boolean).join(" and ") + ` ${d.base}`;
+    topBtn.title = `HEAD (${where}) ${what}, as of the last fetch. Tap for the graph.`;
+    topBtn.setAttribute("aria-label", topBtn.title);
+  };
+  wide.addEventListener("change", drawTop);
+  async function askTop(session) {
+    if (Date.now() < pluginOff) return;
+    let d = null;
+    try { d = await grovy.api("/api/x/git/ahead?" + new URLSearchParams({session})); }
+    catch (e) { /* an older plugin, a blip: no chip, asked again when Claude next stops */ }
+    if (grovy.session !== session) return;
+    topData = d;
+    drawTop();
+  }
+  grovy.on("route", () => { topFor = null; topData = null; topWas = null; drawTop(); });
+  grovy.on("update", st => {
+    if (!st || !st.name) return;
+    const s = st.state;
+    const ask = topFor !== st.name || (topWas === "working" && s !== "working");
+    topFor = st.name;
+    topWas = s;
+    if (ask) askTop(st.name);
+  });
+
   // ---- the graph
   // Lanes: each lane waits for one commit (the parent of the commit above). A commit takes the first lane waiting for
   // it (others waiting for it end there: a branch point); its first parent then takes over its lane, other parents

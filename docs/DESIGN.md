@@ -304,7 +304,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     keeps the last word).
   * `slot("composer")`: the place above the message box (below the reply buttons), where the context bar sits.
   * `slot("header")`: the top bar, beside the session's status pill (hidden on the home screen), where the GitHub
-    extension puts a review session's PR button. It takes no room when every element in it has `hidden` (a `:has`
+    extension puts a review session's PR button and Git its HEAD-vs-`origin/HEAD` chip (wide screens only). It takes no room when every element in it has `hidden` (a `:has`
     rule; elements hidden another way, or bare text, count as shown).
   * The open session: `session`, and `state` as a copy.
   * `draft(text)`, and `send(text)`: the Send button's request, never forced, through the send hooks.
@@ -733,6 +733,11 @@ The built-in extension `extensions/git.js` uses it:
   short), with its parents and refs as links. The message's hand-wrapped lines are joined back into paragraphs
   (list items, code blocks, headings and trailers such as `Co-Authored-By:` keep their own lines), since markdown
   here keeps line breaks and a phone would break each line twice. "Ask Claude about it" puts the commit in the message box.
+* On a wide screen (≥1000px), a chip in the top bar (`slot("header")`) says how HEAD relates to `origin/HEAD`, as of
+  the last fetch (`GET /api/x/git/ahead`): `↑3 ↓1 origin/main`, or `= origin/main`; tap it for the graph. Without
+  `refs/remotes/origin/HEAD` (a repo that was `git init`ed, then given a remote) `origin/main`, else `origin/master`,
+  stands in; with none of them, or no commit yet, no chip. It is asked when a session opens and each time it stops
+  working (Claude may have committed), never polled. Not on a phone: the bar has no room there.
 * Inline `code` in a message whose text is a branch, remote branch, tag or commit hash (7–40 hex digits, not all
   digits) of that repository becomes a link, with a small icon for its type (commit, branch, tag): a commit opens it, a ref opens the graph on it. `code` whose
   text is a path (relative to the folder Claude works in) to a file in that repository becomes a link too (a document

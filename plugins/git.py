@@ -5,7 +5,8 @@ the current branch's commits, when the user taps Push and confirms.
 Routes (behind grovy's login, called with grovy.api() from the page):
     POST /api/x/git/resolve  {session, names: [..]}  -> which names are branches, tags, commits or files of that repo
     GET  /api/x/git/graph?session=S[&ref=R][&limit=N] -> recent commits with parents and refs, HEAD, upstream, changes
-    GET  /api/x/git/commit?session=S&hash=H          -> one commit: message, author, files changed, its diff (capped)
+    GET  /api/x/git/ahead?session=S                  -> HEAD's commits ahead of / behind origin/HEAD (origin's default)
+    GET  /api/x/git/commit?session=S&hash=H         -> one commit: message, author, files changed, its diff (capped)
     GET  /api/x/git/file?session=S&path=P            -> the current contents of a file in that repo (capped)
     POST /api/x/git/push     {session, branch, head}  -> push that branch (at that commit) to its upstream, or to the
                                                         remote with the same name and set it as upstream; never forced
@@ -182,6 +183,31 @@ def ahead_behind(cwd, branch):
     if len(parts) != 2 or not all(p.isdigit() for p in parts):
         return None, None
     return int(parts[0]), int(parts[1])   # left: only on the branch (ahead); right: only upstream
+
+
+def default_branch(cwd):
+    """The full ref of origin's default branch: what refs/remotes/origin/HEAD points to, else origin/main, else
+    origin/master (a repository that was `git init`ed and then given a remote has no origin/HEAD); or None."""
+    to = git(cwd, "symbolic-ref", "-q", "--end-of-options", "refs/remotes/origin/HEAD", ok=(0, 1)).strip()
+    if to.startswith("refs/remotes/origin/"):
+        return to
+    for name in ("main", "master"):
+        full = f"refs/remotes/origin/{name}"
+        if git(cwd, "rev-parse", "-q", "--verify", "--end-of-options", full + "^{commit}", ok=(0, 1)).strip():
+            return full
+    return None
+
+
+def against_default(cwd):
+    """How HEAD relates to origin's default branch, as of the last fetch: {base: "origin/main", ahead, behind}, or
+    {base: None} when there is no such branch or no commit yet."""
+    base = default_branch(cwd)
+    if not base:
+        return {"base": None}
+    parts = git(cwd, "rev-list", "--left-right", "--count", "--end-of-options", f"HEAD...{base}", ok=(0, 128)).split()
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return {"base": None}   # 128: HEAD has no commit yet
+    return {"base": base[len("refs/remotes/"):], "ahead": int(parts[0]), "behind": int(parts[1])}
 
 
 class NoRemote(BadRequest):
@@ -615,6 +641,12 @@ def setup(grovy):
                 # status is the slowest part on a big tree: skipped when the rest took long (the route has 30s)
                 "changes": changes(cwd) if time.monotonic() - started < TIMEOUT else None,
                 "remote": remote(cwd, branch)}
+
+    @grovy.route("GET", "ahead")
+    @answer
+    def ahead(cwd, args):
+        h, branch = head(cwd)
+        return dict(against_default(cwd), head=h, branch=branch)
 
     # Two taps, or two pages, must not push at once.
     push_lock = threading.Lock()

@@ -648,6 +648,39 @@ class TestGitPlugin(StoreCase):
                 "url": d.get("push_url")}
         return self.call("POST", "push", {k: v for k, v in dict(args, **over).items() if v is not None})
 
+    def test_ahead_of_origin_head(self):
+        # no remote: nothing to compare with
+        self.assertEqual(self.call("GET", "ahead", {"session": "a"})[1],
+                         {"repo": True, "base": None, "head": self.merge, "branch": "main"})
+        # git init + remote add, fetched: no origin/HEAD, origin/main stands in
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        d = self.call("GET", "ahead", {"session": "a"})[1]
+        self.assertEqual((d["base"], d["ahead"], d["behind"]), ("origin/main", 3, 0))
+        # origin/HEAD names the default branch, whatever it is called; HEAD on another branch, behind it too
+        self.git("update-ref", "refs/remotes/origin/trunk", self.merge)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+        self.git("checkout", "-q", "-b", "fix", self.first)
+        self.git("commit", "-q", "--allow-empty", "-m", "Fix")
+        d = self.call("GET", "ahead", {"session": "a"})[1]
+        self.assertEqual((d["base"], d["ahead"], d["behind"], d["branch"]), ("origin/trunk", 1, 3, "fix"))
+        self.git("checkout", "-q", "--detach", self.merge)
+        d = self.call("GET", "ahead", {"session": "a"})[1]
+        self.assertEqual((d["base"], d["ahead"], d["behind"], d["branch"]), ("origin/trunk", 0, 0, None))
+        self.assertEqual(self.call("GET", "ahead", {"session": "b"})[1], {"repo": False})
+        self.assertEqual(self.call("GET", "ahead", {"session": "zz"})[0], 404)
+
+    def test_ahead_without_commits(self):
+        empty = tempfile.mkdtemp(dir=TMP)
+        self.git("init", "-q", cwd=empty)
+        self.git("remote", "add", "origin", "https://example.invalid/x.git", cwd=empty)
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = empty
+        self.assertEqual(self.call("GET", "ahead", {"session": "a"})[1],
+                         {"repo": True, "base": None, "head": None, "branch": "master"})
+        self.git("fetch", "-q", self.repo, "main:refs/remotes/origin/main", cwd=empty)
+        d = self.call("GET", "ahead", {"session": "a"})[1]
+        self.assertEqual((d["base"], d["head"]), (None, None))   # HEAD has no commit: nothing to count
+
     def test_graph_counts_commits_to_push(self):
         bare = self.add_remote()
         d = self.call("GET", "graph", {"session": "a"})[1]
