@@ -7,7 +7,7 @@ from _base import StoreCase, ev  # noqa: F401
 import importlib.util
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 d = os.environ["FAKEGH"]
 stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
 with open(os.path.join(d, "log.jsonl"), "a") as f:
@@ -15,6 +15,7 @@ with open(os.path.join(d, "log.jsonl"), "a") as f:
 rules = json.load(open(os.path.join(d, "rules.json")))
 for r in rules:
     if all(m in sys.argv[1:] for m in r["match"]):
+        time.sleep(r.get("sleep", 0))   # GitHub's round trip
         sys.stdout.write(r.get("out", "") if isinstance(r.get("out", ""), str) else json.dumps(r["out"]))
         sys.stderr.write(r.get("err", ""))
         sys.exit(r.get("code", 0))
@@ -190,8 +191,8 @@ class GithubCase(StoreCase):
         with open(os.path.join(self.fake, "rules.json"), "w") as f:
             json.dump(self.rules, f)
 
-    def rule(self, match, out="", code=0, err=""):
-        self.rules.insert(0, {"match": match, "out": out, "code": code, "err": err})
+    def rule(self, match, out="", code=0, err="", sleep=0):
+        self.rules.insert(0, {"match": match, "out": out, "code": code, "err": err, "sleep": sleep})
         self.write_rules()
 
     def calls(self):
@@ -678,6 +679,61 @@ class TestGithubReviews(GithubCase):
         self.assertEqual([x["number"] for x in r["review_requested"]], [1])
         self.assertEqual([x["number"] for x in r["projects"]], [2])
         self.assertEqual(r["projects"][0]["repo"], "github.com/acme/widget")
+
+
+class TestGithubSpeed(GithubCase):
+    """Most of a route's time is GitHub's round trips: independent gh commands run together, not one after another."""
+
+    def test_together_runs_at_once_keeps_order_deadline_and_error(self):
+        t = time.monotonic()
+        self.assertEqual(self.mod.together(lambda: time.sleep(0.4) or 1, lambda: time.sleep(0.4) or 2,
+                                           lambda: time.sleep(0.4) or 3), [1, 2, 3])
+        self.assertLess(time.monotonic() - t, 1.0)
+        self.mod.DEADLINE.at = time.monotonic() + 5
+        try:
+            left = self.mod.together(self.mod.time_left, self.mod.time_left)
+        finally:
+            self.mod.DEADLINE.at = None
+        self.assertTrue(all(3 < x <= 5 for x in left), left)   # the caller's deadline, not a fresh TIMEOUT
+
+        def bad():
+            raise self.mod.GhError("no")
+        with self.assertRaises(self.mod.GhError):
+            self.mod.together(lambda: 1, bad)
+
+    def test_pr_view_asks_github_in_parallel(self):
+        self.rule(["pr", "view", "7", "--json"], {"number": 7, "state": "OPEN", "headRefOid": HEAD}, sleep=0.8)
+        self.rule(["repo", "view"], {"squashMergeAllowed": True}, sleep=0.8)
+        self.rule(["api", "--hostname"], [], sleep=0.8)
+        self.rule(["api", "--hostname", "github.com", "user"], {"login": "me"}, sleep=0.8)
+        t = time.monotonic()
+        r = self.ok("GET", "pr", repo="acme/widget", number="7")
+        self.assertLess(time.monotonic() - t, 2.0)   # one after another: 3.2 s and more
+        self.assertEqual((r["viewer"], r["methods"], r["local"]), ("me", ["squash"], True))
+
+    def test_inbox_searches_in_parallel(self):
+        self.rule(["search", "prs", "--review-requested=@me"], [], sleep=0.8)
+        self.rule(["search", "prs", "--repo=acme/widget"],
+                  [{"number": 2, "title": "S", "repository": {"nameWithOwner": "acme/widget"}}], sleep=0.8)
+        t = time.monotonic()
+        r = self.ok("GET", "inbox")
+        self.assertLess(time.monotonic() - t, 1.5)
+        self.assertEqual([x["number"] for x in r["projects"]], [2])
+
+    def test_views_reuse_the_projects_but_merge_doesnt(self):
+        self.rule(["search", "prs"], [])
+        self.rule(["pr", "view", "7", "--json", self.mod.PR_FIELDS], {"number": 7, "state": "OPEN", "headRefOid": HEAD})
+        self.rule(["repo", "view"], {})
+        self.rule(["api", "--hostname"], [])
+        real, n = self.store.issue_projects, []
+        with mock.patch.object(self.store, "issue_projects", lambda: n.append(1) or real()):
+            self.ok("GET", "inbox")
+            self.ok("GET", "pr", repo="acme/widget", number="7")
+            self.assertEqual(len(n), 1)
+            self.rule(["pr", "merge"], "")
+            self.pr_view(HEAD, state="MERGED")
+            self.ok("POST", "merge", repo="acme/widget", number=7, method="squash", head=HEAD)
+            self.assertEqual(len(n), 2)   # what acts reads them afresh
 
 
 class TestPluginIssueApi(GithubCase):

@@ -56,6 +56,8 @@ DRAFT_COMMENTS_MAX = 100      # line comments in a draft
 PROJECTS_MAX = 40             # repositories searched for the inbox
 SEARCH_CHUNK = 8              # repositories per search query (GitHub caps a query's length and operators)
 CHECK_MAX = 10                # review sessions checked (merged/closed?) per inbox load
+PARALLEL_MAX = 6              # gh commands one request runs at once
+PROJECTS_TTL = 60             # seconds the projects' repositories are remembered for the inbox and a PR's view
 BUSY_MAX = 3                  # requests at once (each holds one of the daemon's shared plugin route slots)
 NUMBER_RE = re.compile(r"[1-9][0-9]{0,9}")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -203,6 +205,39 @@ def run(argv, cwd, stdin=None, limit=OUT_MAX, git=False, allow_cut=False):
             return -1, "", f"{os.path.basename(argv[0])}: more output than grovy reads ({limit} bytes)", True
         return ((0 if cut else code), out.decode("utf-8", "replace"),
                 err.read(4096).decode("utf-8", "replace").strip(), cut)
+
+
+def together(*fns, limit=PARALLEL_MAX):
+    """Call fns at once, each on a thread of its own (at most `limit` at a time) that shares this thread's deadline:
+    their results, in order. Each command has its own deadline, so this ends; the first error is raised after all
+    ended. Most of a route's time is waiting for GitHub, so independent commands go together."""
+    at = getattr(DEADLINE, "at", None)
+    results, errors = [None] * len(fns), [None] * len(fns)
+    slots = threading.BoundedSemaphore(limit)
+
+    def one(i, fn):
+        DEADLINE.at = at
+        try:
+            results[i] = fn()
+        except Exception as e:
+            errors[i] = e
+        finally:
+            DEADLINE.at = None
+            slots.release()
+    if len(fns) == 1:
+        return [fns[0]()]
+    threads = []
+    for i, fn in enumerate(fns):
+        slots.acquire()
+        t = threading.Thread(target=one, args=(i, fn), daemon=True, name="github-together")
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    for e in errors:
+        if e is not None:
+            raise e
+    return results
 
 
 def git(cwd, *args):
@@ -479,10 +514,23 @@ def setup(grovy):
         reviews()
         return closed, left
 
-    def project_for(repo):
+    known = {"at": None, "list": []}   # the projects and their repositories, as project_repos() last found them
+    known_lock = threading.Lock()
+
+    def project_repos(fresh=True):
+        """[(project, its GitHub repository or None)] of the user's projects. Listing them runs git in every trusted
+        folder, so the views (the inbox, a PR) reuse a list up to PROJECTS_TTL s old; what acts (ask, merge) doesn't."""
+        with known_lock:
+            if not fresh and known["at"] is not None and time.monotonic() - known["at"] < PROJECTS_TTL:
+                return list(known["list"])
+        found = [(p, repo_of(p["path"])) for p in grovy.projects()]
+        with known_lock:
+            known.update(at=time.monotonic(), list=found)
+        return list(found)
+
+    def project_for(repo, fresh=True):
         """The trusted project whose remote is this repository (its folder and remote name), or None."""
-        for p in grovy.projects():
-            r = repo_of(p["path"])
+        for p, r in project_repos(fresh):
             if same(r, repo):
                 return dict(p, remote=r["remote"])
         return None
@@ -545,41 +593,37 @@ def setup(grovy):
         at a later check). No polling: this runs when the user opens the inbox."""
         rv = list(reviews().items())
         random.shuffle(rv)   # more than CHECK_MAX: a different few each time
-        for name, v in rv[:CHECK_MAX]:
-            if time_left() < 15:   # leave the inbox's own searches their time
-                break
-            r = parse_repo(v.get("repo"))
-            if not r:
-                continue
+
+        def check(name, r, n):
             try:
-                st = gh(r, "pr", "view", str(v.get("number")), "--json", "state")
+                st = gh(r, "pr", "view", str(n), "--json", "state")
             except GhError:
-                continue
+                return
             if isinstance(st, dict) and st.get("state") in ("MERGED", "CLOSED"):
                 grovy.close_issue(name, idle_only=True)
+        together(*[lambda name=name, r=parse_repo(v.get("repo")), n=v.get("number"): check(name, r, n)
+                   for name, v in rv[:CHECK_MAX] if parse_repo(v.get("repo"))], limit=3)
         reviews()
 
     @grovy.route("GET", "inbox")
     @answer
     def inbox(_, args):
-        check_reviews()
-        asked = gh(None, "search", "prs", "--review-requested=@me", "--state=open", f"--limit={LIST_MAX}",
-                   "--json", SEARCH_FIELDS) or []
-        review_requested = [short_pr(p) for p in asked if isinstance(p, dict)]
-        seen = {(x["repo"] or "").lower() + f"#{x['number']}" for x in review_requested}
         repos, other_hosts = [], []
-        for p in grovy.projects():
-            r = repo_of(p["path"])
-            if not r or any(same(r, x) for x in repos):
+        for _, r in project_repos(fresh=False):
+            if not r or any(same(r, x) for x in repos + other_hosts):
                 continue
             (repos if r["host"] == "github.com" else other_hosts).append(r)
         repos = repos[:PROJECTS_MAX]
-        found = []
-        for i in range(0, len(repos), SEARCH_CHUNK):
-            chunk = repos[i:i + SEARCH_CHUNK]
-            res = gh(None, "search", "prs", "--state=open", f"--limit={SEARCH_MAX}", "--json", SEARCH_FIELDS,
-                     *[f"--repo={r['owner']}/{r['name']}" for r in chunk]) or []
-            found += [short_pr(p) for p in res if isinstance(p, dict)]
+        # The lazy check and every search at once: each search takes GitHub a second or two.
+        searches = [lambda chunk=repos[i:i + SEARCH_CHUNK]: gh(
+            None, "search", "prs", "--state=open", f"--limit={SEARCH_MAX}", "--json", SEARCH_FIELDS,
+            *[f"--repo={r['owner']}/{r['name']}" for r in chunk]) or [] for i in range(0, len(repos), SEARCH_CHUNK)]
+        _, asked, *results = together(
+            check_reviews, lambda: gh(None, "search", "prs", "--review-requested=@me", "--state=open",
+                                      f"--limit={LIST_MAX}", "--json", SEARCH_FIELDS) or [], *searches)
+        review_requested = [short_pr(p) for p in asked if isinstance(p, dict)]
+        seen = {(x["repo"] or "").lower() + f"#{x['number']}" for x in review_requested}
+        found = [short_pr(p) for res in results for p in res if isinstance(p, dict)]
         projects = [x for x in found if (x["repo"] or "").lower() + f"#{x['number']}" not in seen]
         projects.sort(key=lambda x: x["updated"] or "", reverse=True)
         sessions = {}
@@ -594,8 +638,9 @@ def setup(grovy):
     @grovy.route("GET", "prs")
     @lambda fn: answer(fn, session_only=True)
     def prs(r, args):
-        info = gh(None, "repo", "view", full(r), "--json", REPO_FIELDS) or {}   # takes the repository as an argument
-        items = gh(r, "pr", "list", "--state", "open", "--limit", str(LIST_MAX), "--json", LIST_FIELDS) or []
+        info, items = together(   # `repo view` takes the repository as an argument
+            lambda: gh(None, "repo", "view", full(r), "--json", REPO_FIELDS) or {},
+            lambda: gh(r, "pr", "list", "--state", "open", "--limit", str(LIST_MAX), "--json", LIST_FIELDS) or [])
         out = []
         for p in items if isinstance(items, list) else []:
             _, counts = checks(p.get("statusCheckRollup"))
@@ -610,10 +655,13 @@ def setup(grovy):
     @answer
     def pr(r, args):
         n = number(args)
-        p = gh(r, "pr", "view", n, "--json", PR_FIELDS) or {}
-        info = gh(None, "repo", "view", full(r), "--json", REPO_FIELDS) or {}
-        inline = gh(None, "api", "--hostname", r["host"],
-                    f"repos/{r['owner']}/{r['name']}/pulls/{n}/comments?per_page=100") or []
+        p, info, inline, me, local = together(
+            lambda: gh(r, "pr", "view", n, "--json", PR_FIELDS) or {},
+            lambda: gh(None, "repo", "view", full(r), "--json", REPO_FIELDS) or {},
+            lambda: gh(None, "api", "--hostname", r["host"],
+                       f"repos/{r['owner']}/{r['name']}/pulls/{n}/comments?per_page=100") or [],
+            lambda: viewer(r["host"]),
+            lambda: bool(project_for(r, fresh=False)))
         items, counts = checks(p.get("statusCheckRollup"))
         files = p.get("files") or []
         comments = p.get("comments") or []
@@ -654,8 +702,8 @@ def setup(grovy):
                 "merged": p.get("mergedAt"), "closed": p.get("closedAt"),
                 "draft_review": draft, "methods": methods, "method": last if last in methods else
                 (methods[0] if methods else None), "delete_branch": bool(info.get("deleteBranchOnMerge")),
-                "permission": info.get("viewerPermission"), "viewer": viewer(r["host"]), "sessions": sessions_of(r, n), "closed_sessions": closed,
-                "local": bool(project_for(r))}
+                "permission": info.get("viewerPermission"), "viewer": me, "sessions": sessions_of(r, n), "closed_sessions": closed,
+                "local": local}
 
     @grovy.route("GET", "diff")
     @answer

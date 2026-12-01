@@ -1008,8 +1008,14 @@ review session, opens its PR.
   upstream, then github, then origin, then the only one, as gh picks) or from the page as `HOST/OWNER/NAME`, whose
   parts are checked (no leading `-`, no `..`). A PR number must be a positive integer. Each command has a deadline that
   kills its whole process group, and output is capped (the diff at 300 KB, shown as cut short); a route's commands
-  share 27 s of its 30, so a slow network gives an error, not a late answer (the inbox's lazy check yields first).
+  share 27 s of its 30, so a slow network gives an error, not a late answer.
   Output cut at a cap is a failure, never a shorter answer, except for the diff, which says it was cut.
+* **Speed.** A route's time is GitHub's round trips (a search takes 1–2 s, any other call about 0.5 s), so a route's
+  independent gh commands run at once (`together`, at most 6, each with the route's deadline; the first error fails the
+  route once all ended): the inbox's searches and lazy check, a PR's view/repository/inline comments/login, `prs`'s
+  two. The page asks for a PR's diff alongside the PR, not after it. Listing the projects' repositories runs git in
+  every trusted folder (~0.6 s), so the inbox and a PR's view reuse a list up to 60 s old; `ask` and `merge` read it
+  afresh.
 * **Inbox.** Two searches: PRs whose review is requested from the user, and open PRs on the github.com repositories of
   the user's projects (the trusted folders ＋ → New issue offers; repositories on other hosts are listed as not searched;
   GitHub caps a query's length, so they're searched 8 at a time, 40 at most). A PR in both shows once. No badge and no

@@ -219,17 +219,20 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."),
       ext(opts.url, "Open on GitHub") || "");
     const marker = loading(title);
+    // The diff is asked for at once, alongside the PR rather than after it: each is a round trip to GitHub.
+    const diff = get("diff", Object.assign({number}, ctx));
+    diff.catch(() => {});   // shown (or dropped) by drawPR
     let p;
     try { p = await get("pr", Object.assign({number}, ctx)); }
     catch (e) { return show(marker, title, note(offMsg(e), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
     if (p.repo === null) return show(marker, title, note(NO_FOLDER));
     if (!p.repo || !p.repo.full) return show(marker, title, note(NO_REPO));
     if (!marker.isConnected) return;
-    drawPR({repo: p.repo.full}, number, p, opts.flash, opts.focus);
+    drawPR({repo: p.repo.full}, number, p, opts.flash, opts.focus, diff);
   }
 
   // focus: "review" or "merge" scrolls the pane to that box as it opens (the quick actions of a review session)
-  function drawPR(ctx, number, p, flash, focus) {
+  function drawPR(ctx, number, p, flash, focus, diff) {
     // ctx names the repository outright from here on (a review session can end while the pane is open)
     let draft = Object.assign({body: "", comments: [], version: 0}, p.draft_review || {});
     const open = p.state === "OPEN";
@@ -245,8 +248,10 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const root = h("div", {});
     const reload = async message => {
       let q;
+      const again = get("diff", Object.assign({number}, ctx));
+      again.catch(() => {});
       try { q = await get("pr", Object.assign({number}, ctx)); } catch (e) { return root.isConnected && say(e.message, "bad"); }
-      if (root.isConnected) drawPR(ctx, number, q, message);
+      if (root.isConnected) drawPR(ctx, number, q, message, undefined, again);
     };
     // Buttons that act are disabled while one action runs.
     const actions = [];
@@ -497,7 +502,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     async function loadDiff() {
       diffBox.replaceChildren(note("Loading the diff…"));
       let r;
-      try { r = await get("diff", Object.assign({number}, ctx)); } catch (e) { return diffBox.replaceChildren(note(e.message, "gh-warn")); }
+      try { r = await (diff || get("diff", Object.assign({number}, ctx))); } catch (e) { return diffBox.replaceChildren(note(e.message, "gh-warn")); }
       if (!root.isConnected) return;
       const files = parseDiff(r.diff || "");
       diffBox.replaceChildren(h("div", {class: "gh-sec"}, "Files · " + (p.changed_files || files.length)),
