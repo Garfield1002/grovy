@@ -19,9 +19,7 @@ BUILTIN_COMMANDS = [{"name": "clear", "description": "Start a new conversation (
 # Skills Claude Code ships with: not on disk, so they'd otherwise be refused. Like any skill they fire UserPromptSubmit.
 BUNDLED_SKILLS = {"code-review": "Review the current diff or a PR for bugs", "simplify": "Review changed code for "
                   "reuse and simplification, then fix it", "loop": "Run a prompt on a recurring interval",
-                  "schedule": "Create or manage scheduled cloud agents", "claude-api": "Help with the Claude API / SDK",
-                  "run": "Launch the app to see a change working", "update-config": "Change Claude Code settings",
-                  "keybindings-help": "Customize keyboard shortcuts",
+                  "run": "Launch the app to see a change working", "keybindings-help": "Customize keyboard shortcuts",
                   "fewer-permission-prompts": "Allowlist common read-only commands"}
 _cmd_cache = {}
 # Claude Code built-ins (and common aliases) that open menus or act outside the conversation.
