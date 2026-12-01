@@ -1058,7 +1058,8 @@ review session, opens its PR.
   polling), its review sessions are closed — but only an idle one: a session mid-turn or waiting on the user is left
   and closed at a later check. Finish issue doesn't apply to them (`issue.tag`); ⋯ → GitHub → Close ends one by hand.
 * **Review session shortcuts.** In a session the plugin started (`issue.tag` "github"), the page asks `review_of`
-  (the plugin's own `reviews.json`, no gh call) once per visit: a `#N` button in the header slot opens the PR, and
+  (the plugin's own `reviews.json`, no gh call) once per visit (again after 30 s if that failed; its "not found",
+  from a daemon still running an older plugin, doesn't mark the plugin missing): a `#N` button in the header slot opens the PR, and
   while Claude is idle (`accepts_input`) Post review / Merge above the message box open the PR pane scrolled to that
   box. They only open the pane: posting and merging still go through its confirms.
 * **Merge.** Only the methods the repository allows; the default is the last one used on that repository

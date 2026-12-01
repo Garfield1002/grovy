@@ -970,15 +970,19 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
 const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t)};
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
 const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [];
-let session = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
+let session = null, cur = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
+let gate = null;   // a promise the next review_of answer waits on, so a test can change things mid-lookup
 const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); },
-  get session() { return session; }, slot: n => slots[n], on(n, fn) { (on[n] ||= []).push(fn); },
-  api(path) { calls.push(path); return path.startsWith("/api/x/github/review_of") ? Promise.resolve(reply)
-    : Promise.reject(new Error("no")); },
+  get session() { return session; }, get state() { return cur; }, slot: n => slots[n], on(n, fn) { (on[n] ||= []).push(fn); },
+  api(path) { calls.push(path);
+    if (!path.startsWith("/api/x/github/review_of")) return Promise.reject(new Error("no"));
+    const r = reply, g = gate; gate = null;
+    return (g || Promise.resolve()).then(() => r instanceof Error ? Promise.reject(r) : r); },
   extension(name, setup) { setup(grovy); }};
 const top = () => slots.header.kids[0], quick = () => slots.composer.kids[0];
 const go = name => { session = name; on.route.forEach(f => f(name)); };
-const update = s => Promise.all(on.update.map(f => f(s)));
+const update = s => { cur = s; return Promise.all(on.update.map(f => f(s))); };
+const tick = () => new Promise(r => setTimeout(r, 0));
 """
 
     def run_gh(self, body):
@@ -1022,6 +1026,39 @@ const update = s => Promise.all(on.update.map(f => f(s)));
             self.assertIn("number=4", path)
             self.assertIn("session=review-widget-4", path)
         self.assertEqual(r["other"], [True, True])
+
+    def test_lookup_races_and_failures(self):
+        """Review: the buttons took Claude's state from before the lookup; a failed lookup was never retried; and an
+        older plugin's "not found" for review_of switched the whole GitHub extension off for a minute."""
+        r = self.run_gh(r"""
+  const out = {}, rv = name => ({name, accepts_input: false, issue: {tag: "github"}});
+  // Claude stops while the lookup is on its way: the buttons follow the state now
+  let open; gate = new Promise(r => { open = r; });
+  go("review-a"); const pending = update(rv("review-a"));
+  await update(Object.assign(rv("review-a"), {accepts_input: true}));
+  open(); await pending;
+  out.idleDuringLookup = quick().hidden;
+  // an answer arriving after you've left shows nothing in the next session
+  gate = new Promise(r => { open = r; });
+  go("review-b"); const late = update(rv("review-b"));
+  go("plain"); cur = {name: "plain", issue: null}; open(); await late;
+  out.lateShown = !top().hidden;
+  // an older plugin: "not found". Nothing shown, and the extension still works: the next PR opens through the plugin
+  reply = new Error("not found");
+  go("review-c"); await update(rv("review-c"));
+  out.afterFailure = top().hidden;
+  reply = {review_of: {repo: "github.com/acme/widget", number: "9"}};
+  await update(rv("review-c"));   // asked again only after a pause
+  out.retriedAtOnce = !top().hidden;
+  go("review-d"); await update(rv("review-d"));
+  calls.length = 0; top().click(); await tick();
+  out.prCalled = calls.some(c => c.startsWith("/api/x/github/pr?"));
+  console.log(JSON.stringify(out));""")
+        self.assertFalse(r["idleDuringLookup"])
+        self.assertFalse(r["lateShown"])
+        self.assertTrue(r["afterFailure"])
+        self.assertFalse(r["retriedAtOnce"])
+        self.assertTrue(r["prCalled"])
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

@@ -367,6 +367,15 @@ class TestGithubRoutes(GithubCase):
         self.assertEqual(len(self.calls()), before)
         self.ok("POST", "close", session=name)
         self.assertIsNone(self.ok("GET", "review_of", session=name)["review_of"])
+        # a damaged entry isn't passed on
+        for bad in (7, "07", None):
+            name = self.ok("POST", "ask", repo="acme/widget", number=7, head=sha)["started"]
+            with open(os.path.join(self.state, "plugins", "github", "reviews.json")) as f:
+                rv = json.load(f)
+            rv[name]["number"] = bad
+            with open(os.path.join(self.state, "plugins", "github", "reviews.json"), "w") as f:
+                json.dump(rv, f)
+            self.assertIsNone(self.ok("GET", "review_of", session=name)["review_of"], bad)
 
     def test_diff_cut_is_reported(self):
         """Review: the cut was judged in characters after decoding, so a multi-byte diff could be cut unreported."""

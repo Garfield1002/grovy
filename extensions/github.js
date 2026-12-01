@@ -514,9 +514,13 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     grovy.sheet({pane: true}, root);
     const target = focus === "review" ? reviewBox : focus === "merge" ? mergeBox : null;
     if (target) target.scrollIntoView({block: "start"});   // no focus: on a phone it would pop the keyboard over it
-    else if (focus) say(focus === "review" ? "This PR is " + (p.state || "").toLowerCase() + ": there's no review to post."
-      : !open ? "This PR is " + (p.state || "").toLowerCase() + ": there's nothing to merge."
-      : "You can't merge it from here" + (p.permission ? " (your access: " + p.permission.toLowerCase() + ")." : "."), "bad");
+    else if (focus) {   // say why the box isn't there
+      const st = (p.state || "").toLowerCase();
+      say(!open ? `This PR is ${st}: there's nothing to ${focus === "review" ? "review" : "merge"}.`
+        : !p.head_sha ? "grovy couldn't read the PR's head commit: refresh, or open it on GitHub."
+        : !canWrite ? "You can't merge it from here" + (p.permission ? " (your access: " + p.permission.toLowerCase() + ")." : ".")
+        : "GitHub allows no merge method grovy can use on this repository.", "bad");
+    }
     loadDiff();
   }
 
@@ -613,12 +617,14 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   // Post review / Merge just above the message box, each opening the PR at that box. Nothing is posted or merged
   // from here: the pane's own buttons still ask first.
   grovy.css(`
-.gh-top { display:inline-flex; align-items:center; gap:2px; border:1px solid var(--line); background:var(--card); border-radius:99px;
-  padding:3px 10px; font-size:13px; font-weight:600; color:var(--fg); min-height:32px; white-space:nowrap; }
+.gh-top { display:inline-flex; align-items:center; border:0; background:none; padding:0 4px; font-size:13px; font-weight:600;
+  color:var(--fg); min-height:32px; white-space:nowrap; }
 .gh-quick { display:flex; gap:8px; margin:0 0 8px; }
 .gh-quick[hidden], .gh-top[hidden] { display:none; }
 .gh-quick .btn { flex:1; min-height:38px; font-size:13px; }`);
-  let rv = null, asked = null;   // rv: {session, number} when the open session is a review session; asked: looked up
+  // rv: {session, number} when the open session is a review session; asked: the session looked up (or being looked up)
+  // this visit; retryAt: after a failed lookup, when to ask again
+  let rv = null, asked = null, retryAt = 0;
   const openRv = focus => { if (rv && rv.session === grovy.session) openPR({session: rv.session}, rv.number, {focus}); };
   const topLabel = h("span", {});
   const topBtn = grovy.tip(h("button", {class: "gh-top", hidden: "", onclick: () => openRv()}, prGlyph({state: "OPEN"}), topLabel),
@@ -628,21 +634,28 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   const quick = h("div", {class: "gh-quick", hidden: ""}, quickBtn("Post review", "allow", "review"), quickBtn("Merge", "", "merge"));
   grovy.slot("composer").append(quick);
   const hideAll = () => { rv = null; topBtn.hidden = true; quick.hidden = true; };
-  grovy.on("route", () => { hideAll(); asked = null; });
+  grovy.on("route", () => { hideAll(); asked = null; retryAt = 0; });
   grovy.on("update", async s => {
     // only a session this plugin started (issue.tag) is asked about, once per visit
     if (!s || !s.issue || s.issue.tag !== "github") return hideAll();
     if (rv && rv.session === s.name) { quick.hidden = !s.accepts_input; return; }
-    if (asked === s.name || Date.now() < pluginOff) return;
+    if (asked === s.name || Date.now() < retryAt) return;
     asked = s.name;
     let r;
-    try { r = await call("review_of?" + new URLSearchParams({session: s.name})); } catch (e) { return; }
+    // grovy.api, not call(): a daemon running an older plugin (not restarted yet, or a peer's) answers "not found",
+    // which must not mark the whole plugin missing
+    try { r = await grovy.api("/api/x/github/review_of?" + new URLSearchParams({session: s.name})); }
+    catch (e) {   // busy, a network blip, an older plugin: ask again at a later update
+      if (asked === s.name) { asked = null; retryAt = Date.now() + 30000; }
+      return;
+    }
     const of = r && r.review_of;
     if (!of || grovy.session !== s.name) return;
     rv = {session: s.name, number: of.number};
     topLabel.textContent = "#" + of.number;
     topBtn.hidden = false;
-    quick.hidden = !s.accepts_input;
+    const now = grovy.state;   // the state now, not the one the lookup started from: Claude may have stopped meanwhile
+    quick.hidden = !(now && now.name === s.name && now.accepts_input);
   });
 
   grovy.menu("GitHub", openRepo, {section: "Conversation", sub: "This repository's pull requests"});
