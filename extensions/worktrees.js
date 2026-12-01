@@ -122,7 +122,7 @@ grovy.extension("worktrees", grovy => {
     if (k.uncommitted === "unknown") lost.push("git can't say whether there is uncommitted work: assume there is");
     else if (k.uncommitted) lost.push(`${n(k.uncommitted, "uncommitted file is", "uncommitted files are")} deleted for good`);
     if (k.ignored === "unknown") lost.push("git can't list the ignored files (.env, local data...) here: they are deleted too");
-    else if (k.ignored) lost.push(`${n(k.ignored, "ignored file (.env, local data...) is", "ignored files (.env, local data...) are")} deleted for good`);
+    else if (k.ignored) lost.push(`${n(k.ignored, "ignored file or folder (.env, node_modules...) is", "ignored files or folders (.env, node_modules...) are")} deleted for good`);
     if (k.detached) lost.push(`${n(k.detached, "commit exists", "commits exist")} only here, on a detached HEAD: no branch keeps them, they are lost`);
     if (k.unmerged) lost.push(`${n(k.unmerged, "commit exists", "commits exist")} only here (kept on the branch ${c.branch}, which stays)`);
     for (const s of c.sessions) lost.push(`session ${s} is running here and will be stopped`);
@@ -134,7 +134,7 @@ grovy.extension("worktrees", grovy => {
       go.disabled = true; note.className = "note"; note.textContent = "Removing…";
       try {
         for (const s of c.sessions) await grovy.api(`/api/sessions/${encodeURIComponent(s)}/kill`, {});
-        const r = await api("remove", {path: w.path, confirm: c.risks, delete_branch: canDelete && tick.checked});
+        const r = await api("remove", {path: w.path, confirm: c.risks, seen: c.seen, delete_branch: canDelete && tick.checked});
         grovy.say(`Removed ${w.name}.` + (canDelete && tick.checked && r.branch_kept ? ` The branch ${r.branch} was kept: ${r.branch_kept}` : ""));
         reshow(folder, ctx);
       } catch (e) { go.disabled = false; note.className = "errline"; note.textContent = e.message; }

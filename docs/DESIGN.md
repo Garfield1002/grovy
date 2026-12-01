@@ -1054,12 +1054,14 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     `GIT_*`, no optional locks, `core.fsmonitor` off, its own process group killed at the deadline; `dirty()` also
     refuses to run `git status` in a repo whose own config defines a filter.
   * *Removing.* `check` lists what is at risk (`risks`): uncommitted files (`git status`; `"unknown"` when git fails or
-    the repo has its own filter: unknown is never clean), ignored files, which removal deletes too (`ignored`, minus
-    the untouched copies of `.worktreeinclude`'s files; also `"unknown"` on failure), commits that are on no branch of
+    the repo has its own filter: unknown is never clean), ignored files and folders, which removal deletes too (`ignored`,
+    `ls-files --directory` so a wholly ignored `node_modules/` counts once; minus the untouched copies of
+    `.worktreeinclude`'s files, a copied folder being walked for what changed in it; also `"unknown"` on failure), commits that are on no branch of
     the main line and no remote (`unmerged`, or `detached` on a detached HEAD, where no branch keeps them), and sessions
     running there (by their current folder or the one they started in). The sheet shows them; a tap on *Remove* is the
     consent, for that one removal only: it stops the sessions (`kill`), then sends back the very `risks` it showed as
-    `confirm`. The plugin re-reads them and refuses (409, with the new ones) unless they are equal, then removes with
+    `confirm`, with `seen`: a hash of HEAD and the exact uncommitted and ignored paths. The plugin re-reads them and
+    refuses (409, with the new ones) unless both are equal (another file in place of the one shown is not consented to), then removes with
     `git worktree remove --force` if there were any, plain otherwise. It also refuses while a session runs there, and
     for a worktree an issue made (Issues' Discard removes those; the sessions' `issue.worktree` says which). The branch is deleted only if ticked, never the default branch, and only with
     `git branch -d`: unmerged commits stay on it.

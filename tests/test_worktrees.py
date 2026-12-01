@@ -276,6 +276,12 @@ class TestRemove(WorktreesCase):
     def remove(self, path, **kw):
         return self.call("POST", "remove", dict({"path": path}, **kw))
 
+    def look(self, path):
+        """What the sheet shows: the risks and the token of exactly those files (sent back with Remove)."""
+        code, res = self.remove(path, check=True)
+        self.assertEqual(code, 200, res)
+        return {"confirm": res["risks"], "seen": res["seen"]}
+
     def test_a_clean_merged_worktree_goes_in_one_call_and_its_branch_on_request(self):
         wt = self.make("feat")["path"]
         code, res = self.remove(wt, delete_branch=True)
@@ -291,7 +297,8 @@ class TestRemove(WorktreesCase):
         self.assertEqual(code, 409)
         self.assertEqual(res["risks"], {"uncommitted": 1})
         self.assertTrue(os.path.exists(os.path.join(wt, "new.txt")))
-        code, res = self.remove(wt, confirm={"uncommitted": 1})
+        self.assertEqual(self.remove(wt, confirm={"uncommitted": 1})[0], 409)   # the count alone isn't a look
+        code, res = self.remove(wt, **self.look(wt))
         self.assertEqual(code, 200, res)
         self.assertFalse(os.path.exists(wt))
 
@@ -303,7 +310,7 @@ class TestRemove(WorktreesCase):
         code, res = self.remove(wt, delete_branch=True)
         self.assertEqual((code, res["risks"]), (409, {"unmerged": 1}))
         self.assertTrue(os.path.exists(wt))
-        code, res = self.remove(wt, confirm={"unmerged": 1}, delete_branch=True)
+        code, res = self.remove(wt, **self.look(wt), delete_branch=True)
         self.assertEqual(code, 200, res)
         self.assertFalse(os.path.exists(wt))
         self.assertIn("feat", self.git("branch", "--format=%(refname:short)"))     # never force-deleted
@@ -319,18 +326,29 @@ class TestRemove(WorktreesCase):
         self.assertEqual((code, res["risks"]), (200, {"detached": 1}))
         code, res = self.remove(wt)
         self.assertEqual((code, res["risks"]), (409, {"detached": 1}))
-        self.assertEqual(self.remove(wt, confirm={"detached": 1})[0], 200)
+        self.assertEqual(self.remove(wt, **self.look(wt))[0], 200)
 
     def test_the_consent_is_for_the_risks_that_were_shown(self):
         wt = self.make("feat")["path"]
         self.write("one.txt", "1", root=wt)
+        shown = self.look(wt)
         self.write("two.txt", "2", root=wt)                         # appeared after the user looked: they saw 1
-        code, res = self.remove(wt, confirm={"uncommitted": 1})
+        code, res = self.remove(wt, **shown)
         self.assertEqual((code, res["risks"]), (409, {"uncommitted": 2}))
         self.assertTrue(os.path.exists(os.path.join(wt, "two.txt")))
         self.assertEqual(self.remove(wt, confirm=True)[0], 409)     # nor does a bare "yes" count
         self.assertEqual(self.remove(wt, force=True)[0], 409)       # the old flag is gone
-        self.assertEqual(self.remove(wt, confirm={"uncommitted": 2})[0], 200)
+        self.assertEqual(self.remove(wt, **self.look(wt))[0], 200)
+
+    def test_the_consent_is_for_those_files_not_just_as_many(self):
+        wt = self.make("feat")["path"]
+        self.write("one.txt", "1", root=wt)
+        shown = self.look(wt)
+        os.remove(os.path.join(wt, "one.txt"))
+        self.write("other.txt", "new work", root=wt)                # same count, another file: not what they saw
+        code, res = self.remove(wt, **shown)
+        self.assertEqual((code, res["risks"]), (409, {"uncommitted": 1}))
+        self.assertTrue(os.path.exists(os.path.join(wt, "other.txt")))
 
     def test_unknown_is_a_risk_not_clean(self):
         wt = self.make("feat")["path"]
@@ -338,7 +356,7 @@ class TestRemove(WorktreesCase):
         code, res = self.remove(wt)
         self.assertEqual((code, res["risks"]), (409, {"uncommitted": "unknown"}))
         self.assertTrue(os.path.exists(wt))
-        self.assertEqual(self.remove(wt, confirm={"uncommitted": "unknown"})[0], 200)
+        self.assertEqual(self.remove(wt, **self.look(wt))[0], 200)
 
     def test_ignored_files_are_a_risk_unless_they_are_the_copies_of_the_worktreeinclude(self):
         self.write(".worktreeinclude", ".env\n")
@@ -347,11 +365,22 @@ class TestRemove(WorktreesCase):
         self.assertEqual(self.remove(wt, check=True)[1]["risks"], {})            # an untouched copy: nothing lost
         self.write(".env", "EDITED", root=wt)
         self.write("node_modules/x.js", "js", root=wt)
+        self.write("node_modules/y/z.js", "js", root=wt)          # a wholly ignored folder counts once
         self.assertEqual(self.remove(wt, check=True)[1]["risks"], {"ignored": 2})
         code, res = self.remove(wt)
         self.assertEqual(code, 409)
         self.assertTrue(os.path.exists(os.path.join(wt, ".env")))
-        self.assertEqual(self.remove(wt, confirm={"ignored": 2})[0], 200)
+        self.assertEqual(self.remove(wt, **self.look(wt))[0], 200)
+
+    def test_a_copied_folder_counts_only_what_changed_in_it(self):
+        self.write(".worktreeinclude", ".venv/\n")
+        self.write(".venv/a.cfg", "a")
+        self.write(".venv/lib/b.py", "b")
+        wt = self.make("feat")["path"]
+        self.assertEqual(self.remove(wt, check=True)[1]["risks"], {})            # untouched copies
+        self.write(".venv/lib/b.py", "edited", root=wt)
+        self.write(".venv/lib/new.py", "new", root=wt)
+        self.assertEqual(self.remove(wt, check=True)[1]["risks"], {"ignored": 2})
 
     def test_a_session_started_here_blocks_even_after_it_moved_away(self):
         wt = self.make("feat")["path"]
@@ -404,6 +433,11 @@ class TestRemove(WorktreesCase):
         self.git("worktree", "add", "-q", "-b", "w", far, cwd=stranger)            # a repo grovy does not trust
         self.assertEqual(self.remove(far, confirm={})[0], 400)
         self.assertTrue(os.path.exists(far))
+
+    def test_without_main_or_master_the_default_is_the_main_checkouts_branch(self):
+        self.git("branch", "-m", "main", "trunk")
+        self.make("aaa")                                          # sorts before trunk: must not become the default
+        self.assertEqual(self.call("GET", "list", {"path": self.repo})[1]["default"], "trunk")
 
     def test_the_default_branch_is_never_deleted(self):
         far = os.path.join(tempfile.mkdtemp(dir=TMP), "w")

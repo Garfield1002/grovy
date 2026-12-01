@@ -14,6 +14,7 @@ worktrees.json (all keys optional):
 """
 import concurrent.futures
 import filecmp
+import hashlib
 import json
 import os
 import re
@@ -71,7 +72,8 @@ def git(cwd, *args, ok=(0,), stdin=None, timeout=GIT_TIMEOUT):
 
 
 def default_branch(repo):
-    """origin's HEAD if it has one locally, else main, else master (as Issues does)."""
+    """origin's HEAD if it has one locally, else main, else master (as Issues does), else the main checkout's own
+    branch (never just the first name in the list: that could be a worktree's branch)."""
     out = git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", ok=(0, 1)).strip()
     heads = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/").split()
     if out.startswith("origin/") and out[7:] in heads:
@@ -79,7 +81,8 @@ def default_branch(repo):
     for b in ("main", "master"):
         if b in heads:
             return b
-    return heads[0] if heads else None
+    own = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1)).strip()
+    return own if own in heads else heads[0] if heads else None
 
 
 def parse_worktrees(out):
@@ -248,7 +251,11 @@ def setup(grovy):
         return real
 
     def dirty(path):
-        """Uncommitted files (untracked included), or None when that isn't known: git failed or was too slow, or the
+        n = uncommitted(path)
+        return None if n is None else len(n)
+
+    def uncommitted(path):
+        """The uncommitted files (untracked included), or None when that isn't known: git failed or was too slow, or the
         repository's own config defines a filter (`git status` would run it: as plugins/git.py does, fail closed)."""
         try:
             found = git(path, "config", "-z", "--show-scope", "--get-regexp", r"^filter\.", ok=(0, 1), timeout=15).split("\0")
@@ -258,33 +265,54 @@ def setup(grovy):
                       timeout=15)
         except Fail:
             return None
-        entries, n, i = out.split("\0"), 0, 0
+        entries, names, i = out.split("\0"), [], 0
         while i < len(entries):   # -z: a rename or copy is followed by its old path as an entry of its own
             e = entries[i]
             i += 1
             if len(e) > 3 and e[2] == " ":
-                n += 1
+                names.append(e)
                 if e[0] in "RC" or e[1] in "RC":
                     i += 1
-        return n
+        return names
 
     def ignored(repo, path):
-        """Git-ignored files in the worktree (they are deleted with it, `git worktree remove` or not), not counting
-        the ones `.worktreeinclude` copied there from the main checkout and nobody changed. None when not known."""
+        """Git-ignored files and folders in the worktree (they are deleted with it, `git worktree remove` or not), not
+        counting the ones `.worktreeinclude` copied there from the main checkout and nobody changed. A wholly ignored
+        folder (node_modules/, .venv/) counts once. None when not known."""
         try:
-            names = [n for n in git(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+            names = [n for n in git(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
                                     timeout=15).split("\0") if n]
             copied = set(include_files(repo)) if names else set()
         except Fail:
             return None
-        n = 0
-        for rel in names:
+
+        def same(rel):   # an untouched copy of the main checkout's file
             try:
-                same = rel in copied and filecmp.cmp(os.path.join(repo, rel), os.path.join(path, rel), shallow=False)
+                return rel in copied and filecmp.cmp(os.path.join(repo, rel), os.path.join(path, rel), shallow=False)
             except OSError:
-                same = False
-            n += not same
-        return n
+                return False
+
+        out = []
+        for rel in names:
+            if not rel.endswith("/"):
+                if not same(rel):
+                    out.append(rel)
+                continue
+            inside_copies = [c for c in copied if c.startswith(rel)]
+            if not inside_copies:   # nothing was copied in there: the folder is the user's
+                out.append(rel)
+                continue
+            for top, dirs, files in os.walk(os.path.join(path, rel)):   # a copied folder: only what changed in it
+                dirs.sort()
+                for f in sorted(files):
+                    r = os.path.relpath(os.path.join(top, f), path)
+                    if not same(r):
+                        out.append(r)
+        return out
+
+    def seen(head, unc, ign):
+        """What exactly the user is shown as lost: a consent covers these files and this commit, no others."""
+        return hashlib.sha256(json.dumps([head, unc, ign]).encode()).hexdigest()[:32]
 
     def issue_paths():
         """The worktrees Issues made (its sessions know them): removed by Issues' Discard, never from here."""
@@ -392,20 +420,22 @@ def setup(grovy):
                 raise Fail(409, "a session is running in it: stop it first", sessions=sess)
             default = default_branch(repo)
             risks = {}
-            n = dirty(path)
-            if n is None or n:
-                risks["uncommitted"] = "unknown" if n is None else n
+            unc = uncommitted(path)
+            if unc is None or unc:
+                risks["uncommitted"] = "unknown" if unc is None else len(unc)
             ign = ignored(repo, path)
             if ign is None or ign:
-                risks["ignored"] = "unknown" if ign is None else ign
+                risks["ignored"] = "unknown" if ign is None else len(ign)
             if default:   # commits that are on no branch of the repo's main line and on no remote: only here
                 ahead = git(path, "rev-list", "--count", "HEAD", "--not", default, "--remotes").strip()
                 if ahead.isdigit() and int(ahead):   # on a detached HEAD no branch keeps them: they are gone for good
                     risks["detached" if row["detached"] else "unmerged"] = int(ahead)
+            digest = seen(git(path, "rev-parse", "HEAD", ok=(0, 128)).strip(), unc, ign)
             if args.get("check"):   # what removing it would put at risk, changing nothing
-                return {"risks": risks, "sessions": sess, "branch": row["branch"], "default": default}
-            # the consent is for exactly the risks the user was shown: anything that changed since needs a new look
-            if risks and args.get("confirm") != risks:
+                return {"risks": risks, "seen": digest, "sessions": sess, "branch": row["branch"], "default": default}
+            # the consent is for exactly the risks the user was shown (the same files, not just as many): anything that
+            # changed since needs a new look
+            if risks and (args.get("confirm") != risks or args.get("seen") != digest):
                 raise Fail(409, "what would be lost has changed: look again", risks=risks, branch=row["branch"])
             git(repo, "worktree", "remove", *(["--force"] if risks else []), path)
             kept = None
