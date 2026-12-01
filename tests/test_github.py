@@ -222,6 +222,9 @@ class GithubCase(StoreCase):
         gitc(self.work, "push", "-q", "-f", "origin", f"HEAD:refs/pull/{n}/head")
         return gitc(self.work, "rev-parse", "HEAD")
 
+    def ask(self, sha, **kw):
+        return self.ok("POST", "ask", repo="acme/widget", number=7, head=sha, **kw)
+
     def pr_view(self, sha, state="OPEN", n=7):
         self.rule(["pr", "view", str(n), "title,baseRefName,headRefOid,state"],
                   {"title": "Make it better", "baseRefName": "main", "headRefOid": sha, "state": state})
@@ -443,9 +446,6 @@ class TestGithubRoutes(GithubCase):
 
 
 class TestGithubReviews(GithubCase):
-    def ask(self, sha, **kw):
-        return self.ok("POST", "ask", repo="acme/widget", number=7, head=sha, **kw)
-
     def test_review_session_starts_at_the_pr_head_with_its_note(self):
         sha = self.push_pr({"app.py": "one\nTWO\nthree\n"})
         self.pr_view(sha)
@@ -701,24 +701,75 @@ class TestGithubSpeed(GithubCase):
         with self.assertRaises(self.mod.GhError):
             self.mod.together(lambda: 1, bad)
 
-    def test_pr_view_asks_github_in_parallel(self):
-        self.rule(["pr", "view", "7", "--json"], {"number": 7, "state": "OPEN", "headRefOid": HEAD}, sleep=0.8)
-        self.rule(["repo", "view"], {"squashMergeAllowed": True}, sleep=0.8)
-        self.rule(["api", "--hostname"], [], sleep=0.8)
-        self.rule(["api", "--hostname", "github.com", "user"], {"login": "me"}, sleep=0.8)
+    def test_pr_view_asks_github_in_parallel_diff_included(self):
+        self.rule(["pr", "view", "7", "--json"], {"number": 7, "state": "OPEN", "headRefOid": HEAD}, sleep=1)
+        self.rule(["repo", "view"], {"squashMergeAllowed": True}, sleep=1)
+        self.rule(["api", "--hostname"], [], sleep=1)
+        self.rule(["api", "--hostname", "github.com", "user"], {"login": "me"}, sleep=1)
+        self.rule(["pr", "diff", "7"], "diff --git a/x b/x\n", sleep=1)
+        self.rule(["search", "prs"], [])
+        self.ok("GET", "inbox")   # the projects, remembered: only GitHub's time is measured
         t = time.monotonic()
         r = self.ok("GET", "pr", repo="acme/widget", number="7")
-        self.assertLess(time.monotonic() - t, 2.0)   # one after another: 3.2 s and more
+        self.assertLess(time.monotonic() - t, 3.0)   # one after another: 5 s and more
         self.assertEqual((r["viewer"], r["methods"], r["local"]), ("me", ["squash"], True))
+        self.assertEqual(r["diff"], {"diff": "diff --git a/x b/x\n", "truncated": False})   # one request, one slot
+
+    def test_a_failed_diff_doesnt_fail_the_pr(self):
+        self.rule(["pr", "view", "7", "--json"], {"number": 7, "state": "OPEN", "headRefOid": HEAD})
+        self.rule(["repo", "view"], {})
+        self.rule(["api", "--hostname"], [])
+        self.rule(["pr", "diff", "7"], code=1, err="HTTP 406: diff too large")
+        r = self.ok("GET", "pr", repo="acme/widget", number="7")
+        self.assertIn("diff too large", r["diff"]["error"])
 
     def test_inbox_searches_in_parallel(self):
-        self.rule(["search", "prs", "--review-requested=@me"], [], sleep=0.8)
+        self.rule(["search", "prs"], [])
+        self.ok("GET", "inbox")   # the projects, remembered: only GitHub's time is measured
+        self.rule(["search", "prs", "--review-requested=@me"], [], sleep=1)
         self.rule(["search", "prs", "--repo=acme/widget"],
-                  [{"number": 2, "title": "S", "repository": {"nameWithOwner": "acme/widget"}}], sleep=0.8)
+                  [{"number": 2, "title": "S", "repository": {"nameWithOwner": "acme/widget"}}], sleep=1)
         t = time.monotonic()
         r = self.ok("GET", "inbox")
-        self.assertLess(time.monotonic() - t, 1.5)
+        self.assertLess(time.monotonic() - t, 1.9)   # one after another: 2 s and more
         self.assertEqual([x["number"] for x in r["projects"]], [2])
+
+    def test_a_slow_lazy_check_doesnt_hold_up_the_inbox(self):
+        sha = self.push_pr({"app.py": "z\n"})
+        self.pr_view(sha)
+        self.ask(sha)
+        self.rule(["search", "prs"], [])
+        self.rule(["pr", "view", "7", "--json", "state"], {"state": "OPEN"}, sleep=8)
+        with mock.patch.object(self.mod, "CHECK_TIME", 1):
+            t = time.monotonic()
+            self.ok("GET", "inbox")
+        self.assertLess(time.monotonic() - t, 5)
+
+    def test_a_project_git_failed_on_isnt_remembered_and_a_new_one_is_found(self):
+        self.rule(["search", "prs"], [])
+        real, fail = self.mod.git, [True]
+
+        def git(cwd, *args):
+            return None if fail[0] and args[:1] == ("remote",) else real(cwd, *args)
+        with mock.patch.object(self.mod, "git", git):
+            self.assertEqual(self.ok("GET", "inbox")["repos"], [])   # couldn't tell: not remembered
+        self.assertEqual(self.ok("GET", "inbox")["repos"], ["acme/widget"])
+        # a project cloned after the list was remembered: a PR's view looks again before saying "not here"
+        other = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        gitc(other, "clone", "-q", self.bare, ".")
+        gitc(other, "remote", "set-url", "origin", "git@github.com:acme/gadget.git")
+        repo = self.repo
+        self.store.lifecycle.trusted_projects = lambda: [repo, other]
+        self.rule(["pr", "view", "7", "--json"], {"number": 7, "state": "OPEN", "headRefOid": HEAD})
+        self.rule(["repo", "view"], {})
+        self.rule(["api", "--hostname"], [])
+        self.rule(["pr", "diff"], "")
+        self.assertTrue(self.ok("GET", "pr", repo="acme/gadget", number="7")["local"])
+
+    def test_together_without_threads_says_so(self):
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(self.mod.GhError):
+                self.mod.together(lambda: 1, lambda: 2)
 
     def test_views_reuse_the_projects_but_merge_doesnt(self):
         self.rule(["search", "prs"], [])

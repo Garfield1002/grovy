@@ -1012,10 +1012,13 @@ review session, opens its PR.
   Output cut at a cap is a failure, never a shorter answer, except for the diff, which says it was cut.
 * **Speed.** A route's time is GitHub's round trips (a search takes 1–2 s, any other call about 0.5 s), so a route's
   independent gh commands run at once (`together`, at most 6, each with the route's deadline; the first error fails the
-  route once all ended): the inbox's searches and lazy check, a PR's view/repository/inline comments/login, `prs`'s
-  two. The page asks for a PR's diff alongside the PR, not after it. Listing the projects' repositories runs git in
-  every trusted folder (~0.6 s), so the inbox and a PR's view reuse a list up to 60 s old; `ask` and `merge` read it
-  afresh.
+  route once all ended; no thread to start one is a readable error): the inbox's searches and lazy check (which gets
+  6 s of its own: it is best effort and mustn't hold the inbox up), a PR's view/repository/inline comments/login and
+  its diff (in the `pr` answer, so a PR pane is one request and one of the plugin's 3 slots; a failed diff is an
+  `error` there, not a failed PR), `prs`'s two. Listing the projects' repositories runs git in every trusted folder
+  (~0.6 s), so the inbox and a PR's view reuse a list up to 60 s old; one git failed on isn't kept, nor a list older
+  than the kept one, and a PR whose repository isn't in it is looked for afresh (a new clone). `ask` and `merge` always
+  read it afresh.
 * **Inbox.** Two searches: PRs whose review is requested from the user, and open PRs on the github.com repositories of
   the user's projects (the trusted folders ＋ → New issue offers; repositories on other hosts are listed as not searched;
   GitHub caps a query's length, so they're searched 8 at a time, 40 at most). A PR in both shows once. No badge and no

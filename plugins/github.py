@@ -8,8 +8,9 @@ Routes (behind grovy's login, called with grovy.api() from the page). A PR is na
 gives it):
     GET  inbox                       -> PRs waiting on the user's review, and open PRs on the repos of their projects
     GET  prs?session=S               -> that session's repository and its open PRs (and which PR, if it's a review)
-    GET  pr?..&number=N              -> one PR: body, checks, reviews, files, inline comments, the draft review, merge
-                                        methods, its review sessions, whether Claude can review it here
+    GET  pr?..&number=N              -> one PR: body, checks, reviews, files, inline comments, its diff (as `diff`
+                                        gives it, or {error}), the draft review, merge methods, its review
+                                        sessions, whether Claude can review it here
     GET  diff?..&number=N            -> its diff (capped)
     POST draft  {.., number, body, comments}           -> save the draft review (the user's edits)
     POST review {.., number, event, body, comments, head}   -> post it as one review, on commit `head`
@@ -56,6 +57,7 @@ DRAFT_COMMENTS_MAX = 100      # line comments in a draft
 PROJECTS_MAX = 40             # repositories searched for the inbox
 SEARCH_CHUNK = 8              # repositories per search query (GitHub caps a query's length and operators)
 CHECK_MAX = 10                # review sessions checked (merged/closed?) per inbox load
+CHECK_TIME = 6                # seconds those checks may take (the searches run alongside)
 PARALLEL_MAX = 6              # gh commands one request runs at once
 PROJECTS_TTL = 60             # seconds the projects' repositories are remembered for the inbox and a PR's view
 BUSY_MAX = 3                  # requests at once (each holds one of the daemon's shared plugin route slots)
@@ -226,14 +228,21 @@ def together(*fns, limit=PARALLEL_MAX):
             slots.release()
     if len(fns) == 1:
         return [fns[0]()]
-    threads = []
+    threads, failed = [], None
     for i, fn in enumerate(fns):
         slots.acquire()
         t = threading.Thread(target=one, args=(i, fn), daemon=True, name="github-together")
-        t.start()
+        try:
+            t.start()
+        except RuntimeError:   # no thread to be had: what started still ends, then a readable error
+            slots.release()
+            failed = GhError("grovy is out of threads: try again in a moment")
+            break
         threads.append(t)
     for t in threads:
         t.join()
+    if failed:
+        raise failed
     for e in errors:
         if e is not None:
             raise e
@@ -289,14 +298,20 @@ def parse_repo(text):
     return {"host": parts[0].lower(), "owner": parts[1], "name": parts[2]}
 
 
-def repo_of(cwd):
+def repo_of(cwd, failed=None):
     """{host, owner, name, remote} of the GitHub repository the folder's git remotes point to, or None. Of several
-    remotes, upstream, then github, then origin, then the only one (gh's own order)."""
-    if (git(cwd, "rev-parse", "--is-inside-work-tree") or "").strip() != "true":
+    remotes, upstream, then github, then origin, then the only one (gh's own order). failed: a list that gets an
+    entry if a git command failed, so the None may be a "don't know" (not one to remember)."""
+    def g(*args):
+        out = git(cwd, *args)
+        if out is None and failed is not None:
+            failed.append(args[0])
+        return out
+    if (g("rev-parse", "--is-inside-work-tree") or "").strip() != "true":
         return None
-    names = [n for n in (git(cwd, "remote") or "").split("\n") if n]
+    names = [n for n in (g("remote") or "").split("\n") if n]
     for name in [n for n in REMOTE_ORDER if n in names] + (names if len(names) == 1 else []):
-        found = parse_remote(git(cwd, "remote", "get-url", "--", name) or "")   # applies url.<base>.insteadOf
+        found = parse_remote(g("remote", "get-url", "--", name) or "")   # applies url.<base>.insteadOf
         if found:
             return {"host": found[0], "owner": found[1], "name": found[2], "remote": name}
     return None
@@ -523,17 +538,20 @@ def setup(grovy):
         with known_lock:
             if not fresh and known["at"] is not None and time.monotonic() - known["at"] < PROJECTS_TTL:
                 return list(known["list"])
-        found = [(p, repo_of(p["path"])) for p in grovy.projects()]
-        with known_lock:
-            known.update(at=time.monotonic(), list=found)
+        started, failed = time.monotonic(), []
+        found = [(p, repo_of(p["path"], failed)) for p in grovy.projects()]
+        with known_lock:   # a list git failed on isn't kept, nor one older than the one kept
+            if not failed and (known["at"] is None or started >= known["at"]):
+                known.update(at=started, list=found)
         return list(found)
 
     def project_for(repo, fresh=True):
-        """The trusted project whose remote is this repository (its folder and remote name), or None."""
+        """The trusted project whose remote is this repository (its folder and remote name), or None. Not found in a
+        remembered list, it is looked for afresh (the project may be new)."""
         for p, r in project_repos(fresh):
             if same(r, repo):
                 return dict(p, remote=r["remote"])
-        return None
+        return None if fresh else project_for(repo)
 
     logins = {}
 
@@ -601,6 +619,8 @@ def setup(grovy):
                 return
             if isinstance(st, dict) and st.get("state") in ("MERGED", "CLOSED"):
                 grovy.close_issue(name, idle_only=True)
+        at = getattr(DEADLINE, "at", None)   # best effort: never what holds up the inbox
+        DEADLINE.at = min(at, time.monotonic() + CHECK_TIME) if at is not None else None
         together(*[lambda name=name, r=parse_repo(v.get("repo")), n=v.get("number"): check(name, r, n)
                    for name, v in rv[:CHECK_MAX] if parse_repo(v.get("repo"))], limit=3)
         reviews()
@@ -655,13 +675,19 @@ def setup(grovy):
     @answer
     def pr(r, args):
         n = number(args)
-        p, info, inline, me, local = together(
+        def the_diff():   # with the PR, in the same request: one round trip for the page, one of its slots
+            try:
+                return read_diff(r, n)
+            except GhError as e:   # the PR still shows; the diff box says why
+                return {"error": f"github: {e}"}
+        p, info, inline, me, local, diff_view = together(
             lambda: gh(r, "pr", "view", n, "--json", PR_FIELDS) or {},
             lambda: gh(None, "repo", "view", full(r), "--json", REPO_FIELDS) or {},
             lambda: gh(None, "api", "--hostname", r["host"],
                        f"repos/{r['owner']}/{r['name']}/pulls/{n}/comments?per_page=100") or [],
             lambda: viewer(r["host"]),
-            lambda: bool(project_for(r, fresh=False)))
+            lambda: bool(project_for(r, fresh=False)),
+            the_diff)
         items, counts = checks(p.get("statusCheckRollup"))
         files = p.get("files") or []
         comments = p.get("comments") or []
@@ -702,13 +728,16 @@ def setup(grovy):
                 "merged": p.get("mergedAt"), "closed": p.get("closedAt"),
                 "draft_review": draft, "methods": methods, "method": last if last in methods else
                 (methods[0] if methods else None), "delete_branch": bool(info.get("deleteBranchOnMerge")),
-                "permission": info.get("viewerPermission"), "viewer": me, "sessions": sessions_of(r, n), "closed_sessions": closed,
+                "permission": info.get("viewerPermission"), "viewer": me, "diff": diff_view, "sessions": sessions_of(r, n), "closed_sessions": closed,
                 "local": local}
 
     @grovy.route("GET", "diff")
     @answer
     def diff(r, args):
-        out, cut = gh(r, "pr", "diff", number(args), "--color=never", limit=DIFF_MAX, as_json=False, allow_cut=True,
+        return read_diff(r, number(args))
+
+    def read_diff(r, n):
+        out, cut = gh(r, "pr", "diff", n, "--color=never", limit=DIFF_MAX, as_json=False, allow_cut=True,
                       with_cut=True)
         return {"diff": out.rstrip("\ufffd") if cut else out, "truncated": cut}
 
