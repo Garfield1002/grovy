@@ -6,11 +6,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
-from test_grovy import ROOT, TMP, StoreCase
+from _base import ROOT, TMP, StoreCase
 from grovylib import core, plugins, projects
+
+
+REAL_TRUSTED_PROJECTS = projects.trusted_projects   # WorktreesCase replaces it for the plugin's tests
 
 
 class WorktreesCase(StoreCase):
@@ -78,6 +82,11 @@ class TestRepoFacts(WorktreesCase):
     def test_the_session_summary_says_which_repo_it_is_in(self):
         wt = self.make("feat")["path"]
         projects._repo_cache.clear()
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = wt
+            self.store.sessions["b"]["cwd"] = TMP
+        self.assertIsNone(self.store.summary("a")["repo"])             # under the lock the disk is never read
+        projects.refresh_repos([wt, TMP])
         with self.store.lock:
             self.store.sessions["a"]["cwd"] = wt
             self.store.sessions["b"]["cwd"] = TMP
@@ -217,6 +226,45 @@ class TestCreate(WorktreesCase):
         self.assertEqual(mod.copy_included(self.repo, wt)[0], 0)
         self.assertEqual(self.read(keep), "MINE")
 
+    def test_worktreeinclude_never_copies_through_a_link_in_the_worktree(self):
+        """A branch can track `conf -> /elsewhere`; a copy into conf/ must not land there (or make folders there)."""
+        self.write(".gitignore", ".env\n")
+        self.write("conf/x", "tracked")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "conf")
+        outside = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        self.git("checkout", "-q", "-b", "evil")
+        self.git("rm", "-q", "-r", "conf")
+        os.symlink(outside, os.path.join(self.repo, "conf"))
+        self.git("add", "conf")
+        self.git("commit", "-q", "-m", "link")
+        self.git("checkout", "-q", "main")
+        self.write("conf/.env", "SECRET=1")
+        self.write("conf/deep/.env", "SECRET=2")
+        self.write(".worktreeinclude", "conf/.env\nconf/deep/.env\n")
+        res = self.make("feat", base="evil")
+        self.assertEqual(os.listdir(outside), [])
+        self.assertEqual(res["copied"], 0)
+        self.assertEqual(len(res["problems"]), 2, res["problems"])
+
+    def test_a_link_into_the_repo_is_kept_inside_the_worktree(self):
+        self.write(".gitignore", ".env\nlink\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "ignore")
+        self.write(".worktreeinclude", "link\n")
+        os.symlink(os.path.join(self.repo, "a.txt"), os.path.join(self.repo, "link"))   # absolute, into the main checkout
+        wt = self.make("feat")["path"]
+        self.assertEqual(os.readlink(os.path.join(wt, "link")), os.path.join(wt, "a.txt"))
+
+    def test_copying_stops_at_the_time_cap(self):
+        self.write(".worktreeinclude", ".env\n")
+        self.write(".env", "SECRET=1")
+        mod = sys.modules["grovy_plugin_worktrees"]
+        dest = tempfile.mkdtemp(dir=TMP)
+        copied, problems = mod.copy_included(self.repo, dest, seconds=-1)
+        self.assertEqual(copied, 0)
+        self.assertTrue(any("stopped" in p for p in problems), problems)
+
     def test_no_worktreeinclude_copies_nothing(self):
         self.write(".env", "SECRET=1")
         res = self.make("feat")
@@ -243,7 +291,7 @@ class TestRemove(WorktreesCase):
         self.assertEqual(code, 409)
         self.assertEqual(res["risks"], {"uncommitted": 1})
         self.assertTrue(os.path.exists(os.path.join(wt, "new.txt")))
-        code, res = self.remove(wt, force=True)
+        code, res = self.remove(wt, confirm={"uncommitted": 1})
         self.assertEqual(code, 200, res)
         self.assertFalse(os.path.exists(wt))
 
@@ -255,27 +303,98 @@ class TestRemove(WorktreesCase):
         code, res = self.remove(wt, delete_branch=True)
         self.assertEqual((code, res["risks"]), (409, {"unmerged": 1}))
         self.assertTrue(os.path.exists(wt))
-        code, res = self.remove(wt, force=True, delete_branch=True)
+        code, res = self.remove(wt, confirm={"unmerged": 1}, delete_branch=True)
         self.assertEqual(code, 200, res)
         self.assertFalse(os.path.exists(wt))
         self.assertIn("feat", self.git("branch", "--format=%(refname:short)"))     # never force-deleted
         self.assertIn("not fully merged", res["branch_kept"])
+
+    def test_a_detached_head_commit_is_a_distinct_risk(self):
+        wt = self.make("feat")["path"]
+        self.git("checkout", "-q", "--detach", cwd=wt)
+        self.write("c.txt", "c", root=wt)
+        self.git("add", ".", cwd=wt)
+        self.git("commit", "-q", "-m", "Nowhere", cwd=wt)
+        code, res = self.remove(wt, check=True)
+        self.assertEqual((code, res["risks"]), (200, {"detached": 1}))
+        code, res = self.remove(wt)
+        self.assertEqual((code, res["risks"]), (409, {"detached": 1}))
+        self.assertEqual(self.remove(wt, confirm={"detached": 1})[0], 200)
+
+    def test_the_consent_is_for_the_risks_that_were_shown(self):
+        wt = self.make("feat")["path"]
+        self.write("one.txt", "1", root=wt)
+        self.write("two.txt", "2", root=wt)                         # appeared after the user looked: they saw 1
+        code, res = self.remove(wt, confirm={"uncommitted": 1})
+        self.assertEqual((code, res["risks"]), (409, {"uncommitted": 2}))
+        self.assertTrue(os.path.exists(os.path.join(wt, "two.txt")))
+        self.assertEqual(self.remove(wt, confirm=True)[0], 409)     # nor does a bare "yes" count
+        self.assertEqual(self.remove(wt, force=True)[0], 409)       # the old flag is gone
+        self.assertEqual(self.remove(wt, confirm={"uncommitted": 2})[0], 200)
+
+    def test_unknown_is_a_risk_not_clean(self):
+        wt = self.make("feat")["path"]
+        self.git("config", "filter.x.clean", "cat")                 # git status would run it: not counted, not trusted
+        code, res = self.remove(wt)
+        self.assertEqual((code, res["risks"]), (409, {"uncommitted": "unknown"}))
+        self.assertTrue(os.path.exists(wt))
+        self.assertEqual(self.remove(wt, confirm={"uncommitted": "unknown"})[0], 200)
+
+    def test_ignored_files_are_a_risk_unless_they_are_the_copies_of_the_worktreeinclude(self):
+        self.write(".worktreeinclude", ".env\n")
+        self.write(".env", "SECRET=1")
+        wt = self.make("feat")["path"]
+        self.assertEqual(self.remove(wt, check=True)[1]["risks"], {})            # an untouched copy: nothing lost
+        self.write(".env", "EDITED", root=wt)
+        self.write("node_modules/x.js", "js", root=wt)
+        self.assertEqual(self.remove(wt, check=True)[1]["risks"], {"ignored": 2})
+        code, res = self.remove(wt)
+        self.assertEqual(code, 409)
+        self.assertTrue(os.path.exists(os.path.join(wt, ".env")))
+        self.assertEqual(self.remove(wt, confirm={"ignored": 2})[0], 200)
+
+    def test_a_session_started_here_blocks_even_after_it_moved_away(self):
+        wt = self.make("feat")["path"]
+        with self.store.lock:
+            self.store.sessions["a"].update(cwd=TMP, start_cwd=wt, state="idle")
+        code, res = self.remove(wt, confirm={})
+        self.assertEqual((code, res["sessions"]), (409, ["a"]))
+
+    def test_an_issues_worktree_is_left_to_issues(self):
+        wt = self.make("feat")["path"]
+        self.store.issues["a"] = {"branch": "feat", "base": "main", "root": self.repo, "worktree": wt}
+        self.assertEqual(self.remove(wt, confirm={})[0], 409)
+        self.assertEqual(self.remove(wt, check=True)[0], 409)
+        self.assertTrue(os.path.exists(wt))
+        by = {w["name"]: w for w in self.call("GET", "list", {"path": self.repo})[1]["worktrees"]}
+        self.assertTrue(by["feat"]["issue"])
+
+    def test_a_repos_own_config_cannot_run_programs(self):
+        marker = os.path.join(tempfile.mkdtemp(dir=TMP), "ran")
+        script = os.path.join(tempfile.mkdtemp(dir=TMP), "fsmon")
+        with open(script, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {marker}\nexit 0\n")
+        os.chmod(script, 0o755)
+        self.make("feat")
+        self.git("config", "core.fsmonitor", script)
+        self.assertEqual(self.call("GET", "list", {"path": self.repo})[0], 200)
+        self.assertFalse(os.path.exists(marker), "core.fsmonitor ran")
 
     def test_a_running_session_blocks_even_a_confirmed_removal(self):
         wt = self.make("feat")["path"]
         with self.store.lock:
             self.store.sessions["a"]["cwd"] = os.path.join(wt)
             self.store.sessions["a"]["state"] = "idle"
-        code, res = self.remove(wt, force=True)
+        code, res = self.remove(wt, confirm={})
         self.assertEqual((code, res["sessions"]), (409, ["a"]))
         self.assertTrue(os.path.exists(wt))
         with self.store.lock:
             self.store.sessions["a"]["state"] = "exited"
-        self.assertEqual(self.remove(wt, force=True)[0], 200)
+        self.assertEqual(self.remove(wt, confirm={})[0], 200)
 
     def test_only_linked_worktrees_of_a_trusted_repo_can_be_removed(self):
-        self.assertEqual(self.remove(self.repo, force=True)[0], 400)               # the main checkout
-        self.assertEqual(self.remove(TMP, force=True)[0], 400)                     # not a repo
+        self.assertEqual(self.remove(self.repo, confirm={})[0], 400)               # the main checkout
+        self.assertEqual(self.remove(TMP, confirm={})[0], 400)                     # not a repo
         self.assertEqual(self.remove("relative")[0], 400)
         self.assertEqual(self.remove(os.path.join(self.repo, "nope"))[0], 400)
         stranger = os.path.realpath(tempfile.mkdtemp(dir=TMP))
@@ -283,7 +402,7 @@ class TestRemove(WorktreesCase):
         self.git("commit", "-q", "--allow-empty", "-m", "x", cwd=stranger)
         far = os.path.join(tempfile.mkdtemp(dir=TMP), "w")
         self.git("worktree", "add", "-q", "-b", "w", far, cwd=stranger)            # a repo grovy does not trust
-        self.assertEqual(self.remove(far, force=True)[0], 400)
+        self.assertEqual(self.remove(far, confirm={})[0], 400)
         self.assertTrue(os.path.exists(far))
 
     def test_the_default_branch_is_never_deleted(self):
@@ -294,6 +413,61 @@ class TestRemove(WorktreesCase):
         self.assertEqual(code, 200, res)
         self.assertIn("default branch", res["branch_kept"])
         self.assertIn("main", self.git("branch", "--format=%(refname:short)"))
+
+
+class TestTrust(WorktreesCase):
+    """A linked worktree of a trusted repo is trusted (Claude Code 2.1.332), and nothing that merely looks like one."""
+    def trust(self, *paths):
+        p = mock.patch.object(projects, "_claude_projects", lambda: {x: {"hasTrustDialogAccepted": True} for x in paths})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_linked_worktree_of_a_trusted_repo_is_trusted_and_a_stranger_is_not(self):
+        wt = self.make("feat")["path"]
+        stranger = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        self.git("init", "-q", "-b", "main", cwd=stranger)
+        self.git("commit", "-q", "--allow-empty", "-m", "x", cwd=stranger)
+        far = os.path.join(tempfile.mkdtemp(dir=TMP), "w")
+        self.git("worktree", "add", "-q", "-b", "w", far, cwd=stranger)
+        self.trust(self.repo)
+        self.assertTrue(projects.folder_trusted(wt))
+        self.assertFalse(projects.folder_trusted(far))
+
+    def test_trusted_projects_lists_worktrees_anywhere_on_disk(self):
+        elsewhere = os.path.join(tempfile.mkdtemp(dir=TMP), "far")
+        self.git("worktree", "add", "-q", "-b", "far", elsewhere)
+        self.trust(self.repo)
+        with mock.patch.dict(os.environ, {"TMPDIR": "/nonexistent-tmp"}):   # the test folders are under /tmp
+            self.assertIn(os.path.realpath(elsewhere), REAL_TRUSTED_PROJECTS())
+
+    def test_a_forged_git_file_is_not_trusted(self):
+        wt = self.make("feat")["path"]
+        self.trust(self.repo)
+        admin = os.path.join(self.repo, ".git", "worktrees", "feat")
+        forged = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        self.write(".git", "gitdir: " + os.path.join(self.repo, ".git", "worktrees", "anything") + "\n", root=forged)
+        self.assertFalse(projects.folder_trusted(forged))             # no such admin directory
+        other = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        self.write(".git", "gitdir: " + admin + "\n", root=other)
+        self.assertFalse(projects.folder_trusted(other))              # a real one, but it points back at `feat`
+        self.assertTrue(projects.folder_trusted(wt))
+
+    def test_a_fifo_named_git_does_not_block(self):
+        d = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        os.mkfifo(os.path.join(d, ".git"))
+        out = []
+        t = threading.Thread(target=lambda: out.append((projects.repo_of(d), projects.folder_trusted(d))), daemon=True)
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive(), "reading a FIFO .git blocked")
+
+    def test_a_relative_backlink_is_resolved(self):
+        wt = self.make("feat")["path"]
+        admin = os.path.join(self.repo, ".git", "worktrees", "feat")
+        with open(os.path.join(admin, "gitdir"), "w") as f:   # worktree.useRelativePaths (git 2.48)
+            f.write(os.path.relpath(os.path.join(wt, ".git"), admin) + "\n")
+        self.assertEqual(projects._linked_worktrees(self.repo), [wt])
+        self.assertEqual(projects._main_repo(wt), self.repo)
 
 
 class TestPage(unittest.TestCase):

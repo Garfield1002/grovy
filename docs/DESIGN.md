@@ -1025,9 +1025,13 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   * *Trust.* A linked worktree of a trusted repo is trusted without an entry of its own (verified, Claude Code 2.1.332:
     it starts with no dialog and writes none), so `projects.folder_trusted` and `trusted_projects` accept it
     (`_main_repo` reads its `.git` file; `_linked_worktrees` lists them from `<repo>/.git/worktrees/*/gitdir`, so ones
-    anywhere on disk are found). `/api/projects`, which feeds ＋ → New session's folder list, leaves linked worktrees out
-    (`projects.is_linked_worktree`), whether or not the extension is on; starting a session in one still works, because
-    the path is checked against `trusted_projects`.
+    anywhere on disk are found, a relative backlink resolved against its entry). A `.git` file is believed only if the
+    admin directory it names exists and its `gitdir` points back at that very folder (a forged `gitdir:` line in any
+    folder would otherwise borrow a trusted repo's name, and Claude would still show its dialog there). `.git` is read
+    only if it is a regular file (`_first_line`): a FIFO of that name must not block the daemon. `/api/projects?main=1`,
+    which a page asks for when an extension's folder step is registered (and never for a peer's list), leaves linked
+    worktrees out (`projects.is_linked_worktree`); without it the list is complete. Starting a session in a worktree
+    works either way, because the path is checked against `trusted_projects`.
   * *New session.* After a folder is picked, `grovy.newSessionStep` (index.html `folderStep`) lets the extension show a
     step instead: the main checkout (default), each existing worktree (`git worktree list`, so any location), *＋ New
     worktree…* and *Remove a worktree…*. Choosing a place continues into the usual screen for that path (its own
@@ -1041,16 +1045,28 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     in-repo places), read at every create (no restart); a bad file or an unknown placeholder is an error shown in the
     sheet, and nothing is made. Then `.worktreeinclude` (gitignore syntax) is applied: the files it matches that git
     also ignores (`git ls-files --others --ignored --exclude-from`, intersected with `git check-ignore`) are copied in,
-    never over a file already there, links that leave the repo skipped. No preview and no size cap (a pattern matching a
-    whole `.venv` copies it); a copy that fails is reported, and the worktree stays.
-  * *Removing.* `check` lists what is at risk: uncommitted files (`git status`), commits that are on no branch of the
-    main line and no remote (`rev-list HEAD --not DEFAULT --remotes`), sessions running there. The sheet shows them; a
-    tap on *Remove* is the consent, for that one removal only: it stops the sessions (`kill`), then removes with
-    `git worktree remove --force` if anything was at risk, plain otherwise. The plugin itself refuses while a session
-    runs there, force or not. The branch is deleted only if ticked, never the default branch, and only with
+    never over a file already there (`ls-files --exclude-from` lists what the file matches, intersected with
+    `--exclude-standard`). Nothing is written through a link: each folder on the way is made one by one and a link
+    among them skips the file (`_make_parents`; a tracked `conf -> /elsewhere` must not take a copy out), links that
+    leave the repo are skipped and an absolute one into the main checkout is rewritten to the worktree. No preview and
+    no size cap, but a time cap (20s, then the rest is reported as not copied: the route answers within 30s); a copy
+    that fails is reported, and the worktree stays. Every `git` here (`git()`) is hardened as `plugins/git.py` is: no
+    `GIT_*`, no optional locks, `core.fsmonitor` off, its own process group killed at the deadline; `dirty()` also
+    refuses to run `git status` in a repo whose own config defines a filter.
+  * *Removing.* `check` lists what is at risk (`risks`): uncommitted files (`git status`; `"unknown"` when git fails or
+    the repo has its own filter: unknown is never clean), ignored files, which removal deletes too (`ignored`, minus
+    the untouched copies of `.worktreeinclude`'s files; also `"unknown"` on failure), commits that are on no branch of
+    the main line and no remote (`unmerged`, or `detached` on a detached HEAD, where no branch keeps them), and sessions
+    running there (by their current folder or the one they started in). The sheet shows them; a tap on *Remove* is the
+    consent, for that one removal only: it stops the sessions (`kill`), then sends back the very `risks` it showed as
+    `confirm`. The plugin re-reads them and refuses (409, with the new ones) unless they are equal, then removes with
+    `git worktree remove --force` if there were any, plain otherwise. It also refuses while a session runs there, and
+    for a worktree an issue made (Issues' Discard removes those; the sessions' `issue.worktree` says which). The branch is deleted only if ticked, never the default branch, and only with
     `git branch -d`: unmerged commits stay on it.
   * *Session list.* Each session summary carries `repo` (`{root: the main checkout, wt, name}` from `projects.repo_of`,
-    cached 5s; peers' copies are validated in `peers.rewrite_summary`). `grovy.sessionGroup` (index.html `groupOf`,
+    cached 5s; peers' copies are validated in `peers.rewrite_summary`). `summary()` runs under the lock and only reads that
+    cache (`repo_of(cwd, cached=True)`); `Store._warm_repos` fills it first, outside the lock, so a hung mount can't
+    freeze the daemon. Sessions also carry `start_cwd`, where they were started. `grovy.sessionGroup` (index.html `groupOf`,
     `orderSessions`) lets the extension put a repository's sessions in one block (the first at top level, the rest
     indented, a pin raising the block): a worktree's session is tagged `⎇ NAME` after the repository's name, a main
     checkout `⎇ main` only when the repo has other sessions. Sessions with no `repo` keep the Issues nesting.

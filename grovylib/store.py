@@ -437,21 +437,30 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s["queued_prompts"] = sum(p["status"] in ("queued", "injected") for p in mine)
         s["accepts_input"] = s["state"] in states.INPUT_STATES and not s["pending_permissions"]
         issue = self.issues.get(name)
-        s["issue"] = {"branch": issue["branch"], "base": issue["base"], "root": issue["root"]} if issue else None
-        s["repo"] = projects.repo_of(s.get("cwd"))   # which repo (and worktree) it works in: for grouping the list
+        s["issue"] = {"branch": issue["branch"], "base": issue["base"], "root": issue["root"],
+                      "worktree": issue.get("worktree")} if issue else None
+        s["repo"] = projects.repo_of(s.get("cwd"), cached=True)   # which repo (and worktree) it works in: for grouping the list
         s["can_force"] = self._forceable(s) and not s["pending_permissions"]
         # background work, oldest first (none once Claude has exited, even if its end went unreported)
         s["tasks"] = [] if s["state"] == "exited" else sorted(
             (dict(x) for x in (s.get("tasks") or {}).values()), key=lambda x: x.get("since") or 0)
         return s
 
+    def _warm_repos(self):
+        """Read each session's repo from disk, outside the lock: summary() only uses what this has cached."""
+        with self.lock:
+            cwds = [s.get("cwd") for s in self.sessions.values()]
+        projects.refresh_repos(cwds)
+
     def list_sessions(self):
+        self._warm_repos()
         with self.lock:
             out = [self.summary(n) for n in self.sessions]
         out.sort(key=session_order)
         return out
 
     def detail(self, name, limit=100):
+        self._warm_repos()
         with self.lock:
             if name not in self.sessions:
                 return None

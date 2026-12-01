@@ -73,12 +73,16 @@ def _linked_worktrees(repo):
 _repo_cache = {}   # cwd -> (when, repo_of result)
 
 
-def repo_of(cwd):
+def repo_of(cwd, cached=False):
     """Which git repo a folder is in, for grouping sessions: {"root": the main checkout (real path), "wt": True when
     `cwd` is in a linked worktree of it, "name": the worktree's folder name when it is}, or None outside a repo.
-    Cached for a few seconds: it is read for every session each time the list is built."""
+    Cached for a few seconds: it is read for every session each time the list is built. cached=True never touches the
+    disk (an answer up to any age, or None): for callers holding Store.lock, where a hung mount must not freeze the
+    daemon; refresh_repos() fills the cache from outside the lock."""
     now = time.monotonic()
     hit = _repo_cache.get(cwd)
+    if cached:
+        return hit[1] if hit else None
     if hit and now - hit[0] < 5:
         return hit[1]
     out = None
@@ -91,6 +95,12 @@ def repo_of(cwd):
         _repo_cache.clear()
     _repo_cache[cwd] = (now, out)
     return out
+
+
+def refresh_repos(cwds):
+    """Bring repo_of's cache up to date for these folders (reads the disk: never call it under Store.lock)."""
+    for c in set(cwds):
+        repo_of(c)
 
 
 def is_linked_worktree(path):

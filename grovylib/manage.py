@@ -224,6 +224,7 @@ class SessionLifecycle:
                 s = self._session(name)
                 if name in reg:
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")
+                    s["start_cwd"] = reg[name].get("cwd")   # where it was started: `cwd` follows Claude's `cd`
                     s["claude_session_id"] = s.get("claude_session_id") or reg[name].get("claude_session_id")
                     if name in expected:
                         outdated = name in live and reg[name].get("config") != expected[name]

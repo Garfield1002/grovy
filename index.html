@@ -2595,7 +2595,10 @@ async function newSession(state = {}) {
     const all = await api("/api/sessions");
     machines = all.peers || []; host = all.host || "this machine";
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
-    folders = (await api("/api/projects" + (on ? "?" + on : ""))).projects
+    // an extension's folder step (worktrees) offers a repository's linked worktrees itself: hide them from this list,
+    // but only for this machine's, whose step runs (a peer's are listed as before)
+    const main = !machine && ext.steps.length ? "main=1" : "";
+    folders = (await api("/api/projects" + (on || main ? "?" + (on || main) : ""))).projects
       .map(f => typeof f === "string" ? {path: f, recent: 0} : f);   // an older peer sends bare paths
   } catch (e) {
     if (!machine) return say(e.message);
@@ -2639,7 +2642,10 @@ async function newSession(state = {}) {
     ctx: (f, el) => [press(el, "Start a session here"), {label: "Copy path", sub: f.path, run: () => copyQuiet(f.path)}],
     onPick: async f => {
       // an extension (grovy.newSessionStep) may ask something about the folder first, e.g. which worktree
-      if (await folderStep(f, keep(), machine)) return;
+      if (ext.steps.length) note.textContent = "Looking…";
+      const shown = await folderStep(f, keep(), machine);
+      if (ext.steps.length) note.textContent = "";
+      if (shown) return;
       picked = f.path; if (!name.value || name.dataset.auto) { name.value = unique(base(f.path)); name.dataset.auto = "1"; }
       valid(); loadConvs();
     }});
@@ -2700,10 +2706,14 @@ async function newSession(state = {}) {
 // Return nothing to carry on as usual, or the nodes of a step to show instead (the sheet then has a ‹ Back); done(path)
 // carries on with `path` as the folder (a worktree of it, say); back() returns to the New session sheet as it was.
 // Returns true when a step was shown.
+let stepSeq = 0;   // only the latest folder tap's step may open (a double tap, or another machine picked meanwhile)
 async function folderStep(folder, st, machine) {
+  const mine = ++stepSeq;
   for (const fn of ext.steps) {
-    const done = path => newSession({...st, picked: path, name: "", auto: true}), back = () => newSession(st);
+    // a name the user already typed stays; an automatic one follows the folder
+    const done = path => newSession({...st, picked: path, name: st.auto ? "" : st.name}), back = () => newSession(st);
     const r = await runExt("newSessionStep", fn, folder, {machine, done, back});
+    if (mine !== stepSeq) return true;
     if (r && r !== FAILED && (Array.isArray(r) ? r.length : true)) {
       openSheet(h("button", {class: "more", onclick: back}, "‹ Back"), ...(Array.isArray(r) ? r : [r]));
       return true;

@@ -570,10 +570,11 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._send(200, claude.model_info())
         if path == "/api/projects":
             # each folder with a rough "last worked on" time, so the picker can offer a most-recent sort
-            # main checkouts only: a linked worktree is chosen after its repo (extensions/worktrees.js)
+            # ?main=1 (asked by a page whose Worktrees extension chooses a worktree after its repo): main checkouts only
+            only_main = parse_qs(url.query).get("main") == ["1"]
             return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p)}
                                                  for p in store.lifecycle.trusted_projects()
-                                                 if not projects.is_linked_worktree(p)]})
+                                                 if not (only_main and projects.is_linked_worktree(p))]})
         if path == "/api/projects/new":   # where ⋯ → New project makes them
             return self._send(200, {"dir": newproject.projects_dir()})
         if path == "/api/update":   # is grovy up to date? (extensions/update.js) — from the daily cached check, no network
