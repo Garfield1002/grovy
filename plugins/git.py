@@ -6,7 +6,7 @@ Routes (behind grovy's login, called with grovy.api() from the page):
     POST /api/x/git/resolve  {session, names: [..]}  -> which names are branches, tags, commits or files of that repo
     GET  /api/x/git/graph?session=S[&ref=R][&limit=N] -> recent commits with parents and refs, HEAD, upstream, changes
     GET  /api/x/git/ahead?session=S                  -> HEAD's commits ahead of / behind origin/HEAD (origin's default)
-    GET  /api/x/git/commit?session=S&hash=H         -> one commit: message, author, files changed, its diff (capped)
+    GET  /api/x/git/commit?session=S&hash=H          -> one commit: message, author, files changed, its diff (capped)
     GET  /api/x/git/file?session=S&path=P            -> the current contents of a file in that repo (capped)
     POST /api/x/git/push     {session, branch, head}  -> push that branch (at that commit) to its upstream, or to the
                                                         remote with the same name and set it as upstream; never forced
@@ -187,15 +187,14 @@ def ahead_behind(cwd, branch):
 
 def default_branch(cwd):
     """The full ref of origin's default branch: what refs/remotes/origin/HEAD points to, else origin/main, else
-    origin/master (a repository that was `git init`ed and then given a remote has no origin/HEAD); or None."""
+    origin/master (a repository that was `git init`ed and then given a remote has no origin/HEAD; and `fetch --prune`
+    after the default branch was renamed leaves it pointing at a branch that is gone); or None."""
+    def there(full):
+        return bool(git(cwd, "rev-parse", "-q", "--verify", "--end-of-options", full + "^{commit}", ok=(0, 1)).strip())
     to = git(cwd, "symbolic-ref", "-q", "--end-of-options", "refs/remotes/origin/HEAD", ok=(0, 1)).strip()
-    if to.startswith("refs/remotes/origin/"):
+    if to.startswith("refs/remotes/origin/") and there(to):
         return to
-    for name in ("main", "master"):
-        full = f"refs/remotes/origin/{name}"
-        if git(cwd, "rev-parse", "-q", "--verify", "--end-of-options", full + "^{commit}", ok=(0, 1)).strip():
-            return full
-    return None
+    return next((f for f in ("refs/remotes/origin/main", "refs/remotes/origin/master") if there(f)), None)
 
 
 def against_default(cwd):
@@ -643,7 +642,7 @@ def setup(grovy):
                 "remote": remote(cwd, branch)}
 
     @grovy.route("GET", "ahead")
-    @answer
+    @lambda fn: answer(fn, heavy=True)   # the count walks both sides: seconds on a big repo far behind origin
     def ahead(cwd, args):
         h, branch = head(cwd)
         return dict(against_default(cwd), head=h, branch=branch)

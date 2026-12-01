@@ -188,18 +188,23 @@ button.gref { cursor:pointer; background:none; }
   grovy.menu("Git", () => showGraph(grovy.session), {sub: "Branches and recent commits", section: "Conversation"});
 
   // ---- on a wide screen, a chip in the top bar: how HEAD relates to origin/HEAD (origin's default branch), as of the
-  // last fetch: "↑3 ↓1 origin/main", "= origin/main". Asked when a session opens and each time Claude stops working
-  // (it may have committed); tap it for the graph. Not on a phone: the top bar has no room there.
+  // last fetch: "↑3 ↓1 origin/main", "= origin/main". Asked when a session opens, at each new Stop (Claude may have
+  // committed; a Stop, not a working -> idle change, which a short turn can skip between two renders) and whenever the
+  // graph is read (after a push); tap it for the graph. Not on a phone: the top bar has no room there, so not asked.
   grovy.css(`
 .gg-top { display:inline-flex; align-items:center; gap:6px; min-height:32px; padding:0 10px; border:1px solid var(--line);
   border-radius:99px; background:var(--card); color:var(--fg); font:13px ui-monospace,monospace; white-space:nowrap;
-  cursor:pointer; }
+  cursor:pointer; max-width:220px; }
 .gg-top[hidden] { display:none; }
-.gg-top .up { color:var(--ok); } .gg-top .down { color:var(--warn); } .gg-top .base { color:var(--mut); }`);
+.gg-top .up { color:var(--ok); } .gg-top .down { color:var(--warn); }
+.gg-top .base { color:var(--mut); overflow:hidden; text-overflow:ellipsis; min-width:0; }
+/* the goal banner keeps its text and Clear button clear of the wider top-right cluster */
+@media (min-width: 1000px) { body:has(.gg-top:not([hidden])) #goalbar { padding-right:660px; } }`);
   const wide = window.matchMedia("(min-width: 1000px)");
   const topBtn = h("button", {class: "gg-top", hidden: "", onclick: () => showGraph(grovy.session)});
   grovy.slot("header").append(topBtn);
-  let topFor = null, topData = null, topWas = null;   // the session asked about, its answer, its last state
+  // topFor: the session the chip is about; topData: its answer; topSeq: the latest ask (an older answer is dropped)
+  let topFor = null, topData = null, topSeq = 0, topTimer = 0;
   const drawTop = () => {
     const d = topData;
     topBtn.hidden = !(wide.matches && d && d.repo && d.base && topFor === grovy.session);
@@ -216,25 +221,28 @@ button.gref { cursor:pointer; background:none; }
     topBtn.title = `HEAD (${where}) ${what}, as of the last fetch. Tap for the graph.`;
     topBtn.setAttribute("aria-label", topBtn.title);
   };
-  wide.addEventListener("change", drawTop);
+  // grovy.api, not call(): a plugin without this route (an older daemon, a git.py of your own) answers "not found",
+  // which must not switch the links off too
   async function askTop(session) {
-    if (Date.now() < pluginOff) return;
+    if (!session || !wide.matches || Date.now() < pluginOff) return;
+    const seq = ++topSeq;
     let d = null;
     try { d = await grovy.api("/api/x/git/ahead?" + new URLSearchParams({session})); }
-    catch (e) { /* an older plugin, a blip: no chip, asked again when Claude next stops */ }
-    if (grovy.session !== session) return;
+    catch (e) { /* busy, a blip, an older plugin: no chip, asked again at the next Stop */ }
+    if (seq !== topSeq || grovy.session !== session) return;
     topData = d;
     drawTop();
   }
-  grovy.on("route", () => { topFor = null; topData = null; topWas = null; drawTop(); });
+  // opening a session draws every past Stop at once: one ask for the lot
+  const soonTop = () => { clearTimeout(topTimer); topTimer = setTimeout(() => askTop(topFor), 150); };
+  wide.addEventListener("change", () => { drawTop(); if (wide.matches && !topData) soonTop(); });
+  grovy.on("route", () => { topFor = null; topData = null; topSeq++; clearTimeout(topTimer); drawTop(); });
   grovy.on("update", st => {
-    if (!st || !st.name) return;
-    const s = st.state;
-    const ask = topFor !== st.name || (topWas === "working" && s !== "working");
+    if (!st || !st.name || topFor === st.name) return;
     topFor = st.name;
-    topWas = s;
-    if (ask) askTop(st.name);
+    soonTop();
   });
+  grovy.on("render", (node, e) => { if (e && e.type === "Stop" && topFor && topFor === grovy.session) soonTop(); });
 
   // ---- the graph
   // Lanes: each lane waits for one commit (the parent of the commit above). A commit takes the first lane waiting for
@@ -315,6 +323,7 @@ button.gref { cursor:pointer; background:none; }
     }
     if (grovy.session !== session || !loading.isConnected) return;   // moved on, or closed it, while it loaded
     if (!d.repo) return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, noRepo(d)));
+    if (session === topFor) soonTop();   // a push, a fetch or a commit may have moved HEAD or origin since it was asked
     const pick = h("select", {"aria-label": "Show", onchange: () => showGraph(session, pick.value, limit)},
       h("option", {value: ""}, "All branches"),
       ...d.branches.map(b => {

@@ -666,12 +666,16 @@ class TestGitPlugin(StoreCase):
         self.git("checkout", "-q", "--detach", self.merge)
         d = self.call("GET", "ahead", {"session": "a"})[1]
         self.assertEqual((d["base"], d["ahead"], d["behind"], d["branch"]), ("origin/trunk", 0, 0, None))
+        # fetch --prune after origin renamed its default branch: origin/HEAD names a branch that is gone
+        self.git("update-ref", "-d", "refs/remotes/origin/trunk")
+        d = self.call("GET", "ahead", {"session": "a"})[1]
+        self.assertEqual((d["base"], d["ahead"], d["behind"]), ("origin/main", 3, 0))
         self.assertEqual(self.call("GET", "ahead", {"session": "b"})[1], {"repo": False})
         self.assertEqual(self.call("GET", "ahead", {"session": "zz"})[0], 404)
 
     def test_ahead_without_commits(self):
         empty = tempfile.mkdtemp(dir=TMP)
-        self.git("init", "-q", cwd=empty)
+        self.git("init", "-q", "-b", "master", cwd=empty)
         self.git("remote", "add", "origin", "https://example.invalid/x.git", cwd=empty)
         with self.store.lock:
             self.store.sessions["a"]["cwd"] = empty

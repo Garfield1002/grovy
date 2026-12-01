@@ -735,9 +735,13 @@ The built-in extension `extensions/git.js` uses it:
   here keeps line breaks and a phone would break each line twice. "Ask Claude about it" puts the commit in the message box.
 * On a wide screen (≥1000px), a chip in the top bar (`slot("header")`) says how HEAD relates to `origin/HEAD`, as of
   the last fetch (`GET /api/x/git/ahead`): `↑3 ↓1 origin/main`, or `= origin/main`; tap it for the graph. Without
-  `refs/remotes/origin/HEAD` (a repo that was `git init`ed, then given a remote) `origin/main`, else `origin/master`,
-  stands in; with none of them, or no commit yet, no chip. It is asked when a session opens and each time it stops
-  working (Claude may have committed), never polled. Not on a phone: the bar has no room there.
+  `refs/remotes/origin/HEAD` (a repo that was `git init`ed, then given a remote), or when it names a branch that is
+  gone (`fetch --prune` after the default branch was renamed), `origin/main`, else `origin/master`, stands in; with
+  none of them, or no commit yet, no chip. It is asked when a session opens, at each new Stop (Claude may have
+  committed: a Stop rather than a working → idle change, which a short turn can skip between two renders) and each
+  time the graph is read (so after a push), never polled; an answer older than the latest ask is dropped. The count
+  walks both sides, so the route is one of the "heavy" ones (`BUSY_MAX`). Not on a phone, where it isn't even asked:
+  the bar has no room there. While it shows, the goal banner leaves wider room for the top-right cluster.
 * Inline `code` in a message whose text is a branch, remote branch, tag or commit hash (7–40 hex digits, not all
   digits) of that repository becomes a link, with a small icon for its type (commit, branch, tag): a commit opens it, a ref opens the graph on it. `code` whose
   text is a path (relative to the folder Claude works in) to a file in that repository becomes a link too (a document
