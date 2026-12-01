@@ -1042,8 +1042,8 @@ review session, opens its PR.
   (`refs/grovy/pr/N`, `refs/grovy/pr/N-base`; a trusted folder, with the user's git config, like Overleaf; hooks off),
   the fetched head must be the commit the page showed, and the worktree is checked out there with every filter the
   user configured turned off (git-lfs's smudge would fetch from a server the PR's `.lfsconfig` names; a driver's name may contain dots) and no hooks.
-  The session is restricted, whatever the PR contains: permission mode `default` (Claude asks before acting, whatever
-  the user's own default is), `--setting-sources user` (the PR's `.claude/settings*.json`, with their hooks, aren't
+  The session is restricted, whatever the PR contains: permission mode `auto` (its classifier checks each action;
+  never the user's own default, which may be `bypassPermissions`), `--setting-sources user` (the PR's `.claude/settings*.json`, with their hooks, aren't
   loaded; verified with Claude Code 2.1.333 that grovy's own `--settings` file still is), `--strict-mcp-config` (no MCP
   servers from `.mcp.json`), and `--disallowedTools` for posting and pushing (`gh pr review/merge/comment`, `gh api`,
   `git push`, `curl`, ...: defence in depth, as prefix rules can't cover every spelling). The typed first message names

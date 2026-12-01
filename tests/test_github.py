@@ -476,12 +476,14 @@ class TestGithubReviews(GithubCase):
         self.assertTrue(r["started"])
 
     def test_review_session_runs_restricted(self):
-        """Review: the session ran in the user's own permission mode with the PR's project settings and MCP live."""
+        """Review: the session ran in the user's own permission mode with the PR's project settings and MCP live; then
+        in mode default (asking before every action), where it should run in auto mode."""
         sha = self.push_pr({"app.py": "q\n"})
         self.pr_view(sha)
         self.ask(sha)
         extra = self.started[-1][2]
-        self.assertEqual(extra[:2], ["--permission-mode", "default"])
+        self.assertEqual(extra[:2], ["--permission-mode", "auto"])
+        self.assertEqual(extra.count("--permission-mode"), 1)
         self.assertIn("--strict-mcp-config", extra)
         self.assertEqual(extra[extra.index("--setting-sources") + 1], "user")
         self.assertIn("Bash(gh pr review:*)", extra[extra.index("--disallowedTools"):])

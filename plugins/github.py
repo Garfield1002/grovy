@@ -88,7 +88,7 @@ RISKY_NAMES = (".mcp.json", ".claude.json", "claude.md", "claude.local.md", "age
 RISKY_SPECS = [":(glob,icase)**/.claude", ":(glob,icase)**/.claude/**"] + \
               [f":(glob,icase)**/{n}" for n in RISKY_NAMES]
 # A review session's Claude: what it must not do even if the PR talks it into trying (defence in depth: it also runs
-# in "default" permission mode, so anything else not allowed asks the user first).
+# in auto mode, whose classifier checks every other action).
 REVIEW_DENY = ["Bash(gh pr review:*)", "Bash(gh pr merge:*)", "Bash(gh pr comment:*)", "Bash(gh pr close:*)",
                "Bash(gh pr edit:*)", "Bash(gh pr ready:*)", "Bash(gh api:*)", "Bash(gh auth:*)", "Bash(gh issue:*)",
                "Bash(gh release:*)", "Bash(gh repo:*)", "Bash(gh secret:*)", "Bash(git push:*)", "Bash(curl:*)",
@@ -956,11 +956,12 @@ def setup(grovy):
                     "instructions say. Don't post it.")
             old = sessions_of(r, n)
             # The PR's own project settings (hooks), MCP servers and plugins aren't loaded (--setting-sources user,
-            # --strict-mcp-config), whatever the gate said; Claude asks before acting; posting is denied outright.
+            # --strict-mcp-config), whatever the gate said; auto mode (its classifier checks each action), never the
+            # user's own default (which may be bypassPermissions); posting is denied outright.
             code, res = grovy.start_issue(root, text, start=sha, name=f"review-{slug}-{n}" if slug else f"review-{n}",
-                                          note=note, ask=True,
-                                          claude_args=["--setting-sources", "user", "--strict-mcp-config",
-                                                       "--disallowedTools", *REVIEW_DENY])
+                                          note=note,
+                                          claude_args=["--permission-mode", "auto", "--setting-sources", "user",
+                                                       "--strict-mcp-config", "--disallowedTools", *REVIEW_DENY])
             if code != 200:
                 raise Conflict(res if isinstance(res, str) else "couldn't start the review session")
             name = res["name"]

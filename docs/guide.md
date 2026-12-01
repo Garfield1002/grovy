@@ -108,7 +108,7 @@ normal question in the terminal is still there.
 - **GitHub pull requests:** ⚙ → GitHub pull requests (or Alt+G) lists the PRs waiting on your review and the open PRs
   of your projects' GitHub repos; ⋯ → GitHub lists the session's repo's. Open one for its checks, description,
   reviews and diff; tap a line of the diff to comment on it. Your review is a draft until you post it — Approve,
-  Comment or Request changes. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own, and
+  Comment or Request changes. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own and in auto mode, and
   its Claude writes into that same draft (summary and line comments): you read it, change it and post it — Claude never
   posts. In that review session, a **#N** button at the top opens the PR, and once Claude is idle **Post review** and
   **Merge** sit above the message box, each opening the PR at that step. If the PR changes files Claude Code loads and can act on (`.claude/`, `.mcp.json`, `CLAUDE.md`), you're shown
