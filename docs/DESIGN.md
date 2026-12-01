@@ -1184,7 +1184,7 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     step instead: the main checkout (default), each existing worktree (`git worktree list`, so any location), *＋ New
     worktree…* and *Remove a worktree…*. Choosing a place continues into the usual screen for that path (its own
     conversations, Continue/Fork, Start), with the folder list folded behind *Change folder…* (a place was chosen, and the
-    list took most of a phone screen; `newSession` folds it whenever `picked` is set). A place with a running grovy session offers *Open session X* and *Start another
+    list took most of a phone screen; `newSession` folds it when a step's `done` sets `shut`; `back` restores the list). A place with a running grovy session offers *Open session X* and *Start another
     here*. Skipped for a peer's folders, and when the folder isn't a main checkout of a git repo (list fails: start as
     before).
   * *New worktree.* A name (the folder name and the branch) and a base branch (default branch first). A branch of that
@@ -1222,9 +1222,11 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     to stop, the sheet checks again first, so a removal refused for changed risks doesn't cost them. The branch is deleted only if ticked, never the default branch, and only with
     `git branch -d`: unmerged commits stay on it.
     The same sheet is offered when a worktree's session is removed from the list: `removeSessions` (index.html) emits
-    `grovy.on("remove", sessions)` with the forgotten sessions' last summaries, and the extension runs it for the folder
-    each started in (`start_cwd`, when `repo.wt`), once per folder, skipping issue, peer and main-checkout sessions and
-    ones whose check fails (already gone). Stopping a session doesn't offer it.
+    `grovy.on("remove", sessions)` with the summaries of the sessions that were really forgotten, and the extension
+    runs it for the worktree each is in (`cwd`, when `repo.wt`; `remove` accepts any folder inside a worktree and
+    resolves its root with `rev-parse --show-toplevel`), one worktree at a time (each sheet waits for its answer; closing
+    one by tapping outside drops the rest), skipping issue, peer and main-checkout sessions and ones whose check fails
+    (already gone). Stopping a session doesn't offer it.
   * *Session list.* Each session summary carries `repo` (`{root: the main checkout, wt, name}` from `projects.repo_of`,
     cached 5s; peers' copies are validated in `peers.rewrite_summary`). `summary()` runs under the lock and only reads that
     cache (`repo_of(cwd, cached=True)`); `Store._warm_repos` fills it first, outside the lock, so a hung mount can't

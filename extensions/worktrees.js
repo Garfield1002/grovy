@@ -114,10 +114,12 @@ grovy.extension("worktrees", grovy => {
   }
 
   // ctx: back to the step's list afterwards; without it (after a session was removed) the sheet just closes
+  // Returns once the sheet is closed by its buttons (dismissing it by tapping outside leaves the promise pending).
   async function confirmRemoval(folder, w, ctx, quiet) {
-    let c;
+    let c, closed;
+    const waited = new Promise(r => { closed = r; });
     try { c = await api("remove", {path: w.path, check: true}); } catch (e) { return quiet ? null : grovy.say(e.message); }
-    const finish = () => ctx ? reshow(folder, ctx) : grovy.closeSheet();
+    const finish = () => { if (ctx) reshow(folder, ctx); else grovy.closeSheet(); closed(); };
     const lost = [];
     const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
     const k = c.risks;
@@ -156,16 +158,18 @@ grovy.extension("worktrees", grovy => {
         : h("p", {style: "margin:0 0 12px"}, "Nothing is lost: no uncommitted work, no ignored files, and every commit is in another branch."),
       canDelete ? h("label", {class: "toggle"}, tick, `Also delete the branch ${c.branch} if it is fully merged`) : null,
       note, h("div", {class: "row"}, h("button", {class: "btn", onclick: finish}, "Cancel"), go));
+    if (!ctx) await waited;
   }
 
   // ---- removing a worktree's session from the list: offer to delete its worktree (and branch) too, asking as above
   grovy.on("remove", async ss => {
     const seen = new Set();
-    for (const s of ss) {
-      const p = s.start_cwd;
-      if (s.machine || s.issue || !s.repo || !s.repo.wt || !p || seen.has(p)) continue;
-      seen.add(p);
-      await confirmRemoval(s.repo.root, {path: p, name: s.repo.name || base(p)}, null, true);
+    for (const s of ss) {   // one worktree at a time: each sheet waits for its answer
+      const p = s.cwd;   // where the session is (the same folder s.repo was worked out from); the plugin finds the worktree's root
+      if (s.machine || s.issue || !s.repo || !s.repo.wt || !p || seen.has(s.repo.name + s.repo.root)) continue;
+      seen.add(s.repo.name + s.repo.root);
+      try { await confirmRemoval(s.repo.root, {path: p, name: s.repo.name || base(p)}, null, true); }
+      catch (e) { grovy.say(e.message); }
     }
   });
 }, {about: "Git worktrees: choose or make one when starting a session; a repository's sessions listed together."});

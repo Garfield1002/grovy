@@ -85,13 +85,23 @@ ext.groups.shift();
     && JSON.stringify(grovy.sheeted).includes("Open s1"));
   // removing a worktree's session offers to delete the worktree (not for an issue's, a peer's, or a main checkout's)
   fakeApi["/api/x/worktrees/remove"] = {risks: {uncommitted: 2}, seen: "x", sessions: [], branch: "feat", default: "main"};
-  const wts = (n, extra) => S(n, "/w/app/feat", wt("feat"), {start_cwd: "/w/app/feat", ...extra});
+  const wts = (n, extra) => S(n, "/w/app/feat/pkg/web", wt("feat"), {...extra});
   grovy.sheeted = null; calls.length = 0;
   await reg.on.remove([wts("i", {issue: {root: "/r/app"}}), wts("p", {machine: "pc"}), S("m", "/r/app", main, {start_cwd: "/r/app"})]);
   ok("no offer for issue, peer or main sessions", !grovy.sheeted && !calls.length, calls.join());
-  await reg.on.remove([wts("a"), wts("b")]);
-  ok("offer once for a worktree session", calls.length === 1 && JSON.stringify(grovy.sheeted).includes("Remove feat?")
+  const press = (node, label) => { if (!node || typeof node !== "object") return null;
+    if (node.attrs && node.attrs.onclick && node.kids.includes(label)) return node.attrs.onclick;
+    for (const k of node.kids || []) { const r = press(k, label); if (r) return r; } return null; };
+  const cancel = () => press({kids: grovy.sheeted || []}, "Cancel");
+  const pending = reg.on.remove([wts("a"), wts("b"), wts("c", {repo: wt("other"), cwd: "/w/app/other"})]);
+  await new Promise(r => setTimeout(r, 20));
+  ok("offer for a subfolder session, once per worktree", calls.length === 1 && JSON.stringify(grovy.sheeted).includes("Remove feat?")
     && JSON.stringify(grovy.sheeted).includes("2 uncommitted files are deleted for good"), calls.join());
+  cancel()();   // the next worktree is offered only after this one is answered
+  await new Promise(r => setTimeout(r, 20));
+  ok("then the next worktree", calls.length === 2 && JSON.stringify(grovy.sheeted).includes("Remove other?"), calls.join());
+  cancel()();
+  await pending;
   ok("index.html tells extensions", html.includes('emit("remove"'));
   delete fakeApi["/api/x/worktrees/list?path=%2Fr%2Fapp"];
   ok("not a repository: no step", await step({path: "/r/app"}, {machine: null}) === null);

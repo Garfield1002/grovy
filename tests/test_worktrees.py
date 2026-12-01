@@ -463,6 +463,15 @@ class TestRemove(WorktreesCase):
         self.assertEqual(self.remove(far, confirm={})[0], 400)
         self.assertTrue(os.path.exists(far))
 
+    def test_a_folder_inside_a_worktree_names_the_worktree(self):
+        wt = self.make("feat")["path"]
+        sub = os.path.join(wt, "pkg", "web")
+        os.makedirs(sub)
+        code, res = self.remove(sub)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["branch"], "feat")
+        self.assertEqual(self.remove(os.path.join(self.repo, "pkg"))[0], 400)   # inside the main checkout: still refused
+
     def test_without_main_or_master_the_default_is_the_main_checkouts_branch(self):
         self.git("branch", "-m", "main", "trunk")
         self.make("aaa")                                          # sorts before trunk: must not become the default
