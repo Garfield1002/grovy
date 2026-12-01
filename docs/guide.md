@@ -90,8 +90,9 @@ normal question in the terminal is still there.
   and diff. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
   a link too — tap it to read that file's current contents. When the current branch has commits that aren't on its
   remote yet, the top says how many, and **⬆ Push N commits** sends them (you see the list first and confirm). A branch
-  that was never pushed goes to `origin` under the same name. It never force-pushes: if someone else pushed meanwhile,
-  it's refused and you pull first.
+  that was never pushed goes to `origin` under the same name (never onto another branch). It never force-pushes: if
+  someone else pushed meanwhile, it's refused and you pull first. A repository whose own settings could make a push run
+  a program (or one whose remote is a folder on the same computer) has to be pushed from the terminal; the sheet says why.
 - **Document notes:** ⋯ → Document notes opens a Markdown or LaTeX (`.tex`) file in the session's folder. You highlight
   a passage and leave a comment, reply, or clear it once it's handled. Ask Claude to "review NAME.tex and leave notes"
   and its notes appear beside the text as it writes them; your own notes just wait in the file until you ask Claude to

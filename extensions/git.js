@@ -279,6 +279,7 @@ button.gref { cursor:pointer; background:none; }
       d.branch ? h("span", {}, "On ", h("b", {}, d.branch)) : d.head ? h("span", {}, "Detached at ", h("b", {}, short(d.head))) : null,
       d.upstream ? h("span", {}, d.track ? `${d.track} ${d.upstream}` : `up to date with ${d.upstream}`)
         : d.unpushed ? h("span", {}, "not pushed yet") : null,
+      count(d) && !d.push_to && d.push_error ? h("span", {title: d.push_error}, `${plural(count(d), "commit")} to push: ${d.push_error}`) : null,
       toPush(d) ? h("button", {class: "chip gg-push", title: `Push to ${d.push_to || "its remote"}`,
         onclick: () => pushNow(session, d, note => showGraph(session, ref, limit, note))}, `⬆ Push ${plural(toPush(d), "commit")}`) : null,
       d.remote && /^https?:\/\//.test(d.remote.url) ? h("a", {class: "gg-remote", href: d.remote.url, target: "_blank",
@@ -299,11 +300,12 @@ button.gref { cursor:pointer; background:none; }
 
   // ---- push: the current branch's commits that aren't on its remote yet (as of the last fetch)
   const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-  const toPush = d => d.branch && d.head ? (d.upstream ? d.ahead : d.unpushed) || 0 : 0;
+  const count = d => d.branch && d.head ? (d.unpushed ?? d.ahead) || 0 : 0;
+  const toPush = d => d.push_to ? count(d) : 0;   // no push_to: no remote, or one it mustn't push to (push_error says why)
   async function pushNow(session, d, back) {
     const n = toPush(d), list = d.outgoing || [], to = d.push_to || "its remote";
     const msg = `Push ${plural(n, "commit")} of ${d.branch} to ${to}?`
-      + (!d.upstream ? `\n${d.branch} will track ${to} from now on.` : "")
+      + (d.unpushed != null ? `\n${d.branch} will track ${to} from now on.` : "")
       + (d.behind ? `\n${to} has ${plural(d.behind, "commit")} you don't have: the push will be refused until they are pulled.` : "")
       + "\n\n" + list.map(c => `• ${short(c.h)} ${c.s}`).join("\n") + (n > list.length ? `\n…and ${n - list.length} more` : "");
     if (!await grovy.ask(msg, "Push")) return back();

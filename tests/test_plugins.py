@@ -625,10 +625,18 @@ class TestGitPlugin(StoreCase):
         self.assertEqual(self.call("GET", "file", {"session": "a", "path": "peek_git"})[0], 404)
         self.assertEqual(self.call("GET", "file", {"session": "a", "path": ".env"})[0], 404)   # not offered directly
 
-    def add_remote(self):
+    def add_remote(self, local_ok=True):
+        """A bare repository as origin. A remote that is a local path is refused by push (protocol.file.allow=never):
+        local_ok lets the tests push to one anyway, test_push_refuses_unsafe_repos checks the real setting."""
         bare = tempfile.mkdtemp(dir=TMP)
         self.git("init", "-q", "--bare", "-b", "main", cwd=bare)
         self.git("remote", "add", "origin", bare)
+        if local_ok:
+            mod = sys.modules["grovy_plugin_git"]
+            i = mod.PUSH_GIT.index("protocol.file.allow=never")
+            p = mock.patch.object(mod, "PUSH_GIT", mod.PUSH_GIT[:i - 1] + mod.PUSH_GIT[i + 1:])   # with its -c
+            p.start()
+            self.addCleanup(p.stop)
         return bare
 
     def test_graph_counts_commits_to_push(self):
@@ -682,6 +690,9 @@ class TestGitPlugin(StoreCase):
         code, r = self.call("POST", "push", {"session": "a", "branch": "main", "head": head})
         self.assertEqual(code, 400)
         self.assertIn("no remote", r["error"])
+        # Review: a repository without a remote got a Push button (for its whole history) that could only fail
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertFalse({"unpushed", "ahead", "push_to", "push_error"} & set(d))
         bare = self.add_remote()
         hook = os.path.join(self.repo, ".git", "hooks", "pre-push")
         mark = os.path.join(TMP, "pre-push-ran")
@@ -691,6 +702,59 @@ class TestGitPlugin(StoreCase):
         self.assertEqual(self.call("POST", "push", {"session": "a", "branch": "main", "head": head})[0], 200)
         self.assertFalse(os.path.exists(mark))                   # the repository's hooks don't run
         self.assertEqual(self.git("rev-parse", "main", cwd=bare), head)
+
+    def test_push_never_lands_on_another_branch(self):
+        """Review: `checkout -b fix origin/main` makes fix track origin/main; Push sent fix's commits onto main."""
+        bare = self.add_remote()
+        self.git("push", "-q", "origin", "main")
+        main = self.git("rev-parse", "main")
+        self.git("fetch", "-q", "origin")
+        self.git("checkout", "-q", "-b", "fix", "--track", "origin/main")
+        self.git("commit", "-q", "--allow-empty", "-m", "Fix")
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual((d["push_to"], d["unpushed"]), ("origin/fix", 1))
+        self.assertEqual(self.call("POST", "push", {"session": "a", "branch": "fix", "head": d["head"]})[0], 200)
+        self.assertEqual(self.git("rev-parse", "main", cwd=bare), main)          # main untouched
+        self.assertEqual(self.git("rev-parse", "fix", cwd=bare), d["head"])
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "fix@{upstream}"), "origin/fix")
+
+    def test_push_refuses_unsafe_repos(self):
+        """Review: push ran what the repository's own config names (core.sshCommand, a remote's receivepack, the
+        hooks of a local repository it pushed into)."""
+        bare = self.add_remote(local_ok=False)
+        head = self.git("rev-parse", "HEAD")
+        mark = os.path.join(TMP, "post-receive-ran")
+        hook = os.path.join(bare, "hooks", "post-receive")
+        with open(hook, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {mark}\n")
+        os.chmod(hook, 0o755)
+        code, r = self.call("POST", "push", {"session": "a", "branch": "main", "head": head})
+        self.assertEqual(code, 502)                                   # a local path is not a remote it pushes to
+        self.assertFalse(os.path.exists(mark))
+        for key, value in (("core.sshCommand", "touch /tmp/x"), ("remote.origin.receivepack", "touch /tmp/x"),
+                           ("credential.helper", "!touch /tmp/x"), ("url.x.insteadOf", "y")):
+            self.git("config", key, value)
+            code, r = self.call("POST", "push", {"session": "a", "branch": "main", "head": head})
+            self.assertEqual(code, 400, key)
+            self.assertIn(key.lower(), r["error"])
+            d = self.call("GET", "graph", {"session": "a"})[1]
+            self.assertEqual((d["push_to"], d["unpushed"]), (None, 4))   # counted, no button, and why
+            self.assertIn(key.lower(), d["push_error"])
+            self.git("config", "--unset", key)
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.path.join(TMP, "gcfg")}):
+            self.git("config", "--global", "core.sshCommand", "ssh")    # the user's own config is theirs: allowed
+            self.assertEqual(self.call("GET", "graph", {"session": "a"})[1]["push_to"], "origin/main")
+
+    def test_graph_survives_push_state_errors(self):
+        """Review: one failing git call in the push fields took the whole graph down."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        mod = sys.modules["grovy_plugin_git"]
+        with mock.patch.object(mod, "upstream_ref", side_effect=mod.GitError("slow")):
+            code, d = self.call("GET", "graph", {"session": "a"})
+        self.assertEqual(code, 200)
+        self.assertNotIn("push_to", d)
+        self.assertTrue(d["commits"])
 
     def test_graph(self):
         code, g = self.call("GET", "graph", {"session": "a"})

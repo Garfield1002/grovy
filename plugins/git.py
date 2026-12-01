@@ -139,7 +139,11 @@ def scrub_urls(text):
 
 # Push talks to the network with the user's own git config (credential helper, ssh, url.insteadOf): that is how it
 # authenticates. Repository hooks (pre-push) are off, and nothing waits on a terminal prompt.
-PUSH_GIT = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "color.ui=false", "-c", "core.hooksPath=/dev/null"]
+# protocol.file.allow=never: a remote that is a local path (or file://) would run git-receive-pack in that other
+# repository, with its hooks and config, which may have come in the same archive. Submodules aren't pushed along (each
+# has a config of its own), and nothing is signed (gpg.program).
+PUSH_GIT = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "color.ui=false", "-c", "core.hooksPath=/dev/null",
+            "-c", "protocol.file.allow=never", "-c", "push.recurseSubmodules=no", "-c", "push.gpgSign=false"]
 
 
 def _push_env():
@@ -179,22 +183,42 @@ def ahead_behind(cwd, branch):
     return int(parts[0]), int(parts[1])   # left: only on the branch (ahead); right: only upstream
 
 
+class NoRemote(BadRequest):
+    pass
+
+
+# Settings in the repository's own config (local or worktree scope: what a cloned or unpacked .git/ brings) that would
+# make a push run a program, or send it somewhere other than the remote's URL says: a push is refused while any is set.
+# Set them in your global config instead (~/.gitconfig), which is yours.
+PUSH_UNSAFE_RE = re.compile(r"(core\.(sshcommand|askpass|gitproxy)|credential\..*|url\..*|protocol\..*|gpg\..*"
+                            r"|include\..*|includeif\..*|remote\..*\.(receivepack|uploadpack|vcs|proxy|pushurl))")
+
+
+def push_safety(cwd):
+    """Raise BadRequest if the repository's own config sets anything in PUSH_UNSAFE_RE. -z: "scope\0key\nvalue\0"."""
+    found = git(cwd, "config", "-z", "--show-scope", "--list").split("\0")
+    for scope, entry in zip(found[0:-1:2], found[1::2]):
+        key = entry.split("\n", 1)[0].lower()
+        if scope not in ("global", "system", "command") and PUSH_UNSAFE_RE.fullmatch(key):
+            raise BadRequest(f"the repository's own config sets {key[:80]}, which a push could run: "
+                             "push from the terminal")
+
+
 def push_target(cwd, branch):
-    """(remote, destination ref, whether to set it as upstream) for pushing `branch`, or raise. Its upstream when it has
-    one on a remote; else the remote remote() picks, to a branch of the same name. Read from the repo's config."""
+    """(remote, destination ref, whether to set it as upstream) for pushing `branch`, or raise. Its upstream when that
+    is a branch of the same name on a remote; else the branch's remote (or the one remote() would pick), to a branch of
+    the same name, never onto another branch: `checkout -b fix origin/main` must not land fix on main.
+    Read from the repo's config."""
     names = [n for n in git(cwd, "remote").split("\n") if n]
+    if not names:
+        raise NoRemote("this repository has no remote to push to")
     tracked = git(cwd, "config", "--get", f"branch.{branch}.remote", ok=(0, 1)).strip()
     merge = git(cwd, "config", "--get", f"branch.{branch}.merge", ok=(0, 1)).strip()
-    if tracked and merge:
-        if tracked not in names:
-            raise BadRequest(f"{branch} tracks {tracked}, which isn't a remote of this repository")
-        if not merge.startswith("refs/heads/"):
-            raise BadRequest(f"{branch} tracks {merge}, which isn't a branch")
+    if tracked in names and merge == f"refs/heads/{branch}":
         return tracked, merge, False
-    name = "origin" if "origin" in names else names[0] if len(names) == 1 else None
+    name = tracked if tracked in names else "origin" if "origin" in names else names[0] if len(names) == 1 else None
     if not name:
-        raise BadRequest("this repository has no remote to push to" if not names
-                         else "this branch has no upstream, and there is no origin to push it to")
+        raise BadRequest("this branch has no upstream, and there is no origin to push it to")
     return name, f"refs/heads/{branch}", True
 
 
@@ -310,30 +334,37 @@ def remote(cwd, branch):
 
 
 def push_state(cwd, branch, local):
-    """What the page needs for its Push button: how many commits the current branch has that its upstream lacks
-    (`ahead`, as of the last fetch; `behind` the other way), or, with no upstream, that no remote branch has
-    (`unpushed`); the newest of them (`outgoing`, at most OUTGOING_MAX); and where Push would send them (`push_to`)."""
+    """What the page needs for its Push button, or {} when git fails (the graph still shows): how many commits the
+    current branch has that the branch Push would update lacks (`ahead`, as of the last fetch; `behind` the other way),
+    or, when that branch isn't its upstream yet, that no remote branch has (`unpushed`); the newest of them
+    (`outgoing`, at most OUTGOING_MAX); where Push would send them (`push_to`), or why it can't (`push_error`; none
+    for a repository without a remote, which has nowhere to push and nothing to say about it)."""
     if not local:
         return {}
     full = f"refs/heads/{branch}"
-    if local.get("upstream"):
-        ahead, behind = ahead_behind(cwd, branch)
-        st, n, other = {"ahead": ahead, "behind": behind}, ahead, ["--not", upstream_ref(cwd, branch)]
-    else:
-        n = count(cwd, full, "--not", "--remotes")
-        st, other = {"unpushed": n}, ["--not", "--remotes"]
     try:
-        remote_name, dest, _ = push_target(cwd, branch)
-        st["push_to"] = f"{remote_name}/{dest[len('refs/heads/'):]}"
-    except GitError:
-        st["push_to"] = None
-    if n:
         try:
+            remote_name, dest, new = push_target(cwd, branch)
+            push_safety(cwd)
+            push_safety(cwd)
+            st = {"push_to": f"{remote_name}/{dest[len('refs/heads/'):]}"}
+        except NoRemote:
+            return {}
+        except BadRequest as e:
+            st, new = {"push_to": None, "push_error": str(e)}, not local.get("upstream")
+        if not new:
+            ahead, behind = ahead_behind(cwd, branch)
+            st.update(ahead=ahead, behind=behind)
+            n, other = ahead, ["--not", upstream_ref(cwd, branch)]
+        else:
+            n = st["unpushed"] = count(cwd, full, "--not", "--remotes")
+            other = ["--not", "--remotes"]
+        if n:
             # no --end-of-options (it would make --not a revision): `full` starts with refs/, never an option
             st["outgoing"] = parse_log(git(cwd, "log", "-z", f"--max-count={OUTGOING_MAX}", LOG_FORMAT, full, *other,
                                            "--"))
-        except GitError:
-            pass
+    except GitError:
+        return {}
     return st
 
 
@@ -577,6 +608,7 @@ def setup(grovy):
             if current != branch or h != want:
                 raise BadRequest("the branch has changed since you looked: reopen Git and check again")
             remote_name, dest, new = push_target(cwd, branch)
+            push_safety(cwd)
             # Exactly the confirmed commit is pushed, even if Claude commits meanwhile. --end-of-options: a remote name
             # from the repo's config is never an option. No --force of any kind: a remote that moved on rejects the
             # push, with git's own message.
