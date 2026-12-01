@@ -354,6 +354,20 @@ class TestGithubRoutes(GithubCase):
         self.assertEqual(self.call("POST", "close", session="a")[0], 404)
         self.assertEqual(self.call("POST", "close", session=["x"])[0], 404)   # not a 500
 
+    def test_review_of_names_the_sessions_pr_without_gh(self):
+        """The page's PR button and quick actions ask which PR a session reviews; no gh call for it."""
+        sha = self.push_pr({"app.py": "z\n"})
+        self.pr_view(sha)
+        name = self.ok("POST", "ask", repo="acme/widget", number=7, head=sha)["started"]
+        before = len(self.calls())
+        self.assertEqual(self.ok("GET", "review_of", session=name)["review_of"],
+                         {"repo": "github.com/acme/widget", "number": "7"})
+        self.assertIsNone(self.ok("GET", "review_of", session="nope")["review_of"])
+        self.assertIsNone(self.ok("GET", "review_of")["review_of"])
+        self.assertEqual(len(self.calls()), before)
+        self.ok("POST", "close", session=name)
+        self.assertIsNone(self.ok("GET", "review_of", session=name)["review_of"])
+
     def test_diff_cut_is_reported(self):
         """Review: the cut was judged in characters after decoding, so a multi-byte diff could be cut unreported."""
         self.rule(["pr", "diff"], "é" * (self.mod.DIFF_MAX))   # twice DIFF_MAX bytes

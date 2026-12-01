@@ -225,10 +225,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (p.repo === null) return show(marker, title, note(NO_FOLDER));
     if (!p.repo || !p.repo.full) return show(marker, title, note(NO_REPO));
     if (!marker.isConnected) return;
-    drawPR({repo: p.repo.full}, number, p, opts.flash);
+    drawPR({repo: p.repo.full}, number, p, opts.flash, opts.focus);
   }
 
-  function drawPR(ctx, number, p, flash) {
+  // focus: "review" or "merge" scrolls the pane to that box as it opens (the quick actions of a review session)
+  function drawPR(ctx, number, p, flash, focus) {
     // ctx names the repository outright from here on (a review session can end while the pane is open)
     let draft = Object.assign({body: "", comments: [], version: 0}, p.draft_review || {});
     const open = p.state === "OPEN";
@@ -511,6 +512,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       diffBox, h("div", {class: "gh-btns"}, h("button", {class: "gh-btn", onclick: () => reload()}, "Refresh"),
         h("button", {class: "gh-btn", onclick: openInbox}, "All pull requests")));
     grovy.sheet({pane: true}, root);
+    const target = focus === "review" ? reviewBox : focus === "merge" ? mergeBox : null;
+    if (target) target.scrollIntoView({block: "start"});   // no focus: on a phone it would pop the keyboard over it
+    else if (focus) say(focus === "review" ? "This PR is " + (p.state || "").toLowerCase() + ": there's no review to post."
+      : !open ? "This PR is " + (p.state || "").toLowerCase() + ": there's nothing to merge."
+      : "You can't merge it from here" + (p.permission ? " (your access: " + p.permission.toLowerCase() + ")." : "."), "bad");
     loadDiff();
   }
 
@@ -601,6 +607,42 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (!found) return;
     if (!st.queue.size) return linkNodes(s, st);
     if (!st.timer && !st.busy) st.timer = setTimeout(() => flush(s), 100);
+  });
+
+  // ---- a review session: its PR one tap away (a button in the top bar), and, once Claude is idle (its draft written),
+  // Post review / Merge just above the message box, each opening the PR at that box. Nothing is posted or merged
+  // from here: the pane's own buttons still ask first.
+  grovy.css(`
+.gh-top { display:inline-flex; align-items:center; gap:2px; border:1px solid var(--line); background:var(--card); border-radius:99px;
+  padding:3px 10px; font-size:13px; font-weight:600; color:var(--fg); min-height:32px; white-space:nowrap; }
+.gh-quick { display:flex; gap:8px; margin:0 0 8px; }
+.gh-quick[hidden], .gh-top[hidden] { display:none; }
+.gh-quick .btn { flex:1; min-height:38px; font-size:13px; }`);
+  let rv = null, asked = null;   // rv: {session, number} when the open session is a review session; asked: looked up
+  const openRv = focus => { if (rv && rv.session === grovy.session) openPR({session: rv.session}, rv.number, {focus}); };
+  const topLabel = h("span", {});
+  const topBtn = grovy.tip(h("button", {class: "gh-top", hidden: "", onclick: () => openRv()}, prGlyph({state: "OPEN"}), topLabel),
+    "Open the pull request");
+  grovy.slot("header").append(topBtn);
+  const quickBtn = (label, cls, focus) => h("button", {class: "btn" + (cls ? " " + cls : ""), onclick: () => openRv(focus)}, label);
+  const quick = h("div", {class: "gh-quick", hidden: ""}, quickBtn("Post review", "allow", "review"), quickBtn("Merge", "", "merge"));
+  grovy.slot("composer").append(quick);
+  const hideAll = () => { rv = null; topBtn.hidden = true; quick.hidden = true; };
+  grovy.on("route", () => { hideAll(); asked = null; });
+  grovy.on("update", async s => {
+    // only a session this plugin started (issue.tag) is asked about, once per visit
+    if (!s || !s.issue || s.issue.tag !== "github") return hideAll();
+    if (rv && rv.session === s.name) { quick.hidden = !s.accepts_input; return; }
+    if (asked === s.name || Date.now() < pluginOff) return;
+    asked = s.name;
+    let r;
+    try { r = await call("review_of?" + new URLSearchParams({session: s.name})); } catch (e) { return; }
+    const of = r && r.review_of;
+    if (!of || grovy.session !== s.name) return;
+    rv = {session: s.name, number: of.number};
+    topLabel.textContent = "#" + of.number;
+    topBtn.hidden = false;
+    quick.hidden = !s.accepts_input;
   });
 
   grovy.menu("GitHub", openRepo, {section: "Conversation", sub: "This repository's pull requests"});

@@ -956,6 +956,75 @@ console.log(opened);"""), 0)
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestGithubReviewSession(unittest.TestCase):
+    """extensions/github.js in a review session: a PR button in the top bar, and Post review / Merge above the message
+    box (once Claude is idle), each opening that PR's pane. Run in node on a minimal DOM."""
+    HARNESS = r"""
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.hidden = "hidden" in attrs; }
+  append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
+  replaceChildren(...ks) { this.kids = []; this.append(...ks); }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  set textContent(t) { this.kids = [String(t)]; }
+  click() { this.attrs.onclick(); }
+  get text() { return this.kids.map(k => typeof k === "string" ? k : k instanceof El ? k.text : "").join(""); } }
+const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t)};
+const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
+const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [];
+let session = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
+const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); },
+  get session() { return session; }, slot: n => slots[n], on(n, fn) { (on[n] ||= []).push(fn); },
+  api(path) { calls.push(path); return path.startsWith("/api/x/github/review_of") ? Promise.resolve(reply)
+    : Promise.reject(new Error("no")); },
+  extension(name, setup) { setup(grovy); }};
+const top = () => slots.header.kids[0], quick = () => slots.composer.kids[0];
+const go = name => { session = name; on.route.forEach(f => f(name)); };
+const update = s => Promise.all(on.update.map(f => f(s)));
+"""
+
+    def run_gh(self, body):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            src = f.read()
+        out = subprocess.run(["node", "-e", self.HARNESS + src + "(async () => {" + body + "})();"],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_pr_button_and_quick_actions(self):
+        r = self.run_gh(r"""
+  const out = {};
+  // a plain session: nothing asked, nothing shown
+  go("plain"); await update({name: "plain", accepts_input: true, issue: null});
+  out.plain = [top().hidden, quick().hidden, calls.length];
+  // a review session, Claude working: the PR button, no quick actions yet; asked once only
+  go("review-widget-4");
+  const rv = {name: "review-widget-4", accepts_input: false, issue: {tag: "github"}};
+  await update(rv); await update(rv);
+  out.busy = [top().hidden, top().text, quick().hidden, calls.length];
+  // Claude idle: Post review and Merge show
+  await update(Object.assign({}, rv, {accepts_input: true}));
+  out.idle = [quick().hidden, quick().kids.map(b => b.text)];
+  // each opens the PR of this session
+  calls.length = 0;
+  top().click(); quick().kids[1].click();
+  await new Promise(r => setTimeout(r, 0));
+  out.opened = calls.slice();
+  // leaving hides them; a tagged session that isn't a review shows nothing
+  go("other"); reply = {review_of: null};
+  await update({name: "other", accepts_input: true, issue: {tag: "github"}});
+  out.other = [top().hidden, quick().hidden];
+  console.log(JSON.stringify(out));""")
+        self.assertEqual(r["plain"], [True, True, 0])
+        self.assertEqual(r["busy"], [False, "#4", True, 1])
+        self.assertEqual(r["idle"], [False, ["Post review", "Merge"]])
+        self.assertEqual(len(r["opened"]), 2, r["opened"])
+        for path in r["opened"]:
+            self.assertIn("/api/x/github/pr?", path)
+            self.assertIn("number=4", path)
+            self.assertIn("session=review-widget-4", path)
+        self.assertEqual(r["other"], [True, True])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestGithubNumbers(unittest.TestCase):
     """extensions/github.js links #123 in Claude's replies, but not colour codes."""
 

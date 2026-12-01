@@ -47,6 +47,9 @@ header h1 { font-size:17px; margin:0; flex:1; min-width:0; overflow:hidden; text
 header h1 { flex:1 1 auto; min-width:min(4.5em, 34vw); }
 #pill { flex:0 1 auto; min-width:0; }
 #ptext { overflow:hidden; text-overflow:ellipsis; min-width:0; }
+/* grovy.slot("header"): extensions' buttons beside the status pill */
+#slot-header { display:flex; gap:6px; align-items:center; flex:none; }
+#slot-header:empty, body.home #slot-header { display:none; }
 .kv2 { display:flex; justify-content:space-between; gap:12px; padding:11px 2px; border-bottom:1px solid var(--line); }
 .kv2 span:first-child { color:var(--mut); }
 #live { font-size:12px; font-weight:600; color:var(--warn); white-space:nowrap; flex:none; }
@@ -476,6 +479,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   #back, #title, #logo, #add, #find, #gear { display:none !important; }
   #pill { margin:6px 0 0 auto; }
   #live, #menu, #steps { margin-top:6px; background:var(--card); border:1px solid var(--line); border-radius:99px; }
+  #slot-header { margin-top:6px; }
   #live { padding:3px 10px; } #menu, #steps { min-height:32px; min-width:36px; font-size:18px; }
   body.home #live { margin-left:auto; }
   #steps[data-level="all"] { background:var(--code); }
@@ -555,6 +559,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   <h1 id="title">Sessions</h1>
   <button id="add" class="hbtn" aria-label="New session" title="New"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
   <span id="pill" class="pill hidden"><span id="pdot" class="dot"></span><span id="ptext"></span></span>
+  <span id="slot-header"></span>
   <span id="live" title="live updates disconnected">offline</span>
   <button id="steps" class="hbtn hidden" aria-label="Output detail (tap to change)"
     title="Output detail (tap to change)"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor"
@@ -3177,7 +3182,7 @@ function normCombo(c, {display = false, who = "grovy.key"} = {}) {
   return combo;
 }
 const fnArg = (fn, what) => { if (typeof fn !== "function") throw new Error(what + " needs a function"); return fn; };
-const SLOTS = {composer: "slot-composer"};
+const SLOTS = {composer: "slot-composer", header: "slot-header"};
 window.grovy = Object.freeze({
   version: 1,
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
@@ -3196,7 +3201,9 @@ window.grovy = Object.freeze({
     const el = h("style", {}, String(text)), user = $("custom-css");
     if (user) user.before(el); else document.head.append(el);
   },
-  slot(name) {   // a place in the page to put your own things: "composer" (above the message box, below the replies)
+  // a place in the page to put your own things: "composer" (above the message box, below the replies) or "header"
+  // (the top bar, beside the session's status pill; hidden on the home screen)
+  slot(name) {
     if (!SLOTS[name]) throw new Error(`grovy.slot: unknown slot "${name}" (${Object.keys(SLOTS).join(", ")})`);
     return $(SLOTS[name]);
   },

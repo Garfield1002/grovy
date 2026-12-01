@@ -896,6 +896,16 @@ def setup(grovy):
         finally:
             ask_lock.release()
 
+    @grovy.route("GET", "review_of")
+    def review_of(request):
+        """Which PR a review session reviews ({"review_of": {repo, number}}, or null): the page's PR button and quick
+        actions. Only the plugin's own file is read: no gh call, so it is cheap enough to ask on opening a session."""
+        name = (request.query or {}).get("session") if isinstance(request.query, dict) else None
+        v = reviews().get(name) if isinstance(name, str) else None
+        ok = isinstance(v, dict) and isinstance(v.get("repo"), str) and isinstance(v.get("number"), str) \
+            and bool(NUMBER_RE.fullmatch(v["number"]))
+        return {"review_of": {"repo": v["repo"], "number": v["number"]} if ok else None}
+
     @grovy.route("POST", "close")
     def close(request):
         """End a review session (the user's explicit tap). Its repository isn't looked up: the session may have

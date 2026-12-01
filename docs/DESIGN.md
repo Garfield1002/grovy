@@ -303,6 +303,8 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   * DOM and API helpers: `h`, `md`, `api`, `ask`, `say`, `sheet`, `css(text)` (placed before `custom.css`, which
     keeps the last word).
   * `slot("composer")`: the place above the message box (below the reply buttons), where the context bar sits.
+  * `slot("header")`: the top bar, beside the session's status pill (hidden on the home screen), where the GitHub
+    extension puts a review session's PR button.
   * The open session: `session`, and `state` as a copy.
   * `draft(text)`, and `send(text)`: the Send button's request, never forced, through the send hooks.
   * `widget(type, render)`: adds or replaces a widget renderer.
@@ -1055,6 +1057,10 @@ review session, opens its PR.
   When the PR is merged from grovy, or found merged/closed when the inbox or the PR is opened (a lazy check, no
   polling), its review sessions are closed — but only an idle one: a session mid-turn or waiting on the user is left
   and closed at a later check. Finish issue doesn't apply to them (`issue.tag`); ⋯ → GitHub → Close ends one by hand.
+* **Review session shortcuts.** In a session the plugin started (`issue.tag` "github"), the page asks `review_of`
+  (the plugin's own `reviews.json`, no gh call) once per visit: a `#N` button in the header slot opens the PR, and
+  while Claude is idle (`accepts_input`) Post review / Merge above the message box open the PR pane scrolled to that
+  box. They only open the pane: posting and merging still go through its confirms.
 * **Merge.** Only the methods the repository allows; the default is the last one used on that repository
   (`prefs.json`). `gh pr merge --match-head-commit <the commit shown>`: if the PR moved, GitHub refuses. The confirm
   dialog warns about a draft, failing or running checks, a missing approval, conflicts — it doesn't block: branch
