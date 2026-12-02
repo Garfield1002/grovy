@@ -127,6 +127,21 @@ class TestCommands(StoreCase):
             json.dump({"enabledPlugins": {"off@m": False}}, f)
         self.assertNotIn("off:linear-issue", self._names(home))
 
+    def test_plugin_from_directory_marketplace_is_read_live(self):
+        home = self._plugins({"p@mk": {"scope": "user"}})  # the install cache has only linear-issue
+        mk = tempfile.mkdtemp(dir=TMP)
+        os.makedirs(os.path.join(mk, ".claude-plugin"))
+        os.makedirs(os.path.join(mk, "skills", "newer"))
+        with open(os.path.join(mk, "skills", "newer", "SKILL.md"), "w") as f:
+            f.write("---\ndescription: new\n---\n")
+        with open(os.path.join(mk, ".claude-plugin", "marketplace.json"), "w") as f:
+            json.dump({"plugins": [{"name": "p", "source": "./"}]}, f)
+        with open(os.path.join(home, "plugins", "known_marketplaces.json"), "w") as f:
+            json.dump({"mk": {"source": {"source": "directory", "path": mk}, "installLocation": mk}}, f)
+        names = self._names(home)
+        self.assertIn("p:newer", names)
+        self.assertNotIn("p:linear-issue", names)
+
     def test_plugin_disabled(self):
         home = self._plugins({"off@m": {"scope": "user"}, "on@m": {"scope": "user"}})
         with open(os.path.join(home, "settings.json"), "w") as f:

@@ -99,6 +99,21 @@ def _plugin_applies(inst, cwd):
     return bool(cwd and isinstance(pp, str) and os.path.commonpath([os.path.realpath(cwd), os.path.realpath(pp)]) == os.path.realpath(pp))
 
 
+def _live_root(home, key):
+    """Plugins from a local `directory` marketplace are read in place by Claude Code, not from the install cache
+    (which goes stale: it keeps the version installed first)."""
+    name, _, market = key.partition("@")
+    m = _json(os.path.join(home, "plugins", "known_marketplaces.json")).get(market)
+    src = m.get("source") if isinstance(m, dict) else None
+    loc = m.get("installLocation") if isinstance(m, dict) else None
+    if not (isinstance(src, dict) and src.get("source") == "directory" and isinstance(loc, str)):
+        return None
+    for p in _json(os.path.join(loc, ".claude-plugin", "marketplace.json")).get("plugins") or []:
+        if isinstance(p, dict) and p.get("name") == name and isinstance(p.get("source"), str):
+            return os.path.normpath(os.path.join(loc, p["source"]))
+    return None
+
+
 def commands_for(cwd):
     """Skills and custom commands Claude Code would offer in this project, plus /clear and /compact.
     Cached briefly; read from the same places Claude Code reads them."""
@@ -145,7 +160,7 @@ def commands_for(cwd):
         installs = [i for i in installs if isinstance(i, dict)] if isinstance(installs, list) else []
         installs.sort(key=lambda i: {"local": 0, "project": 1}.get(i.get("scope"), 2))  # most specific wins
         for inst in installs:
-            root = inst.get("installPath")
+            root = _live_root(home, key) or inst.get("installPath")
             if not isinstance(root, str) or not _plugin_applies(inst, cwd):
                 continue
             plugin = key.split("@")[0]
