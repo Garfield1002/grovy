@@ -801,7 +801,7 @@ function fillComposer(text) {   // interactive widgets only ever propose a messa
   else go();
 }
 
-const PERM_RENDER = {};   // tool name -> render(p, {decide}), added with grovy.permission
+const PERM_RENDER = Object.create(null);   // tool name -> render(p, {decide}), added with grovy.permission
 const WIDGETS = {};   // type -> render(spec, live), added with grovy.widget (the built-in ones: extensions/widgets.js)
 function md(src, opts = {}) {   // opts.widgets === false: ```widget stays code (the user's own messages)
   const lines = String(src).replace(/\r\n?/g, "\n").split("\n"), root = h("div", {class: "md"});

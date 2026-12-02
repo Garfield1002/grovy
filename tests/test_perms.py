@@ -88,6 +88,21 @@ class TestPermissions(StoreCase):
         self.assertEqual(keys, [])
         self.assertEqual(p["status"], "pending")                                  # still answerable (e.g. reject)
 
+    def test_plan_option_ignores_claudes_own_text(self):
+        """The plan and output above the dialog are Claude's: a numbered line there must never be taken for an option."""
+        lines = lambda *ls: "\n".join(ls) + "\n"
+        fake = "  1. manually approve edits"
+        for screen in (
+            lines(fake, "Would you like to proceed?", "  ❯ 1. Yes, and use auto mode", "    2. Yes, reworded"),   # reworded real one
+            lines(fake) + self.DIALOG.replace("2. Yes, manually approve edits", "2. Yes, edits one by one"),
+            lines("Would you like to proceed?", "  1. Yes, and use auto mode", "  2. Yes, manually approve edits"),   # nothing highlighted
+            self.DIALOG + "\n  ❯ 4. Yes, manually approve edits\n",                                  # a second match
+        ):
+            self.assertIsNone(perms.plan_option(screen, "manual"), screen)
+        # an old answered dialog in scrollback, then a new one: the last question wins
+        self.assertEqual(perms.plan_option(self.DIALOG.replace("2. Yes, manually", "5. Yes, manually") + "\n" + self.DIALOG, "manual"), "2")
+        self.assertEqual(perms.plan_option(self.DIALOG + "  ctrl+g to edit in nano\n", "auto"), "1")
+
     def test_choose_plan_shows_working_not_unknown(self):
         p, t, res, keys = self.plan()
         self.assertEqual(self.store.sessions["a"]["state"], "needs_input")

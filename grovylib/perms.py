@@ -48,17 +48,25 @@ def _check_answers(inp, answers):
 
 
 def plan_option(screen, choice):
-    """The number of the option of Claude's plan dialog that says `choice` ("auto"/"manual"), or None unless the dialog
-    is on `screen` and exactly one option matches."""
+    """The number of the option of Claude's plan dialog that says `choice` ("auto"/"manual"), or None. Only the dialog
+    itself counts, not the plan or output above it (Claude's own text): the lines after the last question, which must
+    be one block of numbered options with exactly one highlighted (❯), exactly one of them saying `choice`."""
     want = PLAN_CHOICES.get(choice)
-    if not want or PLAN_QUESTION not in screen:
+    lines = screen.splitlines()
+    asked = [i for i, line in enumerate(lines) if PLAN_QUESTION in line]
+    if not want or not asked:
         return None
-    found = []
-    for line in screen.splitlines():
-        m = re.match(r"\s*(?:❯\s*)?(\d+)\.\s+(.*\S)\s*$", line)
-        if m and want in m.group(2):
-            found.append(m.group(1))
-    return found[0] if len(found) == 1 else None
+    options = []   # (number, highlighted, text)
+    for line in lines[asked[-1] + 1:]:
+        m = re.match(r"\s*(❯\s*)?(\d+)\.\s+(.*\S)\s*$", line)
+        if m:
+            options.append((m.group(2), bool(m.group(1)), m.group(3)))
+        elif options and line.strip():
+            break   # the block ended (a footer line, say): what follows isn't part of it
+    found = [n for n, _, text in options if want in text]
+    if sum(1 for _, hot, _ in options if hot) != 1 or len(found) != 1:
+        return None
+    return found[0]
 
 
 def _public(p):
@@ -132,7 +140,7 @@ class Permissions:
             elif decision == "answer":
                 return 400, "not a question"
             elif decision == "allow" and p["tool_name"] == PLAN_TOOL:
-                return 400, "a plan is approved by choosing an option (turn on the plan-mode extension, or answer in the terminal)"
+                return 400, "a plan can't be allowed this way: approve it with the plan card (plan-mode extension) or in the terminal, or reject it"
             elif decision == "deny" and isinstance(message, str) and message.strip():
                 # the user's own words (e.g. plan feedback); capped, and never an approval
                 feedback = message.strip()[:MESSAGE_MAX]
@@ -149,19 +157,31 @@ class Permissions:
         Presses nothing unless the dialog is on screen with exactly one option saying what was chosen."""
         if choice not in PLAN_CHOICES:
             return 400, "choice must be " + " or ".join(PLAN_CHOICES)
-        with self.lock:  # held across the key press, so the request can't be decided in between
+        def check():   # the request, or the error; called with the lock held
             p = self.perms.get(pid)
             if not p:
-                return 404, "unknown permission request"
+                return None, (404, "unknown permission request")
             if p["tool_name"] != PLAN_TOOL:
-                return 400, "not a plan"
+                return None, (400, "not a plan")
             if p["status"] != "pending" or core.now() > p["expires"]:
-                return 409, f"already {p['status']}" if p["status"] != "pending" else "expired"
+                return None, (409, f"already {p['status']}" if p["status"] != "pending" else "expired")
+            return p, None
+        with self.lock:
+            p, err = check()
+            if err:
+                return err
             name = p["session"]
+        try:   # the pane is read outside the lock: tmux may be slow, and the lock is every session's
+            key = plan_option(self.screen(name), choice)
+        except Exception as e:
+            return 409, str(e)
+        if not key:
+            return 409, "Claude's plan question isn't on the terminal screen as expected: answer it in the terminal"
+        with self.lock:  # held across the key press, so the request can't be decided in between
+            p, err = check()   # ponytail: the dialog could be answered between the read and the press; the lock only
+            if err:            # covers grovy's own decisions. A window of one tmux call; re-read here if it ever bites
+                return err
             try:
-                key = plan_option(self.screen(name), choice)
-                if not key:
-                    return 409, "Claude's plan question isn't on the terminal screen as expected: answer it in the terminal"
                 self.key(name, key)
             except Exception as e:
                 return 409, str(e)

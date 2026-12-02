@@ -14,8 +14,8 @@ Your Claude sessions run on your computer, in tmux, exactly as if you had typed 
 page you open on your phone (or any browser) over your home network or VPN. Nothing to install on the phone.
 
 - **See every session at a glance:** working, idle or waiting on you, with context used and the last thing it did.
-- **Approve from anywhere:** the full command or diff, then Allow or Deny. Nothing is approved without you, and the
-  terminal's own question stays there. [safety →](docs/safety.md)
+- **Approve from anywhere:** the full command or diff, then Allow or Deny; Claude's plans too, with Approve or Reject
+  and what to change. Nothing is approved without you, and the terminal's own question stays there. [safety →](docs/safety.md)
 - **Talk to Claude:** queue messages while it works, steer it mid-task, follow its steps live, quote its replies,
   attach photos and files, run `/` skills, set a `/goal`, ask a `/btw` side question, or talk hands-free in voice mode.
   [guide →](docs/guide.md)
