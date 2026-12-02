@@ -1,5 +1,6 @@
 """Permission requests and questions: waiting for the user's decision, never guessing one."""
 import json
+import re
 import select
 import threading
 import uuid
@@ -14,8 +15,10 @@ PERM_TIMEOUT = core.PERMISSION_TIMEOUT
 QUESTION_TOOL = "AskUserQuestion"
 PLAN_TOOL = "ExitPlanMode"
 # Claude Code's "ready to execute?" dialog (verified 2.1.325) is not closed by a hook allow: it must be answered in the
-# terminal. Its options are numbered, so the phone answers by pressing the number.
-PLAN_CHOICES = {"auto": "1", "manual": "2"}  # "Yes, and use auto mode" / "Yes, manually approve edits"
+# terminal. Its options are numbered, so the phone presses the number of the option it finds on the screen whose text
+# says what the user chose (never a fixed number: the options differ by version and mode).
+PLAN_QUESTION = "Would you like to proceed?"
+PLAN_CHOICES = {"auto": "use auto mode", "manual": "manually approve edits"}   # text of the option ("Yes, and use auto mode")
 MESSAGE_MAX = 2000  # characters of feedback a phone may attach to a deny
 
 # Sent to Claude when the phone doesn't decide in time and the fallback is "park": decline, don't work around
@@ -42,6 +45,20 @@ def _check_answers(inp, answers):
         if not isinstance(v, str) or not v.strip() or len(v) > 4000:
             return "each answer must be non-empty text (max 4000 chars)"
     return None
+
+
+def plan_option(screen, choice):
+    """The number of the option of Claude's plan dialog that says `choice` ("auto"/"manual"), or None unless the dialog
+    is on `screen` and exactly one option matches."""
+    want = PLAN_CHOICES.get(choice)
+    if not want or PLAN_QUESTION not in screen:
+        return None
+    found = []
+    for line in screen.splitlines():
+        m = re.match(r"\s*(?:❯\s*)?(\d+)\.\s+(.*\S)\s*$", line)
+        if m and want in m.group(2):
+            found.append(m.group(1))
+    return found[0] if len(found) == 1 else None
 
 
 def _public(p):
@@ -99,7 +116,7 @@ class Permissions:
                 return 409, f"already {p['status']}" + (f" ({p['decision']})" if p["decision"] else "")
             if core.now() > p["expires"]:
                 return 409, "expired"
-            reply = {"decision": decision}
+            reply, feedback = {"decision": decision}, None
             if p["kind"] == "question":
                 if decision == "allow":
                     return 400, "answer the question (or skip it)"
@@ -114,19 +131,23 @@ class Permissions:
                                         "Continue with your best judgment.")
             elif decision == "answer":
                 return 400, "not a question"
+            elif decision == "allow" and p["tool_name"] == PLAN_TOOL:
+                return 400, "a plan is approved by choosing an option (turn on the plan-mode extension, or answer in the terminal)"
             elif decision == "deny" and isinstance(message, str) and message.strip():
                 # the user's own words (e.g. plan feedback); capped, and never an approval
-                reply["message"] = "The user rejected this from their phone: " + message.strip()[:MESSAGE_MAX]
+                feedback = message.strip()[:MESSAGE_MAX]
+                reply["message"] = "The user rejected this from their phone: " + feedback
+            p["_message"] = feedback
             p["status"], p["decision"], p["_reply"] = "deciding", decision, reply
             p["_ev"].set()
         self.publish(p["session"])
         return 200, "sent to Claude"
 
     def choose_plan(self, pid, choice):
-        """Approve a plan from the phone: press the option's number in the terminal dialog that is open while the
-        ExitPlanMode hook waits, then close the request (no opinion; the dialog was answered)."""
-        key = PLAN_CHOICES.get(choice)
-        if not key:
+        """Approve a plan from the phone: press the number of the option, found on the screen, in the terminal dialog
+        that is open while the ExitPlanMode hook waits, then close the request (no opinion; the dialog was answered).
+        Presses nothing unless the dialog is on screen with exactly one option saying what was chosen."""
+        if choice not in PLAN_CHOICES:
             return 400, "choice must be " + " or ".join(PLAN_CHOICES)
         with self.lock:  # held across the key press, so the request can't be decided in between
             p = self.perms.get(pid)
@@ -136,16 +157,24 @@ class Permissions:
                 return 400, "not a plan"
             if p["status"] != "pending" or core.now() > p["expires"]:
                 return 409, f"already {p['status']}" if p["status"] != "pending" else "expired"
+            name = p["session"]
             try:
-                self.key(p["session"], key)
+                key = plan_option(self.screen(name), choice)
+                if not key:
+                    return 409, "Claude's plan question isn't on the terminal screen as expected: answer it in the terminal"
+                self.key(name, key)
             except Exception as e:
                 return 409, str(e)
-            self._record(p["session"], "PlanChoice", {"id": pid, "choice": choice})
+            self._record(name, "PlanChoice", {"id": pid, "choice": choice})
             # Claude Code doesn't end the hook when this dialog is answered (verified 2.1.325), so end the request
             # here: no opinion to Claude, which has already moved on, and the card goes away.
             p["decision"], p["status"], p["_note"] = None, "expiring", f"plan approved from the phone ({choice})"
             p["_ev"].set()
-        self.publish(p["session"])
+            # the option was pressed on a screen we read, so Claude is executing: not "unknown" until its next hook
+            if self._session(name)["state"] == "needs_input" and not self._pending(name):
+                self._set(name, "working", "plan approved")
+                self._save_state()
+        self.publish(name)
         return 200, "sent to the terminal"
 
     def _finish_perm(self, p, status, note):
@@ -153,7 +182,8 @@ class Permissions:
         p["status"] = status
         self._record(p["session"], "PermissionResult", {"id": p["id"], "status": status, "kind": p.get("kind"),
                                                     "decision": p["decision"], "answers": p.get("answers"),
-                                                    "auto": bool(p.get("_auto")), "note": note})
+                                                    "auto": bool(p.get("_auto")), "note": note,
+                                                    "message": p.get("_message")})
         s = self._session(p["session"])
         if s["state"] == "needs_input" and not self._pending(p["session"]):
             if status == "delivered":

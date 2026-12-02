@@ -1198,7 +1198,7 @@ function eventNode(e, isLatestReply, turn) {
       if (d.kind === "question") return sysLine(d.status === "delivered"
         ? (d.decision === "answer" ? "✓ answered from phone: " + Object.values(d.answers || {}).join(" · ") : "skipped from phone")
         : d.status === "timeout" ? "question timed out: answer it in the terminal" : "answered in the terminal");
-      const n = d.status === "delivered" ? (d.decision === "allow" ? "✓ allowed from phone" : "✕ denied from phone")
+      const n = d.status === "delivered" ? (d.decision === "allow" ? "✓ allowed from phone" : "✕ denied from phone" + (d.message ? ": " + d.message : ""))
         : d.status === "timeout" ? "permission timed out: answer it in the terminal"
         : /terminal|went away/.test(d.note || "") ? "answered in the terminal" : (d.note || d.status);
       return sysLine(n);
@@ -1350,23 +1350,23 @@ function permNode(p) {
   if (PERM_RENDER[p.tool_name] && !p.truncated) {   // an extension draws this tool's card
     const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");
     if (deciding) waitingNote(note, Date.now());
-    const decide = async (d, message) => {
-      note.textContent = "Sending…";
-      try { await api(`/api/permissions/${encodeURIComponent(p.id)}/decision`, {decision: d, message}); note.textContent = "Sent, waiting for Claude…"; waitingNote(note, Date.now()); }
-      catch (err) { note.textContent = "Failed: " + err.message; }
+    let card = null;
+    const send = (path, body, ok) => async () => {   // buttons stay off while a request is out; back on only if it failed
+      const btns = [...card.querySelectorAll("button")];
+      btns.forEach(b => b.disabled = true); note.textContent = "Sending…";
+      try { await api(`/api/permissions/${encodeURIComponent(p.id)}/${path}`, body); note.textContent = ok; if (path === "decision") waitingNote(note, Date.now()); }
+      catch (err) { note.textContent = "Failed: " + err.message; btns.forEach(b => b.disabled = false); }
       refresh();
     };
-    const choose = async choice => {   // a numbered option of Claude Code's own dialog, pressed in the terminal
-      note.textContent = "Sending…";
-      try { await api(`/api/permissions/${encodeURIComponent(p.id)}/choose`, {choice}); note.textContent = "Sent to the terminal…"; }
-      catch (err) { note.textContent = "Failed: " + err.message; }
-      refresh();
-    };
-    try { return h("div", {class: "perm"}, PERM_RENDER[p.tool_name](structuredClone(p), {decide, choose, deciding}), note); }
+    // decide("allow"|"deny", message?) and choose("auto"|"manual") (a numbered option of Claude Code's own dialog)
+    const decide = (d, message) => send("decision", {decision: d, message}, "Sent, waiting for Claude…")();
+    const choose = choice => send("choose", {choice}, "Sent to the terminal…")();
+    try {
+      card = h("div", {class: "perm"}, PERM_RENDER[p.tool_name](structuredClone(p), {decide, choose, deciding}), note);
+      return card;
+    }
     catch (e) { showError(new Error(`extension (permission ${p.tool_name}): ${e && e.message || e}`), true); }   // falls back to the generic card
   }
-  const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");
-  if (deciding) waitingNote(note, Date.now());
   const allow = h("button", {class: "btn allow"}, "Allow once"), deny = h("button", {class: "btn deny"}, "Deny");
   const decide = async d => {
     allow.disabled = deny.disabled = true; note.textContent = "Sending…";

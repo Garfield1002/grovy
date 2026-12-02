@@ -485,14 +485,23 @@ truncated, so Approve is never offered for a plan not shown in full).
   `"The user rejected this from their phone: <message>"` (capped at `perms.MESSAGE_MAX` = 2000 chars) as the deny message,
   and Claude revises the plan (verified with Claude Code 2.1.325). The message is ignored on allow and never turns a
   deny into an approval.
-* **Approve** can't be a hook `allow`: verified (2.1.325) that Claude Code still shows its own "ready to execute?"
-  dialog afterwards and waits there. So Approve is `Store.choose_plan` (`POST /api/permissions/ID/choose`
-  `{choice: "auto"|"manual"}`): it presses the dialog's option number in the pane (`PLAN_CHOICES`: 1 "use auto mode",
-  2 "manually approve edits"), only for a pending `ExitPlanMode` request of that session, under the lock, then closes
-  the request as no-opinion (Claude Code doesn't end the hook when the dialog is answered, so it would stay pending).
-  Limitation: it relies on the dialog's option order; if Claude Code renumbers it the wrong option is chosen
-  (both approve, they differ in how edits are then confirmed). Entering plan mode (Shift+Tab) isn't controlled from
-  the phone: no hook reports the mode, so grovy would be guessing.
+* **Approve** can't be a hook `allow`: verified (2.1.325) that Claude Code still shows its own "ready to execute?" dialog
+  afterwards and waits there. So `decide(.., "allow")` is refused (400) for `ExitPlanMode` (the generic card's "Allow
+  once", when the extension is off, can't claim a delivered approval), and Approve is `Store.choose_plan`
+  (`POST /api/permissions/ID/choose` `{choice: "auto"|"manual"}`). It reads the visible pane (`Store.screen`, like
+  the trust dialog in `newproject.accept_trust`), and presses the number of the option whose text says what was chosen
+  (`perms.plan_option`: the "Would you like to proceed?" question must be on screen and exactly one option must say
+  "use auto mode" / "manually approve edits"; never a fixed digit, since the options differ by version and mode). On
+  anything else it presses nothing and answers 409 ("answer it in the terminal"): that also covers a dialog already
+  answered in the terminal, so no stray digit reaches Claude's input. Only for a pending `ExitPlanMode` request of that
+  session, under the lock. Then it closes the request as no-opinion (Claude Code doesn't end the hook when the dialog
+  is answered, so it would stay pending) and sets the session `working` ("plan approved": a key it read the screen
+  for was pressed). Limitation: it depends on the dialog's wording; if Claude Code rewords it, Approve answers 409
+  and the plan is approved in the terminal (Reject keeps working). Entering plan mode (Shift+Tab) isn't controlled
+  from the phone: no hook reports the mode, so grovy would be guessing.
+* The card's buttons stay disabled while a request is out (`permNode`), re-enabled only if it failed, so a double tap
+  can't show "Failed: already…" for a request that went through. The reject feedback is kept in the
+  `PermissionResult` event (`message`) and shown in the transcript line ("✕ denied from phone: use a queue").
 
 **Prompts.** Claude Code has no input API, so grovy types into the pane. Prompts up to 20,000 characters
 are **typed** in 64-character `send-keys -l` chunks with 15ms pauses, with `C-j` for newlines and every `;` sent as a

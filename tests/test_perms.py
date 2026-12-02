@@ -40,11 +40,21 @@ class TestPermissions(StoreCase):
         self.assertLessEqual(len(res["reply"]["message"]), 60 + perms.MESSAGE_MAX)
         peer.close()
 
-    def test_choose_plan_presses_the_option_number(self):
+    DIALOG = ("  Claude has written up a plan and is ready to execute. Would you like to proceed?\n\n"
+              "  ❯ 1. Yes, and use auto mode\n    2. Yes, manually approve edits\n    3. Tell Claude what to change\n")
+
+    def plan(self):
         keys = []
         self.store.key = lambda n, k: keys.append((n, k))
+        self.store.screen = lambda n: self.screen
+        self.screen = self.DIALOG
         p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="ExitPlanMode",
                                                 tool_input={"plan": "# P"}))
+        self.addCleanup(peer.close)
+        return p, t, res, keys
+
+    def test_choose_plan_presses_the_option_number_it_finds(self):
+        p, t, res, keys = self.plan()
         bash = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
         self.assertEqual(self.store.choose_plan(p["id"], "yolo")[0], 400)
         self.assertEqual(self.store.choose_plan(bash["id"], "auto")[0], 400)     # only a plan
@@ -57,7 +67,49 @@ class TestPermissions(StoreCase):
         self.assertEqual(p["status"], "expired")
         self.assertEqual(self.store.choose_plan(p["id"], "auto")[0], 409)         # closed: no second key press
         self.assertEqual(keys, [("a", "2")])
-        peer.close()
+
+    def test_choose_plan_follows_the_screen_not_a_fixed_number(self):
+        p, t, res, keys = self.plan()
+        self.screen = self.DIALOG.replace("1. Yes, and use auto mode", "1. Yes, clear context and auto-accept edits"
+                                          ).replace("2. Yes, manually", "2. Yes, auto-accept edits\n    3. Yes, manually")
+        self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 200)
+        self.assertEqual(keys, [("a", "3")])                                      # not "2": that would auto-accept
+
+    def test_choose_plan_presses_nothing_unless_the_dialog_is_there(self):
+        p, t, res, keys = self.plan()
+        for screen in ("❯ \n", self.DIALOG.replace("Would you like to proceed?", ""),   # answered in the terminal / other
+                       self.DIALOG.replace("2. Yes, manually approve edits", "2. Yes, whatever")):
+            self.screen = screen
+            self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 409)
+        self.screen = self.DIALOG.replace("3. Tell Claude what to change", "3. Yes, manually approve edits")   # two matches
+        self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 409)
+        self.store.screen = lambda n: 1 / 0                                      # the pane can't be read
+        self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 409)
+        self.assertEqual(keys, [])
+        self.assertEqual(p["status"], "pending")                                  # still answerable (e.g. reject)
+
+    def test_choose_plan_shows_working_not_unknown(self):
+        p, t, res, keys = self.plan()
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")
+        self.assertEqual(self.store.choose_plan(p["id"], "auto")[0], 200)
+        t.join(5)
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+
+    def test_a_plan_is_not_allowed_by_a_hook_allow(self):
+        """A hook allow doesn't close Claude's own plan dialog, so 'Allow once' (the generic card, when the extension is
+        off) must not claim a delivered approval."""
+        p, t, res, keys = self.plan()
+        self.assertEqual(self.store.decide(p["id"], "allow")[0], 400)
+        self.assertEqual(p["status"], "pending")
+        self.assertEqual(self.store.decide(p["id"], "deny")[0], 200)              # reject still works
+        t.join(5)
+
+    def test_reject_feedback_is_recorded(self):
+        p, t, res, keys = self.plan()
+        self.store.decide(p["id"], "deny", message="  use a queue ")
+        t.join(5)
+        r = [e for e in self.store.events["a"] if e["type"] == "PermissionResult"][-1]
+        self.assertEqual(r["data"]["message"], "use a queue")
 
     def test_feedback_never_approves(self):
         p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
