@@ -53,6 +53,8 @@ class TestCommands(StoreCase):
             plug[key] = [dict(inst, installPath=root)]
         with open(os.path.join(home, "plugins", "installed_plugins.json"), "w") as f:
             json.dump({"plugins": plug}, f)
+        with open(os.path.join(home, "settings.json"), "w") as f:  # Claude Code writes an explicit entry on install
+            json.dump({"enabledPlugins": {k: True for k in plug}}, f)
         return home
 
     def _names(self, home, cwd=None):
@@ -127,6 +129,66 @@ class TestCommands(StoreCase):
             json.dump({"enabledPlugins": {"off@m": False}}, f)
         self.assertNotIn("off:linear-issue", self._names(home))
 
+    def test_plugin_needs_explicit_enable_and_readable_settings(self):
+        home = self._plugins({"p@m": {"scope": "user"}})
+        path = os.path.join(home, "settings.json")
+        with open(path, "w") as f:
+            json.dump({}, f)  # installed, but nothing says it is enabled
+        self.assertNotIn("p:linear-issue", self._names(home))
+        with open(path, "w") as f:
+            f.write("{not json")  # unreadable: unknown, so nothing is offered
+        self.assertNotIn("p:linear-issue", self._names(home))
+
+    def test_plugin_project_settings_apply_from_a_subdirectory(self):
+        home = self._plugins({"p@m": {"scope": "project", "projectPath": self.proj}})
+        sub = os.path.join(self.proj, "sub")
+        os.makedirs(sub, exist_ok=True)
+        os.makedirs(os.path.join(self.proj, ".claude"), exist_ok=True)
+        with open(os.path.join(self.proj, ".claude", "settings.json"), "w") as f:
+            json.dump({"enabledPlugins": {"p@m": False}}, f)
+        try:
+            self.assertNotIn("p:linear-issue", self._names(home, sub))
+        finally:
+            os.remove(os.path.join(self.proj, ".claude", "settings.json"))
+
+    def test_plugin_garbage_never_breaks_the_builtins(self):
+        for plugins in (None, [], "x", {"a@m": None}, {"a@m": [{"scope": {}, "installPath": "/x"}]},
+                        {"a@m": [{"scope": "project", "projectPath": "/x\0y", "installPath": "/x"}]}):
+            home = tempfile.mkdtemp(dir=TMP)
+            os.makedirs(os.path.join(home, "plugins"))
+            with open(os.path.join(home, "plugins", "installed_plugins.json"), "w") as f:
+                json.dump({"plugins": plugins}, f)
+            with open(os.path.join(home, "settings.json"), "w") as f:
+                json.dump({"enabledPlugins": {"a@m": True}}, f)
+            self.assertIn("clear", self._names(home), plugins)
+
+    def test_plugin_plain_continuation_and_nested_name(self):
+        meta = os.path.join(tempfile.mkdtemp(dir=TMP), "SKILL.md")
+        with open(meta, "w") as f:
+            f.write("---\nname: real\ndescription:\n  Auto-fix things.\n  Use when: x\nmetadata:\n  name: inner\n---\n# H\n")
+        m, first = commands._frontmatter(meta)
+        self.assertEqual(m["name"], "real")
+        self.assertEqual(m["description"], "Auto-fix things. Use when: x")
+        self.assertEqual(first, "H")
+
+    def test_plugin_marketplace_source_must_stay_inside_and_exist(self):
+        home = self._plugins({"p@mk": {"scope": "user"}})
+        mk = tempfile.mkdtemp(dir=TMP)
+        os.makedirs(os.path.join(mk, ".claude-plugin"))
+        known = {"mk": {"source": {"source": "directory", "path": mk}, "installLocation": mk}}
+        with open(os.path.join(home, "plugins", "known_marketplaces.json"), "w") as f:
+            json.dump(known, f)
+        for src in ("/", "../", "./missing"):  # outside, outside, gone: fall back to the install cache
+            with open(os.path.join(mk, ".claude-plugin", "marketplace.json"), "w") as f:
+                json.dump({"plugins": [{"name": "p", "source": src}]}, f)
+            self.assertIn("p:linear-issue", self._names(home), src)
+
+    def test_slash_command_lookup_is_not_under_the_store_lock(self):
+        seen = []
+        with mock.patch.object(commands, "commands_for", side_effect=lambda cwd: seen.append(self.store.lock._is_owned()) or []):
+            self.store.enqueue("a", "/nope")
+        self.assertEqual(seen, [False])
+
     def test_plugin_from_directory_marketplace_is_read_live(self):
         home = self._plugins({"p@mk": {"scope": "user"}})  # the install cache has only linear-issue
         mk = tempfile.mkdtemp(dir=TMP)
@@ -145,7 +207,7 @@ class TestCommands(StoreCase):
     def test_plugin_disabled(self):
         home = self._plugins({"off@m": {"scope": "user"}, "on@m": {"scope": "user"}})
         with open(os.path.join(home, "settings.json"), "w") as f:
-            json.dump({"enabledPlugins": {"off@m": False}}, f)
+            json.dump({"enabledPlugins": {"off@m": False, "on@m": True}}, f)
         names = self._names(home)
         self.assertNotIn("off:linear-issue", names)
         self.assertIn("on:linear-issue", names)

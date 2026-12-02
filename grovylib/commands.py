@@ -40,7 +40,12 @@ PHONE_SAFE = {"clear", "compact", "goal", "reload-plugins", "reload-skills"}
 NO_TURN = {"reload-plugins", "reload-skills"}  # run synchronously and fire no hook: the Enter is the only receipt
 
 
+_BLOCK = re.compile(r"[>|][+-]?\d?[+-]?")
+
+
 def _frontmatter(path):
+    """(meta, first body line). Indented lines after a key belong to its value (block scalars, plain continuations,
+    nested maps), never to a new key; the value is those lines joined on one line."""
     meta, body = {}, []
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -48,47 +53,52 @@ def _frontmatter(path):
     except OSError:
         return meta, ""
     if lines and lines[0].strip() == "---":
-        i = 1
-        while i < len(lines):
-            l = lines[i]
-            i += 1
+        key, parts = None, []
+        for i, l in enumerate(lines[1:], 1):
             if l.strip() == "---":
-                body = lines[i:]
+                body = lines[i + 1:]
                 break
+            if not l.strip() or l[0] in " \t":
+                parts.append(l.strip())
+                continue
+            if key is not None:
+                meta[key] = " ".join(p for p in parts if p).strip('"')
             k, _, v = l.partition(":")
-            v = v.strip()
-            if re.fullmatch(r"[>|][+-]?\d?[+-]?", v):  # block scalar: the indented lines that follow
-                parts = []
-                while i < len(lines) and (not lines[i].strip() or lines[i][:1] in " \t"):
-                    parts.append(lines[i].strip())
-                    i += 1
-                v = " ".join(p for p in parts if p)
-            meta[k.strip()] = v.strip('"')
+            key, v = k.strip(), v.strip()
+            parts = [] if _BLOCK.fullmatch(v) else [v]
+        if key is not None:
+            meta[key] = " ".join(p for p in parts if p).strip('"')
     else:
         body = lines
     return meta, next((l.strip("# ").strip() for l in body if l.strip()), "")
 
 
 def _json(path):
+    """The parsed file; {} if it doesn't exist; None if it exists but can't be read or isn't an object."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
 
 
-def _disabled_plugins(home, cwd):
-    """Plugins switched off in settings; project and local settings override the user's, as in Claude Code."""
+def _enabled_plugins(home, dirs):
+    """enabledPlugins merged over the user's and the projects' settings (later wins, as in Claude Code), or None if
+    a settings file can't be read: then nothing is known, and no plugin is offered."""
     files = [os.path.join(home, n) for n in ("settings.json", "settings.local.json")]
-    if cwd:
-        files += [os.path.join(cwd, ".claude", n) for n in ("settings.json", "settings.local.json")]
+    files += [os.path.join(d, ".claude", n) for d in dirs if d for n in ("settings.json", "settings.local.json")]
     state = {}
     for f in files:
-        ep = _json(f).get("enabledPlugins")
+        d = _json(f)
+        if d is None:
+            return None
+        ep = d.get("enabledPlugins")
         if isinstance(ep, dict):
             state.update({k: v for k, v in ep.items() if isinstance(v, bool)})
-    return {k for k, v in state.items() if not v}
+    return state
 
 
 def _plugin_applies(inst, cwd):
@@ -96,22 +106,62 @@ def _plugin_applies(inst, cwd):
     if inst.get("scope") not in ("project", "local"):  # user, managed, anything newer: everywhere
         return True
     pp = inst.get("projectPath")
-    return bool(cwd and isinstance(pp, str) and os.path.commonpath([os.path.realpath(cwd), os.path.realpath(pp)]) == os.path.realpath(pp))
+    if not (cwd and isinstance(pp, str) and os.path.isabs(pp)):
+        return False
+    pp, cwd = os.path.realpath(pp), os.path.realpath(cwd)
+    return os.path.commonpath([cwd, pp]) == pp
 
 
 def _live_root(home, key):
     """Plugins from a local `directory` marketplace are read in place by Claude Code, not from the install cache
-    (which goes stale: it keeps the version installed first)."""
+    (which goes stale: it keeps the version installed first). None if it isn't one, or the directory is gone."""
     name, _, market = key.partition("@")
-    m = _json(os.path.join(home, "plugins", "known_marketplaces.json")).get(market)
+    ms = _json(os.path.join(home, "plugins", "known_marketplaces.json")) or {}
+    m = ms.get(market)
     src = m.get("source") if isinstance(m, dict) else None
     loc = m.get("installLocation") if isinstance(m, dict) else None
     if not (isinstance(src, dict) and src.get("source") == "directory" and isinstance(loc, str)):
         return None
-    for p in _json(os.path.join(loc, ".claude-plugin", "marketplace.json")).get("plugins") or []:
+    loc = os.path.realpath(loc)
+    for p in (_json(os.path.join(loc, ".claude-plugin", "marketplace.json")) or {}).get("plugins") or []:
         if isinstance(p, dict) and p.get("name") == name and isinstance(p.get("source"), str):
-            return os.path.normpath(os.path.join(loc, p["source"]))
+            root = os.path.realpath(os.path.join(loc, p["source"]))
+            # ponytail: metadata.pluginRoot is not honoured; such a plugin falls back to its install cache
+            if os.path.isdir(root) and os.path.commonpath([loc, root]) == loc:
+                return root
     return None
+
+
+def _plugin_commands(home, cwd, add):
+    """Skills and commands of the installed, enabled plugins, as plugin:name. Never raises: a broken plugin file
+    must not take /clear and the other commands down with it."""
+    import glob
+    installed = (_json(os.path.join(home, "plugins", "installed_plugins.json")) or {}).get("plugins")
+    for key, installs in (installed.items() if isinstance(installed, dict) else []):
+        try:
+            if isinstance(installs, dict):  # older file format: one install per plugin
+                installs = [installs]
+            installs = [i for i in installs if isinstance(i, dict)] if isinstance(installs, list) else []
+            installs.sort(key=lambda i: {"local": 0, "project": 1}.get(i.get("scope"), 2))  # most specific wins
+            for inst in installs:
+                if not _plugin_applies(inst, cwd):
+                    continue
+                pp = inst.get("projectPath") if inst.get("scope") in ("project", "local") else None
+                state = _enabled_plugins(home, [pp, cwd])
+                root = _live_root(home, key) or inst.get("installPath")
+                if not isinstance(root, str) or not state or state.get(key) is not True:
+                    break  # not explicitly enabled (or settings unreadable): unknown, so not offered
+                plugin = key.split("@")[0]
+                for sub, mid, leaf in [("skills", "*", "SKILL.md"), ("commands", "**", "*.md")]:
+                    base = os.path.join(root, sub)
+                    for f in sorted(glob.glob(os.path.join(glob.escape(base), mid, leaf), recursive=True)):
+                        meta, first = _frontmatter(f)
+                        rel = os.path.relpath(f, base)
+                        n = (meta.get("name") or os.path.dirname(rel)) if sub == "skills" else rel[:-3]  # commands: by path
+                        add(plugin + ":" + n.replace(os.sep, ":"), meta.get("description") or first, "plugin")
+                break  # one install per plugin
+        except Exception:  # noqa: BLE001
+            continue
 
 
 def commands_for(cwd):
@@ -146,33 +196,7 @@ def commands_for(cwd):
         meta, first = _frontmatter(f)  # claude.ai-synced skills are invoked with this prefix
         add("anthropic-skills:" + (meta.get("name") or os.path.basename(os.path.dirname(f))),
             meta.get("description") or first, "synced")
-    try:  # installed plugins: skills and commands are invoked as plugin:name
-        with open(os.path.join(home, "plugins", "installed_plugins.json")) as f:
-            installed = json.load(f)["plugins"]
-    except (OSError, ValueError, KeyError, TypeError):
-        installed = {}
-    off = _disabled_plugins(home, cwd)
-    for key, installs in installed.items():
-        if key in off:
-            continue
-        if isinstance(installs, dict):  # older file format: one install per plugin
-            installs = [installs]
-        installs = [i for i in installs if isinstance(i, dict)] if isinstance(installs, list) else []
-        installs.sort(key=lambda i: {"local": 0, "project": 1}.get(i.get("scope"), 2))  # most specific wins
-        for inst in installs:
-            root = _live_root(home, key) or inst.get("installPath")
-            if not isinstance(root, str) or not _plugin_applies(inst, cwd):
-                continue
-            plugin = key.split("@")[0]
-            pat = [("skills", "*", "SKILL.md"), ("commands", "**", "*.md")]
-            for sub, mid, leaf in pat:
-                base = os.path.join(root, sub)
-                for f in sorted(glob.glob(os.path.join(glob.escape(base), mid, leaf), recursive=True)):
-                    meta, first = _frontmatter(f)
-                    rel = os.path.relpath(f, base)
-                    n = (meta.get("name") or os.path.dirname(rel)) if sub == "skills" else rel[:-3]  # commands: by path
-                    add(plugin + ":" + n.replace(os.sep, ":"), meta.get("description") or first, "plugin")
-            break  # one install per plugin
+    _plugin_commands(home, cwd, add)  # invoked as plugin:name
     out = BUILTIN_COMMANDS + sorted(found.values(), key=lambda c: c["name"])
     _cmd_cache[cwd] = (core.now(), out)
     return out

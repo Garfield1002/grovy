@@ -32,18 +32,23 @@ class Prompts:
             return 400, "empty prompt"
         if len(text) > MAX_PROMPT:
             return 413, "prompt too long"
+        lead = text.lstrip()  # Claude Code trims leading whitespace/newlines before parsing (verified)
+        known = None
+        if lead.startswith("/"):  # reads files (cached 30s): not under the lock
+            with self.lock:
+                cwd = (self.sessions.get(name) or {}).get("cwd")
+            known = {c["name"] for c in commands.commands_for(cwd)}
         with self.lock:
             if name not in self.sessions:
                 return 404, "unknown session"
             command = None
-            lead = text.lstrip()  # Claude Code trims leading whitespace/newlines before parsing (verified)
             if lead.startswith("!"):
                 return 400, "Bash mode (!) isn't available from the phone. Ask Claude to run the command instead."
             if lead.startswith("/"):
                 m = commands.CMD_RE.match(lead)
                 command = m.group(1) if m else None
                 if not command or command.lower() in commands.RESERVED_COMMANDS - commands.PHONE_SAFE or \
-                        command not in {c["name"] for c in commands.commands_for(self.sessions[name].get("cwd"))}:
+                        command not in known:
                     return 400, (f"{lead.split()[0]} can't be run from the phone (only skills, custom commands, "
                                  f"/clear, /compact, /goal and /reload-*). Use the terminal: grovy attach {name}.")
             p = {"id": uuid.uuid4().hex, "session": name, "text": text, "status": "queued", "force": force is True,
