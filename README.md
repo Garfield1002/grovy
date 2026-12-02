@@ -26,7 +26,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **Small fixes on the side:** an issue gets its own git worktree and branch, merged back in one tap.
 - **Review a document together:** open a Markdown or LaTeX file Claude's working on, highlight a passage and leave notes (Claude reads yours and adds its own), and edit `.tex` right there.
 - **Git:** the session's branches and commits as a graph, and how many commits are waiting to be pushed, pushed in one tap. [guide →](docs/guide.md#projects-and-git)
-- **GitHub pull requests:** an inbox of PRs waiting on you; read the checks and diff, comment on lines, approve and merge from your phone, or have Claude draft the review for you to post. [guide →](docs/guide.md#projects-and-git)
+- **GitHub pull requests:** an inbox of PRs waiting on you; read the checks and diff, comment on lines, approve and merge from your phone, or have Claude draft the review for you to post. A badge beside a session's status shows its branch's PR and state; tap it to open the PR. [guide →](docs/guide.md#projects-and-git)
 - **Overleaf:** sync the session's folder with an Overleaf project over git — Pull and Push from your phone, edit and review the `.tex` files; your token stays with git, never grovy.
 - **Several machines, one page:** your PC's sessions next to your server's, over SSH, no open port.
   [another computer →](docs/setup.md#another-computer)

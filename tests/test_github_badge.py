@@ -1,0 +1,527 @@
+"""The session badge of the GitHub plugin: GET /api/x/github/current (the PR of the branch a session works on) and the
+badge in extensions/github.js. Uses the fake gh and the local repositories of tests/test_github.py."""
+from _base import *  # noqa: F401,F403
+from _base import ev  # noqa: F401
+
+import test_github as tg
+from test_github import gitc
+
+URL = "https://github.com/acme/widget/pull/%d"
+
+
+def pr(n=7, state="OPEN", **kw):   # what `gh pr view --json ...` answers
+    return dict({"number": n, "title": f"PR {n}", "url": URL % n, "state": state, "isDraft": False,
+                 "mergeable": "MERGEABLE", "statusCheckRollup": []}, **kw)
+
+
+def head(owner, branch, repo="acme/widget"):   # the REST request that finds the PRs of one head
+    return f"repos/{repo}/pulls?head={owner}:{branch}&state=all&per_page=5"
+
+
+class BadgeCase(tg.GithubCase):
+    def setUp(self):
+        super().setUp()
+        gitc(self.repo, "checkout", "-q", "-b", "feat")
+        self.rule(["repo", "view"], {"parent": None})
+        self.rule(["api"], [])   # nothing found, unless a test says otherwise
+
+    def has_pr(self, branch, view, owner="acme", repo="acme/widget", updated="2026-12-01T00:00:00Z"):
+        """GitHub knows this PR for the head OWNER:BRANCH of REPO, and gh shows it as `view`."""
+        self.rule(["api", head(owner, branch, repo)], [{"number": view["number"], "state": view["state"].lower(),
+                                                       "updated_at": updated}])
+        self.rule(["pr", "view", str(view["number"]), f"github.com/{repo}"], view)
+
+    def current(self, **kw):
+        return self.ok("GET", "current", session="a", **kw)["pr"]
+
+    def argvs(self, *start):
+        return [c["argv"] for c in self.calls() if c["argv"][:len(start)] == list(start)]
+
+
+class TestCurrentPr(BadgeCase):
+    def test_the_pr_of_the_branch(self):
+        self.has_pr("feat", pr())
+        got = self.current()
+        self.assertEqual((got["number"], got["state"], got["url"], got["repo"], got["slug"]),
+                         (7, "open", URL % 7, "github.com/acme/widget", "acme/widget"))
+        self.assertEqual(self.argvs("pr", "list"), [])   # asked for that head, not for a repository's PRs
+        self.assertTrue(all(c["cwd"] != self.repo for c in self.calls()))   # gh never runs inside the repository
+
+    def test_states_and_their_order(self):
+        ok = [{"__typename": "CheckRun", "name": "t", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        bad = [{"__typename": "CheckRun", "name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        for i, (kw, want) in enumerate([({}, "open"), ({"isDraft": True}, "draft"), ({"statusCheckRollup": ok}, "open"),
+                         ({"isDraft": True, "statusCheckRollup": bad}, "failing"),
+                         ({"mergeable": "CONFLICTING", "statusCheckRollup": bad}, "conflicts"),
+                         ({"state": "CLOSED", "mergeable": "CONFLICTING"}, "closed"),
+                         ({"state": "MERGED", "isDraft": True}, "merged")]):
+            branch = f"b{i}"   # answers are kept per branch: a new one each time
+            gitc(self.repo, "checkout", "-q", "-b", branch)
+            self.has_pr(branch, pr(**kw))
+            self.assertEqual(self.current()["state"], want, kw)
+
+    def test_no_pr_and_nothing_to_look_up(self):
+        self.assertIsNone(self.current())
+        gitc(self.repo, "checkout", "-q", "--detach")
+        n = len(self.calls())
+        self.assertIsNone(self.current())
+        self.assertEqual(len(self.calls()), n)   # a detached HEAD has no branch to ask about
+        self.assertEqual(self.ok("GET", "current", session="b")["repo"], False)   # not a repository
+
+    def test_an_open_pr_beats_a_later_closed_one(self):
+        self.rule(["api", head("acme", "feat")], [{"number": 5, "state": "closed", "updated_at": "2026-12-02T00:00:00Z"},
+                                                   {"number": 6, "state": "open", "updated_at": "2026-11-01T00:00:00Z"}])
+        self.rule(["pr", "view", "6"], pr(6))
+        self.assertEqual(self.current()["number"], 6)
+
+    def test_answers_are_kept_per_branch_for_a_minute_and_fresh_waits_a_few_seconds(self):
+        self.has_pr("feat", pr())
+        self.current(); self.current(); self.current(fresh="1")
+        self.assertEqual(len(self.argvs("pr", "view")), 1)
+        gitc(self.repo, "checkout", "-q", "-b", "feat2")   # another branch is another question
+        self.has_pr("feat2", pr(9))
+        self.assertEqual(self.current()["number"], 9)
+        real = time.monotonic
+        with mock.patch.object(time, "monotonic", lambda: real() + self.mod.CURRENT_FRESH + 1):
+            self.current(fresh="1")
+        self.assertEqual(len(self.argvs("pr", "view")), 3)   # feat, feat2, then feat2 again (fresh, past 5 s)
+
+    def test_the_answer_is_kept_per_set_of_remotes_too(self):
+        """Another clone of the repository, or a fork remote added since, is another question."""
+        self.has_pr("feat", pr(7), owner="me")
+        self.assertIsNone(self.current())   # no remote of ours is `me`'s: nothing
+        gitc(self.repo, "remote", "add", "mine", "git@github.com:me/widget.git")
+        self.assertEqual(self.current()["number"], 7)   # not the answer kept a moment ago
+
+    def test_a_hiccup_is_an_error_not_no_pr(self):
+        self.rule(["api"], "", code=1, err="error connecting to api.github.com")
+        code, _ = self.call("GET", "current", session="a")
+        self.assertEqual(code, 502)
+        self.has_pr("feat", pr())
+        self.assertEqual(self.current()["number"], 7)   # the failure wasn't kept
+
+    def slow_poll(self):
+        """A badge lookup that takes 1.5 s, running in a thread."""
+        self.rule(["api"], [], sleep=1.5)
+        self.rule(["pr", "list"], [])
+        self.rule(["repo", "view", "github.com/acme/widget", "nameWithOwner"], {"url": "https://github.com/acme/widget"})
+        t = threading.Thread(target=lambda: self.call("GET", "current", session="a"))
+        t.start()
+        time.sleep(0.5)
+        return t
+
+    def test_badge_polls_have_their_own_slot_and_turned_away_ones_say_so(self):
+        """A slow poll holds the badge's one slot, not one of the plugin's BUSY_MAX: a second poll that can't get it
+        within BADGE_WAIT is turned away (naming the badge's limit) while the PR list still answers."""
+        t = self.slow_poll()
+        with mock.patch.object(self.mod, "BADGE_WAIT", 0.2):
+            code, res = self.call("GET", "current", session="a")
+        self.assertEqual(code, 503)
+        self.assertIn("1 GitHub requests are still running", res["error"])
+        self.assertEqual(self.call("GET", "prs", session="a")[0], 200)
+        t.join()
+
+    def test_a_poll_waits_for_the_slot_rather_than_being_dropped(self):
+        t = self.slow_poll()
+        self.assertEqual(self.call("GET", "current", session="a")[0], 200)   # the slot came free within BADGE_WAIT
+        t.join()
+
+    def test_only_a_few_remote_owners_are_asked_about(self):
+        for i in range(9):
+            gitc(self.repo, "remote", "add", f"r{i}", f"git@github.com:user{i}/widget.git")
+        self.current()
+        asked = [a[-1] for a in self.argvs("api")]
+        self.assertEqual(len(asked), self.mod.OWNERS_MAX)
+        self.assertIn(head("acme", "feat"), asked)   # the repository's own owner is always one
+
+    def test_a_review_sessions_answer_is_kept_too(self):
+        sha = self.push_pr({"app.py": "one\nTWO\nthree\n"})
+        self.pr_view(sha)
+        name = self.ok("POST", "ask", repo="acme/widget", number=7, head=sha)["started"]
+        with self.store.lock:
+            self.store.sessions[name] = dict(self.store.sessions["a"], cwd=self.store.issues[name]["worktree"])
+        self.rule(["pr", "view", "7", "--json", self.mod.CURRENT_FIELDS], pr(7))
+        n = len(self.argvs("pr", "view", "7", "--json", self.mod.CURRENT_FIELDS))
+        for _ in range(3):
+            self.ok("GET", "current", session=name)
+        self.assertEqual(len(self.argvs("pr", "view", "7", "--json", self.mod.CURRENT_FIELDS)), n + 1)
+
+    def test_a_merge_empties_the_kept_answers(self):
+        self.has_pr("feat", pr())
+        self.assertEqual(self.current()["state"], "open")
+        sha = "b" * 40
+        self.rule(["pr", "merge"], "merged")
+        self.rule(["repo", "view", "github.com/acme/widget"], {"viewerPermission": "WRITE"})
+        self.ok("POST", "merge", repo="acme/widget", number=7, head=sha, method="squash")
+        self.has_pr("feat", pr(7, "MERGED"))
+        self.assertEqual(self.current(fresh="1")["state"], "merged")   # not the answer kept a moment ago
+
+
+class TestReady(BadgeCase):
+    def test_ready_for_review_takes_a_draft_out_of_draft_and_the_badge_follows(self):
+        self.has_pr("feat", pr(7, isDraft=True))
+        self.assertEqual(self.current()["state"], "draft")
+        self.rule(["pr", "ready", "7"], "")
+        self.ok("POST", "ready", repo="acme/widget", number=7)
+        self.assertEqual(self.argvs("pr", "ready")[0][-2:], ["-R", "github.com/acme/widget"])
+        self.has_pr("feat", pr(7))
+        self.assertEqual(self.current()["state"], "open")   # not the draft answer kept a moment ago
+
+    def test_ready_refuses_bad_input_and_reports_what_github_says(self):
+        self.assertEqual(self.call("POST", "ready", repo="acme/widget", number="x; rm")[0], 400)
+        self.assertEqual(self.call("POST", "ready", repo="acme/widget")[0], 400)
+        self.assertEqual(self.argvs("pr", "ready"), [])
+        self.rule(["pr", "ready"], "", code=1, err="GraphQL: Resource not accessible by integration")
+        code, res = self.call("POST", "ready", repo="acme/widget", number=7)
+        self.assertEqual(code, 502)
+        self.assertIn("Resource not accessible", res["error"])
+
+
+class TestForkPrs(BadgeCase):
+    def test_a_fork_pr_found_upstream_by_its_head_owner(self):
+        """origin is the user's fork, upstream the project: gh's own order makes upstream the repository, and the
+        head is asked for on each remote's owner, never on another fork's."""
+        gitc(self.repo, "remote", "set-url", "origin", "git@github.com:me/widget.git")
+        gitc(self.repo, "remote", "add", "upstream", "git@github.com:acme/widget.git")
+        self.has_pr("feat", pr(4), owner="me")
+        got = self.current()
+        self.assertEqual((got["number"], got["repo"]), (4, "github.com/acme/widget"))
+        asked = [a[-1] for a in self.argvs("api")]
+        self.assertEqual(sorted(asked), sorted([head("acme", "feat"), head("me", "feat")]))
+
+    def test_a_clone_of_a_fork_looks_in_the_parent_once(self):
+        gitc(self.repo, "remote", "set-url", "origin", "git@github.com:me/widget.git")
+        self.rule(["repo", "view", "github.com/me/widget"], {"parent": {"name": "widget", "owner": {"login": "acme"}}})
+        self.has_pr("feat", pr(4), owner="me")   # in acme/widget, from me's fork
+        got = self.current()
+        self.assertEqual((got["number"], got["repo"]), (4, "github.com/acme/widget"))   # the review opens there
+        gitc(self.repo, "checkout", "-q", "-b", "other")
+        self.assertIsNone(self.current())
+        self.assertEqual(len(self.argvs("repo", "view")), 1)   # a repository's parent is asked once
+
+    def test_a_parent_without_a_name_is_no_parent(self):
+        self.rule(["repo", "view"], {"parent": {"owner": {"login": "acme"}}})
+        self.assertIsNone(self.current())
+
+
+class TestReviewSessionBadge(BadgeCase):
+    def test_a_review_session_shows_the_pr_it_reviews(self):
+        sha = self.push_pr({"app.py": "one\nTWO\nthree\n"})
+        self.pr_view(sha)
+        name = self.ok("POST", "ask", repo="acme/widget", number=7, head=sha)["started"]
+        with self.store.lock:
+            self.store.sessions[name] = dict(self.store.sessions["a"], cwd=self.store.issues[name]["worktree"])
+        self.rule(["pr", "view", "7", "--json"], pr(7, "MERGED"))
+        got = self.ok("GET", "current", session=name)["pr"]
+        self.assertEqual((got["number"], got["state"]), (7, "merged"))
+
+
+HARNESS = r"""
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.isConnected = true;
+    this.hidden = "hidden" in attrs; }
+  append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
+  replaceChildren(...ks) { this.kids = []; this.append(...ks); }
+  setAttribute(k, v) { this.attrs[k] = v; } removeAttribute(k) { delete this.attrs[k]; }
+  addEventListener() {} scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
+  get parentNode() { return this; } get selectedOptions() { return [{textContent: "squash and merge"}]; } }
+const docListeners = {};
+globalThis.document = {createElementNS: (ns, t) => new El(t), createElement: t => new El(t),
+  addEventListener: (n, f) => { (docListeners[n] ||= []).push(f); }};
+globalThis.window = globalThis; globalThis.addEventListener = () => {}; globalThis.location = {hash: ""};
+const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat().filter(k => k !== false)); return e; };
+const slots = {header: new El("div"), composer: new El("div")}, on = {}, calls = [], opened = [], timers = new Map();   // timers: setInterval stand-ins
+let timerId = 0;
+const later = [], realSetTimeout = globalThis.setTimeout;   // a 5 s retry is captured, not waited for
+globalThis.setTimeout = (f, ms, ...a) => ms === 5000 ? later.push(f) : realSetTimeout(f, ms, ...a);
+globalThis.setInterval = (f, ms) => { timers.set(++timerId, [f, ms]); return timerId; };
+globalThis.clearInterval = id => timers.delete(id);
+let answer = () => ({pr: null}), session = "a";
+const noop = () => {};
+const grovy = new Proxy({h, css: noop, md: t => ({childNodes: [String(t)], firstChild: null}), slot(n) { return slots[n]; }, on(n, f) { (on[n] ||= []).push(f); },
+  get session() { return session; },
+  api(path, body) { calls.push(path); return Promise.resolve().then(() => answer(path)); },
+  sheet(...kids) { opened.push(kids.flat().filter(k => k != null && k !== "")); },
+  extension(name, setup) { setup(grovy); }}, {get: (t, k) => k in t ? t[k] : noop});
+const update = st => on.update.forEach(f => f(st));
+const route = () => on.route.forEach(f => f());   // the extension has other route handlers too
+const flush = () => new Promise(r => realSetTimeout(r, 0));
+const badge = () => { const b = slots.header.kids.find(k => k.attrs.class === "gh-badge"); return b && !b.hidden ? b : null; };
+const text = e => e.kids.map(k => typeof k === "string" ? k : text(k)).join("");
+const paths = e => e.kids.filter(k => k.tag === "path").map(k => k.attrs.d);
+"""
+
+
+def open_src(fn):
+    """The source of `function fn(...) {...}` from extensions/github.js, for running one function in node."""
+    with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+        src = f.read()
+    a = src.index("  function " + fn + "(")
+    return src[a:src.index("\n  }\n", a) + 5]
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestGithubText(unittest.TestCase):
+    """The GitHub-flavoured text of a PR's description and comments (the pure functions of extensions/github.js)."""
+
+    def run_gfm(self, body):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            src = f.read()
+        code = src[src.index("// gfm:begin"):src.index("// gfm:end")]
+        out = subprocess.run(["node", "-e", code + "\nconsole.log(JSON.stringify((() => {" + body + "})()));"],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def md(self, text):
+        return self.run_gfm("return htmlToMarkdown(%s);" % json.dumps(text))
+
+    def test_comments_are_dropped_but_not_in_code(self):
+        self.assertEqual(self.md("a <!-- gone\nlong --> b"), "a  b")
+        self.assertEqual(self.md("<!-- never closed\nstill gone"), "")
+        self.assertEqual(self.md("`<!-- kept -->` and\n```\n<!-- kept too -->\n```"), "`<!-- kept -->` and\n```\n<!-- kept too -->\n```")
+
+    def test_html_subset_becomes_markdown(self):
+        for html, want in [("<b>x</b> <strong>y</strong>", "**x** **y**"), ("<i>x</i><em>y</em>", "*x**y*"),
+                           ("<del>x</del>", "~~x~~"), ("<kbd>Ctrl</kbd>", "`Ctrl`"), ("a<br>b<br/>c", "a\nb\nc"),
+                           ("H<sub>2</sub>O<sup>x</sup>", "H2Ox"), ("<h2>Title</h2>", "\n\n## Title\n\n"),
+                           ("<li>one</li><li>two</li>", "\n- one\n- two"), ("- [ ] todo\n- [x] done", "- ☐ todo\n- ☑ done"),
+                           ('<a href="https://x.io/a?b=1">site</a>', "[site](https://x.io/a?b=1)"),
+                           ("![shot](https://x.io/s.png)", "[🖼 shot](https://x.io/s.png)"),
+                           ('<img src="https://x.io/s.png" alt="shot" width=3>', "🖼 shot"),
+                           ('<a href="https://x.io"><img src="https://x.io/b.svg" alt="build"></a>', "[🖼 build](https://x.io)"),
+                           ("[![build](https://x.io/b.svg)](https://x.io/ci)", "[🖼 build](https://x.io/ci)"),
+                           ("&lt;T&gt; &amp; &#65; &nbsp;|", "<T> & A  |")]:
+            self.assertEqual(self.md(html), want, html)
+
+    def test_what_is_not_whitelisted_is_never_live(self):
+        self.assertEqual(self.md('<a href="javascript:alert(1)">click</a>'), "click")   # no scripted link
+        self.assertEqual(self.md('<a href="data:text/html,x">d</a> <a>none</a>'), "d none")
+        self.assertEqual(self.md("a<script>alert(1)</script>b<style>x{}</style>c"), "abc")
+        self.assertEqual(self.md("<iframe src=x></iframe>ok"), "ok")
+        self.assertEqual(self.md("a Vec<T> and 1 < 2 > 0, <unknown>x</unknown>"), "a Vec<T> and 1 < 2 > 0, <unknown>x</unknown>")
+
+    def test_code_is_left_alone(self):
+        text = "`<b>x</b>` and\n```html\n<details><b>y</b>&lt;\n```\n~~~\n- [ ] z\n~~~"
+        self.assertEqual(self.md(text), text)
+
+    def test_details_blocks(self):
+        blocks = lambda t: self.run_gfm("return ghBlocks(%s);" % json.dumps(t))
+        self.assertEqual(blocks("intro\n<details>\n<summary>More</summary>\n\nbody **x**\n\n</details>\noutro"), [
+            {"md": "intro"}, {"details": {"open": False, "summary": "More", "body": "\n\nbody **x**\n\n"}}, {"md": "outro"}])
+        self.assertEqual(blocks("<details open><summary>S</summary>inline</details> after")[0]["details"],
+                         {"open": True, "summary": "S", "body": "inline"})
+        self.assertEqual(blocks("<details open><summary>S</summary>inline</details> after")[1], {"md": " after"})
+        nested = blocks("<details><summary>a</summary>\n<details><summary>b</summary>\nx\n</details>\ny\n</details>")
+        self.assertEqual(len(nested), 1)
+        self.assertIn("<details><summary>b</summary>", nested[0]["details"]["body"])
+        self.assertIn("y", nested[0]["details"]["body"])
+        self.assertEqual(blocks("<details>\n<summary>s</summary>\nnever closed")[0]["details"]["body"], "\nnever closed")
+        self.assertEqual(blocks("<details><summary>no body</summary></details>")[0]["details"],
+                         {"open": False, "summary": "no body", "body": ""})
+
+    def test_details_become_real_details_elements(self):
+        r = self.run_gfm(r"""
+const on = (c, n) => c ? {[n]: ""} : {};
+const h = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat()});
+const grovy = {md: t => { const kids = t.split(/\n\n+/).filter(x => x.trim()).map(x => ({nodeName: "P", text: x.trim(), childNodes: [x.trim()]}));
+  return {childNodes: kids, firstChild: kids[0] || null}; }};
+const brief = n => n.tag ? [n.tag, n.attrs.class, "open" in n.attrs, n.kids.map(brief)] : n.text ?? n;
+""" + open_src("ghNodes") + r"""
+return ghNodes("hello\n\n<details open>\n<summary>Why <b>so</b></summary>\n\ninside\n\n<details><summary>deeper</summary>\nx\n</details>\n</details>").map(brief);""")
+        self.assertEqual(r, ["hello", ["details", "gh-det", True, [
+            ["summary", None, False, ["Why **so**"]], "inside",
+            ["details", "gh-det", False, [["summary", None, False, ["deeper"]], "x"]]]]])
+
+    def test_details_inside_code_are_not_blocks(self):
+        blocks = self.run_gfm("return ghBlocks(%s);" % json.dumps("```\n<details>\nx\n```\ntext"))
+        self.assertEqual(blocks, [{"md": "```\n<details>\nx\n```\ntext"}])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestBadgePage(unittest.TestCase):
+    def run_js(self, body):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            src = f.read()
+        out = subprocess.run(["node", "-e", HARNESS + src + "\n(async () => {" + body + "})().catch(e => { console.error(e); process.exit(1); });"],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    PANE = r"""
+const labels = root => { const out = []; const walk = n => { if (!(n instanceof El)) return;
+  if (n.attrs.class && /gh-label/.test(n.attrs.class)) out.push(text(n));
+  if (n.tag === "button") out.push("button:" + text(n)); n.kids.forEach(walk); }; walk(root); return out; };
+const payload = extra => Object.assign({repo: {full: "github.com/acme/widget"}, number: 7, title: "T", author: "ada", viewer: "bob",
+  state: "OPEN", draft: false, head: "feat", base: "main", head_sha: "a".repeat(40), permission: "WRITE", methods: ["squash"],
+  method: "squash", files: [], checks: [], check_counts: {}, reviews: [], comments: [], inline: [], labels: [], sessions: [],
+  local: false, body: "x"}, extra);
+const openWith = async extra => {   // the PR pane, opened by tapping the session's badge
+  answer = p => p.startsWith("/api/x/github/pr?") ? payload(extra) : p.startsWith("/api/x/github/diff") ? {diff: ""}
+    : p.startsWith("/api/x/github/current") ? {pr: {number: 7, state: "open", title: "T", repo: "github.com/acme/widget", url: "https://github.com/acme/widget/pull/7"}} : {};
+  route(); await flush();
+  opened.length = 0; calls.length = 0;
+  badge().onclick(); await flush(); await flush();
+  const sheet = opened[opened.length - 1];
+  return labels(sheet[sheet.length - 1]);
+};
+"""
+
+    def test_a_draft_gets_ready_for_review_not_merge(self):
+        r = self.run_js(self.PANE + r"""
+const draft = await openWith({draft: true}), open = await openWith({}), readOnly = await openWith({draft: true, permission: "READ", viewer: "ada"}),
+  stranger = await openWith({draft: true, permission: "READ"});
+console.log(JSON.stringify({draft, open, readOnly, stranger}));""")
+        has = lambda labels, x: x in labels
+        self.assertTrue(has(r["draft"], "button:Ready for review") and not has(r["draft"], "Merge"))
+        self.assertFalse(has(r["draft"], "button:Merge"))
+        self.assertTrue(has(r["open"], "Merge") and has(r["open"], "button:Merge"))
+        self.assertFalse(has(r["open"], "button:Ready for review"))
+        self.assertTrue(has(r["readOnly"], "button:Ready for review"))   # your own PR: you may mark it ready
+        self.assertFalse(has(r["stranger"], "button:Ready for review"))   # no write access, not yours: nothing to tap
+
+    def test_ready_asks_first_then_calls_the_plugin(self):
+        r = self.run_js(self.PANE + r"""
+await openWith({draft: true});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const btn = find(root, n => n.tag === "button" && text(n) === "Ready for review");
+calls.length = 0;
+btn.attrs.onclick(); await flush();                                  // the confirm opens under the button (a stub: after_)
+const box = btn.after_, asked = !!box, before = calls.filter(c => c.includes("/ready")).length;
+box.kids.find(k => k.attrs && k.attrs.class === "gh-btns").kids[0].attrs.onclick(); await flush(); await flush();
+console.log(JSON.stringify({asked, before, after: calls.filter(c => c.includes("/ready")).length}));""")
+        self.assertEqual(r, {"asked": True, "before": 0, "after": 1})
+
+    def test_the_slot_exists(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            self.assertIn('id="slot-header"', f.read())
+
+    def test_each_state_has_its_own_icon_and_the_number(self):
+        r = self.run_js(r"""
+const out = {};
+for (const state of ["open", "draft", "conflicts", "failing", "merged", "closed"]) {
+  answer = () => ({pr: {number: 12, state, title: "T", repo: "github.com/o/r", url: "https://github.com/o/r/pull/12"}});
+  route(); await flush();
+  const b = badge(), svg = b.kids[0];
+  out[state] = [text(b), svg.attrs.class, paths(svg).length, b.attrs["aria-label"]];
+}
+console.log(JSON.stringify(out));""")
+        self.assertEqual({k: v[:3] for k, v in r.items()}, {
+            "open": ["#12", "gh-pr ok", 2], "draft": ["#12", "gh-pr", 2], "conflicts": ["#12", "gh-pr warn", 3],
+            "failing": ["#12", "gh-pr bad", 3], "merged": ["#12", "gh-pr busy", 2], "closed": ["#12", "gh-pr bad", 2]})
+        self.assertEqual(len({v[3] for v in r.values()}), 6)   # the state is in words too, never colour alone
+
+    def test_tapping_opens_the_review_screen_in_the_prs_own_repository(self):
+        r = self.run_js(r"""
+answer = p => p.startsWith("/api/x/github/current") ? {pr: {number: 4, state: "open", title: "T", repo: "github.com/up/widget", url: "https://github.com/up/widget/pull/4"}}
+  : {repo: null};   // the review screen itself is drawn elsewhere: what matters is what was asked for
+route(); await flush();
+badge().onclick(); await flush();
+console.log(JSON.stringify(calls));""")
+        self.assertTrue(r[0].startswith("/api/x/github/current?"), r)
+        self.assertTrue(r[1].startswith("/api/x/github/pr?") and "repo=github.com%2Fup%2Fwidget" in r[1] and "number=4" in r[1], r)
+        self.assertNotIn("session=", r[1])
+
+    def test_the_badge_is_a_link_that_opens_github_on_ctrl_click_and_the_panel_otherwise(self):
+        r = self.run_js(r"""
+answer = p => p.startsWith("/api/x/github/current") ? {pr: {number: 4, state: "open", title: "T", repo: "github.com/up/widget", url: "https://github.com/up/widget/pull/4"}} : {repo: null};
+route(); await flush();
+const b = badge(), out = {tag: b.tag, href: b.attrs.href, target: b.attrs.target, rel: b.attrs.rel};
+calls.length = 0;
+const evt = mods => { const e = Object.assign({prevented: false}, mods); e.preventDefault = () => { e.prevented = true; }; return e; };
+out.plain = [];
+for (const mods of [{}, {ctrlKey: true}, {metaKey: true}, {shiftKey: true}]) {
+  const e = evt(mods); b.onclick(e); await flush();
+  out.plain.push([e.prevented, calls.filter(c => c.startsWith("/api/x/github/pr?")).length]);
+  calls.length = 0;
+}
+answer = () => ({pr: {number: 5, state: "open", title: "", repo: "github.com/o/r", url: "javascript:alert(1)"}});
+route(); await flush();
+out.unsafe = [badge().attrs.href];
+console.log(JSON.stringify(out));""")
+        self.assertEqual((r["tag"], r["href"], r["target"], r["rel"]),
+                         ("a", "https://github.com/up/widget/pull/4", "_blank", "noopener noreferrer"))
+        # a plain click: the panel opens (one request for the PR) and the link is not followed; with Ctrl/Cmd/Shift: the
+        # browser follows it (no preventDefault) and no panel opens
+        self.assertEqual(r["plain"], [[True, 1], [False, 0], [False, 0], [False, 0]])
+        self.assertEqual(r["unsafe"], [None])   # an address that isn't https is never a link
+
+    def test_asks_on_open_and_when_a_turn_ends_and_keeps_the_badge_on_a_hiccup(self):
+        r = self.run_js(r"""
+answer = () => ({pr: {number: 3, state: "open", title: "", repo: "github.com/o/r", url: "https://github.com/o/r/pull/3"}});
+route(); await flush();
+const shown = !!badge();
+update({name: "a", state: "idle"});                          // the first state seen is not a turn ending
+answer = () => { throw new Error("github: couldn't reach GitHub"); };
+update({name: "a", state: "working"}); update({name: "a", state: "idle"}); await flush();
+const kept = !!badge();
+update({name: "other", state: "working"}); update({name: "other", state: "idle"}); await flush();
+answer = () => ({pr: null});
+update({name: "a", state: "working"}); update({name: "a", state: "idle"}); await flush();
+console.log(JSON.stringify({shown, kept, cleared: !badge(), calls: calls.map(c => c.includes("fresh=1"))}));""")
+        self.assertEqual(r, {"shown": True, "kept": True, "cleared": True, "calls": [False, True, True]})
+
+    def test_refreshes_every_two_minutes_while_a_session_is_open_and_visible(self):
+        r = self.run_js(r"""
+answer = () => ({pr: {number: 3, state: "open", title: "", repo: "github.com/o/r", url: "https://github.com/o/r/pull/3"}});
+route(); await flush();
+const every = [...timers.values()].map(t => t[1]);              // one timer, 120 s
+const tick = [...timers.values()][0][0];
+tick(); await flush();
+document.hidden = true; tick(); await flush();                  // the page is in the background: not asked
+document.hidden = false;
+session = null; route(); await flush();                         // the home screen: no timer left
+console.log(JSON.stringify({every, asked: calls.length, left: timers.size, shown: !!badge()}));""")
+        self.assertEqual(r, {"every": [120000], "asked": 2, "left": 0, "shown": False})
+
+    def test_refreshes_when_the_page_comes_back_and_a_merge_is_hooked(self):
+        r = self.run_js(r"""
+answer = () => ({pr: {number: 3, state: "open", title: "", repo: "github.com/o/r", url: "https://github.com/o/r/pull/3"}});
+route(); await flush();
+document.hidden = true; docListeners.visibilitychange.forEach(f => f()); await flush();     // going away: nothing
+const before = calls.length;
+document.hidden = false; docListeners.visibilitychange.forEach(f => f()); await flush();   // back in front
+const back = calls.length - before;
+console.log(JSON.stringify({back, before}));""")
+        self.assertEqual(r, {"back": 1, "before": 1})   # one call at route(), none on going away, one on coming back
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r'path === "merge" \|\| path === "ready"\) loadBadge\(true\)')   # a merge from the PR screen refreshes it
+
+    def test_a_busy_answer_is_retried_once_a_few_seconds_later(self):
+        r = self.run_js(r"""
+let n = 0;
+answer = () => { if (++n <= 2) throw new Error("github: 1 GitHub requests are still running: try again in a moment");
+  return {pr: {number: 3, state: "open", title: "", repo: "github.com/o/r", url: "https://github.com/o/r/pull/3"}}; };
+route(); await flush();
+const queued = later.length, shown1 = !!badge();
+later.shift()(); await flush();                                  // the retry: busy again, but not retried twice
+const queued2 = later.length, shown2 = !!badge();
+console.log(JSON.stringify({queued, shown1, queued2, shown2, n}));""")
+        self.assertEqual(r, {"queued": 1, "shown1": False, "queued2": 0, "shown2": False, "n": 2})
+
+    def test_a_retry_for_a_session_left_is_dropped(self):
+        r = self.run_js(r"""
+let n = 0;
+answer = () => { if (++n === 1) throw new Error("github: 1 GitHub requests are still running");
+  return {pr: {number: 3, state: "open", title: "", repo: "github.com/o/r", url: "https://github.com/o/r/pull/3"}}; };
+route(); await flush();
+session = "b"; answer = () => ({pr: null}); route(); await flush();
+later.shift()(); await flush();
+console.log(JSON.stringify({n, shown: !!badge()}));""")
+        self.assertEqual(r, {"n": 1, "shown": False})   # only the first, busy one counted: the retry made no request
+
+    def test_a_late_answer_for_a_session_left_is_dropped_and_the_slot_is_shared(self):
+        r = self.run_js(r"""
+slots.header.append("someone else's badge");   // appended before: the extension keeps to its own element
+let release;
+answer = () => new Promise(res => { release = () => res({pr: {number: 9, state: "open", title: "", repo: "github.com/o/r", url: "https://github.com/o/r/pull/9"}}); });
+route(); await flush();
+answer = () => ({pr: null});
+session = "b"; route(); await flush();
+release(); await flush();
+console.log(JSON.stringify({late: !!badge(), others: slots.header.kids.includes("someone else's badge")}));""")
+        self.assertEqual(r, {"late": False, "others": True})
+
+
+if __name__ == "__main__":
+    unittest.main()
