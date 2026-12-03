@@ -1,6 +1,6 @@
 // Plan mode: when Claude finishes planning it calls ExitPlanMode, which would otherwise show as a raw JSON card.
 // This draws the plan as markdown with Approve and Reject; Reject takes optional feedback that goes to Claude so it
-// revises the plan. Written only against window.grovy (grovy.permission); turn it off in ⋯ → Extensions.
+// revises the plan. Written only against window.grovy (grovy.permission); turn it off in ⚙ → Extensions.
 grovy.extension("plan-mode", grovy => {
   const {h, md} = grovy;
   grovy.css(`
@@ -9,7 +9,7 @@ grovy.extension("plan-mode", grovy => {
   grovy.permission("ExitPlanMode", (p, {decide, choose, deciding}) => {
     const plan = p.tool_input && p.tool_input.plan;
     if (typeof plan !== "string") throw new Error("ExitPlanMode has no plan");
-    const fb = h("textarea", {class: "plan-fb", placeholder: "What should change? (optional)", hidden: ""});
+    const fb = h("textarea", {class: "plan-fb", placeholder: "What should change? (optional)", maxlength: "2000", hidden: ""});   // 2000: perms.MESSAGE_MAX
     // Claude Code's own "ready to execute?" dialog must be answered (a hook allow doesn't close it): choose() presses
     // its option in the terminal.
     const approve = h("button", {class: "btn allow", onclick: () => choose("auto")}, "Approve (auto mode)");

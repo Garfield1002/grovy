@@ -287,8 +287,8 @@ class TestPeerLink(PeerLink):
 
     def test_plan_approved_and_rejected_through_the_hub(self):
         """/choose and a deny's feedback `message` are routed to the peer that owns the request."""
-        self.peer.screen = lambda n: ("Would you like to proceed?\n ❯ 1. Yes, and use auto mode\n"
-                                      "   2. Yes, manually approve edits\n")
+        dialog = "Would you like to proceed?\n ❯ 1. Yes, and use auto mode\n   2. Yes, manually approve edits\n"
+        self.peer.screen = lambda n: dialog if not self.keys else "❯ \n"   # the key closes the dialog
         a, b = socket.socketpair()
         self.addCleanup(a.close)
         self.addCleanup(b.close)

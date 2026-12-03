@@ -280,6 +280,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         if isinstance(tp, str) and os.path.isabs(tp):   # between turns, after s["tx"] is gone (steps.py)
             s["transcript"] = tp
         self._steps_follow(s, payload)
+        if ev in perms.PLAN_MOVED_ON:
+            self._expire_plans(name, payload)
         if ev != "PostToolUse":
             data = {k: core.clip(payload[k]) for k in KEEP.get(ev, ()) if k in payload}
             if ev in ("Stop", "StopFailure"):

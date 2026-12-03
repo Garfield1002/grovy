@@ -493,10 +493,21 @@ truncated, so Approve is never offered for a plan not shown in full).
   (`perms.plan_option`: the "Would you like to proceed?" question must be on screen and exactly one option must say
   "use auto mode" / "manually approve edits"; never a fixed digit, since the options differ by version and mode). On
   anything else it presses nothing and answers 409 ("answer it in the terminal"): that also covers a dialog already
-  answered in the terminal, so no stray digit reaches Claude's input. Only for a pending `ExitPlanMode` request of that
-  session, under the lock. Then it closes the request as no-opinion (Claude Code doesn't end the hook when the dialog
-  is answered, so it would stay pending) and sets the session `working` ("plan approved": a key it read the screen
-  for was pressed). Limitation: it depends on the dialog's wording; if Claude Code rewords it, Approve answers 409
+  answered in the terminal, so no stray digit reaches Claude's input. The screen is read twice: once outside the lock
+  (to refuse early) and again under it right before the key, which must give the same number (a window of one tmux
+  call remains between that read and the press). Only for a pending `ExitPlanMode` request of that session, under the
+  lock. The press is believed only once the dialog is **seen to go away** (polled outside the lock for up to
+  `perms.PLAN_SETTLE` = 3 s): Claude Code's dialogs drop keys for a moment after they open, and a dropped key leaves
+  the request pending, the session state untouched and a 409 ("tap again"). Then it closes the request as no-opinion
+  and sets the session `working` ("plan approved").
+* **A plan answered in the terminal.** Verified (2.1.325): Esc/No ends the hook ("hook went away"), but *approving* the
+  dialog (in the terminal or by our key) does **not**, so the request would stay on the phone until the timeout and
+  then be "declined". So `_expire_plans` closes a pending `ExitPlanMode` request, as no-opinion, when the **main
+  agent** (events carrying `agent_id` are ignored) shows it is past the dialog: a `PreToolUse`, `PostToolUse`, `Stop` or
+  `StopFailure` (`perms.PLAN_MOVED_ON`, from `_apply`), or a request for another tool (`open_permission`). It never
+  approves or denies anything; Claude has already moved on. Limitation: nothing closes it when no such event follows
+  (an approved plan that goes straight to waiting for you), so it can stay until the timeout. Limitation: Approve
+  depends on the dialog's wording; if Claude Code rewords it, Approve answers 409
   and the plan is approved in the terminal (Reject keeps working). Entering plan mode (Shift+Tab) isn't controlled
   from the phone: no hook reports the mode, so grovy would be guessing.
 * The card's buttons stay disabled while a request is out (`permNode`), re-enabled only if it failed, so a double tap
@@ -1351,7 +1362,8 @@ the `NewProjects` part of `Store`; the page side is `extensions/projects.js`).
   behind), the first tab's Trust is refused rather than trusting a clone it never saw. Closing that sheet, Delete
   the clone, or a failed start after the sheet closed deletes the folder (only one grovy made and that never got a
   session: `fresh`, in memory). Answering: the session is started as any other, then `newproject.accept_trust`
-  reads the visible screen (`capture-pane` without scrollback, the only screen reading grovy does) and presses Down
+  reads the visible screen (`capture-pane` without scrollback; the only other screen reading grovy does is the plan
+  dialog's, see "Plan mode") and presses Down
   only while "No, exit" is the one highlighted line of that question, and Enter only while "Yes, I trust this
   folder" is (wording verified with Claude Code 2.1.328, whose default is No); a key that changed nothing in 2s is
   pressed again, 3 times at most, and only while the screen is exactly as it was when it was pressed (Claude's
@@ -1856,7 +1868,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   says to answer in the terminal. A clone left on the trust sheet when the daemon restarts stays on disk.
 * **After answering a dialog in the terminal**, state can be `unknown` until Claude's next hook event
   (e.g. its `idle_prompt` notification); see the "type anyway?" confirmation above.
-* Not every dialog emits `PermissionRequest` (e.g. MCP elicitations, plan approval). Those show as
+* Not every dialog emits `PermissionRequest` (e.g. MCP elicitations; plan approval does, see "Plan mode"). Those show as
   "needs input in terminal" at best. The page doesn't pretend to handle them.
 * Events emitted while the daemon is down are not replayed.
 * **Peers** (other machines, see "Other machines"):

@@ -3,6 +3,7 @@ import json
 import re
 import select
 import threading
+import time
 import uuid
 
 from . import core
@@ -19,6 +20,10 @@ PLAN_TOOL = "ExitPlanMode"
 # says what the user chose (never a fixed number: the options differ by version and mode).
 PLAN_QUESTION = "Would you like to proceed?"
 PLAN_CHOICES = {"auto": "use auto mode", "manual": "manually approve edits"}   # text of the option ("Yes, and use auto mode")
+PLAN_SETTLE = 3.0   # seconds a pressed plan option gets to make the dialog go away before we say it didn't take
+# Hook events of the main agent that prove it is past a pending ExitPlanMode (it blocks the turn): a tool finished or
+# is about to run, the turn ended. (A request for another tool is checked in open_permission.)
+PLAN_MOVED_ON = ("PreToolUse", "PostToolUse", "Stop", "StopFailure")
 MESSAGE_MAX = 2000  # characters of feedback a phone may attach to a deny
 
 # Sent to Claude when the phone doesn't decide in time and the fallback is "park": decline, don't work around
@@ -91,6 +96,8 @@ class Permissions:
         name = self._canon(name)
         pid = uuid.uuid4().hex
         with self.lock:
+            if payload.get("tool_name") != PLAN_TOOL:
+                self._expire_plans(name, payload)
             raw = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
             p = {"id": pid, "session": name, "claude_session_id": payload.get("session_id"),
                  "tool_name": str(payload.get("tool_name", "?")), "tool_input": core.clip(raw),
@@ -171,29 +178,49 @@ class Permissions:
             if err:
                 return err
             name = p["session"]
-        try:   # the pane is read outside the lock: tmux may be slow, and the lock is every session's
+        try:   # a first read outside the lock refuses early: tmux may be slow, and the lock is every session's
             key = plan_option(self.screen(name), choice)
         except Exception as e:
             return 409, str(e)
         if not key:
-            return 409, "Claude's plan question isn't on the terminal screen as expected: answer it in the terminal"
+            return 409, ("Claude's plan question isn't on the terminal screen with exactly one option for that choice: "
+                         "answer it in the terminal")
         with self.lock:  # held across the key press, so the request can't be decided in between
-            p, err = check()   # ponytail: the dialog could be answered between the read and the press; the lock only
-            if err:            # covers grovy's own decisions. A window of one tmux call; re-read here if it ever bites
+            p, err = check()
+            if err:
                 return err
-            try:
+            try:   # read again right before pressing: the first read may be seconds old (it waited for the lock), and
+                # a digit pressed after the dialog was answered in the terminal would land in whatever is on screen now
+                if plan_option(self.screen(name), choice) != key:
+                    return 409, "the terminal changed while sending: answer it in the terminal"
                 self.key(name, key)
             except Exception as e:
                 return 409, str(e)
             self._record(name, "PlanChoice", {"id": pid, "choice": choice})
-            # Claude Code doesn't end the hook when this dialog is answered (verified 2.1.325), so end the request
-            # here: no opinion to Claude, which has already moved on, and the card goes away.
-            p["decision"], p["status"], p["_note"] = None, "expiring", f"plan approved from the phone ({choice})"
-            p["_ev"].set()
-            # the option was pressed on a screen we read, so Claude is executing: not "unknown" until its next hook
-            if self._session(name)["state"] == "needs_input" and not self._pending(name):
-                self._set(name, "working", "plan approved")
-                self._save_state()
+        # The press is only believed once the dialog is gone: Claude Code's dialogs drop keys for a moment after they
+        # open. Looked at outside the lock (tmux calls); the request stays pending (and answerable) until then.
+        deadline = time.monotonic() + PLAN_SETTLE
+        while True:
+            try:
+                gone = plan_option(self.screen(name), choice) is None
+            except Exception:
+                gone = False
+            if gone or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        if not gone:
+            return 409, "the terminal didn't take it: tap again, or answer it in the terminal"
+        with self.lock:
+            p, err = check()
+            if not err:
+                # Claude Code doesn't end the hook for an approved plan (verified 2.1.325), so end the request here:
+                # no opinion to Claude, which has already moved on, and the card goes away.
+                p["decision"], p["status"], p["_note"] = None, "expiring", f"plan approved from the phone ({choice})"
+                p["_ev"].set()
+                # the dialog was seen to go away after our key, so Claude is executing: not "unknown" until its next hook
+                if self._session(name)["state"] == "needs_input" and not self._pending(name):
+                    self._set(name, "working", "plan approved")
+                    self._save_state()
         self.publish(name)
         return 200, "sent to the terminal"
 
@@ -213,6 +240,18 @@ class Permissions:
             else:
                 self._set(p["session"], "unknown", note)
         self._save_state()
+
+    def _expire_plans(self, name, payload):
+        """A pending plan request is stale once the main agent has gone past it: Claude Code doesn't end the hook when
+        the plan dialog is approved in the terminal (verified 2.1.325; an Esc/No does end it), so the phone's card
+        would stay until the timeout, then be "declined". No opinion to Claude, which has already moved on. Called with
+        the lock held, for the main agent's events only (a background subagent's say nothing about the dialog)."""
+        if payload.get("agent_id"):
+            return
+        for p in self._pending(name):
+            if p["tool_name"] == PLAN_TOOL:
+                p["decision"], p["status"], p["_note"] = None, "expiring", "plan answered in the terminal (Claude moved on)"
+                p["_ev"].set()
 
     def _expire_perms(self, name, note):
         for p in self._pending(name):

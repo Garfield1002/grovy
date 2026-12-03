@@ -45,17 +45,26 @@ class TestPermissions(StoreCase):
 
     def plan(self):
         keys = []
-        self.store.key = lambda n, k: keys.append((n, k))
+        self.dropped = False   # True: Claude Code ignores the key (its dialog drops keys just after it opens)
+
+        def key(n, k):
+            keys.append((n, k))
+            if not self.dropped:
+                self.screen = "❯ \n"   # the dialog goes away
+        self.store.key = key
         self.store.screen = lambda n: self.screen
         self.screen = self.DIALOG
+        patch = mock.patch.object(perms, "PLAN_SETTLE", 0.3)
+        patch.start()
+        self.addCleanup(patch.stop)
         p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="ExitPlanMode",
                                                 tool_input={"plan": "# P"}))
         self.addCleanup(peer.close)
         return p, t, res, keys
 
     def test_choose_plan_presses_the_option_number_it_finds(self):
-        p, t, res, keys = self.plan()
         bash = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        p, t, res, keys = self.plan()   # (a Bash request opened after the plan would close it as stale: see below)
         self.assertEqual(self.store.choose_plan(p["id"], "yolo")[0], 400)
         self.assertEqual(self.store.choose_plan(bash["id"], "auto")[0], 400)     # only a plan
         self.assertEqual(self.store.choose_plan("0" * 32, "auto")[0], 404)
@@ -87,6 +96,56 @@ class TestPermissions(StoreCase):
         self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 409)
         self.assertEqual(keys, [])
         self.assertEqual(p["status"], "pending")                                  # still answerable (e.g. reject)
+
+    def test_choose_plan_reads_again_right_before_pressing(self):
+        """The dialog can be answered in the terminal after the first read (the request stays pending: no hook ends):
+        the press must follow a second read, or the digit lands in whatever is on screen by then."""
+        p, t, res, keys = self.plan()
+        screens = [self.DIALOG, "❯ \n"]
+        self.store.screen = lambda n: screens.pop(0)
+        self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 409)
+        self.assertEqual(keys, [])
+        self.assertEqual(p["status"], "pending")
+
+    def test_a_dropped_key_leaves_the_plan_pending_and_the_session_alone(self):
+        """Claude Code's dialogs drop keys for a moment after they open: if the dialog is still there after the press,
+        nothing is claimed (no 'working', the card stays) and the tap can be repeated."""
+        p, t, res, keys = self.plan()
+        self.dropped = True
+        self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 409)
+        self.assertEqual(keys, [("a", "2")])
+        self.assertEqual(p["status"], "pending")
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")
+        self.dropped = False
+        self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 200)       # the second tap takes
+        self.assertEqual(keys, [("a", "2"), ("a", "2")])
+        t.join(5)
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+
+    def test_a_plan_approved_in_the_terminal_does_not_stay_pending(self):
+        """Verified with Claude Code 2.1.325: approving the plan dialog in the terminal doesn't end the hook, so the
+        phone's card would stay until the timeout. The main agent's next event closes it (no opinion, no approval)."""
+        for event in (ev("PostToolUse", tool_name="Edit"), ev("PreToolUse", tool_name="Edit"), ev("Stop")):
+            self.store.perms.clear()
+            p, t, res, keys = self.plan()
+            self.store.ingest("a", event)
+            t.join(5)
+            self.assertEqual(res["reply"], {"decision": None})
+            self.assertEqual(p["status"], "expired", event)
+            self.assertEqual(keys, [])                                            # nothing was pressed or decided
+        self.store.perms.clear()
+        p, t, res, keys = self.plan()                                              # another request from the main agent
+        bash = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        t.join(5)
+        self.assertEqual((p["status"], bash["status"]), ("expired", "pending"))
+
+    def test_a_subagent_or_another_plan_does_not_close_a_pending_plan(self):
+        p, t, res, keys = self.plan()
+        self.store.ingest("a", ev("PreToolUse", tool_name="Read", agent_id="sub1", agent_type="Explore"))
+        self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", agent_id="sub1", tool_input={"command": "ls"}))
+        self.assertEqual(p["status"], "pending")
+        self.store.decide(p["id"], "deny")
+        t.join(5)
 
     def test_plan_option_ignores_claudes_own_text(self):
         """The plan and output above the dialog are Claude's: a numbered line there must never be taken for an option."""
