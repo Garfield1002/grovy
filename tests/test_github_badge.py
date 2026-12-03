@@ -280,6 +280,15 @@ class TestGithubText(unittest.TestCase):
         self.assertEqual(self.md("<!-- never closed\nstill gone"), "")
         self.assertEqual(self.md("`<!-- kept -->` and\n```\n<!-- kept too -->\n```"), "`<!-- kept -->` and\n```\n<!-- kept too -->\n```")
 
+    def test_a_pr_template_comment_hides_everything_in_it_even_a_details_block(self):
+        body = "## Summary\n<!-- Describe the change.\n<details>\n<summary>hidden</summary>\nx\n</details>\n-->\nReal text <!-- inline -->here"
+        self.assertEqual(self.run_gfm("return stripComments(%s);" % json.dumps(body)),
+                         "## Summary\n\nReal text here")
+        r = self.run_gfm("return ghBlocks(stripComments(%s)).map(b => b.md ?? 'DETAILS');" % json.dumps(body))
+        self.assertEqual(r, ["## Summary\n\nReal text here"])   # no details block came out of the comment
+        self.assertEqual(self.md(body), "## Summary\n\nReal text here")
+        self.assertEqual(self.run_gfm("return stripComments(%s);" % json.dumps("`<!--` kept <!-- gone -->")), "`<!--` kept ")
+
     def test_html_subset_becomes_markdown(self):
         for html, want in [("<b>x</b> <strong>y</strong>", "**x** **y**"), ("<i>x</i><em>y</em>", "*x**y*"),
                            ("<del>x</del>", "~~x~~"), ("<kbd>Ctrl</kbd>", "`Ctrl`"), ("a<br>b<br/>c", "a\nb\nc"),

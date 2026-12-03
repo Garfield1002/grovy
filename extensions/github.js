@@ -185,7 +185,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   }
 
   // ---- descriptions and comments: GitHub-flavoured text. grovy.md does the Markdown; this adds what GitHub's renderer
-  // also takes and PR bodies lean on: <!-- comments --> (templates are full of them), task boxes, and a safe subset
+  // also takes and PR bodies lean on: HTML comments (templates are full of them), task boxes, and a safe subset
   // of HTML. Only a whitelist of tags is rewritten, into Markdown or into <details> built here; anything else (a
   // <script>, `Vec<T>`) stays literal text or is dropped, and nothing is ever parsed as HTML. Code is left alone.
   // gfm:begin (pure string functions: tests/test_github_badge.py runs them in node)
@@ -200,10 +200,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     n ? ENT[n.toLowerCase()] ?? m : String.fromCodePoint(+(d || parseInt(x, 16)) || 63));
   const isHttp = u => /^https?:\/\/[^\s<>"]+$/i.test(u);
   const attr = (tag, name) => { const m = tag.match(new RegExp("\\b" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", "i")); return m ? decode(m[1] ?? m[2]) : ""; };
+  // (a backslash after <!: the page loader refuses a literal opener, and the two are equal in a regex)
+  const stripComments = text => masked(text, t => t.replace(/<!\--[\s\S]*?(?:-->|$)/g, ""));
   function htmlToMarkdown(text) {
-    return masked(text, t => {
-      t = t.replace(/<!--[\s\S]*?(?:-->|$)/g, "")
-        .replace(/<(script|style|iframe|object|embed|svg)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, "")
+    return masked(stripComments(text), t => {
+      t = t.replace(/<(script|style|iframe|object|embed|svg)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, "")
         // images: a linked image keeps its alt as the link text; a bare one shows its alt
         .replace(/\[!\[([^\]]*)\]\([^)\s]*\)\]\(/g, (m, a) => "[🖼 " + (a || "image") + "](")
         .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (m, a, u) => "[🖼 " + (a || "image") + "](" + u + ")")
@@ -265,7 +266,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   function ghNodes(src, depth = 0) {   // DOM nodes for GitHub-flavoured text
     const md = t => grovy.md(htmlToMarkdown(t));
     const out = [];
-    for (const b of depth > 4 ? [{md: src}] : ghBlocks(src)) {
+    for (const b of depth > 4 ? [{md: src}] : ghBlocks(depth ? src : stripComments(src))) {   // comments first: one may hold a <details>
       if (b.md !== undefined) { if (b.md.trim()) out.push(...md(b.md).childNodes); continue; }
       const sum = md(b.details.summary || "Details"), first = sum.firstChild;
       out.push(h("details", Object.assign({class: "gh-det"}, on(b.details.open, "open")),

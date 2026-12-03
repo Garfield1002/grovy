@@ -1249,6 +1249,21 @@ class TestSetupAndCustomCss(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(ROOT, "extensions", "context-bar.js")))
         self.assertIn(b'grovy.extension("context-bar"', grovyd.load_index()[0])   # the real one ships and loads
 
+    def test_every_built_in_extension_is_inlined(self):
+        """The page loader drops an extension whose source holds text that could end its <script> early (an HTML comment
+        opener, a closing script tag) and only logs it: the whole feature silently vanishes. Each file must load."""
+        names = [os.path.basename(p) for p in grovyd.builtin_extensions()]
+        self.assertGreater(len(names), 10)
+        for path in grovyd.builtin_extensions():
+            self.assertTrue(appearance.page_file(path, appearance.CUSTOM["custom.js"]), f"{os.path.basename(path)} is refused by the page loader")
+        page = grovyd.load_index()[0]
+        for path in grovyd.builtin_extensions():
+            with open(path, encoding="utf-8") as f:
+                src = f.read()
+            m = re.search(r'grovy\.extension\("([\w.-]+)"', src)
+            if m:
+                self.assertIn(b'grovy.extension("' + m.group(1).encode() + b'"', page, f"{m.group(1)} missing from the page")
+
     def test_custom_js_is_served_hashed_and_reloaded(self):
         import base64
         import hashlib
