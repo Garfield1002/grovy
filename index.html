@@ -988,9 +988,14 @@ async function renderList() {
 async function removeSessions(names) {
   const what = names.length === 1 ? `"${names[0]}"` : `${names.length} ended sessions`;
   if (!await ask(`Remove ${what} from the list? The conversation stays resumable from ＋.`, "Remove", {danger: true})) return;
+  let gone = [];
+  if (ext.on.remove.length) try { const all = (await api("/api/sessions")).sessions; gone = all.filter(s => names.includes(s.name)); } catch (e) {}
+  const forgot = new Set();
   for (const n of names) {
-    try { await api(`/api/sessions/${encodeURIComponent(n)}/forget`, {}); } catch (e) { say(n + ": " + e.message); }
+    try { await api(`/api/sessions/${encodeURIComponent(n)}/forget`, {}); forgot.add(n); } catch (e) { say(n + ": " + e.message); }
   }
+  gone = gone.filter(s => forgot.has(s.name));
+  if (gone.length) emit("remove", structuredClone(gone));   // extensions may offer to clean up after them (Worktrees)
   const p = pinnedSessions(); if (names.some(n => p.delete(n))) setPinnedSessions(p);   // drop pins for removed sessions
   if (view && names.includes(view)) go("#/"); else refresh();
 }
@@ -2633,7 +2638,7 @@ async function newSession(state = {}) {
   model.value = state.model && [...model.options].some(o => o.value === state.model) ? state.model : "";
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
-  const keep = () => ({picked, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine});
+  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine});
   const valid = () => { go_.disabled = !(picked && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name.value) && !taken.has(name.value)); };
   const loadConvs = async () => {
     convs.replaceChildren(h("div", {class: "sub", style: "color:var(--mut);font-size:13px;margin:0 0 10px"}, "Loading conversations…"));
@@ -2646,7 +2651,8 @@ async function newSession(state = {}) {
             c.open_in ? " · open " + (c.open_in === "terminal" ? "in a terminal" : "in " + c.open_in.slice("grovy:".length)) : "")))))] : []));
   };
   const startNote = h("div", {class: "note", style: "margin-top:8px"});   // names a worktree chosen outside the list
-  const showStart = () => { startNote.textContent = picked && !folders.some(f => f.path === picked) ? "Starting in " + picked : ""; };
+  let shut = !!state.shut;   // a place was chosen already: the folder list stays folded away
+  const showStart = () => { startNote.textContent = !shut && picked && !folders.some(f => f.path === picked) ? "Starting in " + picked : ""; };
   showStart();
   const folderPick = pickList({
     items: folders, title: f => base(f.path), sub: f => f.path, recent: f => f.recent,
@@ -2663,6 +2669,11 @@ async function newSession(state = {}) {
       picked = f.path; showStart(); if (!name.value || name.dataset.auto) { name.value = unique(base(f.path)); name.dataset.auto = "1"; }
       valid(); loadConvs();
     }});
+  const folderBox = h("div", {});
+  if (shut) {   // collapsed to the chosen place; "Change" brings the list back
+    folderBox.append(h("div", {class: "note", style: "overflow-wrap:anywhere"}, picked),
+      h("button", {class: "more", onclick: () => { shut = false; showStart(); folderBox.replaceChildren(folderPick); }}, "Change folder…"));
+  } else folderBox.append(folderPick);
   name.oninput = () => { delete name.dataset.auto; valid(); };
   go_.onclick = async () => {
     go_.disabled = true; note.textContent = "Starting Claude…";
@@ -2677,7 +2688,7 @@ async function newSession(state = {}) {
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
       m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
-    h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderPick,
+    h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
     startNote, convs,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
     h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_));
@@ -2725,7 +2736,7 @@ async function folderStep(folder, st, machine) {
   const mine = ++stepSeq;
   for (const fn of ext.steps) {
     // a name the user already typed stays; an automatic one follows the folder
-    const done = path => newSession({...st, picked: path, name: st.auto ? "" : st.name}), back = () => newSession(st);
+    const done = path => newSession({...st, picked: path, shut: true, name: st.auto ? "" : st.name}), back = () => newSession(st);
     let r;
     try { r = await runExt("newSessionStep", fn, folder, {machine, done, back}); }   // runExt only catches a sync throw
     catch (e) { showError(new Error(`extension (newSessionStep): ${e && e.message || e}`), true); r = FAILED; }
@@ -3089,7 +3100,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: []}, named: [], off: new Set(), steps: [], groups: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: []}, named: [], off: new Set(), steps: [], groups: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3297,7 +3308,7 @@ window.grovy = Object.freeze({
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.
   sessionGroup(fn) { ext.groups.push(fnArg(fn, "grovy.sessionGroup")); },
-  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false
+  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false · remove(sessions)
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
   },
