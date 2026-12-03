@@ -1,5 +1,6 @@
 """The Idle extension: Store.stop_if_quiet (the rules for what may be stopped), the plugin's sweep and its setting."""
 import importlib.util
+import json
 import os
 import tempfile
 import types
@@ -75,13 +76,24 @@ class TestIdle(StoreCase):
     def test_minutes_setting(self):
         p = os.path.join(tempfile.mkdtemp(dir=self.dir), "c.json")
         self.assertEqual(idle.load_minutes(p), 30)
-        for bad in ('{"minutes": 0}', '{"minutes": 1441}', '{"minutes": "9"}', '{"minutes": true}', "junk"):
+        for bad in ('{"minutes": 0}', '{"minutes": 1441}', '{"minutes": "9"}', '{"minutes": true}', "junk", ""):
             with open(p, "w") as f:
                 f.write(bad)
-            self.assertEqual(idle.load_minutes(p), 30, bad)
+            self.assertIsNone(idle.load_minutes(p), bad)   # unusable: the sweep waits, it never guesses 30
         with open(p, "w") as f:
             f.write('{"minutes": 45}')
         self.assertEqual(idle.load_minutes(p), 45)
+
+    def test_nothing_is_stopped_until_it_has_been_on_for_the_whole_timeout(self):
+        self.assertFalse(idle.due(None, 30, 1e9))
+        self.assertFalse(idle.due(1000, None, 1e9))   # unusable setting
+        self.assertFalse(idle.due(1000, 30, 1000 + 1799))
+        self.assertTrue(idle.due(1000, 30, 1000 + 1800))
+
+    def test_failed_kill_records_nothing(self):
+        self.store.lifecycle = types.SimpleNamespace(kill=mock.Mock(side_effect=RuntimeError("tmux hung")))
+        self.assertEqual(self.stop()[0], 409)
+        self.assertNotIn("Idle stop", [e["type"] for e in self.store.events["a"]])
 
     def test_off_by_default_until_switched_on(self):
         with mock.patch.object(core, "state_dir", lambda: self.dir):
@@ -94,6 +106,9 @@ class TestIdle(StoreCase):
             self.assertFalse(api.extension_on("idle"))
             appearance.set_extension("git", False)
             self.assertFalse(api.extension_on("git"))
+            appearance.set_extension("git", True)
+            with open(appearance.extensions_on_path()) as f:
+                self.assertEqual(json.load(f), [])   # idle is off again; git (not default-off) was never recorded as on
 
 
 if __name__ == "__main__":

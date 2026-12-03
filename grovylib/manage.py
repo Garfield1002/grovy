@@ -181,7 +181,8 @@ class SessionLifecycle:
     def stop_if_quiet(self, name, quiet, why):
         """Stop a session only if, right now, nothing can be cut off (idle or error, no background work, no pending
         request, no prompt in flight) and nothing happened for `quiet` seconds. Re-checked under the lock, so a session
-        that just got busy is left alone. Records `why` as an "Idle stop" event. Returns (status, message)."""
+        that just got busy is left alone (but not one that turns busy during the tmux kill that follows). Records `why`
+        as an "Idle stop" event once stopped. Returns (status, message)."""
         with self.lock:
             s = self.sessions.get(name)
             if not s:
@@ -190,8 +191,11 @@ class SessionLifecycle:
                     or any(p["session"] == name and p["status"] in ("queued", "injected") for p in self.prompts)
                     or not s["last_event"] or core.now() - s["last_event"] < quiet):
                 return 409, "not idle"
-            self._record(name, "Idle stop", {"why": why})
-        return self.kill(name)
+        code, msg = self.kill(name)
+        if code == 200:   # recorded only once it is stopped (the record works on an ended session too)
+            with self.lock:
+                self._record(name, "Idle stop", {"why": why})
+        return code, msg
 
     def forget(self, name):
         """Remove an ended session from the list (its conversation stays resumable from ＋)."""

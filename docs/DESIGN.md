@@ -288,13 +288,18 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   (`appearance.DEFAULT_OFF`, now `idle`): switching one on is kept in `extensions-on.json`, and `extensions_off()` is
   stored-off plus default-off minus switched-on. A plugin asks `grovy.extension_on(name)`.
 * **Idle** (`extensions/idle.js` + `plugins/idle.py`, off by default) auto-stops idle sessions. The plugin's thread
-  looks every 60 s, only while the extension is on, and calls `Store.stop_if_quiet(name, minutes*60)` for each local
+  looks every 60 s, only while the extension is on, and calls `Store.stop_if_quiet(name, minutes*60, why)` for each local
   session (never `pc:` ones). That re-checks under `Store.lock`: state `idle` or `error` (never `needs_input`,
   `working`, `unknown`, `starting`), `background == 0` (background commands and subagents), no pending permission or
   question (AskUserQuestion, ExitPlanMode), no queued or in-flight prompt, and `last_event` older than the timeout;
-  then it records an "Idle stop" event and kills the tmux session like Stop (the conversation stays resumable).
+  then it kills the tmux session like Stop (the conversation stays resumable) and, once that worked, records an
+  "Idle stop" event (drawn in the history). Plugin Api: `stop_if_quiet(session, seconds, why)`, `extension_on(name)`.
+  Switching the extension on starts a fresh clock in the plugin (nothing is stopped before it has been on for the
+  whole timeout); a `config.json` that is there but unusable makes the sweep wait instead of using the default.
   The timeout (default 30, 1–1440 minutes) is `config.json` in the plugin's data dir, set from the home menu → Idle
-  timeout (`/api/x/idle/config`) and read on every pass. Limitation: a session that turns busy between the check and the tmux kill (microseconds) is still stopped.
+  timeout (`/api/x/idle/config`) and read on every pass. Limitations: a prompt sent during the tmux kill that follows the check (up to its few-second timeout) is cut
+  off; work Claude scheduled for later (`/loop`, cron, Monitor) and an open terminal or a built-in TUI dialog emit no
+  hook, so they don't count as activity.
 * **Themes** (⚙ → Theme, home menu) are CSS files: built-in ones in `themes/` in the grovy folder (`nature.css`), the
   user's in `~/.config/grovy/themes/NAME.css` (NAME `[a-z0-9][a-z0-9_-]{0,31}`; one with a built-in's name replaces
   it, unless it can't be used, e.g. a dangling link or a refused file: then the built-in shows; an empty file is used,

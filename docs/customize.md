@@ -8,7 +8,9 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
   issues, help...) for all your devices; reload to apply.
 - **Idle:** off until you switch it on in ⚙ → Extensions. It then stops sessions that have been idle for 30 minutes
   (change it in the home menu → Idle timeout). A session that is working, running a background command or subagent,
-  or waiting for your answer is never stopped, and a stopped one can be resumed.
+  or waiting for your answer is never stopped, and a stopped one can be resumed. After you switch it on, nothing is
+  stopped until it has been on for the whole timeout. grovy can't see work Claude scheduled for later (a loop, a
+  cron job) or a terminal you are reading, so those don't count as activity.
 - **Where new worktrees go:** `~/.config/grovy/worktrees.json`, for example
   `{"path": "~/Documents/worktrees/{repo}/{name}"}`. `{repo}` is the project's folder name, `{repo_path}` its full
   path, `{name}` what you called the worktree. Add `"repos": {"/path/to/project": "/elsewhere/{name}"}` to differ for

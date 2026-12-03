@@ -88,17 +88,21 @@ def set_extension(name, on):
         return 400, {"error": "on must be true or false"}
     with ext_lock:
         off, onn = _names(extensions_off_path()), _names(extensions_on_path())
+        was = off.copy(), onn.copy()
         if on:
             off.discard(name)
-            onn.add(name)
+            if name in DEFAULT_OFF:   # only these need remembering as switched on
+                onn.add(name)
         elif len(off) >= 200:
             return 400, {"error": "too many extensions turned off"}
         else:
             off.add(name)
             onn.discard(name)
-        try:
-            core.atomic_write_json(extensions_off_path(), sorted(off))
-            core.atomic_write_json(extensions_on_path(), sorted(onn))
+        try:   # only what changed is written, so a failure can't leave the two files disagreeing
+            if off != was[0]:
+                core.atomic_write_json(extensions_off_path(), sorted(off))
+            if onn != was[1]:
+                core.atomic_write_json(extensions_on_path(), sorted(onn))
         except OSError as e:
             return 500, {"error": f"couldn't save it: {e}"}
     return 200, {"off": extensions_off()}
