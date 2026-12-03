@@ -95,6 +95,9 @@ document.addEventListener("DOMContentLoaded",()=>{
  ok("pbox outgoing composes attachment", pb.outgoingText()==="do **it**\n\nAttached: /t/a/z.txt", JSON.stringify(pb.outgoingText()));
  pb.input.value="again"; pb.clear.click();   // the ✕ clears the words but keeps the attachments
  ok("pbox ✕ clears words, keeps files", pb.input.value==="" && pb.attachments().length===1, JSON.stringify(pb.input.value)+" "+pb.attachments().length);
+ pb.input.value="typed"; pb.sync(); ok("pbox paperclip stays while typing", !pb.attach.classList.contains("hidden") && !pb.clear.classList.contains("hidden"));
+ { const ev=new Event("paste",{bubbles:true,cancelable:true}); ev.clipboardData={files:[new File(["x"],"image.png",{type:"image/png"})],getData:()=>""};
+   const n=pb.attachments().length; pb.input.dispatchEvent(ev); ok("pbox pasted picture becomes a chip", pb.el.querySelectorAll(".attc").length===n+1, pb.el.querySelectorAll(".attc").length); }
  pb.clearAll(); ok("pbox clearAll empties text and files", pb.input.value==="" && pb.attachments().length===0, JSON.stringify(pb.input.value)+" "+pb.attachments().length);
  const bad=R.filter(r=>!r.startsWith("PASS"));
  const v=document.createElement("pre"); v.id="verdict";

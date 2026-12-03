@@ -381,6 +381,7 @@ textarea:focus, #input:focus { border-color:var(--mut); }
   display:grid; place-items:center; }
 #send:disabled { opacity:.35; }
 .tbox { position:relative; flex:1; display:flex; min-width:0; } .tbox #input { padding-right:46px; }
+.tbox [aria-label^="Clear"] { right:46px; } .tbox:has([aria-label^="Clear"]:not(.hidden)) .rtbox { padding-right:88px; }
 /* in the text box: the paperclip while it's empty (files go before the words), then a cross to clear it */
 .tbtn { position:absolute; right:3px; bottom:3px; width:40px; height:40px; border:0; border-radius:50%; background:none;
   color:var(--mut); display:grid; place-items:center; padding:0; } .tbtn svg { width:21px; height:21px; }
@@ -1883,8 +1884,7 @@ function promptBox(opts = {}) {
   let atts = [], gen = 0;
   const uploaded = () => atts.filter(a => a.path);
   const outgoingText = () => [input.value.trim(), uploaded().map(a => "Attached: " + a.path).join("\n")].filter(Boolean).join("\n\n");
-  const toggle = () => {   // the paperclip shows while the box is empty (files go before the words), a cross once there's text
-    attachBtn.classList.toggle("hidden", input.value !== "");
+  const toggle = () => {   // the paperclip is always there; the cross joins it once there's text
     clearBtn.classList.toggle("hidden", input.value === "");
   };
   const draw = () => {
@@ -1908,7 +1908,8 @@ function promptBox(opts = {}) {
         .finally(() => { if (g === gen) changed(); });
     }
   };
-  attachBtn.onclick = () => { if (!input.value) fileInput.click(); };   // attachments come before the message
+  attachBtn.onclick = () => fileInput.click();
+  input.addEventListener("paste", e => { const fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length) add(fs); });   // a copied picture
   clearBtn.onclick = () => { input.value = ""; toggle(); if (opts.onInput) opts.onInput(); input.focus(); };   // the ✕ clears the words; files keep their own remove buttons
   fileInput.onchange = () => { const fs = [...fileInput.files]; fileInput.value = ""; add(fs); };
   input.addEventListener("input", () => { toggle(); if (opts.onInput) opts.onInput(); });
