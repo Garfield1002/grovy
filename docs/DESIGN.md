@@ -748,8 +748,8 @@ idle or exited session can be behind the account; the extension therefore never 
 (`json.loads` accepts NaN/Infinity) are dropped in `Store.status`, which would otherwise raise in `int()`. The goal banner's right
 padding for the cluster is set by index.html (440px) and by each extension's `#goalbar` rule; those rules must name `#slot-header`
 (or beat its specificity) to apply (`git.js`' and `github.js`' don't yet, known). On a phone (≤600px) the
-status pill shrinks to its dot (the text moves to its title and aria-label) to make room, so the state in words (and the
-background-run count) is not on screen there; on a laptop the floating top-right cluster gets a fade behind it so conversation text
+status pill is hidden and the header's slot buttons (usage, PR; the Git chip is laptop-only) are identical icon-only 36px squares
+(`.gh-num`, the PR number, is hidden), so the state in words (and the background-run count) is not on the header there; on a laptop the floating top-right cluster gets a fade behind it so conversation text
 scrolling under the chips isn't left cluttered (not drawn over the goal banner, which the header would otherwise hide, nor on the home screen).
 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,

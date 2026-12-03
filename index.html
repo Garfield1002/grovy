@@ -47,8 +47,8 @@ header h1 { font-size:17px; margin:0; flex:1; min-width:0; overflow:hidden; text
 header h1 { flex:1 1 auto; min-width:min(4.5em, 34vw); }
 #pill { flex:0 1 auto; min-width:0; }
 #ptext { overflow:hidden; text-overflow:ellipsis; min-width:0; }
-/* phones: the status pill shrinks to its dot (its text is the button's label) to leave room for the header's buttons */
-@media (max-width: 600px) { #ptext { display:none; } #pill { padding:3px 8px; } }
+/* phones: no status pill (the header has no room; the state shows in the conversation and the message box) */
+@media (max-width: 600px) { #pill { display:none; } }
 /* grovy.slot("header"): extensions' buttons beside the status pill */
 #slot-header { display:flex; gap:6px; align-items:center; flex:none; }
 body.home #slot-header { display:none; }

@@ -19,7 +19,11 @@ grovy.extension("context-bar", grovy => {
 .usage { display:inline-flex; align-items:center; gap:7px; min-height:32px; padding:0 9px; border:1px solid var(--line);
   border-radius:99px; background:var(--card); color:var(--fg); font-size:13px; font-weight:600; white-space:nowrap; cursor:pointer; }
 .usage[hidden] { display:none; }
-.usage i { width:16px; height:16px; border-radius:50%; flex:none; background:conic-gradient(var(--c) calc(var(--p) * 1%), var(--line) 0); }
+.usage i { width:18px; height:18px; border-radius:50%; flex:none;
+  background:conic-gradient(var(--c) calc(var(--p) * 1%), color-mix(in srgb, var(--fg) 22%, transparent) 0); }
+/* phones: every header bubble is the same icon-only 36px square, its icon centred */
+@media (max-width: 600px) { #slot-header > * { box-sizing:border-box; width:36px; height:36px; min-height:0; padding:0; gap:0;
+  justify-content:center; align-items:center; } .gh-num { display:none; } }
 .usage span { display:none; }
 @media (min-width: 1000px) { .usage span { display:inline; }
   body:has(#slot-header .usage:not([hidden])) #goalbar { padding-right:560px; } }   /* #slot-header: to outrank index.html's own 440px rule */

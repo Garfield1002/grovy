@@ -799,7 +799,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (e && e.preventDefault) e.preventDefault();
       openPR({repo: pr.repo, session: grovy.session}, pr.number, {url: pr.url});   // session: a peer's is asked on the peer
     };
-    badge.replaceChildren(prGlyph(b), "#" + pr.number);
+    badge.replaceChildren(prGlyph(b), h("span", {class: "gh-num"}, "#" + pr.number));   // icon-only on a phone (see context-bar.js)
   }
   async function loadBadge(fresh, retry = true) {
     const s = grovy.session;
