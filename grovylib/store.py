@@ -1,6 +1,7 @@
 """The daemon's state: sessions, events, history. Store is assembled from the feature classes below."""
 import hashlib
 import json
+import math
 import os
 import threading
 from collections import deque
@@ -376,8 +377,9 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     def status(self, name, d):
         """Status-line data (model, effort, context). Claude refreshes it often: keep it in memory and
         only notify browsers when something visible changed."""
-        def num(v):
-            return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        def num(v):   # finite: json.loads accepts NaN/Infinity, which int() refuses and the browser can't parse
+            ok = isinstance(v, int) or (isinstance(v, float) and math.isfinite(v))
+            return v if ok and not isinstance(v, bool) else None
         cw = d.get("context_window") if isinstance(d.get("context_window"), dict) else {}
         used = None
         if num(cw.get("remaining_percentage")) is not None:  # accounts for the compaction reserve
@@ -386,7 +388,13 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             used = int(cw["used_percentage"])
         model = d.get("model") if isinstance(d.get("model"), dict) else {}
         effort = d.get("effort") if isinstance(d.get("effort"), dict) else {}
-        meta = {"model": str(model.get("display_name") or model.get("id") or "")[:40] or None,
+        rl = d.get("rate_limits") if isinstance(d.get("rate_limits"), dict) else {}
+        limits = {}
+        for k, key in (("5h", "five_hour"), ("7d", "seven_day")):   # account-wide, not per session
+            w = rl.get(key) if isinstance(rl.get(key), dict) else {}
+            if num(w.get("used_percentage")) is not None:
+                limits[k] = {"used": max(0, min(100, int(w["used_percentage"]))), "resets": num(w.get("resets_at"))}
+        meta = {"limits": limits or None, "model": str(model.get("display_name") or model.get("id") or "")[:40] or None,
                 "effort": str(effort.get("level") or "")[:20] or None,
                 "fast": d.get("fast_mode") is True,
                 "context": max(0, min(100, used)) if used is not None else None}

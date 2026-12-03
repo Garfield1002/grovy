@@ -1094,6 +1094,16 @@ class TestRewrite(unittest.TestCase):
         self.assertEqual(d["prompts"][0]["id"], "pc:" + "b" * 32)
         self.assertEqual(d["pages"]["pc:" + hx]["share"], "pc:" + "c" * 32)
 
+    def test_summary_keeps_usage_limits_that_are_well_formed(self):
+        meta = {"model": "m", "context": 3, "limits": {"5h": {"used": 41, "resets": 1780000000},
+                                                        "7d": {"used": "x"}, "1y": {"used": 1}}}
+        s = peers.rewrite_summary("pc", {"name": "x", "meta": meta})
+        self.assertEqual(s["meta"]["limits"], {"5h": {"used": 41, "resets": 1780000000}})
+        self.assertIsNone(peers.rewrite_summary("pc", {"name": "x", "meta": {"limits": "junk"}})["meta"]["limits"])
+        hostile = {"limits": {"5h": {"used": 500, "resets": float("inf")}, "7d": {"used": float("nan")}}}
+        self.assertEqual(peers.rewrite_summary("pc", {"name": "x", "meta": hostile})["meta"]["limits"],
+                         {"5h": {"used": 100, "resets": None}})
+
     def test_conversations(self):
         d = peers.rewrite_conversations("pc", {"conversations": [{"open_in": "grovy:foo"}, {"open_in": "terminal"}]})
         self.assertEqual([c["open_in"] for c in d["conversations"]], ["grovy:pc:foo", "terminal"])

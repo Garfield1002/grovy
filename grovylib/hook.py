@@ -7,7 +7,7 @@ import sys
 from . import claude, client, core, issues, sessions
 
 
-STATUS_FIELDS = ("model", "effort", "fast_mode", "context_window", "cwd", "session_id")
+STATUS_FIELDS = ("model", "effort", "fast_mode", "context_window", "rate_limits", "cwd", "session_id")
 
 
 def cmd_statusline(name):

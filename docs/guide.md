@@ -18,6 +18,9 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
 - **Command palette:** ⚡ on the session list (⋯ → Search commands in a session), or `Ctrl`/`⌘`+`K` on a keyboard,
   opens one searchable list of everything you can do here plus a jump to any session or page — start typing and press Enter.
   *Restart grovy* there reloads grovy's daemon (after you change grovy itself); your sessions keep running.
+- **Usage limits:** with a Claude subscription, a button at the top shows how much of your 5-hour and weekly usage is
+  used (the disc turns amber, then red, as it fills); tap it for the numbers and when they reset. It appears after
+  Claude's first reply, and a figure disappears once its window has reset until Claude reports again.
 - **Background work:** subagents and commands Claude left running show as "idle · 2 running"; tap the strip above
   the message box to see each one, how long it has run and what it is doing.
 - **Model:** ⚙ → Model picks the Claude model new sessions start with (Opus 5.5, Sonnet 5.5, … or any name `claude

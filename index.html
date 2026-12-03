@@ -47,6 +47,8 @@ header h1 { font-size:17px; margin:0; flex:1; min-width:0; overflow:hidden; text
 header h1 { flex:1 1 auto; min-width:min(4.5em, 34vw); }
 #pill { flex:0 1 auto; min-width:0; }
 #ptext { overflow:hidden; text-overflow:ellipsis; min-width:0; }
+/* phones: the status pill shrinks to its dot (its text is the button's label) to leave room for the header's buttons */
+@media (max-width: 600px) { #ptext { display:none; } #pill { padding:3px 8px; } }
 /* grovy.slot("header"): extensions' buttons beside the status pill */
 #slot-header { display:flex; gap:6px; align-items:center; flex:none; }
 body.home #slot-header { display:none; }
@@ -485,6 +487,11 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   header > * { pointer-events:auto; }
   #back, #title, #logo, #add, #find, #gear { display:none !important; }
   #pill { margin:6px 0 0 auto; }
+  /* a fade behind the floating cluster, so conversation text scrolling under it isn't left cluttered beside the chips.
+     Not over the goal banner (the header is above it, so the fade would hide it) nor on the home screen (no chips) */
+  header::before { content:""; position:absolute; inset:0 0 -16px; z-index:-1; pointer-events:none;
+    background:linear-gradient(var(--bg) 55%, transparent); }
+  body.home header::before, body:has(#goalbar:not(.hidden)) header::before { display:none; }
   #live, #menu, #steps { margin-top:6px; background:var(--card); border:1px solid var(--line); border-radius:99px; }
   #slot-header { margin-top:6px; }
   #live { padding:3px 10px; } #menu, #steps { min-height:32px; min-width:36px; font-size:18px; }
@@ -1460,6 +1467,7 @@ async function renderDetail(name) {
   const bgn = s.state !== "exited" ? s.background || 0 : 0;
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
   $("ptext").replaceChildren(LABEL[s.state] || s.state, ...(bgn ? [" · ", runMark(bgn)] : []));
+  $("pill").title = $("pill").ariaLabel = $("ptext").textContent;   // the text is hidden on a phone
   renderTasks(s, bgn);
   renderGoal(s);
 
