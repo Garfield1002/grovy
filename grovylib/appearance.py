@@ -56,16 +56,28 @@ def extensions_off_path():
     return os.path.join(core.state_dir(), "extensions-off.json")
 
 
-def extensions_off():
-    """The page extensions turned off in ⚙ → Extensions: one list for every device, kept in the state dir."""
+# Extensions that start off: they run only once switched on in ⚙ → Extensions (kept in extensions-on.json).
+DEFAULT_OFF = frozenset({"idle"})
+
+
+def extensions_on_path():
+    return os.path.join(core.state_dir(), "extensions-on.json")
+
+
+def _names(path):
     try:
-        with open(extensions_off_path(), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             names = json.load(f)
     except (OSError, ValueError):
-        return []
+        return set()
     if not isinstance(names, list):
-        return []
-    return sorted({n for n in names if isinstance(n, str) and EXT_NAME.fullmatch(n)})[:200]
+        return set()
+    return {n for n in names if isinstance(n, str) and EXT_NAME.fullmatch(n)}
+
+
+def extensions_off():
+    """The page extensions that are off in ⚙ → Extensions: one list for every device, kept in the state dir."""
+    return sorted((_names(extensions_off_path()) | DEFAULT_OFF) - _names(extensions_on_path()))[:200]
 
 
 def set_extension(name, on):
@@ -75,18 +87,21 @@ def set_extension(name, on):
     if not isinstance(on, bool):
         return 400, {"error": "on must be true or false"}
     with ext_lock:
-        off = set(extensions_off())
+        off, onn = _names(extensions_off_path()), _names(extensions_on_path())
         if on:
             off.discard(name)
+            onn.add(name)
         elif len(off) >= 200:
             return 400, {"error": "too many extensions turned off"}
         else:
             off.add(name)
+            onn.discard(name)
         try:
             core.atomic_write_json(extensions_off_path(), sorted(off))
+            core.atomic_write_json(extensions_on_path(), sorted(onn))
         except OSError as e:
             return 500, {"error": f"couldn't save it: {e}"}
-    return 200, {"off": sorted(off)}
+    return 200, {"off": extensions_off()}
 
 
 # Themes (⚙ → Theme): a CSS file added after grovy's own styles, before custom.css. Built-in ones are in themes/ in

@@ -1310,11 +1310,12 @@ class TestSetupAndCustomCss(unittest.TestCase):
     def test_extensions_menu_switches_are_kept_and_sent_with_the_page(self):
         """⋯ → Extensions: one list for every device, in the state dir, handed to the page before extensions start."""
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)}):
-            self.assertIn(b'<meta name="grovy-off" content="[]">', grovyd.load_index()[0])
-            self.assertEqual(appearance.set_extension("math", False), (200, {"off": ["math"]}))
-            self.assertEqual(appearance.set_extension("git", False), (200, {"off": ["git", "math"]}))
-            self.assertEqual(appearance.set_extension("git", True), (200, {"off": ["math"]}))
-            self.assertEqual(appearance.set_extension("math", False), (200, {"off": ["math"]}))   # twice is once
+            self.assertIn(b'<meta name="grovy-off" content="[&quot;idle&quot;]">', grovyd.load_index()[0])   # Idle starts off
+            self.assertEqual(appearance.set_extension("math", False), (200, {"off": ["idle", "math"]}))
+            self.assertEqual(appearance.set_extension("git", False), (200, {"off": ["git", "idle", "math"]}))
+            self.assertEqual(appearance.set_extension("git", True), (200, {"off": ["idle", "math"]}))
+            self.assertEqual(appearance.set_extension("math", False), (200, {"off": ["idle", "math"]}))   # twice is once
+            self.assertEqual(appearance.set_extension("idle", True), (200, {"off": ["math"]}))
             html = grovyd.load_index()[0]
             self.assertIn(b'<meta name="grovy-off" content="[&quot;math&quot;]">', html)
             self.assertLess(html.index(b"grovy-off"), html.index(b"<script>"))
@@ -1323,7 +1324,7 @@ class TestSetupAndCustomCss(unittest.TestCase):
             self.assertEqual(appearance.set_extension("math", "no")[0], 400)
             with open(appearance.extensions_off_path(), "w") as f:   # a hand-edited file can't put markup in the page
                 json.dump(["ok", '"><script>alert(1)</script>', 5], f)
-            self.assertEqual(appearance.extensions_off(), ["ok"])
+            self.assertEqual(appearance.extensions_off(), ["ok"])   # idle was switched on above
             with open(appearance.extensions_off_path(), "w") as f:
                 f.write("not json")
             self.assertEqual(appearance.extensions_off(), [])

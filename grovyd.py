@@ -1139,7 +1139,7 @@ class HttpServer(http.server.ThreadingHTTPServer):
         except OSError:
             return
         for path in ([custom_path(name) for name in appearance.CUSTOM] + builtin_extensions()
-                     + [appearance.extensions_off_path(), appearance.theme_path()] + appearance.theme_files()):
+                     + [appearance.extensions_off_path(), appearance.extensions_on_path(), appearance.theme_path()] + appearance.theme_files()):
             try:
                 c = os.stat(path)   # the inode too: a save replaces the file, maybe within one mtime tick, same size
                 m.append((path, c.st_mtime_ns, c.st_size, c.st_ino))

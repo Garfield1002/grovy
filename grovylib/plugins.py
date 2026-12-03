@@ -19,7 +19,7 @@ import sys
 import threading
 import traceback
 
-from . import core
+from . import appearance, core
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROUTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,3}")
@@ -138,6 +138,19 @@ class Api:
         with self._host.store.lock:
             code, res = self._host.store.enqueue(session, text, False)
             return code, copy.deepcopy(res)
+
+    def stop_if_quiet(self, session, seconds, why="stopped while idle"):
+        """Stop a session (its conversation stays resumable) only if, at this moment, it is idle or in error, has no
+        background work, no request waiting for an answer and no prompt in flight, and has been quiet for `seconds`.
+        Returns (status, message); 409 means it was left alone."""
+        self._alive("stop_if_quiet")
+        return self._host.store.stop_if_quiet(session, seconds, str(why)[:200])
+
+    def extension_on(self, name):
+        """Whether the page extension NAME is switched on in ⚙ → Extensions (some start off). For a plugin that
+        belongs to an extension and should do nothing while it is off."""
+        self._alive("extension_on")
+        return name not in appearance.extensions_off()
 
     def trusted_projects(self):
         """Folders a session may start in (the ones Claude won't stop at the workspace-trust dialog), as ＋ New
