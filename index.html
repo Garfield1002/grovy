@@ -1455,7 +1455,6 @@ async function renderDetail(name) {
   if (view !== name || seq !== renderSeq) return;
   const s = d.session; cur = s;
   if (typeof d.now === "number") skew = d.now - Date.now() / 1000;
-  const nearBottom = innerHeight + scrollY >= document.documentElement.scrollHeight - 160;
   const stalled = s.state === "working" && serverNow() - s.last_event > STALL;
   const bgn = s.state !== "exited" ? s.background || 0 : 0;
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
@@ -1541,11 +1540,9 @@ async function renderDetail(name) {
   // answer from the phone (needs_input with no phone-answerable permission above).
   canStop = (s.state === "working" || s.state === "needs_input") && !d.permissions.length; syncSend();
 
-  // scrolling: new reply -> its first line; otherwise stick to the bottom if we were there
+  // scrolling: stick to the bottom if we were there (`stuck`, kept by the scroll handler and the ResizeObserver below)
   const maxId = d.events.length ? d.events[d.events.length - 1].id : 0;
-  const newReply = lastEventId && lastStop && lastStop.id > lastEventId;
-  if (newReply) cache.get("e" + lastStop.id + "L")?.scrollIntoView({block: "start", behavior: "smooth"});
-  else if (first || nearBottom) scrollTo(0, document.documentElement.scrollHeight);
+  if (first || stuck) scrollTo(0, document.documentElement.scrollHeight);
   else if (lastEventId && maxId > lastEventId) $("tobottom").classList.add("new");   // arrived while you read further up
   first = false; lastEventId = maxId;
   syncToBottom();
@@ -2114,6 +2111,12 @@ function syncToBottom() {
   $("tobottom").classList.toggle("hidden", !far);
   if (!far) $("tobottom").classList.remove("new");
 }
+// `stuck`: the reader is at the bottom, so anything that makes the page taller (a render, a late-laid-out widget or
+// image, a growing live card) keeps them there. Only the reader's own scrolling changes it.
+let stuck = true;
+const atBottom = () => innerHeight + scrollY >= document.documentElement.scrollHeight - 160;
+addEventListener("scroll", () => { stuck = atBottom(); }, {passive: true});
+new ResizeObserver(() => { if (stuck && view) scrollTo(0, document.documentElement.scrollHeight); }).observe(main);
 addEventListener("scroll", syncToBottom, {passive: true});
 addEventListener("resize", syncToBottom);
 $("tobottom").onclick = () => scrollTo({top: document.documentElement.scrollHeight, behavior: "smooth"});
