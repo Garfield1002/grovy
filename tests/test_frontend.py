@@ -59,7 +59,7 @@ globalThis.document = {documentElement: doc};
 globalThis.addEventListener = (n, f) => { L[n] = f; };
 globalThis.ResizeObserver = function (f) { ro = f; this.observe = () => {}; };
 globalThis.scrollTo = (x, y) => { jumps.push(y); scrollY = Math.min(y, doc.scrollHeight - innerHeight); };
-const main = {};
+const main = {addEventListener: (n, f) => { L["main." + n] = f; }};
 """
 
     def run_stuck(self, body):
@@ -78,6 +78,13 @@ scrollY = 1000; L.scroll(); doc.scrollHeight = 3400; ro(); out.up = jumps.splice
 scrollY = 3400 - 800 - 50; L.scroll(); doc.scrollHeight = 3800; ro(); out.back = jumps.splice(0);  // back near the bottom
 console.log(JSON.stringify(out));""")
         self.assertEqual(r, {"followed": [2600], "small": [3000], "up": [], "back": [3800]})
+
+    def test_growth_right_after_a_tap_is_not_followed(self):
+        """Tapping 'show all N lines' near the bottom must not throw the page to the end of the expanded text."""
+        r = self.run_stuck("""
+L["main.click"](); doc.scrollHeight = 2600; ro();    // a tap expanded something: stay put
+console.log(JSON.stringify(jumps));""")
+        self.assertEqual(r, [])
 
     def test_growth_between_our_own_scroll_and_its_event_does_not_unstick(self):
         """A late-laid-out widget or picture landing after scrollTo(bottom) but before its scroll event made the page

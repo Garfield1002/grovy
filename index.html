@@ -2118,7 +2118,9 @@ function syncToBottom() {
 let stuck = true, lastY = 0;
 const atBottom = () => innerHeight + scrollY >= document.documentElement.scrollHeight - 160;
 addEventListener("scroll", () => { if (atBottom()) stuck = true; else if (scrollY < lastY) stuck = false; lastY = scrollY; }, {passive: true});
-new ResizeObserver(() => { if (stuck && view) scrollTo(0, document.documentElement.scrollHeight); }).observe(main);
+let tapAt = 0;   // growth right after a tap in the conversation is the reader's own (an expander): leave the page where it is
+main.addEventListener("click", () => { tapAt = Date.now(); }, true);
+new ResizeObserver(() => { if (stuck && view && Date.now() - tapAt > 400) scrollTo(0, document.documentElement.scrollHeight); }).observe(main);
 addEventListener("scroll", syncToBottom, {passive: true});
 addEventListener("resize", syncToBottom);
 $("tobottom").onclick = () => scrollTo({top: document.documentElement.scrollHeight, behavior: "smooth"});
