@@ -1467,7 +1467,7 @@ async function renderDetail(name) {
   const bgn = s.state !== "exited" ? s.background || 0 : 0;
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
   $("ptext").replaceChildren(LABEL[s.state] || s.state, ...(bgn ? [" · ", runMark(bgn)] : []));
-  $("pill").title = $("pill").ariaLabel = $("ptext").textContent;   // the text is hidden on a phone
+  $("pill").title = $("ptext").textContent;   // the full state when a narrow header cuts the text short (the pill is hidden on a phone)
   renderTasks(s, bgn);
   renderGoal(s);
 

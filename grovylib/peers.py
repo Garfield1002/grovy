@@ -616,15 +616,24 @@ def _str(v):
     return v if isinstance(v, str) else None
 
 
+def _finite(v):
+    """A number the browser can parse: json.loads also gives NaN, Infinity and integers too big for a float (for
+    which math.isfinite raises OverflowError, not Malformed)."""
+    try:
+        return v if _num(v) is not None and math.isfinite(v) else None
+    except OverflowError:
+        return None
+
+
 def _limits(lim):
     """A peer's usage windows ({"5h": {"used": 0-100, "resets": epoch seconds}}), or None. Finite numbers only:
     NaN would reach the browser as invalid JSON."""
     out = {}
     for k in ("5h", "7d"):
         w = lim.get(k) if isinstance(lim, dict) else None
-        used, resets = (_num(w.get(x)) if isinstance(w, dict) else None for x in ("used", "resets"))
-        if used is not None and math.isfinite(used):
-            out[k] = {"used": max(0, min(100, int(used))), "resets": resets if resets is not None and math.isfinite(resets) else None}
+        used, resets = (_finite(w.get(x)) if isinstance(w, dict) else None for x in ("used", "resets"))
+        if used is not None:
+            out[k] = {"used": max(0, min(100, int(used))), "resets": resets}
     return out or None
 
 

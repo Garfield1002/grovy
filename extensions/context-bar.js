@@ -22,7 +22,7 @@ grovy.extension("context-bar", grovy => {
 .usage i { width:18px; height:18px; border-radius:50%; flex:none;
   background:conic-gradient(var(--c) calc(var(--p) * 1%), color-mix(in srgb, var(--fg) 22%, transparent) 0); }
 /* phones: every header bubble is the same icon-only 36px square, its icon centred */
-@media (max-width: 600px) { #slot-header > * { box-sizing:border-box; width:36px; height:36px; min-height:0; padding:0; gap:0;
+@media (max-width: 600px) { #slot-header .usage, #slot-header .gh-badge { box-sizing:border-box; width:36px; height:36px; min-height:0; padding:0; gap:0;
   justify-content:center; align-items:center; } .gh-num { display:none; } }
 .usage span { display:none; }
 @media (min-width: 1000px) { .usage span { display:inline; }
@@ -44,18 +44,26 @@ grovy.extension("context-bar", grovy => {
     return d.toLocaleString([], {...(far ? {month: "short", day: "numeric"} : {}), weekday: "short", hour: "2-digit", minute: "2-digit"});
   };
 
-  grovy.slot("composer").append(bar);
-  grovy.on("route", () => { meta = null; bar.hidden = true; usage.hidden = true; });
-  grovy.on("update", state => {
-    meta = state.meta || null;
+  let expiry = 0;
+  function showUsage() {   // also run when the earliest open window resets: an idle session gets no update to hide it
+    clearTimeout(expiry);
     const lim = windows();
     usage.hidden = !lim.length;
-    if (lim.length) {
-      const top = Math.max(...lim.map(([, w]) => w.used));
-      disc.style.cssText = `--p:${top};--c:var(--${ulevel(top)})`;
-      utext.textContent = lim.map(([k, w]) => k + " " + w.used + "%").join(" · ");
-      usage.title = usage.ariaLabel = "Usage limits: " + utext.textContent + ". Tap for details.";
-    }
+    if (!lim.length) return;
+    const top = Math.max(...lim.map(([, w]) => w.used));
+    disc.style.cssText = `--p:${top};--c:var(--${ulevel(top)})`;
+    utext.textContent = lim.map(([k, w]) => k + " " + w.used + "%").join(" · ");
+    usage.title = "Usage limits: " + utext.textContent + ". Tap for details.";
+    usage.setAttribute("aria-label", usage.title);
+    const next = Math.min(...lim.map(([, w]) => w.resets ? w.resets * 1000 - Date.now() : Infinity));
+    if (next < 2 ** 31 - 1000) expiry = setTimeout(showUsage, Math.max(next, 0) + 1000);   // setTimeout caps at 2^31-1 ms
+  }
+
+  grovy.slot("composer").append(bar);
+  grovy.on("route", () => { meta = null; bar.hidden = true; usage.hidden = true; clearTimeout(expiry); });
+  grovy.on("update", state => {
+    meta = state.meta || null;
+    showUsage();
     if (!meta || meta.context == null) { bar.hidden = true; return; }
     bar.hidden = false;
     bar.className = "ctxbar " + level(meta.context);

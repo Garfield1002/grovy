@@ -1104,6 +1104,11 @@ class TestRewrite(unittest.TestCase):
         self.assertEqual(peers.rewrite_summary("pc", {"name": "x", "meta": hostile})["meta"]["limits"],
                          {"5h": {"used": 100, "resets": None}})
 
+    def test_usage_limits_with_integers_beyond_a_float_do_not_raise(self):   # math.isfinite(10**400) is an OverflowError
+        big = json.loads('{"limits": {"5h": {"used": 5, "resets": 1' + "0" * 400 + '}, "7d": {"used": 1' + "0" * 400 + '}}}')
+        self.assertEqual(peers.rewrite_summary("pc", {"name": "x", "meta": big})["meta"]["limits"],
+                         {"5h": {"used": 5, "resets": None}})
+
     def test_conversations(self):
         d = peers.rewrite_conversations("pc", {"conversations": [{"open_in": "grovy:foo"}, {"open_in": "terminal"}]})
         self.assertEqual([c["open_in"] for c in d["conversations"]], ["grovy:pc:foo", "terminal"])
