@@ -930,23 +930,23 @@ const M = (session, kind, text) => ({session, kind, text});
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
 
-    def test_sessions_stack_in_one_notification(self):
-        """Each session had a notification of its own, so a busy afternoon filled the shade, buzzing every time."""
+    def test_each_session_has_its_own_notification(self):
+        """They stack in the tray; one session's later news replaces only its own."""
         r = self.run_sw("""
 await push(M("a", "done", "finished: tests pass"));
 await push(M("b", "done", "finished: refactor"));
+await push(M("a", "done", "finished: again"));
 await push(M("a", "input", "permission: Bash"));""")
-        self.assertEqual([x["alert"] for x in r["log"]], [True, False, True])   # a finished turn only updates it
-        self.assertEqual(len(r["shown"]), 1)
-        self.assertEqual(r["shown"][0]["title"], "2 sessions: 1 needs you, 1 finished")
-        self.assertEqual(r["shown"][0]["body"], "a: permission: Bash\nb: refactor")
+        self.assertEqual([x["alert"] for x in r["log"]], [True, True, False, True])
+        self.assertEqual(sorted((n["tag"], n["body"]) for n in r["shown"]),
+                         [("grovy:a", "permission: Bash"), ("grovy:b", "refactor")])
 
     def test_nothing_shows_while_grovy_is_in_front(self):
         r = self.run_sw("""
 await push(M("a", "done", "finished: x"));
 wins = [{focused: true, visibilityState: "visible", url: "https://h/#/"}];
 await push(M("b", "input", "permission: Bash"));""")
-        self.assertEqual([n["body"] for n in r["shown"]], ["a: x"])   # the stack stays; nothing new shown
+        self.assertEqual([n["body"] for n in r["shown"]], ["x"])   # what was there stays; nothing new shown
 
     def test_a_push_without_news_redraws_quietly(self):
         r = self.run_sw("""
