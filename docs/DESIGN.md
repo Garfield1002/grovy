@@ -510,6 +510,11 @@ truncated, so Approve is never offered for a plan not shown in full).
   depends on the dialog's wording; if Claude Code rewords it, Approve answers 409
   and the plan is approved in the terminal (Reject keeps working). Entering plan mode (Shift+Tab) isn't controlled
   from the phone: no hook reports the mode, so grovy would be guessing.
+* **Quoting the plan.** Selecting part of the plan shows the usual "❝ Quote selection" (the card is `.perm`, so it is
+  quotable like a message). `quoteInto(text, who, from)` first offers the formatted quote to the `quote` handlers
+  (`grovy.on("quote", (block, {text, who, from}) => true | false)`, `ext.on.quote`); `plan-mode.js` takes it when `from`
+  is a plan card that isn't being decided, opens that card's reject box and appends the quote there (cut to fit
+  `MESSAGE_MAX`, so the daemon never silently shortens it). Anything else goes to the message box as before.
 * The card's buttons stay disabled while a request is out (`permNode`), re-enabled only if it failed, so a double tap
   can't show "Failed: already…" for a request that went through. The reject feedback is kept in the
   `PermissionResult` event (`message`) and shown in the transcript line ("✕ denied from phone: use a queue").

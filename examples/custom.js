@@ -68,6 +68,9 @@
      grovy.on("route", session)         another session (or the home screen) was opened
      grovy.on("send", text)             return new text to send instead, or false to keep it from being sent
                                         (answer at once: an async hook stops the send)
+     grovy.on("quote", (block, {text, who, from})) a selection is being quoted: block is the "> Claude:\n> …" text, from the
+                                        message or card it was selected in; return true to put it somewhere of your own
+                                        (the message box is then left alone). plan-mode.js: the plan's reject box.
      grovy.on("remove", sessions)       sessions were removed from the list (copies of their last state): offer to clean up
      grovy.extension(name, setup, {about})   a named extension: setup(grovy) runs at start-up; about is its
                                         line in ⚙ → Extensions, where it can be switched off

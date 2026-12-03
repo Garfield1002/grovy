@@ -751,10 +751,46 @@ console.log(JSON.stringify({buttons: Object.fromEntries(Object.entries(cards).ma
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestQuoteHook(unittest.TestCase):
+    """index.html's quoteInto(): an extension's grovy.on("quote") may take a quote (then the message box is left alone)."""
+
+    def run_quote(self, body):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fn = re.search(r"^function quoteInto\(.*?^\}", src, re.S | re.M).group(0)
+        harness = r"""
+const QUOTE_MAX = 1000, calls = [];
+const input = {value: "", setSelectionRange() {}, focus() {}, classList: {remove() {}, add() {}}, offsetWidth: 0};
+const draftKey = () => "k", autosize = () => {}, picker = () => {};
+const getSelection = () => ({removeAllRanges() {}});
+const ext = {on: {quote: []}};
+const runExt = (what, fn, ...a) => fn(...a);
+"""
+        out = subprocess.run(["node", "-e", harness + fn + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_an_extension_can_take_a_selection_quote(self):
+        r = self.run_quote(r"""
+quoteInto("a\nb", "Claude");                                    // nobody takes it: the message box
+const plain = input.value;
+input.value = "";
+ext.on.quote.push((q, info) => { calls.push([q, info.text, info.who, info.from]); return info.from === "card"; });
+quoteInto("use a queue", "Claude", "card");                     // taken
+const taken = input.value;
+quoteInto("whole reply", "Claude");                             // not from the card: the message box again
+console.log(JSON.stringify({plain, taken, after: input.value, calls}));""")
+        self.assertEqual(r["plain"], "> Claude:\n> a\n> b\n\n")
+        self.assertEqual(r["taken"], "")                                   # the draft was left alone
+        self.assertEqual(r["after"], "> Claude:\n> whole reply\n\n")
+        self.assertEqual(r["calls"][0], ["> Claude:\n> use a queue\n\n", "use a queue", "Claude", "card"])
+        self.assertIn("quote: []", open(os.path.join(ROOT, "index.html"), encoding="utf-8").read())   # grovy.on knows it
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestPlanMode(unittest.TestCase):
     """extensions/plan-mode.js, run in node on a minimal DOM: the ExitPlanMode card."""
     HARNESS = r"""
-class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.hidden = attrs.hidden !== undefined; }
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.hidden = attrs.hidden !== undefined; this.value = ""; }
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); } focus() {}
   set textContent(t) { this.kids = [t]; } }
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
@@ -762,8 +798,10 @@ const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "s
 const click = n => (n.onclick || n.attrs.onclick)();
 const find = (n, tag, label) => { if (!(n instanceof El)) return null; if (n.tag === tag && text(n).includes(label)) return n;
   for (const k of n.kids) { const r = find(k, tag, label); if (r) return r; } return null; };
-let render = null;
+let render = null, quoteHook = null;
+El.prototype.setSelectionRange = function () {};
 const grovy = {h, css() {}, md: s => h("div", {}, s), permission(t, fn) { grovy.tool = t; render = fn; },
+  on(name, fn) { if (name === "quote") quoteHook = fn; },
   extension(name, setup) { setup(grovy); }};
 """
     def run_js(self, body):
@@ -772,6 +810,33 @@ const grovy = {h, css() {}, md: s => h("div", {}, s), permission(t, fn) { grovy.
         out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
+
+    def test_a_quote_selected_in_the_plan_goes_into_its_reject_box(self):
+        r = self.run_js(r"""
+const nodes = render({tool_input: {plan: "# Do it"}}, {decide() {}, choose() {}, deciding: false});
+const card = h("div", {}, ...nodes);
+card.querySelector = sel => find(card, "textarea", "");
+card.closest = () => card;
+const fb = find(card, "textarea", "");
+const hiddenAtFirst = fb.hidden;
+const took = quoteHook("> Claude:\n> use a queue\n\n", {from: card});
+const first = fb.value;
+quoteHook("> Claude:\n> and a retry\n\n", {from: card});
+const other = quoteHook("> Claude:\n> x\n\n", {from: {querySelector: () => null}});   // some other message
+fb.value = "x".repeat(1990);
+quoteHook("> Claude:\n> " + "y".repeat(500) + "\n\n", {from: card});
+fb.disabled = true;                                                                      // a decision is on its way
+const busy = quoteHook("> Claude:\n> z\n\n", {from: card});
+console.log(JSON.stringify({hiddenAtFirst, hiddenNow: fb.hidden, took, first, second: null, other, busy, len: fb.value.length,
+  label: text(find(card, "button", "feedback"))}));""")
+        self.assertTrue(r["hiddenAtFirst"])
+        self.assertFalse(r["hiddenNow"])                                  # quoting opened the reject box
+        self.assertTrue(r["took"])
+        self.assertEqual(r["first"], "> Claude:\n> use a queue\n\n")
+        self.assertFalse(r["other"])                                      # not the plan: left to the message box
+        self.assertFalse(r["busy"])                                       # being sent: left to the message box
+        self.assertLessEqual(r["len"], 2000)                              # never more than the daemon keeps
+        self.assertIn("feedback", r["label"])
 
     def test_plan_card_approves_and_rejects_with_feedback(self):
         r = self.run_js(r"""

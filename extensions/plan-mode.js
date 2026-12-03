@@ -6,6 +6,21 @@ grovy.extension("plan-mode", grovy => {
   grovy.css(`
 .plan-body { max-height:50vh; overflow:auto; margin:6px 0 10px; padding:2px 10px; background:var(--code); border-radius:8px; }
 .plan-fb { width:100%; box-sizing:border-box; min-height:64px; margin:0 0 8px; padding:8px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:inherit; font:inherit; }`);
+  // Select part of the plan and tap Quote: it goes into this card's reject box (opened if need be), not the message box.
+  const MAX = 2000;   // perms.MESSAGE_MAX: what the daemon keeps of the feedback
+  grovy.on("quote", (block, {from}) => {
+    const card = from && from.closest ? from.closest(".perm") || from : from;
+    const fb = card && card.querySelector && card.querySelector(".plan-fb");
+    if (!fb || fb.disabled) return false;
+    fb.open();
+    const had = fb.value, gap = had && !had.endsWith("\n\n") ? (had.endsWith("\n") ? "\n" : "\n\n") : "";
+    const room = MAX - had.length - gap.length;
+    if (room < 20) return true;   // the box is full: nothing more fits (and the message box isn't the place for it)
+    fb.value = had + gap + (block.length > room ? block.slice(0, room - 1).trimEnd() + "…" : block);
+    fb.setSelectionRange(fb.value.length, fb.value.length);
+    fb.scrollTop = fb.scrollHeight;
+    return true;
+  });
   grovy.permission("ExitPlanMode", (p, {decide, choose, deciding}) => {
     const plan = p.tool_input && p.tool_input.plan;
     if (typeof plan !== "string") throw new Error("ExitPlanMode has no plan");
@@ -15,11 +30,12 @@ grovy.extension("plan-mode", grovy => {
     const approve = h("button", {class: "btn allow", onclick: () => choose("auto")}, "Approve (auto mode)");
     const manual = h("button", {class: "btn allow", onclick: () => choose("manual")}, "Approve (review edits)");
     const reject = h("button", {class: "btn deny"}, "Reject");
+    fb.open = () => { fb.hidden = false; fb.focus(); reject.textContent = "Send feedback & reject"; };   // also for a quote
     reject.onclick = () => {
-      if (fb.hidden) { fb.hidden = false; fb.focus(); reject.textContent = "Send feedback & reject"; return; }
+      if (fb.hidden) return fb.open();
       decide("deny", fb.value);
     };
-    approve.disabled = manual.disabled = reject.disabled = deciding;
+    approve.disabled = manual.disabled = reject.disabled = fb.disabled = deciding;
     return [h("div", {class: "h"}, "📝 Claude's plan"), h("div", {class: "plan-body"}, md(plan, {widgets: false})),
       fb, h("div", {class: "row"}, reject), h("div", {class: "row", style: "margin-top:8px"}, manual, approve)];
   });
