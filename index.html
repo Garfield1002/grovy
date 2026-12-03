@@ -381,8 +381,8 @@ textarea:focus, #input:focus { border-color:var(--mut); }
   display:grid; place-items:center; }
 #send:disabled { opacity:.35; }
 .tbox { position:relative; flex:1; display:flex; min-width:0; } .tbox #input { padding-right:46px; }
-.tbox [aria-label^="Clear"] { right:46px; } .tbox:has([aria-label^="Clear"]:not(.hidden)) .rtbox { padding-right:88px; }
-/* in the text box: the paperclip while it's empty (files go before the words), then a cross to clear it */
+.tbox [aria-label^="Clear"] { right:46px; } .tbox:has([aria-label^="Clear"]:not(.hidden)) :is(#input, .rtbox) { padding-right:88px; }   /* :is(#input) outranks .tbox #input */
+/* in the text box: the paperclip, and a cross to clear the words beside it once there are some */
 .tbtn { position:absolute; right:3px; bottom:3px; width:40px; height:40px; border:0; border-radius:50%; background:none;
   color:var(--mut); display:grid; place-items:center; padding:0; } .tbtn svg { width:21px; height:21px; }
 .tbtn:active { background:var(--code); }
@@ -401,6 +401,7 @@ textarea:focus, #input:focus { border-color:var(--mut); }
   padding:2px 2px 72px; }
 #composer.full .tbox { padding-top:44px; }   /* the title row: the text scrolls below it, never under it */
 #composer.full #clear { top:3px; bottom:auto; right:46px; }
+#composer.full #attach { right:56px; bottom:4px; }   /* beside send, not under it */
 #fhead { display:none; } /* the full-screen box's title, on the line of its buttons */
 #composer.full #fhead { display:block; position:absolute; top:3px; left:2px; right:92px; line-height:40px; font-size:15px;
   font-weight:650; color:var(--mut); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; pointer-events:none; }
@@ -1909,7 +1910,10 @@ function promptBox(opts = {}) {
     }
   };
   attachBtn.onclick = () => fileInput.click();
-  input.addEventListener("paste", e => { const fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length) add(fs); });   // a copied picture
+  input.addEventListener("paste", e => {   // a copied picture (not a spreadsheet or page, which carry a picture beside their text)
+    const d = e.clipboardData;
+    if (d && d.files && d.files.length && !d.getData("text/plain")) add(d.files);
+  });
   clearBtn.onclick = () => { input.value = ""; toggle(); if (opts.onInput) opts.onInput(); input.focus(); };   // the ✕ clears the words; files keep their own remove buttons
   fileInput.onchange = () => { const fs = [...fileInput.files]; fileInput.value = ""; add(fs); };
   input.addEventListener("input", () => { toggle(); if (opts.onInput) opts.onInput(); });
@@ -1973,7 +1977,7 @@ function fitFull() {
 }
 if (window.visualViewport) for (const ev of ["resize", "scroll"]) visualViewport.addEventListener(ev, fitFull);
 addEventListener("popstate", () => { if (isFull() && !fullState()) { shrunk = true; setFull(false); autosize(); } });   // as ⤡
-function autosize(grow) {   // also swaps the text box's paperclip (empty) for its clear cross (anything typed)
+function autosize(grow) {   // also shows the text box's clear cross once anything is typed
   if (!input.value) { shrunk = false; setFull(false); }
   if (!isFull()) {
     input.style.height = "auto";   // empty: one line (Chrome counts a wrapped placeholder in scrollHeight)
@@ -1983,7 +1987,7 @@ function autosize(grow) {   // also swaps the text box's paperclip (empty) for i
     if (grow && input.value && input.scrollHeight + 2 > max && !shrunk) setFull(true);
   }
   $("expand").classList.toggle("hidden", !isFull() && input.scrollHeight <= 90);   // from about three lines
-  box.sync();   // the box's own paperclip/cross swap
+  box.sync();   // the box's own clear cross
 }
 $("expand").onclick = () => {
   const on = !isFull();
