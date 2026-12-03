@@ -1347,9 +1347,9 @@ function questionNode(p) {
 function permNode(p) {
   if (p.kind === "question") return questionNode(p);
   const deciding = p.status !== "pending";
+  const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");   // both cards use it
+  if (deciding) waitingNote(note, Date.now());
   if (PERM_RENDER[p.tool_name] && !p.truncated) {   // an extension draws this tool's card
-    const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");
-    if (deciding) waitingNote(note, Date.now());
     let card = null;
     const send = (path, body, ok) => async () => {   // buttons stay off while a request is out; back on only if it failed
       const btns = [...card.querySelectorAll("button")];

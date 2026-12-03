@@ -708,6 +708,49 @@ console.log(JSON.stringify({
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestPermNode(unittest.TestCase):
+    """index.html's permNode(), run in node with stubs. Regression: `note` was declared only inside the PERM_RENDER branch,
+    so the generic Allow/Deny card (no renderer, a truncated input, or a renderer that throws) threw ReferenceError and
+    took the whole session page down ("offline")."""
+    HARNESS = r"""
+class El { constructor(tag, attrs, kids) { this.tag = tag; this.attrs = attrs || {}; this.kids = kids; this.disabled = false; }
+  set textContent(t) { this.kids = [t]; } }
+const h = (tag, attrs, ...kids) => new El(tag, attrs, kids.flat());
+const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "string" ? n : "");
+const all = (n, out = []) => { if (n instanceof El) { out.push(n); n.kids.forEach(k => all(k, out)); } return out; };
+const PERM_RENDER = Object.create(null), errors = [];
+const waitingNote = () => {}, api = async () => ({}), refresh = () => {}, copyQuiet = () => {}, press = () => ({}),
+  toolBody = () => [], questionNode = () => { throw new Error("not a question"); },
+  showError = e => errors.push(e.message);
+"""
+
+    def run_perm(self, body):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fn = re.search(r"^function permNode\(p\) \{.*?^\}", src, re.S | re.M).group(0)
+        out = subprocess.run(["node", "-e", self.HARNESS + fn + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_generic_card_when_no_renderer_the_input_is_truncated_or_the_renderer_throws(self):
+        r = self.run_perm(r"""
+const labels = n => all(n).filter(x => x.tag === "button").map(text);
+const cards = {};
+cards.none = permNode({id: "a", tool_name: "Bash", status: "pending", tool_input: {command: "ls"}});
+PERM_RENDER.Plan = () => h("div", {}, "custom");
+cards.truncated = permNode({id: "b", tool_name: "Plan", status: "pending", truncated: true, tool_input: {}});
+PERM_RENDER.Boom = () => { throw new Error("bad plan"); };
+cards.threw = permNode({id: "c", tool_name: "Boom", status: "pending", tool_input: {}});
+cards.custom = permNode({id: "d", tool_name: "Plan", status: "pending", tool_input: {}});
+console.log(JSON.stringify({buttons: Object.fromEntries(Object.entries(cards).map(([k, v]) => [k, labels(v)])),
+  note: text(cards.truncated).includes("Too large"), custom: text(cards.custom), errors}));""")
+        for k in ("none", "truncated", "threw"):
+            self.assertEqual(r["buttons"][k], ["Deny", "Allow once"], k)       # the generic card, drawn
+        self.assertTrue(r["note"])                                              # truncated: the refusal note shows
+        self.assertEqual(r["custom"], "custom")                                 # a working renderer still wins
+        self.assertEqual(len(r["errors"]), 1)                                   # only the throwing one is reported
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestPlanMode(unittest.TestCase):
     """extensions/plan-mode.js, run in node on a minimal DOM: the ExitPlanMode card."""
     HARNESS = r"""
