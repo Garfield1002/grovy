@@ -745,9 +745,8 @@ windows (amber past 75%, red past 90%), with "5h 41% · 7d 12%" beside it from 1
 numbers are the last ones *this session* heard (kept per session in `meta.limits`, and persisted like the rest of `meta`), so an
 idle or exited session can be behind the account; the extension therefore never shows a window whose `resets_at` has passed
 (unknown, not guessed), and a hub shows a peer's `limits` after `peers.rewrite_summary` re-validates them. Non-finite numbers
-(`json.loads` accepts NaN/Infinity) are dropped in `Store.status`, which would otherwise raise in `int()`. The goal banner's right
-padding for the cluster is set by index.html (440px) and by each extension's `#goalbar` rule; those rules must name `#slot-header`
-(or beat its specificity) to apply (`git.js`' and `github.js`' don't yet, known). On a phone (≤600px) the
+(`json.loads` accepts NaN/Infinity) are dropped in `Store.status`, which would otherwise raise in `int()`. The goal banner's right padding on a wide screen is measured, not hard-coded: `fitGoalbar()` (index.html) pads it by what the floating
+header cluster covers, re-run on a header mutation or resize. On a phone (≤600px) the
 status pill is hidden and the header's slot buttons (usage, PR; the Git chip is laptop-only) are identical icon-only 36px squares
 (`.gh-num`, the PR number, is hidden), so the state in words (and the background-run count) is not on the header there; on a laptop the floating top-right cluster gets a fade behind it so conversation text
 scrolling under the chips isn't left cluttered (not drawn over the goal banner, which the header would otherwise hide, nor on the home screen).

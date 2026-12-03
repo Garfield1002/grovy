@@ -197,9 +197,7 @@ button.gref { cursor:pointer; background:none; }
   cursor:pointer; max-width:220px; }
 .gg-top[hidden] { display:none; }
 .gg-top .up { color:var(--ok); } .gg-top .down { color:var(--warn); }
-.gg-top .base { color:var(--mut); overflow:hidden; text-overflow:ellipsis; min-width:0; }
-/* the goal banner keeps its text and Clear button clear of the wider top-right cluster */
-@media (min-width: 1000px) { body:has(.gg-top:not([hidden])) #goalbar { padding-right:660px; } }`);
+.gg-top .base { color:var(--mut); overflow:hidden; text-overflow:ellipsis; min-width:0; }`);
   const wide = window.matchMedia("(min-width: 1000px)");
   const topBtn = h("button", {class: "gg-top", hidden: "", onclick: () => showGraph(grovy.session)});
   grovy.slot("header").append(topBtn);

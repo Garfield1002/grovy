@@ -25,8 +25,7 @@ grovy.extension("context-bar", grovy => {
 @media (max-width: 600px) { #slot-header .usage, #slot-header .gh-badge { box-sizing:border-box; width:36px; height:36px; min-height:0; padding:0; gap:0;
   justify-content:center; align-items:center; } .gh-num { display:none; } }
 .usage span { display:none; }
-@media (min-width: 1000px) { .usage span { display:inline; }
-  body:has(#slot-header .usage:not([hidden])) #goalbar { padding-right:560px; } }   /* #slot-header: to outrank index.html's own 440px rule */
+@media (min-width: 1000px) { .usage span { display:inline; } }
 .ctxbar.warn b { background:var(--warn); } .ctxbar.bad b { background:var(--bad); }`);
   const level = c => c > 75 ? "bad" : c > 25 ? "warn" : "ok";
   const fill = h("b");

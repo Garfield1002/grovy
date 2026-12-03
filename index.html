@@ -501,8 +501,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   /* the header here is only the floating top-right cluster (pill, the "offline" live chip when the stream drops,
      and the two 36px buttons) over the banner, so the goal banner keeps its text and Clear button clear of that
      corner — enough room for all of them even when the pill carries a background-run count */
-  #goalbar { top:0; padding-right:360px; }
-  body:has(#slot-header > :not([hidden])) #goalbar { padding-right:440px; }   /* an extension's button floats there too */
+  #goalbar { top:0; padding-right:360px; }   /* fitGoalbar() sets the real value from the cluster's width */
   #err { left:312px; }
   /* the grove stays, faint, in the margin beside every conversation */
   #backdrop { display:block; }
@@ -1649,7 +1648,23 @@ function renderGoal(s) {
   if (!g) return bar.replaceChildren();
   bar.replaceChildren(h("span", {class: "gt", title: g}, "🎯 " + g),
     h("button", {class: "gx", title: "Clear this goal", onclick: clearGoal}, "Clear"));
+  fitGoalbar();
 }
+// On a wide screen the header is a cluster floating over the banner's right end (pill, extensions' buttons, ⋯): pad the
+// banner by what the cluster actually covers, so the goal text and Clear stay clear whatever is showing.
+function fitGoalbar() {
+  const bar = $("goalbar");
+  if (bar.classList.contains("hidden") || !matchMedia("(min-width: 1000px)").matches) return void (bar.style.paddingRight = "");
+  let left = Infinity;
+  for (const el of document.querySelectorAll("header > :not(.hidden):not([hidden]), #slot-header > :not([hidden])")) {
+    const r = el.getBoundingClientRect();
+    if (r.width && r.left < left) left = r.left;
+  }
+  bar.style.paddingRight = left < Infinity ? Math.max(14, bar.getBoundingClientRect().right - left + 12) + "px" : "";
+}
+new MutationObserver(fitGoalbar).observe(document.querySelector("header"), {subtree: true, childList: true, attributes: true,
+  characterData: true, attributeFilter: ["class", "hidden"]});
+addEventListener("resize", fitGoalbar);
 async function clearGoal() {
   if (!view) return;
   try { await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text: "/goal clear"}); }

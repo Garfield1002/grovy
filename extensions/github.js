@@ -71,8 +71,6 @@ grovy.extension("github", grovy => {
 .gh-badge { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; font-size:13px; font-weight:600; padding:3px 9px 3px 7px;
   border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
 .gh-badge[hidden] { display:none; }
-/* the goal banner stays clear of the wider cluster when the Git chip (extensions/git.js, 660px) and this badge both show */
-@media (min-width: 1000px) { body:has(.gg-top:not([hidden])):has(.gh-badge:not([hidden])) #goalbar { padding-right:740px; } }
 .gh-badge .gh-pr { margin-right:2px; width:17px; height:17px; vertical-align:0; flex:none; }
 a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }`);
 
