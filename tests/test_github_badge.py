@@ -110,21 +110,29 @@ class TestCurrentPr(BadgeCase):
         time.sleep(0.5)
         return t
 
-    def test_badge_polls_have_their_own_slot_and_turned_away_ones_say_so(self):
-        """A slow poll holds the badge's one slot, not one of the plugin's BUSY_MAX: a second poll that can't get it
-        within BADGE_WAIT is turned away (naming the badge's limit) while the PR list still answers."""
+    def test_badge_polls_have_their_own_slot_and_a_busy_one_is_turned_away_at_once(self):
+        """A slow poll holds the badge's one slot, not one of the plugin's BUSY_MAX: a second poll is turned away at once
+        (naming the badge's limit, nothing waits in a daemon route slot) while the PR list still answers."""
         t = self.slow_poll()
-        with mock.patch.object(self.mod, "BADGE_WAIT", 0.2):
-            code, res = self.call("GET", "current", session="a")
+        started = time.monotonic()
+        code, res = self.call("GET", "current", session="a")
+        self.assertLess(time.monotonic() - started, 0.5)
         self.assertEqual(code, 503)
         self.assertIn("1 GitHub requests are still running", res["error"])
         self.assertEqual(self.call("GET", "prs", session="a")[0], 200)
         t.join()
+        self.assertEqual(self.call("GET", "current", session="a")[0], 200)   # the slot is free again
 
-    def test_a_poll_waits_for_the_slot_rather_than_being_dropped(self):
-        t = self.slow_poll()
-        self.assertEqual(self.call("GET", "current", session="a")[0], 200)   # the slot came free within BADGE_WAIT
-        t.join()
+    def test_the_users_own_fork_is_asked_about_before_the_alphabet(self):
+        gitc(self.repo, "remote", "set-url", "origin", "git@github.com:zed/widget.git")
+        gitc(self.repo, "remote", "add", "upstream", "git@github.com:acme/widget.git")
+        for name, owner in (("a1", "alice"), ("a2", "bob"), ("a3", "carol")):
+            gitc(self.repo, "remote", "add", name, f"git@github.com:{owner}/widget.git")
+        self.has_pr("feat", pr(4), owner="zed")
+        self.assertEqual(self.current()["number"], 4)
+        asked = [a[-1] for a in self.argvs("api")]
+        self.assertEqual(asked[:2], [head("acme", "feat"), head("zed", "feat")])   # the repository's owner, then origin's
+        self.assertEqual(len(asked), self.mod.OWNERS_MAX)
 
     def test_only_a_few_remote_owners_are_asked_about(self):
         for i in range(9):
@@ -289,6 +297,17 @@ class TestGithubText(unittest.TestCase):
         self.assertEqual(self.md(body), "## Summary\n\nReal text here")
         self.assertEqual(self.run_gfm("return stripComments(%s);" % json.dumps("`<!--` kept <!-- gone -->")), "`<!--` kept ")
 
+    def test_a_lone_angle_bracket_is_not_a_tag(self):
+        self.assertEqual(self.md("<pre>if (a < b) { return c > d; }</pre>"), "\n\n```\nif (a < b) { return c > d; }\n```\n\n")
+        self.assertEqual(self.md('<a href="https://x.io">1 < 2 and 3 > 2</a>'), "[1 < 2 and 3 > 2](https://x.io)")
+        self.assertEqual(self.md("<pre>x &lt; y</pre>"), "\n\n```\nx < y\n```\n\n")
+
+    def test_a_stray_backtick_does_not_hide_a_comment_after_a_blank_line(self):
+        body = "don`t forget\n\n<!-- long PR template instructions -->\n\nrun `make`"
+        self.assertEqual(self.md(body), "don`t forget\n\n\n\nrun `make`")
+        self.assertEqual(self.md("a `<!-- code -->` b"), "a `<!-- code -->` b")   # a real span still protects it
+        self.assertEqual(self.md("a `x\ny` <!-- gone -->"), "a `x\ny` ")   # a span may take two lines
+
     def test_html_subset_becomes_markdown(self):
         for html, want in [("<b>x</b> <strong>y</strong>", "**x** **y**"), ("<i>x</i><em>y</em>", "*x**y*"),
                            ("<del>x</del>", "~~x~~"), ("<kbd>Ctrl</kbd>", "`Ctrl`"), ("a<br>b<br/>c", "a\nb\nc"),
@@ -332,14 +351,18 @@ class TestGithubText(unittest.TestCase):
         r = self.run_gfm(r"""
 const on = (c, n) => c ? {[n]: ""} : {};
 const h = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat()});
-const grovy = {md: t => { const kids = t.split(/\n\n+/).filter(x => x.trim()).map(x => ({nodeName: "P", text: x.trim(), childNodes: [x.trim()]}));
+const mdOpts = [];
+const grovy = {md: (t, o) => { mdOpts.push(o); const kids = t.split(/\n\n+/).filter(x => x.trim()).map(x => ({nodeName: "P", text: x.trim(), childNodes: [x.trim()]}));
   return {childNodes: kids, firstChild: kids[0] || null}; }};
 const brief = n => n.tag ? [n.tag, n.attrs.class, "open" in n.attrs, n.kids.map(brief)] : n.text ?? n;
 """ + open_src("ghNodes") + r"""
-return ghNodes("hello\n\n<details open>\n<summary>Why <b>so</b></summary>\n\ninside\n\n<details><summary>deeper</summary>\nx\n</details>\n</details>").map(brief);""")
-        self.assertEqual(r, ["hello", ["details", "gh-det", True, [
+const nodes = ghNodes("hello\n\n<details open>\n<summary>Why <b>so</b></summary>\n\ninside\n\n<details><summary>deeper</summary>\nx\n</details>\n</details>").map(brief);
+return {nodes, opts: [...new Set(mdOpts.map(o => JSON.stringify(o)))]};""")
+        self.assertEqual(r["nodes"], ["hello", ["details", "gh-det", True, [
             ["summary", None, False, ["Why **so**"]], "inside",
             ["details", "gh-det", False, [["summary", None, False, ["deeper"]], "x"]]]]])
+        # a PR's text is untrusted: every piece is rendered with widgets off (no ```widget buttons filling your message box)
+        self.assertEqual(r["opts"], ['{"widgets":false}'])
 
     def test_details_inside_code_are_not_blocks(self):
         blocks = self.run_gfm("return ghBlocks(%s);" % json.dumps("```\n<details>\nx\n```\ntext"))
@@ -429,7 +452,7 @@ badge().onclick(); await flush();
 console.log(JSON.stringify(calls));""")
         self.assertTrue(r[0].startswith("/api/x/github/current?"), r)
         self.assertTrue(r[1].startswith("/api/x/github/pr?") and "repo=github.com%2Fup%2Fwidget" in r[1] and "number=4" in r[1], r)
-        self.assertNotIn("session=", r[1])
+        self.assertIn("session=a", r[1])   # a peer's session is asked on the peer
 
     def test_the_badge_is_a_link_that_opens_github_on_ctrl_click_and_the_panel_otherwise(self):
         r = self.run_js(r"""
@@ -518,6 +541,14 @@ session = "b"; answer = () => ({pr: null}); route(); await flush();
 later.shift()(); await flush();
 console.log(JSON.stringify({n, shown: !!badge()}));""")
         self.assertEqual(r, {"n": 1, "shown": False})   # only the first, busy one counted: the retry made no request
+
+    def test_an_older_plugin_without_the_badge_route_does_not_switch_the_extension_off(self):
+        r = self.run_js(r"""
+answer = p => { throw new Error("not found"); };
+route(); await flush();
+route(); await flush();                                        // a plugin marked missing would not be asked again
+console.log(JSON.stringify({asked: calls.filter(c => c.startsWith("/api/x/github/current")).length}));""")
+        self.assertEqual(r, {"asked": 2})
 
     def test_a_late_answer_for_a_session_left_is_dropped_and_the_slot_is_shared(self):
         r = self.run_js(r"""

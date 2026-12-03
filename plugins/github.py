@@ -87,7 +87,6 @@ CURRENT_TTL = 60              # seconds the PR of a branch is remembered
 CURRENT_FRESH = 5             # seconds under which even a "fresh" request reuses it (a turn just ended)
 CURRENT_MAX = 200             # branches remembered
 BADGE_MAX = 1                 # badge lookups at once: background polls must not take the slots user actions need
-BADGE_WAIT = 8                # seconds a badge lookup waits for that slot before being turned away
 OWNERS_MAX = 4                # remote owners asked about per lookup (a clone with a remote per contributor)
 REPO_FIELDS = "nameWithOwner,url,viewerPermission,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed," \
               "deleteBranchOnMerge,defaultBranchRef"
@@ -328,12 +327,14 @@ def repo_of(cwd, failed=None):
 
 
 def remote_owners(cwd, host):
-    """The lower-cased owners of the folder's remotes on that host: whoever a branch of this clone can be pushed to."""
-    out = set()
-    for name in [n for n in (git(cwd, "remote") or "").split("\n") if n]:
+    """The lower-cased owners of the folder's remotes on that host, origin's first (then by remote name): whoever a
+    branch of this clone can be pushed to, the most likely first."""
+    out = []
+    names = sorted((n for n in (git(cwd, "remote") or "").split("\n") if n), key=lambda n: (n != "origin", n))
+    for name in names:
         found = parse_remote(git(cwd, "remote", "get-url", "--", name) or "")
-        if found and found[0] == host:
-            out.add(found[1].lower())
+        if found and found[0] == host and found[1].lower() not in out:
+            out.append(found[1].lower())
     return out
 
 
@@ -610,15 +611,14 @@ def setup(grovy):
 
     def answer(fn, session_only=False, light=False, pool=None):
         """light: the route only touches the plugin's own files (draft edits): it doesn't take a slot of BUSY_MAX.
-        pool: the semaphore to take a slot from instead of `busy` (the badge's background polls have their own, and
-        wait up to BADGE_WAIT seconds for it instead of being turned away at once)."""
+        pool: the semaphore to take a slot from instead of `busy` (the badge's background polls have their own: one
+        that is turned away at once is asked again by the page, so nothing waits inside a daemon route slot)."""
         def handler(request):
             args = request.body if request.method == "POST" else request.query
             if not isinstance(args, dict):
                 return 400, {"error": "expected a JSON object"}
             slots = pool or busy
-            got = light or (slots.acquire(timeout=BADGE_WAIT) if pool else slots.acquire(blocking=False))
-            if not got:
+            if not light and not slots.acquire(blocking=False):
                 return 503, {"error": f"github: {BADGE_MAX if pool else BUSY_MAX} GitHub requests are still running: "
                                       "try again in a moment"}
             DEADLINE.at = time.monotonic() + ROUTE_BUDGET
@@ -758,19 +758,26 @@ def setup(grovy):
         rr = parse_repo(rv.get("repo")) if rv else None
         if rr and rv.get("number"):
             k = ("review", full(rr).lower(), rv["number"])
-            if kept_for(k):
-                return {"pr": kept_for(k)[0]}
+            hit = kept_for(k)
+            if hit:
+                return {"pr": hit[0]}
             p = gh(rr, "pr", "view", str(rv["number"]), "--json", CURRENT_FIELDS)
             return keep(k, brief(p, rr) if isinstance(p, dict) and p.get("number") else None)
-        cwd = session_cwd(session)
+        try:
+            cwd = session_cwd(session)
+        except (Unknown, LookupError):
+            cwd = None
+        if not cwd:   # the folder is gone since answer() looked: never run git in the daemon's own folder
+            return {"pr": None}
         branch = (git(cwd, "symbolic-ref", "--short", "-q", "HEAD") or "").strip()
         if not BRANCH_RE.fullmatch(branch):   # detached, or a name grovy won't pass to gh
             return {"pr": None}
-        owner = r["owner"].lower()   # the repository's own owner first, then a few others
-        owners = [owner] + sorted(remote_owners(cwd, r["host"]) - {owner})[:OWNERS_MAX - 1]
+        owner = r["owner"].lower()   # the repository's own owner first, then origin's and the others (a few)
+        owners = [owner] + [o for o in remote_owners(cwd, r["host"]) if o != owner][:OWNERS_MAX - 1]
         k = (full(r).lower(), branch, tuple(owners))
-        if kept_for(k):
-            return {"pr": kept_for(k)[0]}
+        hit = kept_for(k)
+        if hit:
+            return {"pr": hit[0]}
 
         def search(repo):
             found = []
@@ -1103,8 +1110,7 @@ def setup(grovy):
 
     @grovy.route("GET", "review_of")
     def review_of(request):
-        """Which PR a review session reviews ({"review_of": {repo, number}}, or null): the page's PR button and quick
-        actions. Only the plugin's own file is read: no gh call, so it is cheap enough to ask on opening a session."""
+        """Which PR a review session reviews ({"review_of": {repo, number}}, or null): the Post review / Merge quick actions. Only the plugin's own file is read: no gh call, so it is cheap enough to ask on opening a session."""
         name = (request.query or {}).get("session") if isinstance(request.query, dict) else None
         v = reviews().get(name) if isinstance(name, str) else None
         ok = isinstance(v, dict) and isinstance(v.get("repo"), str) and isinstance(v.get("number"), str) \

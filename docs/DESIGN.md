@@ -1112,7 +1112,7 @@ review session, opens its PR.
   its parent (a clone of a fork; the parent is remembered); an open PR wins, and `gh pr view` gives its state. Kept 60 s
   per repository, branch and set of owners (a merge from the PR screen empties it). The page asks on opening a session, when it goes idle (`fresh`: skips an
   answer over 5 s old), after a merge from the PR screen, when the page comes back in front, and every 120 s while a
-  session is open and visible. The route has a slot of its own (`BADGE_MAX`, waited for up to `BADGE_WAIT` s; the page retries a busy answer once): polls never take those of user actions. At most `OWNERS_MAX` remote owners are asked about.
+  session is open and visible. The route has a slot of its own (`BADGE_MAX`): a poll finding it taken is turned away at once (nothing waits in a daemon route slot) and the page retries once, so polls never take the slots user actions need. At most `OWNERS_MAX` remote owners are asked about: the repository's own, then origin's, then the others by remote name. Tapping the badge sends the session along with the repo, so a peer's session is asked on the peer; the badge call itself bypasses `call()`, so an older plugin's "not found" doesn't mark the plugin missing.
   No gh, login or PR: no badge. A GitHub hiccup is an error answer, ignored by the page (the badge stays, nothing is
   kept). Limitations: a PR whose fork was deleted isn't matched; a branch name reused after its PR was merged shows
   that PR until a new one is opened; a local branch pushed under another name isn't found (only its own name is asked).

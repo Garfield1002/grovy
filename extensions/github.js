@@ -71,6 +71,8 @@ grovy.extension("github", grovy => {
 .gh-badge { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; font-size:13px; font-weight:600; padding:3px 9px 3px 7px;
   border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
 .gh-badge[hidden] { display:none; }
+/* the goal banner stays clear of the wider cluster when the Git chip (extensions/git.js, 660px) and this badge both show */
+@media (min-width: 1000px) { body:has(.gg-top:not([hidden])):has(.gh-badge:not([hidden])) #goalbar { padding-right:740px; } }
 .gh-badge .gh-pr { margin-right:2px; width:17px; height:17px; vertical-align:0; flex:none; }
 a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }`);
 
@@ -189,7 +191,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   // of HTML. Only a whitelist of tags is rewritten, into Markdown or into <details> built here; anything else (a
   // <script>, `Vec<T>`) stays literal text or is dropped, and nothing is ever parsed as HTML. Code is left alone.
   // gfm:begin (pure string functions: tests/test_github_badge.py runs them in node)
-  const CODE_RE = /((?:^|\n)[ \t]*(```+|~~~+)[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[^\n]*(?=\n|$)|$))|(`+)[^`][\s\S]*?\3(?!`)/g;
+  const CODE_RE = /((?:^|\n)[ \t]*(```+|~~~+)[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[^\n]*(?=\n|$)|$))|(`+)[^`](?:(?!\n[ \t]*\n)[\s\S])*?\3(?!`)/g;   // (a code span never crosses a blank line)
   function masked(text, fn) {   // fn(text) with fenced blocks and `code spans` hidden from it, then put back
     const kept = [];
     const t = fn(text.replace(CODE_RE, m => { kept.push(m); return "\u0000" + (kept.length - 1) + "\u0000"; }));
@@ -210,10 +212,10 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (m, a, u) => "[🖼 " + (a || "image") + "](" + u + ")")
         .replace(/<img\b[^>]*>/gi, tag => "🖼 " + (attr(tag, "alt") || "image"))
         .replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (m, a, inner) => {
-          const u = attr("<a " + a + ">", "href"), txt = inner.replace(/<[^>]*>/g, "").replace(/[\[\]]/g, "").trim();
+          const u = attr("<a " + a + ">", "href"), txt = inner.replace(/<\/?[A-Za-z][^>]*>/g, "").replace(/[\[\]]/g, "").trim();
           return isHttp(u) ? "[" + (txt || u) + "](" + u + ")" : txt;
         })
-        .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre\s*>/gi, (m, c) => "\n\n```\n" + decode(c.replace(/<[^>]*>/g, "")).replace(/^\n|\n$/g, "") + "\n```\n\n")
+        .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre\s*>/gi, (m, c) => "\n\n```\n" + decode(c.replace(/<\/?[A-Za-z][^>]*>/g, "")).replace(/^\n|\n$/g, "") + "\n```\n\n")
         .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi, (m, n, c) => "\n\n" + "#".repeat(n) + " " + c.replace(/\s+/g, " ").trim() + "\n\n")
         .replace(/<hr\b[^>]*>/gi, "\n\n---\n\n")
         .replace(/<br\b[^>]*>/gi, "\n")
@@ -264,7 +266,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   }
   // gfm:end
   function ghNodes(src, depth = 0) {   // DOM nodes for GitHub-flavoured text
-    const md = t => grovy.md(htmlToMarkdown(t));
+    const md = t => grovy.md(htmlToMarkdown(t), {widgets: false});   // a PR's text is untrusted: no widget buttons
     const out = [];
     for (const b of depth > 4 ? [{md: src}] : ghBlocks(depth ? src : stripComments(src))) {   // comments first: one may hold a <details>
       if (b.md !== undefined) { if (b.md.trim()) out.push(...md(b.md).childNodes); continue; }
@@ -795,7 +797,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     badge.onclick = e => {
       if (e && (e.ctrlKey || e.metaKey || e.shiftKey)) return;   // asked for GitHub itself: the browser opens the link
       if (e && e.preventDefault) e.preventDefault();
-      openPR({repo: pr.repo}, pr.number, {url: pr.url});
+      openPR({repo: pr.repo, session: grovy.session}, pr.number, {url: pr.url});   // session: a peer's is asked on the peer
     };
     badge.replaceChildren(prGlyph(b), "#" + pr.number);
   }
@@ -804,7 +806,9 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (!s || Date.now() < pluginOff) return;
     const me = ++badgeSeq;
     try {
-      const r = await get("current", fresh ? {session: s, fresh: 1} : {session: s});
+      // grovy.api, not get()/call(): a daemon still running an older plugin (not restarted yet, or a peer's) answers
+      // "not found" for this route, which must not mark the whole plugin missing (call() would, for a minute)
+      const r = await grovy.api("/api/x/github/current?" + new URLSearchParams(Object.assign({_: Date.now(), session: s}, fresh ? {fresh: 1} : {})));
       if (me === badgeSeq) showBadge(r && r.pr);
     } catch (e) {   // silent: the badge stays as it was. Turned away as busy: once more in a few seconds
       if (retry && /still running/.test(e && e.message)) setTimeout(() => { if (me === badgeSeq) loadBadge(fresh, false); }, 5000);

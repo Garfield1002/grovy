@@ -125,7 +125,7 @@ normal question in the terminal is still there.
   When the session's branch has a PR (also one opened from your fork), a small `#123` badge beside "idle" shows its
   state — draft, open, merge conflicts, failing checks, merged or closed — and tapping it opens that PR here (Ctrl- or ⌘-click opens it on GitHub instead).
   A draft PR has **Ready for review** instead of Merge. Descriptions and comments are shown formatted, including
-  collapsible `<details>` sections.
+  collapsible sections.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour
   codes such as `#3e5482` show a dot of the colour.
 
