@@ -146,6 +146,22 @@ class Api:
         self._alive("stop_if_quiet")
         return self._host.store.stop_if_quiet(session, seconds, str(why)[:200])
 
+    def conversation(self, session):
+        """A local session's Claude conversation: {id, path, cwd} (path: its transcript file, which Claude owns: read
+        it, never change it), or None until Claude has said something there (and for another computer's session)."""
+        self._alive("conversation")
+        with self._host.store.lock:
+            s = self._host.store.sessions.get(session)
+            if not s or not s.get("transcript") or not s.get("cwd"):
+                return None
+            return {"id": s.get("claude_session_id"), "path": s["transcript"], "cwd": s["cwd"]}
+
+    def start_session(self, name, folder, resume=None):
+        """Start a session in `folder` (one of trusted_projects()), as ＋ → New session does. resume: the id of a saved
+        conversation of that folder to continue (it must be in the folder's Claude project dir). (status, message)"""
+        self._alive("start_session")
+        return self._host.store.create(name, folder, False, resume=resume)
+
     def extension_on(self, name):
         """Whether the page extension NAME is switched on in ⚙ → Extensions (some start off). For a plugin that
         belongs to an extension and should do nothing while it is off."""

@@ -294,6 +294,17 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   (default 30, 1–1440 min) is `config.json` in the plugin's data dir (home menu → Idle timeout); an unusable file makes
   the sweep wait, and nothing is stopped until the extension has been on for a whole timeout. Not counted as activity
   (no hook): work Claude scheduled for later, an open terminal. A prompt sent during the kill is cut off.
+* **Rewind** (`extensions/rewind.js` + `plugins/rewind.py`) adds "⟲ Rewind to here" under each message you typed. It
+  never rewinds in place (Claude Code doesn't re-read a transcript it runs on): `POST /api/x/rewind/fork {session,
+  prompt, ts}` reads the session's transcript (`Api.conversation`), finds the record of yours with that text nearest in
+  time to `ts` (so a repeated "continue" is told apart; tool results, subagent and task prompts are not yours), writes
+  the records before it as a new conversation (new id in `sessionId`) beside the original, and starts a session on it
+  (`Api.start_session(.., resume=)`, as Continue here does; name `NAME-rw`, `-rw2`...). The page then opens it and puts the
+  message in the box. A failed start deletes the copy; the original is never opened for writing. **Files are not
+  restored.** Limits: the transcript format is undocumented (a line that isn't JSON is dropped; a changed format makes
+  the message "not found"), the first message has nothing before it, over 50 MB is refused, the new session gets the
+  default permission mode and model rather than the old session's, and a session whose folder isn't a listed trusted
+  one is refused by `create`. Another computer's (`pc:`) sessions have no local transcript: refused.
 * **Themes** (⚙ → Theme, home menu) are CSS files: built-in ones in `themes/` in the grovy folder (`nature.css`), the
   user's in `~/.config/grovy/themes/NAME.css` (NAME `[a-z0-9][a-z0-9_-]{0,31}`; one with a built-in's name replaces
   it, unless it can't be used, e.g. a dangling link or a refused file: then the built-in shows; an empty file is used,
@@ -374,6 +385,8 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     offers live in a bounded in-memory registry on the plugins host, so they are lost on a restart.
   * `sessions()` and `session(name)`, as copies.
   * `send(session, text)`: the phone's rules, never forced, with a copy as its result.
+  * `conversation(session)` (`{id, path, cwd}` of a local session's transcript, or `None`) and `start_session(name,
+    folder, resume=None)` (`Store.create`, never with "ask before tools").
   * `projects()`, `start_issue(folder, text, start=, name=, note=)`, `close_issue(name, idle_only=True)`, `issues()`:
     issues owned by the plugin (see "Issues"): started from a given commit, with the plugin's own SessionStart note
     instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and
