@@ -812,27 +812,32 @@ const grovy = {h, css() {}, md: s => h("div", {}, s), permission(t, fn) { grovy.
         return json.loads(out.stdout)
 
     def test_a_quote_selected_in_the_plan_goes_into_its_reject_box(self):
+        """Just the selected text, quoted (no "Claude:" line), in the plan card's reject box, which it opens."""
         r = self.run_js(r"""
 const nodes = render({tool_input: {plan: "# Do it"}}, {decide() {}, choose() {}, deciding: false});
 const card = h("div", {}, ...nodes);
 card.querySelector = sel => find(card, "textarea", "");
 card.closest = () => card;
 const fb = find(card, "textarea", "");
+const q = (text, from = card) => quoteHook("> Claude:\n> " + text + "\n\n", {text, who: "Claude", from});
 const hiddenAtFirst = fb.hidden;
-const took = quoteHook("> Claude:\n> use a queue\n\n", {from: card});
+const took = q("use a queue");
 const first = fb.value;
-quoteHook("> Claude:\n> and a retry\n\n", {from: card});
-const other = quoteHook("> Claude:\n> x\n\n", {from: {querySelector: () => null}});   // some other message
+q("and a retry\ntwice");
+const both = fb.value;
+const other = q("x", {querySelector: () => null});          // some other message
 fb.value = "x".repeat(1990);
-quoteHook("> Claude:\n> " + "y".repeat(500) + "\n\n", {from: card});
-fb.disabled = true;                                                                      // a decision is on its way
-const busy = quoteHook("> Claude:\n> z\n\n", {from: card});
-console.log(JSON.stringify({hiddenAtFirst, hiddenNow: fb.hidden, took, first, second: null, other, busy, len: fb.value.length,
+q("y".repeat(500));
+const len = fb.value.length;
+fb.disabled = true;                                          // a decision is on its way
+const busy = q("z");
+console.log(JSON.stringify({hiddenAtFirst, hiddenNow: fb.hidden, took, first, both, other, busy, len,
   label: text(find(card, "button", "feedback"))}));""")
         self.assertTrue(r["hiddenAtFirst"])
         self.assertFalse(r["hiddenNow"])                                  # quoting opened the reject box
         self.assertTrue(r["took"])
-        self.assertEqual(r["first"], "> Claude:\n> use a queue\n\n")
+        self.assertEqual(r["first"], "> use a queue\n\n")                 # no "Claude:" line
+        self.assertEqual(r["both"], "> use a queue\n\n> and a retry\n> twice\n\n")
         self.assertFalse(r["other"])                                      # not the plan: left to the message box
         self.assertFalse(r["busy"])                                       # being sent: left to the message box
         self.assertLessEqual(r["len"], 2000)                              # never more than the daemon keeps
