@@ -68,7 +68,7 @@ If `$GROVY_SESSION` (or `$CCS_SESSION`, for sessions started before the rename f
 ## Testing
 
 ```sh
-python3 -m unittest discover -s tests        # full suite: 671 tests, ~2 min, no API key, private tmux server
+python3 -m unittest discover -s tests        # full suite: 809 tests, ~2 min, no API key, private tmux server
 GROVY_FAST=1 python3 -m unittest discover -s tests   # inner loop: skips the real tmux/TLS/browser/peer tests (~35s)
 ```
 
