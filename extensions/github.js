@@ -24,7 +24,7 @@ grovy.extension("github", grovy => {
 .gh-chip.ok { border-color:var(--ok); color:var(--ok); } .gh-chip.bad { border-color:var(--bad); color:var(--bad); }
 .gh-pr { width:1.05em; height:1.05em; vertical-align:-.15em; margin-right:.3em; fill:none; stroke:var(--mut); stroke-width:2;
   stroke-linecap:round; stroke-linejoin:round; flex:none; }
-.gh-pr.ok { stroke:var(--ok); } .gh-pr.busy { stroke:var(--busy); } .gh-pr.bad { stroke:var(--bad); }
+.gh-pr.warn { stroke:var(--warn); } .gh-pr.ok { stroke:var(--ok); } .gh-pr.busy { stroke:var(--busy); } .gh-pr.bad { stroke:var(--bad); }
 .gh-chip.warn { border-color:var(--warn); color:var(--warn); } .gh-chip.busy { border-color:var(--busy); color:var(--busy); }
 .gh-head h2 { margin:0 0 4px; font-size:17px; overflow-wrap:anywhere; }
 .gh-meta { font-size:13px; color:var(--mut); margin:0 0 10px; overflow-wrap:anywhere; }
@@ -36,6 +36,8 @@ grovy.extension("github", grovy => {
 .gh-box { border:1px solid var(--line); border-radius:10px; background:var(--card); padding:8px 10px; margin:0 0 10px; }
 .gh-box > summary { font-size:13.5px; font-weight:650; cursor:pointer; }
 .gh-box .gh-body { font-size:14px; overflow-wrap:anywhere; margin-top:6px; }
+.gh-det { border:1px solid var(--line); border-radius:8px; padding:4px 10px; margin:8px 0; }
+.gh-det > summary { cursor:pointer; font-weight:600; }
 .gh-label { font-weight:650; font-size:13.5px; margin-bottom:6px; }
 .gh-check { display:flex; gap:6px; font-size:13px; padding:2px 0; } .gh-check a { color:var(--acc); }
 .gh-btns { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; align-items:center; }
@@ -66,12 +68,23 @@ grovy.extension("github", grovy => {
 .gh-ln.a { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
 .gh-ln.h { color:var(--busy); }
 .gh-under { padding:2px 8px 4px 6.8em; background:var(--bg); }
+.gh-badge { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; font-size:13px; font-weight:600; padding:3px 9px 3px 7px;
+  border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
+.gh-badge[hidden] { display:none; }
+/* the goal banner stays clear of the wider cluster when the Git chip (extensions/git.js, 660px) and this badge both show */
+@media (min-width: 1000px) { body:has(.gg-top:not([hidden])):has(.gh-badge:not([hidden])) #goalbar { padding-right:740px; } }
+.gh-badge .gh-pr { margin-right:2px; width:17px; height:17px; vertical-align:0; flex:none; }
 a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }`);
 
   // ---- talking to the plugin
   let pluginOff = 0;   // the plugin said it isn't there: wait a minute before asking again (it may be loading)
   async function call(path, body) {
-    try { const r = await grovy.api("/api/x/github/" + path, body); pluginOff = 0; return r; }
+    try {
+      const r = await grovy.api("/api/x/github/" + path, body);
+      pluginOff = 0;
+      if (path === "merge" || path === "ready") loadBadge(true);   // the session's badge shows it now, not in two minutes
+      return r;
+    }
     catch (e) { if (/not found/i.test(e.message) && !/no such|github:/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
   }
   const get = (path, args) => call(path + "?" + new URLSearchParams(Object.assign({_: Date.now()}, args)));
@@ -88,16 +101,21 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   const ext = (url, text) => safeUrl(url) ? h("a", {href: url, target: "_blank", rel: "noopener noreferrer"}, text) : null;
   const on = (cond, name) => cond ? {[name]: ""} : {};   // h() sets any attribute it's given, false included
   // A pull-request glyph (drawn here, not GitHub's logo), coloured by state: open, merged, closed, or grey for a draft.
+  // p.flag ("conflicts" or "failing", from the session badge) adds a small mark in the corner and warns in colour.
   function prGlyph(p) {
     const NS = "http://www.w3.org/2000/svg", el = (tag, a) => {
       const e = document.createElementNS(NS, tag);
       for (const [k, v] of Object.entries(a)) e.setAttribute(k, v);
       return e;
     };
-    const tone = p.state === "MERGED" ? "busy" : p.state === "CLOSED" ? "bad" : p.draft ? "" : "ok";
+    const tone = p.flag === "failing" ? "bad" : p.flag === "conflicts" ? "warn"
+      : p.state === "MERGED" ? "busy" : p.state === "CLOSED" ? "bad" : p.draft ? "" : "ok";
     const svg = el("svg", {viewBox: "0 0 24 24", class: "gh-pr" + (tone ? " " + tone : ""), "aria-hidden": "true"});
     svg.append(el("circle", {cx: 6, cy: 5.5, r: 2.5}), el("circle", {cx: 6, cy: 18.5, r: 2.5}), el("path", {d: "M6 8v8"}),
       el("circle", {cx: 18, cy: 18.5, r: 2.5}), el("path", {d: "M18 16V9.5a3 3 0 0 0-3-3h-4.5M13 4l-2.5 2.5L13 9"}));
+    // a cross (conflicts) or an exclamation mark (failing checks): shapes, so colour isn't the only sign
+    if (p.flag === "conflicts") svg.append(el("path", {d: "M17.5 1.5l4.5 4.5m0-4.5L17.5 6"}));
+    if (p.flag === "failing") svg.append(el("path", {d: "M20 1.2v3.3M20 6.2v.3"}));
     return svg;
   }
   const chip = (text, tone) => h("span", {class: "gh-chip" + (tone ? " " + tone : "")}, text);
@@ -167,6 +185,98 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       h("div", {class: "gh-btns"}, h("button", {class: "gh-btn", onclick: openRepo}, "Refresh"),
         h("button", {class: "gh-btn", onclick: openInbox}, "All pull requests")));
   }
+
+  // ---- descriptions and comments: GitHub-flavoured text. grovy.md does the Markdown; this adds what GitHub's renderer
+  // also takes and PR bodies lean on: HTML comments (templates are full of them), task boxes, and a safe subset
+  // of HTML. Only a whitelist of tags is rewritten, into Markdown or into <details> built here; anything else (a
+  // <script>, `Vec<T>`) stays literal text or is dropped, and nothing is ever parsed as HTML. Code is left alone.
+  // gfm:begin (pure string functions: tests/test_github_badge.py runs them in node)
+  const CODE_RE = /((?:^|\n)[ \t]*(```+|~~~+)[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[^\n]*(?=\n|$)|$))|(`+)[^`](?:(?!\n[ \t]*\n)[\s\S])*?\3(?!`)/g;   // (a code span never crosses a blank line)
+  function masked(text, fn) {   // fn(text) with fenced blocks and `code spans` hidden from it, then put back
+    const kept = [];
+    const t = fn(text.replace(CODE_RE, m => { kept.push(m); return "\u0000" + (kept.length - 1) + "\u0000"; }));
+    return t.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[+i]);
+  }
+  const ENT = {amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", hellip: "…", mdash: "—", ndash: "–"};
+  const decode = t => t.replace(/&(?:#(\d{1,6})|#x([0-9a-f]{1,5})|([a-z]{2,6}));/gi, (m, d, x, n) =>
+    n ? ENT[n.toLowerCase()] ?? m : String.fromCodePoint(+(d || parseInt(x, 16)) || 63));
+  const isHttp = u => /^https?:\/\/[^\s<>"]+$/i.test(u);
+  const attr = (tag, name) => { const m = tag.match(new RegExp("\\b" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", "i")); return m ? decode(m[1] ?? m[2]) : ""; };
+  // (a backslash after <!: the page loader refuses a literal opener, and the two are equal in a regex)
+  const stripComments = text => masked(text, t => t.replace(/<!\--[\s\S]*?(?:-->|$)/g, ""));
+  function htmlToMarkdown(text) {
+    return masked(stripComments(text), t => {
+      t = t.replace(/<(script|style|iframe|object|embed|svg)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, "")
+        // images: a linked image keeps its alt as the link text; a bare one shows its alt
+        .replace(/\[!\[([^\]]*)\]\([^)\s]*\)\]\(/g, (m, a) => "[🖼 " + (a || "image") + "](")
+        .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (m, a, u) => "[🖼 " + (a || "image") + "](" + u + ")")
+        .replace(/<img\b[^>]*>/gi, tag => "🖼 " + (attr(tag, "alt") || "image"))
+        .replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (m, a, inner) => {
+          const u = attr("<a " + a + ">", "href"), txt = inner.replace(/<\/?[A-Za-z][^>]*>/g, "").replace(/[\[\]]/g, "").trim();
+          return isHttp(u) ? "[" + (txt || u) + "](" + u + ")" : txt;
+        })
+        .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre\s*>/gi, (m, c) => "\n\n```\n" + decode(c.replace(/<\/?[A-Za-z][^>]*>/g, "")).replace(/^\n|\n$/g, "") + "\n```\n\n")
+        .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi, (m, n, c) => "\n\n" + "#".repeat(n) + " " + c.replace(/\s+/g, " ").trim() + "\n\n")
+        .replace(/<hr\b[^>]*>/gi, "\n\n---\n\n")
+        .replace(/<br\b[^>]*>/gi, "\n")
+        .replace(/<\/?(?:p|div|center|section|article|figure|figcaption|blockquote|table|ul|ol|summary|details)\b[^>]*>/gi, "\n\n")
+        .replace(/<li\b[^>]*>/gi, "\n- ").replace(/<\/li\s*>/gi, "")
+        .replace(/<\/tr\s*>/gi, "\n\n").replace(/<\/t[dh]\s*>/gi, "   ")
+        .replace(/<\/?(?:b|strong)\b[^>]*>/gi, "**").replace(/<\/?(?:i|em)\b[^>]*>/gi, "*")
+        .replace(/<\/?(?:s|del|strike)\b[^>]*>/gi, "~~").replace(/<\/?(?:code|tt|kbd)\b[^>]*>/gi, "`")
+        .replace(/<\/?(?:sub|sup|span|font|small|big|mark|u|ins|abbr|picture|source|thead|tbody|tfoot|tr|td|th|caption|colgroup|col|dl|dt|dd)\b[^>]*>/gi, "")
+        .replace(/^(\s*[-*+]\s+)\[([ xX])\](?=\s)/gm, (m, b, c) => b + (c === " " ? "☐" : "☑"));
+      return decode(t);
+    });
+  }
+  // The text split into {md} runs and {details: {open, summary, body}} blocks (nested ones stay in their body).
+  function ghBlocks(src) {
+    const lines = src.split("\n"), out = [];
+    let buf = [], fence = null;
+    const flush = () => { if (buf.length) out.push({md: buf.join("\n")}); buf = []; };
+    const fenceOf = l => (l.match(/^\s*(```+|~~~+)/) || [])[1];
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i], f = fenceOf(l);
+      if (f) fence = !fence ? f : f[0] === fence[0] && f.length >= fence.length ? null : fence;
+      const m = !f && !fence && l.match(/^\s*<details\b([^>]*)>(.*)$/i);
+      if (!m) { buf.push(l); continue; }
+      flush();
+      let depth = 1, body = [], tail = "", seg = m[2], k = i, inFence = null;
+      for (;; ) {
+        const g = fenceOf(seg);
+        if (g) inFence = !inFence ? g : g[0] === inFence[0] && g.length >= inFence.length ? null : inFence;
+        if (!inFence) depth += (seg.match(/<details\b/gi) || []).length - (seg.match(/<\/details\s*>/gi) || []).length;
+        if (depth <= 0) {   // this line holds the closing tag: what follows it goes on as text
+          const at = seg.search(/<\/details\s*>(?![\s\S]*<\/details\s*>)/i);
+          body.push(seg.slice(0, at)); tail = seg.slice(at).replace(/^<\/details\s*>/i, ""); break;
+        }
+        body.push(seg);
+        if (++k >= lines.length) break;   // never closed: it runs to the end, as on GitHub
+        seg = lines[k];
+      }
+      let inner = body.join("\n");
+      const sm = inner.match(/^\s*<summary\b[^>]*>([\s\S]*?)<\/summary\s*>/i);
+      if (sm) inner = inner.slice(sm[0].length);
+      out.push({details: {open: /\bopen\b/i.test(m[1]), summary: sm ? sm[1].trim() : "", body: inner}});
+      if (tail.trim()) buf.push(tail);
+      i = k;
+    }
+    flush();
+    return out;
+  }
+  // gfm:end
+  function ghNodes(src, depth = 0) {   // DOM nodes for GitHub-flavoured text
+    const md = t => grovy.md(htmlToMarkdown(t), {widgets: false});   // a PR's text is untrusted: no widget buttons
+    const out = [];
+    for (const b of depth > 4 ? [{md: src}] : ghBlocks(depth ? src : stripComments(src))) {   // comments first: one may hold a <details>
+      if (b.md !== undefined) { if (b.md.trim()) out.push(...md(b.md).childNodes); continue; }
+      const sum = md(b.details.summary || "Details"), first = sum.firstChild;
+      out.push(h("details", Object.assign({class: "gh-det"}, on(b.details.open, "open")),
+        h("summary", {}, ...(first && first.nodeName === "P" ? first.childNodes : sum.childNodes)), ...ghNodes(b.details.body, depth + 1)));
+    }
+    return out;
+  }
+  const ghText = src => h("div", {class: "md"}, ...ghNodes(String(src == null ? "" : src).replace(/\r\n?/g, "\n")));
 
   // ---- the diff
   // A path as git prints it on a ---/+++ line or after "rename to": the tab git adds after a name with a space removed,
@@ -286,15 +396,15 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         h("span", {}, {pass: "✓", fail: "✗", pending: "●", skip: "–"}[c.state]),
         c.url ? ext(c.url, c.name) : h("span", {}, c.name)))) : null;
     const desc = h("details", Object.assign({class: "gh-box"}, on(p.body && p.body.length < 1500, "open")),
-      h("summary", {}, "Description"), h("div", {class: "gh-body"}, p.body ? grovy.md(p.body) : note("No description.")));
+      h("summary", {}, "Description"), h("div", {class: "gh-body"}, p.body ? ghText(p.body) : note("No description.")));
     const reviews = p.reviews || [], comments = p.comments || [];
     const talk = (reviews.length || comments.length) ? h("details", {class: "gh-box"},
       h("summary", {}, "Reviews and comments (" + (reviews.length + comments.length + (p.more_comments || 0)) + ")"),
       ...reviews.map(v => h("div", {class: "gh-cmt"}, h("span", {class: "who"}, (v.author || "?") + " · " +
-        (v.state || "").toLowerCase().replace(/_/g, " ")), v.body ? grovy.md(v.body) : null)),
+        (v.state || "").toLowerCase().replace(/_/g, " ")), v.body ? ghText(v.body) : null)),
       p.more_comments ? note(p.more_comments + " older comments on GitHub") : null,
       ...comments.map(c => h("div", {class: "gh-cmt"}, h("span", {class: "who"}, (c.author || "?") + " · " + ago(c.at)),
-        grovy.md(c.body || "")))) : null;
+        ghText(c.body)))) : null;
 
     // Claude
     const claudeKids = [h("div", {class: "gh-label"}, "Claude")];
@@ -406,13 +516,13 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
     // merge
     let mergeBox = null;
-    if (open && canWrite && (p.methods || []).length && p.head_sha) {
+    if (open && !p.draft && canWrite && (p.methods || []).length && p.head_sha) {
       const sel = h("select", {class: "gh-sel"}, ...p.methods.map(m => h("option", {value: m},
         {squash: "Squash and merge", merge: "Merge commit", rebase: "Rebase and merge"}[m])));
       if (p.method) sel.value = p.method;
       const del = h("input", {type: "checkbox"});
       del.checked = !!p.delete_branch;
-      const warnings = () => [p.draft && "it's a draft", counts.fail && counts.fail + " check(s) failing",
+      const warnings = () => [counts.fail && counts.fail + " check(s) failing",
         counts.pending && counts.pending + " check(s) still running",
         p.review && p.review !== "APPROVED" && "it isn't approved", p.mergeable === "CONFLICTING" && "it has conflicts"].filter(Boolean);
       async function merge(auto, b) {
@@ -435,6 +545,19 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         h("div", {class: "gh-btns"}, sel, h("label", {class: "gh-dim"}, del, " delete branch")),
         h("div", {class: "gh-btns"}, act("Merge", "pri", b => merge(false, b)),
           counts.pending && !p.auto_merge ? act("Merge when ready", "", b => merge(true, b)) : null));
+    }
+
+    // a draft can't be merged (GitHub refuses): it gets "Ready for review" instead of the merge box
+    let readyBox = null;
+    if (open && p.draft && (canWrite || mine)) {
+      readyBox = h("div", {class: "gh-box"}, h("div", {class: "gh-label"}, "Draft"),
+        note("This pull request is a draft: it can't be merged until it's ready for review."),
+        h("div", {class: "gh-btns"}, act("Ready for review", "pri", async b => {
+          if (!(await confirmIn(b.parentNode, `Mark #${number} as ready for review? Its reviewers may be notified.`))) return;
+          say("Marking it ready…");
+          try { await call("ready", Object.assign({number}, ctx)); } catch (e) { return say(e.message, "bad"); }
+          await reload({text: "Ready for review.", tone: "ok"});
+        })));
     }
 
     // files and diff
@@ -508,7 +631,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
     drawDraft();
     root.append(flashBox, head, open ? "" : note(p.state === "MERGED" ? "Merged " + ago(p.merged) + "." : "Closed " + ago(p.closed) + "."),
-      checks || "", desc, talk || "", claudeBox, reviewBox || "", mergeBox || "",
+      checks || "", desc, talk || "", claudeBox, reviewBox || "", readyBox || "", mergeBox || "",
       open && !canWrite && p.permission ? note("You can't merge here (your access: " + p.permission.toLowerCase() + ").") : "",
       diffBox, h("div", {class: "gh-btns"}, h("button", {class: "gh-btn", onclick: () => reload()}, "Refresh"),
         h("button", {class: "gh-btn", onclick: openInbox}, "All pull requests")));
@@ -518,6 +641,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     else if (focus) {   // say why the box isn't there
       const st = (p.state || "").toLowerCase();
       say(!open ? `This PR is ${st}: there's nothing to ${focus === "review" ? "review" : "merge"}.`
+        : p.draft && focus === "merge" ? "It's a draft: mark it ready for review before merging."
         : !p.head_sha ? "grovy couldn't read the PR's head commit: refresh, or open it on GitHub."
         : !canWrite ? "You can't merge it from here" + (p.permission ? " (your access: " + p.permission.toLowerCase() + ")." : ".")
         : "GitHub allows no merge method grovy can use on this repository.", "bad");
@@ -614,27 +738,21 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (!st.timer && !st.busy) st.timer = setTimeout(() => flush(s), 100);
   });
 
-  // ---- a review session: its PR one tap away (a button in the top bar), and, once Claude is idle (its draft written),
-  // Post review / Merge just above the message box, each opening the PR at that box. Nothing is posted or merged
+  // ---- a review session: once Claude is idle (its draft written), Post review / Merge just above the message box, each
+  // opening the PR at that box (its PR itself is the session badge, below). Nothing is posted or merged
   // from here: the pane's own buttons still ask first.
   grovy.css(`
-.gh-top { display:inline-flex; align-items:center; border:0; background:none; padding:0 4px; font-size:13px; font-weight:600;
-  color:var(--fg); min-height:32px; white-space:nowrap; }
 .gh-quick { display:flex; gap:8px; margin:0 0 8px; }
-.gh-quick[hidden], .gh-top[hidden] { display:none; }
+.gh-quick[hidden] { display:none; }
 .gh-quick .btn { flex:1; min-height:38px; font-size:13px; }`);
   // rv: {session, number} when the open session is a review session; asked: the session looked up (or being looked up)
   // this visit; retryAt: after a failed lookup, when to ask again
   let rv = null, asked = null, retryAt = 0;
   const openRv = focus => { if (rv && rv.session === grovy.session) openPR({session: rv.session}, rv.number, {focus}); };
-  const topLabel = h("span", {});
-  const topBtn = grovy.tip(h("button", {class: "gh-top", hidden: "", onclick: () => openRv()}, prGlyph({state: "OPEN"}), topLabel),
-    "Open the pull request");
-  grovy.slot("header").append(topBtn);
   const quickBtn = (label, cls, focus) => h("button", {class: "btn" + (cls ? " " + cls : ""), onclick: () => openRv(focus)}, label);
   const quick = h("div", {class: "gh-quick", hidden: ""}, quickBtn("Post review", "allow", "review"), quickBtn("Merge", "", "merge"));
   grovy.slot("composer").append(quick);
-  const hideAll = () => { rv = null; topBtn.hidden = true; quick.hidden = true; };
+  const hideAll = () => { rv = null; quick.hidden = true; };
   grovy.on("route", () => { hideAll(); asked = null; retryAt = 0; });
   grovy.on("update", async s => {
     // only a session this plugin started (issue.tag) is asked about, once per visit
@@ -653,10 +771,60 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const of = r && r.review_of;
     if (!of || grovy.session !== s.name) return;
     rv = {session: s.name, number: of.number};
-    topLabel.textContent = "#" + of.number;
-    topBtn.hidden = false;
     const now = grovy.state;   // the state now, not the one the lookup started from: Claude may have stopped meanwhile
     quick.hidden = !(now && now.name === s.name && now.accepts_input);
+  });
+
+  // ---- the session's badge: the PR of the branch it works on (#N and its state) after the status pill; tap it for the
+  // PR here. Asked when a session opens and when a turn ends (a PR is usually made or pushed during one). Nothing
+  // shows without gh, a login or a PR; a hiccup (the plugin answers an error) leaves the badge as it was.
+  const badge = h("a", {class: "gh-badge", hidden: "", target: "_blank", rel: "noopener noreferrer"});   // a link: Ctrl/⌘/Shift/middle-click open GitHub
+  grovy.slot("header").append(badge);
+  const BADGE = {
+    open: {state: "OPEN", words: "open"}, draft: {state: "OPEN", draft: true, words: "draft"},
+    conflicts: {state: "OPEN", flag: "conflicts", words: "has merge conflicts"},
+    failing: {state: "OPEN", flag: "failing", words: "has failing checks"},
+    merged: {state: "MERGED", words: "merged"}, closed: {state: "CLOSED", words: "closed"}};
+  const BADGE_EVERY = 120000;   // a session that stays open: asked again this often (not while the page is hidden)
+  let badgeSeq = 0, lastState = null, badgeTimer = 0;
+  function showBadge(pr) {
+    const b = pr && BADGE[pr.state];
+    badge.hidden = !b;
+    if (!b) return;
+    badge.title = `Pull request #${pr.number} ${b.words}: ${pr.title || ""}`.trim();
+    badge.setAttribute("aria-label", `Pull request ${pr.number}, ${b.words}: open it`);
+    if (safeUrl(pr.url)) badge.setAttribute("href", pr.url); else badge.removeAttribute("href");
+    badge.onclick = e => {
+      if (e && (e.ctrlKey || e.metaKey || e.shiftKey)) return;   // asked for GitHub itself: the browser opens the link
+      if (e && e.preventDefault) e.preventDefault();
+      openPR({repo: pr.repo, session: grovy.session}, pr.number, {url: pr.url});   // session: a peer's is asked on the peer
+    };
+    badge.replaceChildren(prGlyph(b), "#" + pr.number);
+  }
+  async function loadBadge(fresh, retry = true) {
+    const s = grovy.session;
+    if (!s || Date.now() < pluginOff) return;
+    const me = ++badgeSeq;
+    try {
+      // grovy.api, not get()/call(): a daemon still running an older plugin (not restarted yet, or a peer's) answers
+      // "not found" for this route, which must not mark the whole plugin missing (call() would, for a minute)
+      const r = await grovy.api("/api/x/github/current?" + new URLSearchParams(Object.assign({_: Date.now(), session: s}, fresh ? {fresh: 1} : {})));
+      if (me === badgeSeq) showBadge(r && r.pr);
+    } catch (e) {   // silent: the badge stays as it was. Turned away as busy: once more in a few seconds
+      if (retry && /still running/.test(e && e.message)) setTimeout(() => { if (me === badgeSeq) loadBadge(fresh, false); }, 5000);
+    }
+  }
+  grovy.on("route", () => {
+    badgeSeq++; lastState = null; showBadge(null); loadBadge(false);
+    clearInterval(badgeTimer);
+    badgeTimer = grovy.session ? setInterval(() => { if (!document.hidden) loadBadge(false); }, BADGE_EVERY) : 0;
+  });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) loadBadge(false); });   // back in front
+  grovy.on("update", st => {
+    if (!st || st.name !== grovy.session) return;
+    const was = lastState;
+    lastState = st.state;
+    if (st.state === "idle" && was && was !== "idle") loadBadge(true);   // a turn just ended
   });
 
   grovy.menu("GitHub", openRepo, {section: "Conversation", sub: "This repository's pull requests"});

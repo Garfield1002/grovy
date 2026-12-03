@@ -359,7 +359,7 @@ class TestGithubRoutes(GithubCase):
         self.assertEqual(self.call("POST", "close", session=["x"])[0], 404)   # not a 500
 
     def test_review_of_names_the_sessions_pr_without_gh(self):
-        """The page's PR button and quick actions ask which PR a session reviews; no gh call for it."""
+        """The Post review / Merge quick actions ask which PR a session reviews; no gh call for it."""
         sha = self.push_pr({"app.py": "z\n"})
         self.pr_view(sha)
         name = self.ok("POST", "ask", repo="acme/widget", number=7, head=sha)["started"]

@@ -8,6 +8,7 @@ Routes (behind grovy's login, called with grovy.api() from the page). A PR is na
 gives it):
     GET  inbox                       -> PRs waiting on the user's review, and open PRs on the repos of their projects
     GET  prs?session=S               -> that session's repository and its open PRs (and which PR, if it's a review)
+    GET  current?session=S[&fresh=1] -> the PR of the branch that session works on (the session-header badge)
     GET  pr?..&number=N              -> one PR: body, checks, reviews, files, inline comments, its diff (as `diff`
                                         gives it, or {error}), the draft review, merge methods, its review
                                         sessions, whether Claude can review it here
@@ -15,6 +16,7 @@ gives it):
     POST draft  {.., number, body, comments}           -> save the draft review (the user's edits)
     POST review {.., number, event, body, comments, head}   -> post it as one review, on commit `head`
     POST merge  {.., number, method, head, delete_branch, auto}   -> merge (or merge when ready) if still at `head`
+    POST ready  {.., number}                           -> take a draft PR out of draft (`gh pr ready`)
     POST ask    {.., number, head, confirm}             -> start a review session (a worktree at the PR's head)
     POST close  {session}                               -> end a review session
     POST resolve {session, numbers}                     -> which #numbers are PRs of that session's repository
@@ -43,6 +45,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 
 TIMEOUT = 25                  # seconds per command (a route has 30)
 OUT_MAX = 4 * 1024 * 1024     # bytes read from one command
@@ -79,6 +82,12 @@ SEARCH_FIELDS = "number,title,author,repository,isDraft,updatedAt,url"
 PR_FIELDS = "number,title,body,author,state,isDraft,url,baseRefName,headRefName,headRefOid,isCrossRepository," \
             "headRepositoryOwner,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,additions,deletions," \
             "changedFiles,files,latestReviews,comments,labels,createdAt,updatedAt,mergedAt,closedAt,autoMergeRequest"
+CURRENT_FIELDS = "number,title,url,state,isDraft,mergeable,statusCheckRollup"
+CURRENT_TTL = 60              # seconds the PR of a branch is remembered
+CURRENT_FRESH = 5             # seconds under which even a "fresh" request reuses it (a turn just ended)
+CURRENT_MAX = 200             # branches remembered
+BADGE_MAX = 1                 # badge lookups at once: background polls must not take the slots user actions need
+OWNERS_MAX = 4                # remote owners asked about per lookup (a clone with a remote per contributor)
 REPO_FIELDS = "nameWithOwner,url,viewerPermission,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed," \
               "deleteBranchOnMerge,defaultBranchRef"
 
@@ -317,6 +326,40 @@ def repo_of(cwd, failed=None):
     return None
 
 
+def remote_owners(cwd, host):
+    """The lower-cased owners of the folder's remotes on that host, origin's first (then by remote name): whoever a
+    branch of this clone can be pushed to, the most likely first."""
+    out = []
+    names = sorted((n for n in (git(cwd, "remote") or "").split("\n") if n), key=lambda n: (n != "origin", n))
+    for name in names:
+        found = parse_remote(git(cwd, "remote", "get-url", "--", name) or "")
+        if found and found[0] == host and found[1].lower() not in out:
+            out.append(found[1].lower())
+    return out
+
+
+def pr_state(p):
+    """merged | closed | conflicts | failing | draft | open: the first that applies."""
+    if p.get("state") == "MERGED":
+        return "merged"
+    if p.get("state") == "CLOSED":
+        return "closed"
+    if p.get("mergeable") == "CONFLICTING":
+        return "conflicts"
+    if checks(p.get("statusCheckRollup"))[1]["fail"]:
+        return "failing"
+    return "draft" if p.get("isDraft") else "open"
+
+
+def pick_pr(items):
+    """Of the PRs GitHub lists for one head (REST: number, state, updated_at), the number to show: an open one first,
+    else the latest."""
+    mine = [p for p in items if isinstance(p, dict) and isinstance(p.get("number"), int)]
+    mine.sort(key=lambda p: p.get("updated_at") or "", reverse=True)
+    mine.sort(key=lambda p: p.get("state") != "open")
+    return mine[0]["number"] if mine else None
+
+
 def full(repo):
     """HOST/OWNER/NAME, the form gh's -R (and `gh repo view`) takes, and the key drafts are kept under."""
     return f"{repo['host']}/{repo['owner']}/{repo['name']}"
@@ -438,6 +481,7 @@ def setup(grovy):
         grovy.log("github: no gh command (the GitHub CLI): ⋯ → GitHub will say so")
     home = grovy.data_dir()   # gh runs here, never in a repository
     busy = threading.BoundedSemaphore(BUSY_MAX)
+    badge_busy = threading.BoundedSemaphore(BADGE_MAX)
     lock = threading.Lock()   # the plugin's files (drafts, reviews, prefs)
     ask_lock = threading.Lock()   # one review session started at a time
 
@@ -565,14 +609,18 @@ def setup(grovy):
                 return None
         return logins[host]
 
-    def answer(fn, session_only=False, light=False):
-        """light: the route only touches the plugin's own files (draft edits): it doesn't take a slot of BUSY_MAX."""
+    def answer(fn, session_only=False, light=False, pool=None):
+        """light: the route only touches the plugin's own files (draft edits): it doesn't take a slot of BUSY_MAX.
+        pool: the semaphore to take a slot from instead of `busy` (the badge's background polls have their own: one
+        that is turned away at once is asked again by the page, so nothing waits inside a daemon route slot)."""
         def handler(request):
             args = request.body if request.method == "POST" else request.query
             if not isinstance(args, dict):
                 return 400, {"error": "expected a JSON object"}
-            if not light and not busy.acquire(blocking=False):
-                return 503, {"error": f"github: {BUSY_MAX} GitHub requests are still running: try again in a moment"}
+            slots = pool or busy
+            if not light and not slots.acquire(blocking=False):
+                return 503, {"error": f"github: {BADGE_MAX if pool else BUSY_MAX} GitHub requests are still running: "
+                                      "try again in a moment"}
             DEADLINE.at = time.monotonic() + ROUTE_BUDGET
             try:
                 r = None if session_only else parse_repo(args.get("repo")) if args.get("repo") else None
@@ -594,7 +642,7 @@ def setup(grovy):
             finally:
                 DEADLINE.at = None
                 if not light:
-                    busy.release()
+                    slots.release()
         handler.__name__ = fn.__name__
         return handler
 
@@ -670,6 +718,81 @@ def setup(grovy):
         mine = reviews().get(args.get("session")) or {}
         return {"prs": out, "url": info.get("url"),
                 "review_of": mine.get("number") if mine.get("repo") == full(r).lower() else None}
+
+    kept = {}      # (repository, branch, remote owners) -> (time, answer), for CURRENT_TTL
+    parents = {}   # repository -> the repository it was forked from (or None): it never changes
+
+    def brief(p, repo):
+        return {"number": p.get("number"), "title": p.get("title") or "", "state": pr_state(p),
+                "url": p.get("url"), "repo": full(repo), "slug": f"{repo['owner']}/{repo['name']}"}
+
+    def parent_of(r):
+        k = full(r).lower()
+        if k not in parents:
+            p = (gh(None, "repo", "view", full(r), "--json", "parent") or {}).get("parent")
+            name, owner = (p.get("name"), login(p.get("owner"))) if isinstance(p, dict) else (None, None)
+            parents[k] = parse_repo(f"{r['host']}/{owner}/{name}") if isinstance(name, str) and owner else None
+        return parents[k]
+
+    @grovy.route("GET", "current")
+    @lambda fn: answer(fn, session_only=True, pool=badge_busy)
+    def current(r, args):
+        """The pull request of the branch the session works on, for the badge: {pr: {number, state, ...} or None}.
+        A review session's is the PR it reviews. Otherwise GitHub is asked for the PRs whose head is BRANCH on each
+        owner of the clone's remotes (`head=OWNER:BRANCH`: exact, so a busy repository's other forks don't matter), in
+        the repository and, for a clone of a fork, in its parent; an open one wins. Kept CURRENT_TTL seconds."""
+        session, fresh = args.get("session"), args.get("fresh") == "1"
+
+        def kept_for(k):   # (answer,) if one is kept and young enough, else None
+            with lock:
+                hit = kept.get(k)
+            return (hit[1],) if hit and time.monotonic() - hit[0] < (CURRENT_FRESH if fresh else CURRENT_TTL) else None
+
+        def keep(k, res):
+            with lock:
+                if len(kept) >= CURRENT_MAX:
+                    kept.clear()
+                kept[k] = (time.monotonic(), res)
+            return {"pr": res}
+        rv = reviews().get(session)
+        rr = parse_repo(rv.get("repo")) if rv else None
+        if rr and rv.get("number"):
+            k = ("review", full(rr).lower(), rv["number"])
+            hit = kept_for(k)
+            if hit:
+                return {"pr": hit[0]}
+            p = gh(rr, "pr", "view", str(rv["number"]), "--json", CURRENT_FIELDS)
+            return keep(k, brief(p, rr) if isinstance(p, dict) and p.get("number") else None)
+        try:
+            cwd = session_cwd(session)
+        except (Unknown, LookupError):
+            cwd = None
+        if not cwd:   # the folder is gone since answer() looked: never run git in the daemon's own folder
+            return {"pr": None}
+        branch = (git(cwd, "symbolic-ref", "--short", "-q", "HEAD") or "").strip()
+        if not BRANCH_RE.fullmatch(branch):   # detached, or a name grovy won't pass to gh
+            return {"pr": None}
+        owner = r["owner"].lower()   # the repository's own owner first, then origin's and the others (a few)
+        owners = [owner] + [o for o in remote_owners(cwd, r["host"]) if o != owner][:OWNERS_MAX - 1]
+        k = (full(r).lower(), branch, tuple(owners))
+        hit = kept_for(k)
+        if hit:
+            return {"pr": hit[0]}
+
+        def search(repo):
+            found = []
+            for owner in owners:
+                head = urllib.parse.quote(f"{owner}:{branch}", safe=":/")
+                items = gh(None, "api", "--hostname", repo["host"],
+                           f"repos/{repo['owner']}/{repo['name']}/pulls?head={head}&state=all&per_page=5")
+                found += items if isinstance(items, list) else []
+            return pick_pr(found)
+        repo, n = r, search(r)
+        if n is None:   # a clone of a fork: the PR is in the repository it was forked from
+            repo = parent_of(r)
+            n = search(repo) if repo else None
+        p = gh(repo, "pr", "view", str(n), "--json", CURRENT_FIELDS) if n else None
+        return keep(k, brief(p, repo) if isinstance(p, dict) and p.get("number") else None)
 
     @grovy.route("GET", "pr")
     @answer
@@ -881,6 +1004,7 @@ def setup(grovy):
                 raise
             out = f"merged, but: {e}"
         with lock:
+            kept.clear()   # the badge must show the merge, not an answer kept a moment ago
             prefs = load("prefs.json", {})
             prefs.setdefault("methods", {})[full(r).lower()] = method
             save("prefs.json", prefs)
@@ -898,6 +1022,16 @@ def setup(grovy):
                 if left:
                     notes.append(f"{', '.join(left)} is still working: it closes once it's done and you look again")
         return {"ok": True, "output": out.strip()[:2000], "notes": notes, "auto": auto, "merged": merged}
+
+    @grovy.route("POST", "ready")
+    @answer
+    def ready(r, args):
+        """Take a draft PR out of draft (the user's tap): `gh pr ready`. GitHub checks the user's access."""
+        n = number(args)
+        gh(r, "pr", "ready", n, as_json=False)
+        with lock:
+            kept.clear()   # the badge must show it, not an answer kept a moment ago
+        return {"ok": True}
 
     @grovy.route("POST", "ask")
     @answer
@@ -976,8 +1110,7 @@ def setup(grovy):
 
     @grovy.route("GET", "review_of")
     def review_of(request):
-        """Which PR a review session reviews ({"review_of": {repo, number}}, or null): the page's PR button and quick
-        actions. Only the plugin's own file is read: no gh call, so it is cheap enough to ask on opening a session."""
+        """Which PR a review session reviews ({"review_of": {repo, number}}, or null): the Post review / Merge quick actions. Only the plugin's own file is read: no gh call, so it is cheap enough to ask on opening a session."""
         name = (request.query or {}).get("session") if isinstance(request.query, dict) else None
         v = reviews().get(name) if isinstance(name, str) else None
         ok = isinstance(v, dict) and isinstance(v.get("repo"), str) and isinstance(v.get("number"), str) \

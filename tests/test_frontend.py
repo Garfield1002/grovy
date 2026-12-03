@@ -957,8 +957,8 @@ console.log(opened);"""), 0)
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestGithubReviewSession(unittest.TestCase):
-    """extensions/github.js in a review session: a PR button in the top bar, and Post review / Merge above the message
-    box (once Claude is idle), each opening that PR's pane. Run in node on a minimal DOM."""
+    """extensions/github.js in a review session: Post review / Merge above the message box (once Claude is idle), each
+    opening that PR's pane. Run in node on a minimal DOM. (The session's PR badge is tested in test_github_badge.py.)"""
     HARNESS = r"""
 class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.hidden = "hidden" in attrs; }
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
@@ -967,19 +967,22 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   set textContent(t) { this.kids = [String(t)]; }
   click() { this.attrs.onclick(); }
   get text() { return this.kids.map(k => typeof k === "string" ? k : k instanceof El ? k.text : "").join(""); } }
-const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t)};
+const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t), addEventListener() {}};
+globalThis.setInterval = () => 0; globalThis.clearInterval = () => {};   // the badge's timer must not keep node alive
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
 const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [];
 let session = null, cur = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
 let gate = null;   // a promise the next review_of answer waits on, so a test can change things mid-lookup
 const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); },
   get session() { return session; }, get state() { return cur; }, slot: n => slots[n], on(n, fn) { (on[n] ||= []).push(fn); },
-  api(path) { calls.push(path);
+  api(path) {
+    if (path.startsWith("/api/x/github/current")) return Promise.reject(new Error("no"));   // the badge: not under test here
+    calls.push(path);
     if (!path.startsWith("/api/x/github/review_of")) return Promise.reject(new Error("no"));
     const r = reply, g = gate; gate = null;
     return (g || Promise.resolve()).then(() => r instanceof Error ? Promise.reject(r) : r); },
   extension(name, setup) { setup(grovy); }};
-const top = () => slots.header.kids[0], quick = () => slots.composer.kids[0];
+const quick = () => slots.composer.kids[0];
 const go = name => { session = name; on.route.forEach(f => f(name)); };
 const update = s => { cur = s; return Promise.all(on.update.map(f => f(s))); };
 const tick = () => new Promise(r => setTimeout(r, 0));
@@ -994,48 +997,48 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
 
-    def test_pr_button_and_quick_actions(self):
+    def test_quick_actions(self):
         r = self.run_gh(r"""
   const out = {};
   // a plain session: nothing asked, nothing shown
   go("plain"); await update({name: "plain", accepts_input: true, issue: null});
-  out.plain = [top().hidden, quick().hidden, calls.length];
-  // a review session, Claude working: the PR button, no quick actions yet; asked once only
+  out.plain = [quick().hidden, calls.length];
+  // a review session, Claude working: no quick actions yet; asked once only
   go("review-widget-4");
   const rv = {name: "review-widget-4", accepts_input: false, issue: {tag: "github"}};
   await update(rv); await update(rv);
-  out.busy = [top().hidden, top().text, quick().hidden, calls.length];
+  out.busy = [quick().hidden, calls.length];
   // Claude idle: Post review and Merge show
   await update(Object.assign({}, rv, {accepts_input: true}));
   out.idle = [quick().hidden, quick().kids.map(b => b.text)];
   // each opens the PR of this session
   calls.length = 0;
-  top().click(); quick().kids[1].click();
+  quick().kids[1].click();
   await new Promise(r => setTimeout(r, 0));
   out.opened = calls.slice();
   // leaving hides them; a tagged session that isn't a review shows nothing
   go("other"); reply = {review_of: null};
   await update({name: "other", accepts_input: true, issue: {tag: "github"}});
-  out.other = [top().hidden, quick().hidden];
+  out.other = [quick().hidden];
   console.log(JSON.stringify(out));""")
-        self.assertEqual(r["plain"], [True, True, 0])
-        self.assertEqual(r["busy"], [False, "#4", True, 1])
+        self.assertEqual(r["plain"], [True, 0])
+        self.assertEqual(r["busy"], [True, 1])
         self.assertEqual(r["idle"], [False, ["Post review", "Merge"]])
-        self.assertEqual(len(r["opened"]), 2, r["opened"])
+        self.assertEqual(len(r["opened"]), 1, r["opened"])
         for path in r["opened"]:
             self.assertIn("/api/x/github/pr?", path)
             self.assertIn("number=4", path)
             self.assertIn("session=review-widget-4", path)
-        self.assertEqual(r["other"], [True, True])
+        self.assertEqual(r["other"], [True])
 
     def test_lookup_races_and_failures(self):
         """Review: the buttons took Claude's state from before the lookup; a failed lookup was never retried; and an
         older plugin's "not found" for review_of switched the whole GitHub extension off for a minute."""
         r = self.run_gh(r"""
-  const out = {}, rv = name => ({name, accepts_input: false, issue: {tag: "github"}});
+  const out = {}, rv = name => ({name, accepts_input: true, issue: {tag: "github"}});
   // Claude stops while the lookup is on its way: the buttons follow the state now
   let open; gate = new Promise(r => { open = r; });
-  go("review-a"); const pending = update(rv("review-a"));
+  go("review-a"); const pending = update(Object.assign(rv("review-a"), {accepts_input: false}));
   await update(Object.assign(rv("review-a"), {accepts_input: true}));
   open(); await pending;
   out.idleDuringLookup = quick().hidden;
@@ -1043,25 +1046,25 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
   gate = new Promise(r => { open = r; });
   go("review-b"); const late = update(rv("review-b"));
   go("plain"); cur = {name: "plain", issue: null}; open(); await late;
-  out.lateShown = !top().hidden;
+  out.lateShown = !quick().hidden;
   // an older plugin: "not found". Nothing shown, and the extension still works: the next PR opens through the plugin
   reply = new Error("not found");
   go("review-c"); await update(rv("review-c"));
-  out.afterFailure = top().hidden;
+  out.afterFailure = quick().hidden;
   reply = {review_of: {repo: "github.com/acme/widget", number: "9"}};
   await update(rv("review-c"));   // asked again only after a pause
-  out.retriedAtOnce = !top().hidden;
+  out.retriedAtOnce = !quick().hidden;
   clock += 30001; await update(rv("review-c"));
-  out.retriedLater = !top().hidden;
+  out.retriedLater = !quick().hidden;
   // a failure that comes back after you've moved on doesn't hold back the next session's lookup
   reply = new Error("busy"); gate = new Promise(r => { open = r; });
   go("review-e"); const failing = update(rv("review-e"));
   reply = {review_of: {repo: "github.com/acme/widget", number: "5"}};
   go("review-f"); open(); await failing;
   await update(rv("review-f"));
-  out.nextSessionAsked = !top().hidden && top().text === "#5";
+  out.nextSessionAsked = !quick().hidden;
   go("review-d"); await update(rv("review-d"));
-  calls.length = 0; top().click(); await tick();
+  calls.length = 0; quick().kids[0].click(); await tick();
   out.prCalled = calls.some(c => c.startsWith("/api/x/github/pr?"));
   console.log(JSON.stringify(out));""")
         self.assertFalse(r["idleDuringLookup"])

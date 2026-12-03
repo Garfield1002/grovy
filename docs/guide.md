@@ -115,13 +115,17 @@ normal question in the terminal is still there.
   reviews and diff; tap a line of the diff to comment on it. Your review is a draft until you post it — Approve,
   Comment or Request changes. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own and in auto mode, and
   its Claude writes into that same draft (summary and line comments): you read it, change it and post it — Claude never
-  posts. In that review session, a **#N** button at the top opens the PR, and once Claude is idle **Post review** and
+  posts. In that review session, once Claude is idle, **Post review** and
   **Merge** sit above the message box, each opening the PR at that step. If the PR changes files Claude Code loads and can act on (`.claude/`, `.mcp.json`, `CLAUDE.md`), you're shown
   them first and asked. **Merge** offers the methods the repo allows (it remembers your last), warns about failing checks
   or a missing approval, and only merges the commit you were shown; **Merge when ready** lets GitHub merge it once the
   checks pass. After a merge your local copy of the base branch is fast-forwarded when that's safe, and the PR's review
   session closes (once Claude is idle). `#123` and PR links in Claude's replies open the PR. Needs the GitHub CLI
   (`gh`), logged in once with `gh auth login`; grovy never sees your token.
+  When the session's branch has a PR (also one opened from your fork), a small `#123` badge beside "idle" shows its
+  state — draft, open, merge conflicts, failing checks, merged or closed — and tapping it opens that PR here (Ctrl- or ⌘-click opens it on GitHub instead).
+  A draft PR has **Ready for review** instead of Merge. Descriptions and comments are shown formatted, including
+  collapsible sections.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour
   codes such as `#3e5482` show a dot of the colour.
 

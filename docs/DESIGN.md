@@ -304,7 +304,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     keeps the last word).
   * `slot("composer")`: the place above the message box (below the reply buttons), where the context bar sits.
   * `slot("header")`: the top bar, beside the session's status pill (hidden on the home screen), where the GitHub
-    extension puts a review session's PR button and Git its HEAD-vs-`origin/HEAD` chip (wide screens only). It takes no room when every element in it has `hidden` (a `:has`
+    extension puts the session's PR badge and Git its HEAD-vs-`origin/HEAD` chip (wide screens only). It takes no room when every element in it has `hidden` (a `:has`
     rule; elements hidden another way, or bare text, count as shown).
   * The open session: `session`, and `state` as a copy.
   * `draft(text)`, and `send(text)`: the Send button's request, never forced, through the send hooks.
@@ -1080,22 +1080,42 @@ review session, opens its PR.
   and closed at a later check. Finish issue doesn't apply to them (`issue.tag`); ⋯ → GitHub → Close ends one by hand.
 * **Review session shortcuts.** In a session the plugin started (`issue.tag` "github"), the page asks `review_of`
   (the plugin's own `reviews.json`, no gh call) once per visit (asked again at an update at least 30 s after a failure, so within about a minute; its "not found",
-  from a daemon still running an older plugin, doesn't mark the plugin missing): a `#N` button in the header slot opens the PR, and
+  from a daemon still running an older plugin, doesn't mark the plugin missing): its PR is the session badge (below), and
   while Claude is idle (`accepts_input`) Post review / Merge above the message box open the PR pane scrolled to that
   box. They only open the pane: posting and merging still go through its confirms.
 * **Merge.** Only the methods the repository allows; the default is the last one used on that repository
   (`prefs.json`). `gh pr merge --match-head-commit <the commit shown>`: if the PR moved, GitHub refuses. The confirm
-  dialog warns about a draft, failing or running checks, a missing approval, conflicts — it doesn't block: branch
+  dialog warns about failing or running checks, a missing approval, conflicts — it doesn't block: branch
   protection is GitHub's to enforce. *Delete branch* starts at the repository's own setting and only deletes the remote
   branch (gh runs outside any checkout). *Merge when ready* is `--auto`, offered while checks run. After a merge (not
   `--auto`): the user's clone's base branch is fast-forwarded — `git fetch REMOTE base:base` when it isn't checked out
   (git refuses anything but a fast-forward), `git pull --ff-only` in the worktree that has it out only when that tree
   has no uncommitted changes and no session working there is in any state but idle/error/exited (an unknown state
   counts as busy). Anything else leaves it, and says why.
+* **Drafts.** A draft PR has no merge box (GitHub refuses to merge one): it has *Ready for review* instead (`POST ready` →
+  `gh pr ready`, after a confirm), for someone with write access or its author; GitHub has the last word on access. The
+  quick *Merge* of a review session says why when the PR is a draft.
+* **Text.** A description or comment is Markdown (`grovy.md`) plus what GitHub's renderer takes and PR bodies lean on:
+  `<!-- comments -->` are dropped, task boxes show as ☐/☑, images as `🖼 alt` (a link when linked), and a whitelist of HTML
+  becomes Markdown or DOM built with `h()` (`<details>`/`<summary>` as real `details`, nested, closed unless `open`;
+  `b i em s code kbd a br p h1-h6 hr li pre`, tables flattened to text). Scripts, styles and iframes are dropped, a
+  link must be http(s), unknown tags and `Vec<T>` stay literal text, and code is never touched. Nothing is parsed as HTML.
 * **Links.** `#123` in Claude's replies (in a session whose folder is a GitHub clone) becomes a link to that PR, after
   one GraphQL query for the numbers in a message (owner and name passed as variables) says which are PRs. Code spans aren't
   searched, and a number starting with 0 or right after a colour word ("background #333") is taken for a colour code.
   github.com PR links open the PR here (Ctrl/⌘/Shift-click still opens GitHub).
+* **Session badge.** `#N` and a glyph for the state of the PR of the session's branch, after the status pill (the
+  `header` slot); tapping it opens that PR here (it is a link: Ctrl/⌘/Shift- or middle-click open GitHub in a new tab). `GET current?session=S[&fresh=1]` answers `{pr: {number, title, state,
+  url, repo, slug}}` or `{pr: null}`; state is the first of merged, closed, conflicts, failing, draft, open. A review
+  session's PR is the one it reviews. Otherwise GitHub is asked for the PRs with head `OWNER:BRANCH` (REST, exact: no
+  listing of the repository's PRs) for each owner of the clone's remotes, in the repository gh resolves and, if none, in
+  its parent (a clone of a fork; the parent is remembered); an open PR wins, and `gh pr view` gives its state. Kept 60 s
+  per repository, branch and set of owners (a merge from the PR screen empties it). The page asks on opening a session, when it goes idle (`fresh`: skips an
+  answer over 5 s old), after a merge from the PR screen, when the page comes back in front, and every 120 s while a
+  session is open and visible. The route has a slot of its own (`BADGE_MAX`): a poll finding it taken is turned away at once (nothing waits in a daemon route slot) and the page retries once, so polls never take the slots user actions need. At most `OWNERS_MAX` remote owners are asked about: the repository's own, then origin's, then the others by remote name. Tapping the badge sends the session along with the repo, so a peer's session is asked on the peer; the badge call itself bypasses `call()`, so an older plugin's "not found" doesn't mark the plugin missing.
+  No gh, login or PR: no badge. A GitHub hiccup is an error answer, ignored by the page (the badge stays, nothing is
+  kept). Limitations: a PR whose fork was deleted isn't matched; a branch name reused after its PR was merged shows
+  that PR until a new one is opened; a local branch pushed under another name isn't found (only its own name is asked).
 * Without gh, or logged out, the routes say so (and how to fix it); without the plugin, ⋯ → GitHub says so.
 
 **Issues.** One small change, in a session and a git worktree of its own, merged back in one tap (`grovylib/issues.py`,
