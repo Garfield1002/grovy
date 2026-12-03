@@ -573,6 +573,8 @@ treated as a command, and only phone-safe ones are
 accepted:
 * skills and custom commands from `PROJECT/.claude/{skills,commands}` and `~/.claude/{skills,commands}`
 * claude.ai-synced skills, as `anthropic-skills:NAME` (not yet verified by typing one)
+* Claude Code's bundled skills (`commands.BUNDLED_SKILLS`: `/code-review`, `/simplify`, `/loop`, `/run`, `/fewer-permission-prompts`; verified to fire `UserPromptSubmit` in 2.1.332, and a name a Claude Code lacks ends `unconfirmed` via the reaper), which aren't on disk
+* `/reload-plugins` and `/reload-skills` (`commands.NO_TURN`: synchronous, no hook, verified 2.1.332, so like `/goal clear` the Enter is the receipt)
 * `/clear`, `/compact` and `/goal` (the phone-safe built-ins, `commands.PHONE_SAFE`: they're reserved so a skill
   can't shadow them, but unlike menu-openers they produce a conversational effect that works when typed)
 
@@ -596,8 +598,8 @@ Only `/goal <condition>` fires `UserPromptSubmit`; **`/goal clear` (and the othe
 hook at all** (unlike `/clear`/`/compact`, which confirm via `SessionStart`). Claude Code handles them synchronously, so
 nothing would ever confirm the injected prompt: left alone, delivery kept the session falsely "working" until the
 confirm-timeout reaper flipped it to "unknown" with an error, jamming the **Clear** button and any goal queued behind it.
-`Prompts._goal_no_turn` recognises these, so `_paste` treats the Enter it pressed as the receipt — marks the prompt
-submitted, returns the session to idle, and delivers whatever was queued behind it.
+`Prompts._no_turn` recognises these (and `/reload-plugins`, `/reload-skills`), so `_paste` treats the Enter it pressed as the receipt — marks the prompt
+submitted, returns the session to idle (only if that prompt is still the one being typed, so a dialog or turn that took over isn't overwritten), and delivers whatever was queued behind it.
 
 **Side questions (`/btw`).** Claude Code's `/btw` answers a question about the session from its conversation without
 adding anything to the history — but it's interactive-only and its answer lives in an in-memory terminal overlay that

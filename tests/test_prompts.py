@@ -25,6 +25,22 @@ class TestCommands(StoreCase):
         self.assertEqual(names["hello"]["description"], "says hi")
         self.assertEqual(names["git:pr"]["description"], "Open a pull request")
 
+    def test_bundled_skills_and_precedence(self):
+        names = {c["name"]: c for c in commands.commands_for(self.proj)}
+        self.assertEqual(names["code-review"]["source"], "bundled")
+        self.assertNotIn("keybindings-help", names)   # Claude-only: refused locally, no hook
+        home = tempfile.mkdtemp(dir=TMP)
+        for root, name, desc in ((self.proj + "/.claude", "run", "project run"), (home, "run", "user run"),
+                                 (home, "hello", "user hello")):
+            os.makedirs(os.path.join(root, "skills", name), exist_ok=True)
+            with open(os.path.join(root, "skills", name, "SKILL.md"), "w") as f:
+                f.write(f"---\nname: {name}\ndescription: {desc}\n---\n")
+        commands._cmd_cache.clear()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
+            names = {c["name"]: c for c in commands.commands_for(self.proj)}
+        self.assertEqual(names["run"]["description"], "project run")   # project beats user beats bundled
+        self.assertEqual(names["hello"]["description"], "says hi")
+
     def test_allowlist(self):
         code, msg = self.store.enqueue("a", "/model opus")
         self.assertEqual(code, 400)
@@ -92,6 +108,50 @@ class TestGoalCommand(StoreCase):
             time.sleep(0.01)
         self.fail(f"{text_prefix!r} never reached {status!r} "
                   f"(got {p['status'] if p else None})")
+
+    def test_reload_commands_and_bundled_skills_are_sendable(self):
+        """Regression: /reload-plugins, /reload-skills and bundled skills like /code-review were refused."""
+        self.idle()
+        self.assertEqual(self.store.enqueue("a", "/model")[0], 400)   # menu-openers stay refused
+        for cmd in ("/reload-plugins", "/reload-skills"):
+            self.assertEqual(self.store.enqueue("a", cmd)[0], 200)
+            self._wait_status(cmd, "submitted")   # no hook confirms it: the Enter is the receipt
+            self.assertEqual(self.store.sessions["a"]["state"], "idle")
+        # a prompt queued behind a reload is delivered, not stuck
+        self.assertEqual(self.store.enqueue("a", "/reload-plugins")[0], 200)
+        self.assertEqual(self.store.enqueue("a", "/code-review")[0], 200)
+        self.wait_pasted(4)
+        self.assertEqual(self.pasted[-1], ("a", "/code-review"))
+
+    def test_reload_clears_the_command_cache(self):
+        self.idle()
+        commands._cmd_cache["x"] = (time.time(), [])
+        self.store.enqueue("a", "/reload-skills")
+        self._wait_status("/reload-skills", "submitted")
+        self.assertNotIn("x", commands._cmd_cache)
+
+    def test_reload_does_not_overwrite_a_state_that_took_over(self):
+        """A dialog (or turn) that took over while /reload-* was typed must not be guessed back to idle."""
+        self.idle()
+        orig = self.store.paste
+        def paste(n, t, command=False, **k):
+            orig(n, t, command, **k)
+            self.store.sessions[n]["state"], self.store.sessions[n]["injecting"] = "needs_input", None
+        self.store.paste = paste
+        self.store.enqueue("a", "/reload-plugins")
+        self._wait_status("/reload-plugins", "submitted")
+        self.assertEqual(self.store.sessions["a"]["state"], "needs_input")
+
+    def test_unrecognised_bundled_skill_leaves_the_session_idle(self):
+        """A bundled name this Claude Code lacks prints "Unknown command" with no hook: not an unknown state."""
+        self.idle()
+        self.store.enqueue("a", "/run")
+        self.wait_pasted(1)
+        for p in self.store.prompts:
+            p["updated"] -= manage.CONFIRM_TIMEOUT + 1
+        self.store.reconcile()
+        self.assertEqual(self.store.prompts[0]["status"], "unconfirmed")
+        self.assertEqual(self.store.sessions["a"]["state"], "idle")
 
     def test_goal_clear_confirms_itself_and_does_not_jam_the_queue(self):
         """Regression: /goal clear (and bare /goal) fire NO hook in Claude Code, so nothing used to confirm

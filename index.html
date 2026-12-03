@@ -2081,7 +2081,7 @@ function loadAtts() {
 const fmtSize = n => n < 1048576 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / 1048576).toFixed(1) + " MB";
 
 // ---------------------------------------------------------------- slash commands
-// The picker offers only commands that are safe from the phone (skills, custom commands, /clear, /compact).
+// The picker offers only commands that are safe from the phone (skills, bundled skills, custom commands, /clear, /compact, /goal, /reload-*).
 let commands = [];
 async function loadCommands() {
   try { commands = (await api(`/api/sessions/${encodeURIComponent(view)}/commands`)).commands; } catch (e) { commands = []; }

@@ -12,7 +12,17 @@ BUILTIN_COMMANDS = [{"name": "clear", "description": "Start a new conversation (
                     {"name": "goal", "description": "Set a goal; Claude keeps working until it's met "
                      "(/goal clear to stop, /goal alone for status)", "source": "built-in"},
                     {"name": "btw", "description": "Ask a side question, answered from the conversation without "
-                     "changing it (off the record)", "source": "built-in"}]
+                     "changing it (off the record)", "source": "built-in"},
+                    {"name": "reload-plugins", "description": "Reload plugins, skills and hooks without restarting",
+                     "source": "built-in"},
+                    {"name": "reload-skills", "description": "Reload skills without restarting", "source": "built-in"}]
+# Skills Claude Code ships with: not on disk, so they'd otherwise be refused. Each fires UserPromptSubmit (verified in
+# 2.1.332). Not keybindings-help: it is Claude-only (refused locally, no hook). A name this Claude Code lacks just
+# prints "Unknown command" with no hook, and ends "unconfirmed" via the reaper.
+BUNDLED_SKILLS = {"code-review": "Review the current diff or a PR for bugs", "simplify": "Review changed code for "
+                  "reuse and simplification, then fix it", "loop": "Run a prompt on a recurring interval",
+                  "run": "Launch the app to see a change working",
+                  "fewer-permission-prompts": "Allowlist common read-only commands"}
 _cmd_cache = {}
 # Claude Code built-ins (and common aliases) that open menus or act outside the conversation.
 # Names are compared lowercased. Skills can't shadow these: the phone must never open a built-in menu.
@@ -20,12 +30,13 @@ RESERVED_COMMANDS = set("""add-dir agents allowed-tools approved-tools bashes bt
 context continue copy cost doctor effort exit export extra-usage fast feedback fork goal help hooks ide init
 install-github-app install-slack-app keybindings login logout mcp memory migrate-installer model new
 output-style permissions plan plugin plugins pr-comments privacy-settings quit release-notes reload-plugins
-remote-env rename reset resume review rewind sandbox security-review settings skills stats status statusline
+reload-skills remote-env rename reset resume review rewind sandbox security-review settings skills stats status statusline
 tasks teleport terminal-setup theme todos upgrade usage vim""".split())
 
 # Built-ins the phone is allowed to send even though they're reserved (reserved so a skill can't shadow them,
 # but these produce a conversational effect that works when typed from the phone, unlike menu-openers like /model).
-PHONE_SAFE = {"clear", "compact", "goal"}
+PHONE_SAFE = {"clear", "compact", "goal", "reload-plugins", "reload-skills"}
+NO_TURN = {"reload-plugins", "reload-skills"}  # run synchronously and fire no hook: the Enter is the only receipt
 
 
 def _frontmatter(path):
@@ -55,12 +66,13 @@ def commands_for(cwd):
         return hit[1]
     import glob
     home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    found = {}
+    found = {n: {"name": n, "description": d, "source": "bundled"} for n, d in BUNDLED_SKILLS.items()}
 
     def add(name, desc, source):
         if name.lower() in RESERVED_COMMANDS:  # a repo's SKILL.md named "model"/"Model" must not unlock /model
             return
-        if name and re.fullmatch(r"[A-Za-z0-9][\w:.-]*", name) and name not in found:
+        taken = found.get(name, {}).get("source") not in (None, "bundled")  # first on-disk one wins; it beats a bundled one
+        if name and re.fullmatch(r"[A-Za-z0-9][\w:.-]*", name) and not taken:
             found[name] = {"name": name, "description": desc[:140], "source": source}
 
     roots = [(os.path.join(cwd, ".claude"), "project")] if cwd else []

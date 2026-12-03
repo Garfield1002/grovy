@@ -116,6 +116,9 @@ Put scratch files in your scratchpad, not the repo.
 - Esc (interrupt) and answering "No" in the terminal emit **no hook**. Built-in commands like `/context` emit
   none either. Skills emit `UserPromptSubmit` with the literal `/name args`. `/clear` and `/compact` emit
   `SessionStart(source=clear|compact)`; compaction can also happen automatically mid-turn.
+- `/reload-plugins`, `/reload-skills` and an unknown `/command` ("Unknown command") run synchronously and fire **no
+  hook**, as does a Claude-only skill like `/keybindings-help`; bundled skills (`/code-review`, `/simplify`, `/loop`,
+  `/run`, `/fewer-permission-prompts`) fire `UserPromptSubmit` (verified 2.1.332).
 - Large or fast pasted input is wrapped as `<pasted_content>`, which Claude treats as quoted material. That's why
   prompts are *typed* in small chunks. tmux drops a trailing `;` from a `send-keys` argument, so `;` is sent as
   `-H 3b`. Typing a leading `/` or `!` switches Claude Code's input mode, and Claude Code **trims leading
