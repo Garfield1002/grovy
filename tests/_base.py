@@ -45,6 +45,11 @@ os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "xdg-config")
 os.environ["XDG_DATA_HOME"] = os.path.join(TMP, "xdg-data")
 # Nor the user's own ~/.claude (plugins, skills, settings): commands_for reads them.
 os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(TMP, "claude-config")
+# Nor the user's git config: commit.gpgsign alone made every test commit ~0.8s (and tests depend on a machine's setup).
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+os.environ["GIT_CONFIG_SYSTEM"] = os.devnull
+for _k in ("AUTHOR", "COMMITTER"):                      # an identity for the code's own `git rebase`/`commit`
+    os.environ[f"GIT_{_k}_NAME"], os.environ[f"GIT_{_k}_EMAIL"] = "Tester", "t@example.org"
 for _k in ("GROVY_HOME", "CCS_HOME", "GROVY_CONFIG_DIR", "CCS_CONFIG_DIR", "BASH_COMPLETION_USER_DIR"):
     os.environ.pop(_k, None)
 import grovy  # noqa: E402
