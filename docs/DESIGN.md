@@ -243,12 +243,12 @@ which so learns that something happened and when, never what. The service worker
 from grovy (`POST /api/x/push/pending`, with the login cookie, over HTTPS) and shows it; tapping it opens the session.
 Hence no payload encryption, and no crypto code in grovy: the VAPID key (P-256, in the plugin's `data_dir()`, 0600) is
 made and used with the `openssl` command (ES256 tokens, one per push service, reused for 11h).
-* All of grovy is **one notification, a stack**: a line per session (its latest news, newest first, at most 6), kept in
-  the notification's own `data`, so dismissing or tapping it starts a new stack. It alerts when it appears, and again
-  only for news that needs you (input, error); a finished turn updates it silently. Tapping it opens the session if
-  it holds one, else the list. The badge (`assets/badge-96.png`) is white on transparent: Android draws it as a mask.
+* **One notification per session** (tag `grovy:NAME`): they stack in the system tray; later news from the same session
+  replaces its own. A new one alerts; an update alerts only for news that needs you (input, error), so a finished turn
+  that replaces its own is silent. Tapping it opens the session. The badge (`assets/badge-96.png`) is white on
+  transparent: Android draws it as a mask.
 * Every push shows a notification (browsers count silent ones against the site, and Safari drops the subscription):
-  one that finds no new message (an earlier one took it) redraws the stack quietly; one that can't reach grovy says
+  one that finds no new message (an earlier one took it) redraws the newest notification quietly; one that can't reach grovy says
   "open grovy to see". While a grovy window is in front, news is shown and closed at once (the page shows it). Pushes carry a `Topic` per session and kind, so a phone that was off gets one of each, not a burst.
 * On iPhone, `subscribe()` must run inside the tap itself: the extension fetches the key and the service worker
   beforehand, and calls it first thing (it asks for permission itself). It never unsubscribes a device on its own.
