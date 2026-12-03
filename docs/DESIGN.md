@@ -297,14 +297,22 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
 * **Rewind** (`extensions/rewind.js` + `plugins/rewind.py`) adds "⟲ Rewind to here" under each message you typed. It
   never rewinds in place (Claude Code doesn't re-read a transcript it runs on): `POST /api/x/rewind/fork {session,
   prompt, ts}` reads the session's transcript (`Api.conversation`), finds the record of yours with that text nearest in
-  time to `ts` (so a repeated "continue" is told apart; tool results, subagent and task prompts are not yours), writes
-  the records before it as a new conversation (new id in `sessionId`) beside the original, and starts a session on it
-  (`Api.start_session(.., resume=)`, as Continue here does; name `NAME-rw`, `-rw2`...). The page then opens it and puts the
-  message in the box. A failed start deletes the copy; the original is never opened for writing. **Files are not
-  restored.** Limits: the transcript format is undocumented (a line that isn't JSON is dropped; a changed format makes
-  the message "not found"), the first message has nothing before it, over 50 MB is refused, the new session gets the
-  default permission mode and model rather than the old session's, and a session whose folder isn't a listed trusted
-  one is refused by `create`. Another computer's (`pc:`) sessions have no local transcript: refused.
+  time to `ts` (so a repeated "continue" is told apart; tool results, subagent and task prompts are not yours; a prompt
+  over 20000 characters, which the event log cuts short, matches by its start), writes the records before it (mode 0600,
+  ASCII-escaped, so a lone surrogate in the text can't fail the write) as a new conversation (new id in `sessionId`)
+  beside the original, and starts a session on it in the folder the session was *started* in (`start_cwd`, not where
+  Claude has `cd`'d since: that is where Claude filed the transcript and what `create` looks the copy up under)
+  (`Api.start_session(.., resume=)`, as Continue here does; name `NAME-rw`, `-rw2`...: only a "the name .. is taken" answer
+  tries the next one). The answer is `{name, text}` (the whole message): the page opens the session and puts the text in
+  the box. Any failure after the copy is written, even an exception, deletes it; the original is never opened for
+  writing. **Files are not restored.** Limits: the transcript format is undocumented (a line that isn't JSON is dropped,
+  a record of an unexpected shape is not a message of yours; a changed format, a `/command` or a skill, whose transcript
+  record is not the text you typed, makes the message "not found"), the first message has nothing before it, over
+  200 MB is refused (it is read a line at a time, so only your messages are held in memory, but the route has 30 s),
+  the new session keeps the old one's model and "ask before tools" (`start_session(.., like=)`, from its registry
+  args) but no other permission mode: it never asks less than the old one, and a session whose folder isn't a listed
+  trusted one is refused by `create`. Another computer's (`pc:`) sessions have no local transcript: the page doesn't
+  offer it. A session that has ended has none either (`SessionEnd` forgets it): resume it first.
 * **Themes** (⚙ → Theme, home menu) are CSS files: built-in ones in `themes/` in the grovy folder (`nature.css`), the
   user's in `~/.config/grovy/themes/NAME.css` (NAME `[a-z0-9][a-z0-9_-]{0,31}`; one with a built-in's name replaces
   it, unless it can't be used, e.g. a dangling link or a refused file: then the built-in shows; an empty file is used,
@@ -385,8 +393,9 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     offers live in a bounded in-memory registry on the plugins host, so they are lost on a restart.
   * `sessions()` and `session(name)`, as copies.
   * `send(session, text)`: the phone's rules, never forced, with a copy as its result.
-  * `conversation(session)` (`{id, path, cwd}` of a local session's transcript, or `None`) and `start_session(name,
-    folder, resume=None)` (`Store.create`, never with "ask before tools").
+  * `conversation(session)` (`{id, path, cwd}` of a local session's transcript, `cwd` being the folder it was started
+    in, or `None`: nothing said yet, ended, or another computer's) and `start_session(name, folder, resume=None, like=None)`
+    (`Store.create`; `like`: a session whose model and "ask before tools" it keeps, other modes are dropped).
   * `projects()`, `start_issue(folder, text, start=, name=, note=)`, `close_issue(name, idle_only=True)`, `issues()`:
     issues owned by the plugin (see "Issues"): started from a given commit, with the plugin's own SessionStart note
     instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and

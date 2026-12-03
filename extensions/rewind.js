@@ -16,12 +16,12 @@ grovy.extension("rewind", grovy => {
   grovy.on("render", (node, e) => {
     if (e.type !== "UserPromptSubmit" || !e.data || !e.data.prompt || !node.classList.contains("u")) return;
     const session = grovy.session;
-    if (!session) return;
+    if (!session || session.includes(":")) return;   // (another computer's session, "pc:NAME", has no transcript here)
     node.append(h("button", {class: "rw", title: "Start a new session from the conversation before this message", onclick: async () => {
       if (!await grovy.ask("Start a new session from the conversation as it was before this message? This session stays as it is, and files are not restored.", "Rewind")) return;
       try {
         const r = await grovy.api("/api/x/rewind/fork", {session, prompt: e.data.prompt, ts: e.ts});
-        pending = {name: r.name, text: e.data.prompt};
+        pending = {name: r.name, text: typeof r.text === "string" ? r.text : e.data.prompt};   // r.text: whole, never cut short
         location.hash = "#/s/" + encodeURIComponent(r.name);
       } catch (err) { grovy.say("Couldn't rewind: " + err.message); }
     }}, "⟲ Rewind to here"));

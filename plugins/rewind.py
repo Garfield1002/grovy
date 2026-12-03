@@ -11,71 +11,91 @@ the record is the one with that text nearest in time, so repeated messages ("con
 import datetime
 import json
 import os
+import re
 import uuid
 
-MAX_BYTES = 50 << 20   # a bigger conversation is refused: it is read whole
+MAX_BYTES = 200 << 20   # a bigger conversation is refused (it is read line by line, but the route has 30 s)
+# What grovyd's event log (core.clip) appends to a prompt over 20000 characters: the page's copy of it ends this way.
+CLIPPED = re.compile(r"\n… \[\d+ chars truncated\]\Z")
 
 
 def human_text(rec):
-    """The text of a record that is a message you typed, else None (tool results, subagent and system prompts)."""
+    """The text of a record that is a message you typed, else None (tool results, subagent and system prompts).
+    The format is undocumented: anything of an unexpected shape is not a message of yours (never an error)."""
     if rec.get("type") != "user" or rec.get("isSidechain") or rec.get("isMeta") or rec.get("toolUseResult") is not None:
         return None
-    if (rec.get("origin") or {}).get("kind") not in (None, "human"):
+    origin = rec.get("origin")
+    if origin is not None and not (isinstance(origin, dict) and origin.get("kind") in (None, "human")):
         return None
-    c = (rec.get("message") or {}).get("content")
+    m = rec.get("message")
+    c = m.get("content") if isinstance(m, dict) else None
     if isinstance(c, list):
         if any(not isinstance(b, dict) or b.get("type") not in ("text", "image") for b in c):
             return None   # a tool_result (or anything unknown) is not a message of yours
-        c = "".join(b.get("text", "") for b in c if b["type"] == "text")
+        c = "".join(b["text"] for b in c if b["type"] == "text" and isinstance(b.get("text"), str))
     return c if isinstance(c, str) else None
 
 
 def when(rec):
     try:
         return datetime.datetime.fromisoformat(rec["timestamp"].replace("Z", "+00:00")).timestamp()
-    except (KeyError, ValueError, AttributeError):
+    except (KeyError, ValueError, AttributeError, OverflowError, OSError):
         return None
 
 
-def parse(path):
-    """The transcript's records, in order (lines that aren't JSON objects are dropped, never guessed)."""
+def scan(path):
+    """[(line number, text, time)] of the messages you typed, read line by line: only those are kept in memory, not the
+    (possibly huge) conversation. Lines that aren't JSON objects are skipped, never guessed."""
     if os.path.getsize(path) > MAX_BYTES:
         raise ValueError("this conversation is too large to rewind")
     out = []
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+        for n, line in enumerate(f):
             try:
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(rec, dict):
-                out.append(rec)
+            t = human_text(rec) if isinstance(rec, dict) else None
+            if t is not None:
+                out.append((n, t, when(rec)))
     return out
 
 
-def find(recs, prompt, ts):
-    """Index of your message with this text nearest in time to ts, or None."""
+def find(msgs, prompt, ts):
+    """Line number of your message with this text nearest in time to ts, or None. A prompt the event log cut short
+    (it ends with CLIPPED) matches the messages that start with what is left of it."""
+    clipped = CLIPPED.search(prompt)
+    want = (prompt[:clipped.start()] if clipped else prompt).strip()
     best = None
-    for i, r in enumerate(recs):
-        t = human_text(r)
-        if t is None or t.strip() != prompt.strip():
+    for n, t, at in msgs:
+        if not (t.strip().startswith(want) if clipped else t.strip() == want):
             continue
-        d = abs((when(r) or 0) - ts)
+        d = abs((at or 0) - ts)
         if best is None or d < best[0]:
-            best = (d, i)
+            best = (d, n)
     return best and best[1]
 
 
-def cut(recs, i, sid):
-    """The records before index i, as JSONL lines for the new conversation `sid`, or None when no message of yours or
-    answer of Claude's would be left (there is nothing to rewind to: just start a new session)."""
-    keep = recs[:i]
-    if not any(r.get("type") in ("user", "assistant") for r in keep):
-        return None
-    for r in keep:
-        if r.get("sessionId"):
-            r["sessionId"] = sid
-    return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in keep)
+def cut(src, n, sid, out):
+    """Write the lines of `src` before line n to the open file `out` as the new conversation `sid`, one line at a time.
+    Returns whether any message of yours or answer of Claude's was written (False: nothing to rewind to)."""
+    kept = False
+    with open(src, encoding="utf-8", errors="replace") as f:
+        for i, line in enumerate(f):
+            if i >= n:
+                break
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("sessionId"):
+                rec["sessionId"] = sid
+            kept = kept or rec.get("type") in ("user", "assistant")
+            # ASCII-escaped: a lone surrogate (\ud83d, from text cut mid-emoji) parses fine but can't be written as UTF-8
+            out.write(json.dumps(rec) + "\n")
+    return kept
 
 
 def setup(grovy):
@@ -87,28 +107,39 @@ def setup(grovy):
             return 400, {"error": "session, prompt and ts are needed"}
         conv = grovy.conversation(session)
         if not conv:
-            return 409, {"error": "no saved conversation to rewind (yet): wait for Claude's first reply"}
+            return 409, {"error": "no saved conversation to rewind: Claude hasn't replied in this session yet, "
+                                  "the session has ended, or it runs on another computer"}
         try:
-            recs = parse(conv["path"])
+            msgs = scan(conv["path"])
         except (OSError, ValueError) as e:
             return 409, {"error": f"can't read the conversation: {e}"}
-        i = find(recs, prompt, ts)
-        if i is None:
-            return 404, {"error": "that message isn't in the saved conversation (a compacted or cleared one?)"}
+        n = find(msgs, prompt, ts)
+        if n is None:
+            return 404, {"error": "that message isn't in the saved conversation (a compacted or cleared one, "
+                                  "or a /command?)"}
         sid = str(uuid.uuid4())
-        text = cut(recs, i, sid)
-        if text is None:
-            return 409, {"error": "nothing comes before that message: start a new session instead"}
         dst = os.path.join(os.path.dirname(conv["path"]), sid + ".jsonl")
-        with open(dst, "w", encoding="utf-8") as f:
-            f.write(text)
-        stem = session[:26] + "-rw"
-        for n in range(1, 10):
-            name = stem + (str(n) if n > 1 else "")
-            code, msg = grovy.start_session(name, conv["cwd"], resume=sid)
-            if code != 409 or "taken" not in str(msg):
-                break
-        if code != 200:
-            os.unlink(dst)   # no session came of it: leave no stray conversation behind
+        started = False
+        try:
+            with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+                kept = cut(conv["path"], n, sid, f)   # private, like Claude's own transcripts
+            if not kept:
+                return 409, {"error": "nothing comes before that message: start a new session instead"}
+            stem = session[:26] + "-rw"
+            for k in range(1, 10):
+                name = stem + (str(k) if k > 1 else "")
+                code, msg = grovy.start_session(name, conv["cwd"], resume=sid, like=session)
+                if code != 409 or not str(msg).startswith(f"the name {name} is taken"):   # (not any 409 that mentions it)
+                    break
+            started = code == 200
+        except OSError as e:
+            code, msg = 500, f"can't write the new conversation: {e}"
+        finally:
+            if not started:   # no session came of it (or something raised): leave no stray conversation behind
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
+        if not started:
             return code, {"error": msg}
-        return {"name": name}
+        return {"name": name, "text": next(t for m, t, _ in msgs if m == n)}   # the whole message: the page's copy may be cut short
