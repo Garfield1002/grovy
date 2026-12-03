@@ -297,9 +297,11 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
 * **Rewind** (`extensions/rewind.js` + `plugins/rewind.py`) adds "⟲ Rewind to here" under each message you typed. It
   never rewinds in place (Claude Code doesn't re-read a transcript it runs on): `POST /api/x/rewind/fork {session,
   prompt, ts}` reads the session's transcript (`Api.conversation`), finds the record of yours with that text nearest in
-  time to `ts` (so a repeated "continue" is told apart; tool results, subagent and task prompts are not yours; a prompt
+  time to `ts` and within two minutes of it (so a repeated "continue" is told apart, and a "yes" from before a `/clear`
+  is never mistaken for a later one; tool results, subagent and task prompts are not yours; a prompt
   over 20000 characters, which the event log cuts short, matches by its start), writes the records before it (mode 0600,
-  ASCII-escaped, so a lone surrogate in the text can't fail the write) as a new conversation (new id in `sessionId`)
+  ASCII-escaped, so a lone surrogate in the text can't fail the write; the answer's text is made UTF-8-safe for the same
+  reason) as a new conversation (new id in `sessionId` and `session_id`, which Claude writes on most records)
   beside the original, and starts a session on it in the folder the session was *started* in (`start_cwd`, not where
   Claude has `cd`'d since: that is where Claude filed the transcript and what `create` looks the copy up under)
   (`Api.start_session(.., resume=)`, as Continue here does; name `NAME-rw`, `-rw2`...: only a "the name .. is taken" answer
@@ -307,7 +309,10 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   the box. Any failure after the copy is written, even an exception, deletes it; the original is never opened for
   writing. **Files are not restored.** Limits: the transcript format is undocumented (a line that isn't JSON is dropped,
   a record of an unexpected shape is not a message of yours; a changed format, a `/command` or a skill, whose transcript
-  record is not the text you typed, makes the message "not found"), the first message has nothing before it, over
+  record is not the text you typed, makes the message "not found"; so does one typed in the terminal while Claude
+  worked, which the transcript keeps as a queued-command attachment, not a message), the first message has nothing
+  before it (nor does one that only a meta record or a `/model`-style wrapper precedes: `create` lists a conversation
+  only with a message of yours in it), over
   200 MB is refused (it is read a line at a time, so only your messages are held in memory, but the route has 30 s),
   the new session keeps the old one's model and "ask before tools" (`start_session(.., like=)`, from its registry
   args) but no other permission mode: it never asks less than the old one, and a session whose folder isn't a listed

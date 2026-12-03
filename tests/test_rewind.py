@@ -31,7 +31,7 @@ def assistant(uuid, ts="2026-01-01T10:00:01.000Z"):
 
 
 def tool_result(uuid):
-    return {"type": "user", "uuid": uuid, "timestamp": "2026-01-01T10:00:02.000Z", "sessionId": "old",
+    return {"type": "user", "uuid": uuid, "timestamp": "2026-01-01T10:00:02.000Z", "sessionId": "old", "session_id": "old",
             "toolUseResult": {"stdout": "x"},
             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "continue"}]}}
 
@@ -82,9 +82,28 @@ class TestRewind(unittest.TestCase):
         self.assertTrue(kept)
         self.assertEqual([r["uuid"] for r in recs], ["u1", "a1", "r1", "u2", "a2", "m1"])
         self.assertEqual({r["sessionId"] for r in recs}, {"new"})
+        self.assertEqual({r["session_id"] for r in recs if "session_id" in r}, {"new"})   # Claude writes both spellings
 
     def test_nothing_before_the_first_message(self):
         self.assertFalse(self.cut(1)[0])
+
+    def test_only_a_message_store_create_would_count_is_something_to_rewind_to(self):
+        # a meta caveat (Claude writes one before the first message of many sessions), a `/model` wrapper, a reply:
+        # Store.create lists a conversation only with a message of yours in it, so these must say "nothing before"
+        meta = dict(user("<local-command-caveat>x</local-command-caveat>", T1, "c1"), isMeta=True)
+        wrapped = user("<command-name>/model</command-name>", T1, "c2", "human")
+        p = write([meta, wrapped, assistant("a0"), user("first", T2, "u1", "human")])
+        self.addCleanup(os.unlink, p)
+        self.assertEqual(rewind.find(rewind.scan(p), "first", TS(T2)), 3)
+        self.assertFalse(rewind.cut(p, 3, "new", io.StringIO()))
+
+    def test_a_message_far_in_time_is_another_message(self):
+        # "continue" said again after a /clear: the older bubble's Rewind must not cut at the newer one
+        msgs = rewind.scan(self.path)
+        self.assertIsNone(rewind.find(msgs, "hello", TS(T3)))
+        self.assertEqual(rewind.find(msgs, "hello", TS(T1) + 60), 1)
+        self.assertEqual(rewind.find([(5, "x", None)], "x", TS(T3)), 5)   # no time recorded: taken, as before
+        self.assertEqual(rewind.find([(5, "x", None), (9, "x", TS(T3) + 1)], "x", TS(T3)), 9)   # but behind a timed one
 
     def test_a_big_conversation_is_not_held_in_memory(self):
         pad = dict(assistant("a"), pad="x" * 8000)
@@ -93,7 +112,8 @@ class TestRewind(unittest.TestCase):
         tracemalloc.start()
         try:
             msgs = rewind.scan(big)
-            rewind.cut(big, 3001, "new", open(os.devnull, "w"))
+            with open(os.devnull, "w") as sink:
+                rewind.cut(big, 3001, "new", sink)
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
@@ -162,6 +182,20 @@ class TestFork(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.post(session="s", prompt="continue", ts=TS(T3))
         self.assertEqual(os.listdir(self.d.name), ["old.jsonl"])
+
+    def test_an_oserror_from_starting_is_not_reported_as_a_write_failure(self):
+        self.grovy.start_session.side_effect = FileNotFoundError("tmux")   # not "can't write the new conversation"
+        with self.assertRaises(FileNotFoundError):
+            self.post(session="s", prompt="continue", ts=TS(T3))
+        self.assertEqual(os.listdir(self.d.name), ["old.jsonl"])
+
+    def test_a_lone_surrogate_in_your_message_does_not_fail_the_answer(self):
+        # the route answers in UTF-8: a message cut mid-emoji must not turn a started session into a 500
+        with open(self.path, "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in [RECS[0], RECS[1], user("go \ud83d", T2, "u9", "human"), RECS[4]]))
+        res = self.post(session="s", prompt="go \ud83d", ts=TS(T2))
+        res["text"].encode("utf-8")
+        self.assertEqual(res["name"], "s-rw")
 
     def test_a_prompt_the_event_log_cut_short_still_finds_its_message(self):
         long = "x" * 30000

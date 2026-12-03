@@ -17,6 +17,9 @@ import uuid
 MAX_BYTES = 200 << 20   # a bigger conversation is refused (it is read line by line, but the route has 30 s)
 # What grovyd's event log (core.clip) appends to a prompt over 20000 characters: the page's copy of it ends this way.
 CLIPPED = re.compile(r"\n… \[\d+ chars truncated\]\Z")
+# Seconds between the page's time for a message and the transcript's (about one in practice). A text said only farther
+# away is another message (a "yes" from before a /clear), not this one: better "not found" than the wrong cut.
+WINDOW = 120
 
 
 def human_text(rec):
@@ -62,23 +65,33 @@ def scan(path):
 
 
 def find(msgs, prompt, ts):
-    """Line number of your message with this text nearest in time to ts, or None. A prompt the event log cut short
-    (it ends with CLIPPED) matches the messages that start with what is left of it."""
+    """Line number of your message with this text nearest in time to ts (and within WINDOW of it), or None. A prompt
+    the event log cut short (it ends with CLIPPED) matches the messages that start with what is left of it. A record
+    with no time can't be told apart: it is taken, behind any that has one."""
     clipped = CLIPPED.search(prompt)
     want = (prompt[:clipped.start()] if clipped else prompt).strip()
     best = None
     for n, t, at in msgs:
         if not (t.strip().startswith(want) if clipped else t.strip() == want):
             continue
-        d = abs((at or 0) - ts)
+        d = WINDOW if at is None else abs(at - ts)
+        if d > WINDOW:
+            continue
         if best is None or d < best[0]:
             best = (d, n)
     return best and best[1]
 
 
+def counts(rec):
+    """Whether Store.create would count this record as a message: it only lists (so only resumes) a conversation that
+    has one of yours, and not a `<command-name>`-style wrapper, a meta record or a tool result."""
+    t = (human_text(rec) or "").strip()
+    return bool(t) and not t.startswith("<")
+
+
 def cut(src, n, sid, out):
     """Write the lines of `src` before line n to the open file `out` as the new conversation `sid`, one line at a time.
-    Returns whether any message of yours or answer of Claude's was written (False: nothing to rewind to)."""
+    Returns whether a message of yours was written (False: nothing to rewind to, and Store.create would refuse it)."""
     kept = False
     with open(src, encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
@@ -90,9 +103,10 @@ def cut(src, n, sid, out):
                 continue
             if not isinstance(rec, dict):
                 continue
-            if rec.get("sessionId"):
-                rec["sessionId"] = sid
-            kept = kept or rec.get("type") in ("user", "assistant")
+            for k in ("sessionId", "session_id"):   # (Claude writes both, on messages, attachments and system records)
+                if rec.get(k):
+                    rec[k] = sid
+            kept = kept or counts(rec)
             # ASCII-escaped: a lone surrogate (\ud83d, from text cut mid-emoji) parses fine but can't be written as UTF-8
             out.write(json.dumps(rec) + "\n")
     return kept
@@ -121,8 +135,11 @@ def setup(grovy):
         dst = os.path.join(os.path.dirname(conv["path"]), sid + ".jsonl")
         started = False
         try:
-            with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-                kept = cut(conv["path"], n, sid, f)   # private, like Claude's own transcripts
+            try:
+                with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+                    kept = cut(conv["path"], n, sid, f)   # private, like Claude's own transcripts
+            except OSError as e:   # (only the writing: an OSError from starting the session is not "can't write")
+                return 500, {"error": f"can't write the new conversation: {e}"}
             if not kept:
                 return 409, {"error": "nothing comes before that message: start a new session instead"}
             stem = session[:26] + "-rw"
@@ -132,8 +149,6 @@ def setup(grovy):
                 if code != 409 or not str(msg).startswith(f"the name {name} is taken"):   # (not any 409 that mentions it)
                     break
             started = code == 200
-        except OSError as e:
-            code, msg = 500, f"can't write the new conversation: {e}"
         finally:
             if not started:   # no session came of it (or something raised): leave no stray conversation behind
                 try:
@@ -142,4 +157,6 @@ def setup(grovy):
                     pass
         if not started:
             return code, {"error": msg}
-        return {"name": name, "text": next(t for m, t, _ in msgs if m == n)}   # the whole message: the page's copy may be cut short
+        # the whole message (the page's copy may be cut short); a lone surrogate (text cut mid-emoji) can't go in the answer
+        text = next(t for m, t, _ in msgs if m == n)
+        return {"name": name, "text": text.encode("utf-8", "replace").decode("utf-8")}
