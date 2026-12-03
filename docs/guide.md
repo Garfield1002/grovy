@@ -48,7 +48,7 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
   switches by hand.
 - **Formatting:** type markdown (`**bold**`, `*italic*`, `` `code` ``, `> quote`, lists) and the message box shows it
   as you type; your messages show it formatted too.
-- **Attachments:** tap the paperclip in the empty message box to send photos or files; Claude gets them as files it
+- **Attachments:** tap the paperclip in the message box (or paste a copied picture) to send photos or files; Claude gets them as files it
   can open (kept for 7 days). Photos show in your message.
 - **Voice mode:** ⋯ → Voice mode in a session lets you talk to Claude hands-free: say your message, end with "send",
   and grovy reads the reply aloud, then listens again. Say "more", "repeat", "scratch that" or "voice off".
