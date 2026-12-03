@@ -21,6 +21,14 @@ def env(name, default=None):
     return default if v is None else v
 
 
+def trunk_only():
+    """A trunk-only install: no sessions of its own, only other machines' (grovylib/trunk.py). GROVY_TRUNK_ONLY=1 (0:
+    not, whatever the file says), else the file `trunk-only` in the config folder, which `grovy setup` writes so the CLI
+    and the daemon agree."""
+    v = env("TRUNK_ONLY")
+    return v == "1" if v else os.path.exists(os.path.join(config_dir(), "trunk-only"))
+
+
 def env_int(name, default):
     try:
         return int(env(name, default))

@@ -142,6 +142,9 @@ def plan(record, systemd, state_existed=True):
         ours = False
     if ours:
         steps.append((f"remove the tab completion {tui.short(comp)}", lambda: os.unlink(comp)))
+    marker = os.path.join(core.home_env() or record.get("home") or core.config_dir(), "trunk-only")   # as _run's home
+    if record.get("trunk_only") and os.path.exists(marker):
+        steps.append(("remove the gateway marker (trunk-only)", lambda: os.unlink(marker)))
     # 3. linger: only undone when setup turned it on
     if record.get("linger"):
         steps.append(("turn linger off (setup turned it on)", _linger_off))

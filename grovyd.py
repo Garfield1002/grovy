@@ -28,8 +28,15 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, newproject, notify, oom, pages, peers, plugins, projects, terminal, tls, tmuxctl, update
-from grovylib.store import Store
+from grovylib import appearance, client, core, notify, pages, peers, plugins, tls
+
+TRUNK_ONLY = core.trunk_only()   # a gateway to other machines' sessions: none of its own (grovylib/trunk.py)
+if TRUNK_ONLY:   # nothing that could start or touch a session is imported: there is nothing to reach
+    from grovylib.trunk import TrunkStore, refuse
+    claude = commands = newproject = oom = projects = terminal = tmuxctl = update = Store = None
+else:
+    from grovylib import claude, commands, newproject, oom, projects, terminal, tmuxctl, update
+    from grovylib.store import Store
 
 
 MAX_BODY = 256 * 1024
@@ -51,6 +58,12 @@ class SockHandler(socketserver.StreamRequestHandler):
         except (ValueError, OSError):
             return
         t = msg.get("type") if isinstance(msg, dict) else None
+        if TRUNK_ONLY and t not in ("status", "peers"):   # hooks, pages, live cards...: there are no sessions here
+            try:
+                self._reply(refuse()[1])
+            except OSError:
+                pass
+            return
         if t == "hook":
             name, payload = msg.get("session") or msg.get("ccs"), msg.get("event")
             if not core.valid_name(name) or not isinstance(payload, dict):
@@ -70,7 +83,8 @@ class SockHandler(socketserver.StreamRequestHandler):
         elif t == "status":
             self._reply({"sessions": {s["name"]: s for s in store.list_sessions()}, "url": self.server.url,
                          "tls": self.server.tls_cert,
-                         "claude": shutil.which(claude.claude_cmd()), "pid": os.getpid()})
+                         "claude": None if TRUNK_ONLY else shutil.which(claude.claude_cmd()),
+                         **TRUNK_FLAG, "pid": os.getpid()})
         elif t == "refresh":
             store.reconcile()
         elif t == "peers":   # `grovy peer ls`
@@ -212,6 +226,13 @@ def plugins_on():
 
 
 PLUGIN_PATH = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")   # a plugin's own routes (grovylib/plugins.py)
+
+# A trunk-only daemon (grovylib/trunk.py) answers only these (a peer's own routes are proxied before this is asked):
+# the page, the session list and its live stream, the page list, settings, and the push plugin. Anything else is refused.
+TRUNK_FLAG = {"trunk_only": True} if TRUNK_ONLY else {}   # only a gateway adds it: no change for everyone else
+TRUNK_GET = {"/", "/api/sessions", "/api/events", "/api/pages"}
+TRUNK_CANNED = {"/api/permissions": {"permissions": []}, "/api/update": {"enabled": False}}   # asked by every page
+TRUNK_POST = {"/api/client-error", "/api/login-link", "/api/extensions", "/api/theme", "/api/restart"}
 
 
 HOST_PAGE = (b"<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -547,6 +568,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             got = store.peers.handle_get(path, url.query, self.headers.get("X-Grovy") == "1")
             if got:
                 return self._peer_reply(got)
+        if TRUNK_ONLY and path not in TRUNK_GET and not PLUGIN_PATH.fullmatch(path):   # nothing local to show
+            return self._send(200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else self._send(*refuse())
         if path == "/":
             self.server.refresh_index()
             index, csp = self.server.page   # one read: a reload in between can't pair a page with another's CSP
@@ -560,8 +583,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             if store.peers:   # other machines' sessions too, and whether each is reachable
                 return self._send(200, {"sessions": store.peers.merge_sessions(store.list_sessions()), "now": time.time(),
                                         "host": socket.gethostname().split(".")[0],
-                                        "peers": store.peers.status()["peers"]})
-            return self._send(200, {"sessions": store.list_sessions(), "now": time.time()})
+                                        "peers": store.peers.status()["peers"], **TRUNK_FLAG})
+            return self._send(200, {"sessions": store.list_sessions(), "now": time.time(), **TRUNK_FLAG})
         if path == "/api/permissions":
             return self._send(200, {"permissions": store.permissions()})
         if path == "/api/events":
@@ -783,6 +806,8 @@ class Http(http.server.BaseHTTPRequestHandler):
                 if n < 0:
                     return self._err(400, "bad Content-Length")
                 return self._send(*target[0].upload(target[1], self.headers.get("X-Filename", ""), self.rfile.read, n))
+        if TRUNK_ONLY:
+            return self._send(*refuse())
         if not core.valid_name(name):
             return self._err(404, "no such session")
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
@@ -797,6 +822,8 @@ class Http(http.server.BaseHTTPRequestHandler):
 
     def _report_shot(self):
         self.close_connection = True   # an error leaves the body unread
+        if TRUNK_ONLY:
+            return self._send(*refuse())
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
             return self._err(415, "Content-Type must be application/octet-stream")
         try:
@@ -810,6 +837,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         """A New issue's attachment (no session yet): staged in the shared attachments folder, named by absolute
         path in the issue's first message. Hub only; no peer proxy (New issue works on the hub)."""
         self.close_connection = True   # an error leaves the body unread
+        if TRUNK_ONLY:
+            return self._send(*refuse())
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
             return self._err(415, "Content-Type must be application/octet-stream")
         try:
@@ -828,6 +857,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             got = store.peers.handle_post(path, body, rid if REQ_ID_RE.fullmatch(rid) else None)
             if got:
                 return got
+        if TRUNK_ONLY and path not in TRUNK_POST and not PLUGIN_PATH.fullmatch(path):
+            return (200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else refuse()
         wrap = lambda code, res: (code, {"status": res} if code == 200 else {"error": res})  # noqa: E731
         m = re.fullmatch(r"/api/sessions/([^/]+)/prompts", path)
         if m and core.valid_name(m.group(1)):
@@ -921,6 +952,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         """A terminal on a session (name None: a login shell), for `grovy attach`/`grovy shell` from another machine:
         only with GROVY_TERMINAL=on, only from a client that sends the Upgrade header (a browser page can't), then
         relayed until either side ends it."""
+        if TRUNK_ONLY:
+            return self._send(*refuse())
         if not terminal.enabled():
             return self._err(403, "the terminal is off on this computer (its grovy setup, or GROVY_TERMINAL=on)")
         if self.headers.get("X-Grovy") != "1" or self.headers.get("Upgrade") != terminal.UPGRADE:
@@ -1033,7 +1066,8 @@ def restart_in_place(httpd, delay=0.5, execv=os.execv):
         httpd.stopping = True
         st = httpd.store
         try:
-            st.flush_live()
+            if not TRUNK_ONLY:
+                st.flush_live()
         except Exception:
             pass
         print("grovyd: restarting (asked from the page)", file=sys.stderr, flush=True)
@@ -1169,7 +1203,8 @@ def serve(bind, port):
     notifier = None
     if core.env("NOTIFY_CMD"):
         notifier = notify.Notifier(core.env("NOTIFY_CMD"), core.env("PUBLIC_URL"))
-    st = Store(sdir, notifier=notifier, oom=oom.OomGuard() if oom.OomGuard.available() else None)
+    st = TrunkStore(sdir, notifier=notifier) if TRUNK_ONLY else \
+        Store(sdir, notifier=notifier, oom=oom.OomGuard() if oom.OomGuard.available() else None)
 
     sp = core.sock_path()
     if os.path.exists(sp):
@@ -1203,12 +1238,13 @@ def serve(bind, port):
 
     st.peers = peers.Peers(st)
     st.peers.reload()   # other machines' grovy, from ~/.config/grovy/peers.json (none: nothing changes)
-    st.reconcile()
+    if not TRUNK_ONLY:
+        st.reconcile()
     threading.Thread(target=sock.serve_forever, daemon=True).start()
 
     def load_plugins():   # once the sockets are up (and this is the only daemon): plugins never delay hooks or the page
         try:
-            st.plugins = plugins.Plugins(st, builtin=plugins.BUILTIN_DIR).load()
+            st.plugins = plugins.Plugins(st, builtin=plugins.BUILTIN_DIR, only=("push",) if TRUNK_ONLY else None).load()
         except Exception as e:   # never leave st.plugins None: its routes would answer "still loading" for good
             print(f"grovyd: plugins failed to load: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             st.plugins = plugins.Plugins(st, folder="/nonexistent")
@@ -1219,8 +1255,9 @@ def serve(bind, port):
         while True:
             time.sleep(RECONCILE_EVERY)
             try:
-                st.reconcile()
-                st.flush_live()
+                if not TRUNK_ONLY:
+                    st.reconcile()
+                    st.flush_live()
             except Exception as e:  # keep the daemon alive; surface the problem
                 print(f"grovyd: reconcile error: {e}", file=sys.stderr)
             try:
@@ -1232,7 +1269,8 @@ def serve(bind, port):
             except Exception as e:
                 print(f"grovyd: HTTPS certificate reload error: {e}", file=sys.stderr)
             try:
-                update.check_for_update()   # ask GitHub for the newest tag, at most once a day (opt-out: GROVY_UPDATE_CHECK=off)
+                if not TRUNK_ONLY:
+                    update.check_for_update()   # ask GitHub for the newest tag, at most once a day (opt-out: GROVY_UPDATE_CHECK=off)
             except Exception as e:
                 print(f"grovyd: update check error: {e}", file=sys.stderr)
 
@@ -1243,7 +1281,8 @@ def serve(bind, port):
             time.sleep(STEPS_EVERY)
             st.tail_steps()
 
-    threading.Thread(target=tail, name="grovy-steps", daemon=True).start()
+    if not TRUNK_ONLY:
+        threading.Thread(target=tail, name="grovy-steps", daemon=True).start()
     if not loopback and not httpd.enforce:
         print("grovyd: WARNING: listening beyond loopback with GROVY_AUTH=off; anyone on the network can use grovy",
               file=sys.stderr)

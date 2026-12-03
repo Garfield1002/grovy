@@ -14,6 +14,8 @@ Setup asks a few questions (use arrow keys and enter), then shows everything it 
 
 * **Trunk or graft.** A *trunk* is a grovy of its own: pick it unless you already have grovy on another machine. A
   *graft* (worker) joins this computer to that trunk instead (see [Another computer](#another-computer)).
+* **Gateway.** A trunk that runs no sessions itself, for a tiny always-on server: no tmux and no Claude Code needed. It
+  only shows the grafts' sessions (see [A gateway](#a-gateway)).
 * **Who can reach it.** "This computer only" is the default; to use grovy from your phone, pick your VPN or local
   network. The port is checked, and a free one suggested if 7333 is taken.
 * **HTTPS**, if other devices can reach it: off by default (it means installing a certificate on each device;
@@ -58,6 +60,14 @@ with a small "pc" label, and ＋ asks which machine to start on.
    an address), checks it, and asks this computer's name there. It then makes a key just for the connection, adds it
    on the trunk (your usual ssh login, once; a password is fine), and runs the connection as a service that
    reconnects by itself. It ends by checking that the trunk sees the PC.
+
+### A gateway
+
+Pick **Gateway** (or `grovy setup --trunk-only`) on a small server that only needs to be the one place your phone opens:
+it needs just Python 3.11, no tmux and no Claude Code, and it can never start a session of its own (every route that
+would answers "trunk-only"). Add your runners as grafts, as above; "New session" then starts on one of them. Notifications
+still come from it. Serve HTTPS with your own certificate (`GROVY_TLS_CERT`, `GROVY_TLS_KEY`, e.g. from `tailscale cert`).
+Running `grovy setup` again and picking Trunk turns it back into a normal one.
 
 **Mind the key:** the trunk only lets that key keep the connection (no shell, no other commands), but treat the PC as
 trusted all the same: details in [`DESIGN.md`](DESIGN.md) ("Other machines").

@@ -233,9 +233,10 @@ class Cmd:
 
 
 class Plugins:
-    def __init__(self, store, folder=None, builtin=None):
+    def __init__(self, store, folder=None, builtin=None, only=None):
         self.store = store
         self.folder = folder or os.path.join(core.config_dir(), "plugins")
+        self.only = only   # a trunk-only daemon loads just these built-ins, never the user's (they act on local sessions)
         self.builtin = builtin   # grovyd passes BUILTIN_DIR; None loads only the user's (as the tests do)
         self.handlers = {e: [] for e in EVENTS}
         self.routes = {}
@@ -252,9 +253,10 @@ class Plugins:
     def load(self):
         if core.env("PLUGINS", "1") == "0":
             return self
-        mine = _scripts(self.folder)
+        mine = {} if self.only else _scripts(self.folder)
         # built-in ones first (unless replaced by one of the user's), then the user's, each in file-name order
-        builtin = _scripts(self.builtin) if self.builtin else {}
+        builtin = {f: p for f, p in (_scripts(self.builtin) if self.builtin else {}).items()
+                   if self.only is None or f[:-3] in self.only}
         taken = {_modname(f) for f in mine}   # a user's a-b.py also replaces a built-in a_b.py (same module name)
         files = sorted((f, p) for f, p in builtin.items() if _modname(f) not in taken) + sorted(mine.items())
         modules = {}

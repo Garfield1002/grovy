@@ -30,6 +30,8 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **PR badge:** a badge beside a session's status shows its branch's PR and state; tap it to open the PR. [guide →](docs/guide.md#projects-and-git)
 - **GitHub pull requests:** an inbox of PRs waiting on you; read the checks and diff, comment on lines, approve and merge from your phone, or have Claude draft the review for you to post. [guide →](docs/guide.md#projects-and-git)
 - **Overleaf:** sync the session's folder with an Overleaf project over git — Pull and Push from your phone, edit and review the `.tex` files; your token stays with git, never grovy.
+- **Gateway:** a tiny server that only shows your other machines' sessions, with no tmux or Claude Code on it.
+  [gateway →](docs/setup.md#a-gateway)
 - **Several machines, one page:** your PC's sessions next to your server's, over SSH, no open port.
   [another computer →](docs/setup.md#another-computer)
 - **Notifications** when a session needs you, finishes or fails.

@@ -2710,12 +2710,16 @@ function palette() {
 }
 
 async function newSession(state = {}) {
-  let folders = [], taken = new Set(), machines = [], host = "";
+  let folders = [], taken = new Set(), machines = [], host = "", trunkOnly = false;
   const machine = state.machine || null;   // null: this machine; else a peer's name (its sessions are "pc:NAME")
   const on = machine ? "peer=" + encodeURIComponent(machine) : "";
   try {
     const all = await api("/api/sessions");
-    machines = all.peers || []; host = all.host || "this machine";
+    machines = all.peers || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
+    if (all.trunk_only && !machine) {   // a trunk-only grovy has no sessions of its own: start one on a connected machine
+      if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner).");
+      return newSession({...state, machine: (machines.find(m => m.state === "online") || machines[0]).name});
+    }
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
     // an extension's folder step (worktrees) offers a repository's linked worktrees itself: hide them from this list,
     // but only for this machine's, whose step runs (a peer's are listed as before)
@@ -2790,7 +2794,7 @@ async function newSession(state = {}) {
   valid(); if (picked) loadConvs();
   const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m}); };
   const where = machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
-    h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
+    trunkOnly ? null : h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
       m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,

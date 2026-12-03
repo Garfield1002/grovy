@@ -82,22 +82,24 @@ def welcome():
              f"{tui.short(core.config_dir())}. grovy cleanup undoes all of it.")
 
 
-def checks():
-    """Python, tmux and claude, before anything is asked. Exits with what to install if one is missing."""
+def checks(sessions=True):
+    """Python, tmux and claude. Exits with what to install if one is missing. A trunk-only install (sessions=False)
+    never runs Claude, so it needs neither tmux nor claude."""
     bad = []
     if sys.version_info >= (3, 11):
         tui.ok(f"python {sys.version.split()[0]}")
     else:
         bad.append(f"python 3.11 or newer (this is {sys.version.split()[0]})")
-    if shutil.which("tmux"):
-        tui.ok("tmux")
-    else:
-        bad.append("tmux (e.g. sudo apt install tmux, brew install tmux)")
-    c = shutil.which(claude.claude_cmd())
-    if c:
-        tui.ok(f"claude ({c})")
-    else:
-        bad.append(f"claude: {claude.claude_cmd()!r} is not on PATH (install Claude Code, or set GROVY_CLAUDE)")
+    if sessions:
+        if shutil.which("tmux"):
+            tui.ok("tmux")
+        else:
+            bad.append("tmux (e.g. sudo apt install tmux, brew install tmux)")
+        c = shutil.which(claude.claude_cmd())
+        if c:
+            tui.ok(f"claude ({c})")
+        else:
+            bad.append(f"claude: {claude.claude_cmd()!r} is not on PATH (install Claude Code, or set GROVY_CLAUDE)")
     for b in bad:
         tui.fail("missing: " + b)
     if bad:
@@ -109,7 +111,9 @@ def ask_role(rec):
         {"label": "Trunk", "value": "trunk", "hint": "(most people)", "detail": ["A new grovy, opened from a browser."]},
         {"label": "Graft", "value": "graft", "detail": ["Joins this computer to a trunk you already set up on another "
                                                         "machine. Needs ssh to it."]},
-    ], default=1 if rec.get("role") == "graft" else 0)
+        {"label": "Gateway", "value": "gateway", "detail": ["A trunk that runs no sessions itself, only shows the grafts' "
+                                                            "(no tmux or Claude Code needed): for a tiny always-on server."]},
+    ], default=1 if rec.get("role") == "graft" else 2 if rec.get("trunk_only") else 0)
 
 
 def ask_bind(rec):
@@ -170,7 +174,7 @@ def cert_names(bind):
 
 # --- the changes --------------------------------------------------------------------------------------------------
 
-def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False):
+def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False, trunk_only=False):
     """[(label, action)] for what has to change; empty if everything is already so. A graft's own grovy is planned
     the same way (on this computer only, without HTTPS), with role="graft"."""
     steps = []
@@ -209,6 +213,15 @@ def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False):
             for n in missing:
                 shutil.copyfile(os.path.join(core.HERE, "examples", n), os.path.join(core.config_dir(), n))
         steps.append((f"your grovy home {tui.short(core.config_dir())} (custom.css, custom.js) and a login token", do_files))
+    marker = os.path.join(core.config_dir(), "trunk-only")   # read by core.trunk_only(): the daemon and the CLI agree
+    if trunk_only and not os.path.exists(marker):
+        def do_marker():
+            os.makedirs(core.config_dir(), exist_ok=True)
+            open(marker, "w").close()
+        steps.append(("a gateway: this computer runs no sessions of its own (no tmux, no Claude Code)", do_marker))
+    elif not trunk_only and os.path.exists(marker):   # a graft too: its own grovy must run sessions
+        steps.append(("no longer a gateway: it runs sessions again", lambda: os.unlink(marker)))
+    mode_changed = bool(rec.get("trunk_only")) != bool(trunk_only)   # the daemon reads the marker once, when it starts
     if https:
         names = cert_names(bind)
         if not names:
@@ -239,7 +252,7 @@ def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False):
             steps.append(("enable the service for the next boot (a grovy daemon runs outside it now: stop it, then "
                           "systemctl --user start grovy)", lambda: (install.systemctl("daemon-reload", check=True),
                                                                      install.systemctl("enable", "grovy", check=True))))
-        elif current != unit or not active:
+        elif current != unit or not active or mode_changed:
             steps.append(("start grovy (running Claude sessions are not touched)",
                           lambda: (install.systemctl("daemon-reload", check=True),
                                    install.systemctl("enable", "grovy", check=True),
@@ -259,10 +272,11 @@ def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False):
             graft.leave(g, "now a trunk")
             install.update_record(graft=None)
         steps.append((f"stop the tunnel to {g.get('trunk') or 'the trunk'} and take this computer off it", do_leave))
-    if (old["bind"], old["port"], bool(old["https"]), bool(rec.get("terminal"))) != (bind, port, https, terminal) or \
-            rec.get("role") != role:
+    if (old["bind"], old["port"], bool(old["https"]), bool(rec.get("terminal")), bool(rec.get("trunk_only"))) != \
+            (bind, port, https, terminal, trunk_only) or rec.get("role") != role:
         steps.append((None,   # not shown: grovy's own note of the answers, for cleanup and the next setup
                       lambda: install.update_record(role=role, bind=bind, port=port, https=https, terminal=terminal,
+                                                    trunk_only=trunk_only,
                                                     **({"home": core.home_env()} if core.home_env() else {}))))
     return steps
 
@@ -302,11 +316,16 @@ def review_and_apply(title, steps, dry):
 
 # --- the end ------------------------------------------------------------------------------------------------------
 
-def finish_trunk(bind, port, systemd):
+def finish_trunk(bind, port, systemd, trunk_only=False):
     if not systemd:
         tui.say()
-        tui.warn("no systemd user session here: start grovy yourself, e.g. in tmux:")
-        tui.say(f"    tmux new -d -s grovyd 'GROVY_BIND={bind} GROVY_PORT={port} {os.path.join(core.HERE, 'grovy')} serve'")
+        run = f"GROVY_BIND={bind} GROVY_PORT={port} {os.path.join(core.HERE, 'grovy')} serve"
+        if trunk_only:   # no tmux on a gateway, necessarily
+            tui.warn("no systemd user session here: start grovy yourself, in whatever keeps it running:")
+            tui.say(f"    {run}")
+        else:
+            tui.warn("no systemd user session here: start grovy yourself, e.g. in tmux:")
+            tui.say(f"    tmux new -d -s grovyd '{run}'")
     for _ in range(50):
         if daemon_status():
             break
@@ -325,7 +344,7 @@ def finish_trunk(bind, port, systemd):
     if live.rstrip("/") not in (f"http://{bind}:{port}", f"https://{bind}:{port}"):   # e.g. a daemon outside the service
         tui.warn(f"the grovy running now listens on {live or 'something else'}, not {bind}:{port}: stop it, then "
                  "systemctl --user start grovy (sessions keep running)")
-        next_steps()
+        next_steps(trunk_only)
         return
     if all(install._is_local(b) for b in bases):
         tui.say(tui.paint("grovy is running on this computer only.", "bold"))
@@ -348,13 +367,16 @@ def finish_trunk(bind, port, systemd):
         if len(links) > 1:
             tui.note("  (grovy url lists every address)")
         install._login_warnings(bases, tok, ours)
-    next_steps()
+    next_steps(trunk_only)
 
 
-def next_steps():
+def next_steps(trunk_only=False):
     tui.say()
     tui.say(tui.paint("Next", "bold"))
-    tui.say("  • start a session: ＋ in the browser, or grovy new NAME FOLDER")
+    if trunk_only:   # it can't start a session itself (grovy new is refused here)
+        tui.say("  • show your machines' sessions: grovy setup on each of them, and pick Graft")
+    else:
+        tui.say("  • start a session: ＋ in the browser, or grovy new NAME FOLDER")
     tui.say("  • check everything: grovy doctor")
     tui.say("  • undo all of it: grovy cleanup")
 
@@ -378,7 +400,9 @@ def _setup(a):
     set_up = bool(rec.get("role")) or os.path.exists(UNIT)
     if a.port is not None and not 1 <= a.port <= 65535:
         core.die("--port: 1-65535")
-    flags = a.bind or a.port or a.role or a.trunk or a.name or a.https is not None or a.no_service
+    flags = a.bind or a.port or a.role or a.trunk_only or a.trunk or a.name or a.https is not None or a.no_service
+    if a.trunk_only and a.role == "graft":
+        core.die("--trunk-only and --role graft don't go together: a graft runs sessions, a gateway never does")
     welcome()
     if set_up and not flags and tui.interactive():
         tui.say()
@@ -392,16 +416,18 @@ def _setup(a):
             {"label": "Remove grovy", "value": "remove", "hint": "same as grovy cleanup"},
         ])
         if what == "link":
-            finish_trunk(rec.get("bind", "127.0.0.1"), rec.get("port", 7333), True)
+            finish_trunk(rec.get("bind", "127.0.0.1"), rec.get("port", 7333), True, bool(rec.get("trunk_only")))
             return 0
         if what == "remove":
             a.end_sessions = a.remove_home = False
             return cleanup.cmd_cleanup(a)
     total = 4
-    tui.step(1, total, "Checking what grovy needs")
-    checks()
-    tui.step(2, total, "Role")
-    role = a.role or ask_role(rec)
+    tui.step(1, total, "Role")
+    role = "trunk" if a.trunk_only else a.role or ask_role(rec)
+    trunk_only = a.trunk_only or role == "gateway"
+    role = "trunk" if trunk_only else role
+    tui.step(2, total, "Checking what grovy needs")
+    checks(sessions=not trunk_only)
     if role == "graft":
         return _setup_graft(a, rec, total)
     tui.step(3, total, "Network")
@@ -415,12 +441,12 @@ def _setup(a):
     https = a.https if a.https is not None else ask_https(bind, rec)
     systemd = not a.no_service and install.have_systemd()
     tui.step(4, total, "Review")
-    steps = plan_trunk(bind, port, https, systemd, rec)
-    if not review_and_apply("Ready to set up a trunk:", steps, a.dry_run):
+    steps = plan_trunk(bind, port, https, systemd, rec, trunk_only=trunk_only)
+    if not review_and_apply("Ready to set up a gateway:" if trunk_only else "Ready to set up a trunk:", steps, a.dry_run):
         return 0 if a.dry_run or tui.interactive() else 2
     if os.path.expanduser("~/.local/bin") not in os.environ.get("PATH", "").split(os.pathsep):
         tui.warn("~/.local/bin is not on your PATH; add it in your shell profile: export PATH=\"$HOME/.local/bin:$PATH\"")
-    finish_trunk(bind, port, systemd)
+    finish_trunk(bind, port, systemd, trunk_only)
     return 0
 
 
@@ -465,6 +491,8 @@ def _setup_graft(a, rec, total):
 def add_parser(sub):
     s = sub.add_parser("setup", help="guided install: the grovy command, the service, the login link (grovy cleanup undoes it)")
     s.add_argument("--role", choices=("trunk", "graft"), help="trunk: a grovy of its own (default); graft: join a trunk")
+    s.add_argument("--trunk-only", action="store_true", help="a trunk that runs no sessions itself (no tmux or Claude "
+                   "Code needed), only the grafts': for a tiny always-on server")
     s.add_argument("--trunk", help="graft: the trunk's ssh address (user@host, or a name from ~/.ssh/config)")
     s.add_argument("--name", help="graft: this computer's name on the trunk (default: its host name)")
     s.add_argument("--bind", help="address to listen on (asked if omitted)")

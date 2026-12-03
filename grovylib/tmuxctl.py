@@ -27,7 +27,10 @@ def tmux_name(name):
 def tmux_managed():
     """{grovy name: pane_id} for live tmux sessions carrying our @grovy marker AND owned by this state dir
     (@grovy_state; sessions predating that tag belong to the default dir). tmux is authoritative."""
-    r = tmux("list-panes", "-a", "-F", "#{session_name}\t#{@grovy}\t#{pane_id}\t#{@grovy_state}", check=False)
+    try:
+        r = tmux("list-panes", "-a", "-F", "#{session_name}\t#{@grovy}\t#{pane_id}\t#{@grovy_state}", check=False)
+    except FileNotFoundError:   # no tmux installed (a trunk-only gateway): no sessions
+        return {}
     if r.returncode != 0:  # no server running = no sessions
         return {}
     mine = os.path.realpath(core.state_dir())

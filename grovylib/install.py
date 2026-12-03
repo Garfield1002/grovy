@@ -97,12 +97,16 @@ def cmd_doctor(_):
     def info(text):
         print(f"  {tui.paint('·', 'dim')} {tui.paint(text, 'dim')}" if fancy else f"[info] {text}")
 
+    gateway = core.trunk_only()   # runs no sessions: needs neither tmux nor claude
     check("python >= 3.11", sys.version_info >= (3, 11), sys.version.split()[0])
-    t = shutil.which("tmux")
-    check("tmux", t, tmuxctl.tmux("-V").stdout.strip() if t else "not found")
-    c = shutil.which(claude.claude_cmd())
-    ver = subprocess.run([c, "--version"], capture_output=True, text=True).stdout.strip() if c else "not found"
-    check("claude", c, ver)
+    if gateway:
+        info("trunk-only: no sessions of its own, so no tmux or claude needed")
+    else:
+        t = shutil.which("tmux")
+        check("tmux", t, tmuxctl.tmux("-V").stdout.strip() if t else "not found")
+        c = shutil.which(claude.claude_cmd())
+        ver = subprocess.run([c, "--version"], capture_output=True, text=True).stdout.strip() if c else "not found"
+        check("claude", c, ver)
     sd = core.state_dir()
     check("state dir private", (os.stat(sd).st_mode & 0o077) == 0, sd)
     try:
@@ -124,7 +128,7 @@ def cmd_doctor(_):
         st = client.sock_request({"type": "status"})
         check("daemon socket", True, f"{len(st.get('sessions', {}))} session(s) known")
         check("daemon http", True, st.get("url", ""))
-        if "claude" in st:   # the daemon's PATH can differ from this shell's (systemd)
+        if "claude" in st and not st.get("trunk_only"):   # the daemon's PATH can differ from this shell's (systemd)
             check("daemon finds claude", st["claude"], st["claude"] or f"{claude.claude_cmd()!r} not on the daemon's PATH "
                   "(set PATH or GROVY_CLAUDE in its environment)")
     except (OSError, ValueError) as e:

@@ -854,11 +854,10 @@ class Peers:
     def merge_sessions(self, local):
         if not self.peers:
             return local
-        from .store import session_order
         out = list(local)
         for p in list(self.peers.values()):
             out += p.listed()
-        out.sort(key=session_order)
+        out.sort(key=states.session_order)
         return out
 
     def merge_pages(self, local):
