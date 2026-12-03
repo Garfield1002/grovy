@@ -520,8 +520,13 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   shell) or `isAsync`+`agentId` (a subagent) adds it at once, `SubagentStart` adds/refreshes a subagent (unnamed
   internal agents, `agent_type` "", are skipped), a subagent's `PostToolUse` sets its `last` tool and count (never
   re-adding one the list dropped), and a `<task-notification><task-id>X` or `<agent-message from="X">` prompt
-  removes X. **A `SubagentStop` doesn't mean the subagent is done**: it also fires when the subagent ends a turn to
-  wait on its own background shell, and the same id later fires `SubagentStart` again (verified). Only the list or
+  removes X. In the conversation a task notice is a card (`taskNode`): its `<summary>` with a status dot, and on tap
+  the `<result>`, any other tags (`<usage>`'s own tags as `key=value`) and the output file; the ids are hidden. Only
+  the tags around the `<result>` are fields (`taskFields`): the report may hold tags of its own, and a report over
+  `MAX_FIELD` is cut by `core.clip` so its `<result>` never closes (what was kept shows). A prompt with several
+  notices is one card each (`taskNotes`; limitation: only the first one's task leaves the background list, the next
+  `Stop` corrects it). One with no `summary`/`status` tag falls back to the plain report view. **A `SubagentStop`
+  doesn't mean the subagent is done**: it also fires when the subagent ends a turn to wait on its own background shell, and the same id later fires `SubagentStart` again (verified). Only the list or
   the report ends it. Malformed list entries still count (never hide running work); at most `MAX_TASKS`=50 are
   detailed. The list is cleared by `SessionStart` startup/resume and `SessionEnd`, and not shown once exited. The UI
   shows "idle · ● N running" (pill, session list and sidebar: a separate blue mark, the state dot stays green) and a collapsed strip above the message

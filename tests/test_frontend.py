@@ -75,6 +75,47 @@ class TestInlineMarkdown(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestTaskNotification(unittest.TestCase):
+    """index.html's taskFields() and taskNotes(): a task notice's tags become fields (shown as a card, not raw XML)."""
+    HEAD = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent done</summary>\n"
+
+    def run_js(self, call, text):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fns = "".join(re.search(rf"^function {n}\(text\) \{{.*?^\}}", src, re.S | re.M).group(0) + "\n"
+                      for n in ("taskNotes", "taskFields"))
+        out = subprocess.run(["node", "-e", fns + f"console.log(JSON.stringify({call}({json.dumps(text)})));"],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_fields(self):
+        text = ("<task-notification>\n<task-id>b1</task-id>\n<output-file>/tmp/x.output</output-file>\n"
+                "<status>completed</status>\n<summary>Background command \"suite\" completed</summary>\n</task-notification>")
+        self.assertEqual(self.run_js("taskFields", text), {"task-id": "b1", "output-file": "/tmp/x.output", "status": "completed",
+                                                            "summary": 'Background command "suite" completed'})
+
+    def test_the_report_may_hold_tags_of_its_own(self):
+        """A subagent's report that quotes <status>/<summary>/</result> must not replace the notice's own."""
+        f = self.run_js("taskFields", self.HEAD + "<result>see <status>failed</status> <summary>x</summary> and </result> here</result>\n"
+                        "<usage><total_tokens>9</total_tokens></usage>\n</task-notification>")
+        self.assertEqual((f["status"], f["summary"]), ("completed", "Agent done"))
+        self.assertEqual(f["result"], "see <status>failed</status> <summary>x</summary> and </result> here")
+        self.assertEqual(f["usage"], "<total_tokens>9</total_tokens>")
+
+    def test_a_report_cut_off_by_the_event_clip_keeps_what_was_kept(self):
+        """core.clip cuts a prompt over 20000 chars, so its <result> never closes: the report must still show."""
+        f = self.run_js("taskFields", self.HEAD + "<result>long <status>failed</status> report\n… [5 chars truncated]")
+        self.assertEqual((f["status"], f["summary"]), ("completed", "Agent done"))
+        self.assertEqual(f["result"], "long <status>failed</status> report\n… [5 chars truncated]")
+
+    def test_several_notices_in_one_prompt_are_split(self):
+        two = self.HEAD + "</task-notification>\n" + self.HEAD.replace("a1", "a2") + "</task-notification>\nRead the output file."
+        notes = self.run_js("taskNotes", two)
+        self.assertEqual([self.run_js("taskFields", n)["task-id"] for n in notes], ["a1", "a2"])
+        self.assertEqual(len(self.run_js("taskNotes", self.HEAD + "</task-notification>")), 1)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestRichBox(unittest.TestCase):
     """The message box's markdown-as-you-type (index.html richSegs), run in node."""
     def segs(self, *texts):

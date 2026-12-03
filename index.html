@@ -27,7 +27,7 @@ button { font:inherit; color:inherit; cursor:pointer; }
 /* tap targets aren't text: only what you'd copy or quote is selectable (long-pressing a card mustn't start a selection) */
 body { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
 .u, .a, .err, .perm pre, .diff, .path, .rc, .q .qt, .wg, .link, .hit .s, .kv2 span:last-child, input, textarea, #input, .field,
-#sheet.pane #sheetbody {
+.agent.task .ts, .agent.task .tf, #sheet.pane #sheetbody {
   -webkit-user-select:text; user-select:text; -webkit-touch-callout:default; }
 button, .u .st, .wg .lf { -webkit-user-select:none; user-select:none; }
 #quotesel { display:block; width:100%; margin:0 0 8px; min-height:42px; border-radius:12px; border:1px solid var(--busy);
@@ -136,6 +136,10 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 .a.collapsed .md { max-height:22em; overflow:hidden; -webkit-mask-image:linear-gradient(#000 70%, transparent); }
 .agent { border:1px solid var(--line); border-left:3px solid var(--mut); border-radius:10px; padding:8px 12px; margin:14px 0; }
 .agent .ah { font-size:13px; font-weight:650; color:var(--mut); margin-bottom:4px; }
+.agent.task .ts { display:flex; gap:8px; align-items:baseline; overflow-wrap:anywhere; }
+.agent.task .dot { flex:none; width:8px; height:8px; border-radius:50%; background:var(--mut); }
+.agent.task.ok .dot { background:var(--ok); } .agent.task.bad .dot { background:var(--bad); }
+.agent.task .tf { font:12px ui-monospace,monospace; color:var(--mut); word-break:break-all; margin-top:6px; }
 .agent.collapsed .a { max-height:7.5em; overflow:hidden; -webkit-mask-image:linear-gradient(#000 40%, transparent); }
 /* side question (/btw): off the record, so set apart from the thread with a dashed accent border */
 .side { border:1px dashed color-mix(in srgb, var(--busy) 50%, var(--line)); border-radius:12px; padding:10px 13px;
@@ -1028,7 +1032,8 @@ function jumpTo(quoted, from) {   // scroll to the message a quote came from, if
   const hit = needle && [...main.querySelectorAll(".a .md, .u")].reverse()
     .find(el => !el.contains(from) && !from.contains(el) && squashText(el.innerText || el.textContent).includes(needle));
   if (!hit) return say("The original isn't loaded: scroll up and tap \"Show earlier\" to load more.");
-  const box = hit.closest(".a, .u");
+  const box = hit.closest(".a, .u"), td = hit.closest(".td.hidden");
+  if (td) td.previousElementSibling.click();   // a task notice's report, folded: open it first (display:none can't scroll)
   box.scrollIntoView({block: "center", behavior: "smooth"});
   box.classList.remove("found"); void box.offsetWidth; box.classList.add("found");
 }
@@ -1095,7 +1100,43 @@ const SOURCE = {startup: "session started", resume: "session resumed", clear: "c
                 compact: "context compacted", fork: "session forked"};
 // Prompts Claude Code injects itself (they still fire UserPromptSubmit) start with a wrapper tag.
 const MACHINE = /^\s*<(agent-message|task-notification)\b/;
+function taskNotes(text) {   // one prompt can carry several notices: each is a card
+  return String(text).split(/(?=<task-notification>)/).filter(p => p.trim());
+}
+function taskFields(text) {   // a notice's flat <tag>value</tag> children -> {tag: value}
+  let s = String(text).replace(/^\s*<task-notification>/, ""), m;
+  const f = {}, re = /<([\w-]{1,40})>([\s\S]*?)<\/\1>/g, r = s.indexOf("<result>"), end = s.lastIndexOf("</result>");
+  if (r >= 0) {   // the report has tags of its own and may be cut off (core.clip): only the tags around it are fields
+    f.result = s.slice(r + 8, end > r ? end : s.length).trim();
+    s = s.slice(0, r) + (end > r ? s.slice(end + 9) : "");
+  }
+  while ((m = re.exec(s))) f[m[1]] = m[2].trim();
+  return f;
+}
+function taskNode(text) {   // a task notice: one summary line with its status; result and output file on tap
+  const f = taskFields(text), st = (f.status || "").toLowerCase();
+  const tone = st === "completed" ? "ok" : /fail|error|kill|stop/.test(st) ? "bad" : "";
+  const hidden = new Set(["task-id", "tool-use-id", "summary", "status", "result", "output-file"]);
+  const extra = Object.keys(f).filter(k => !hidden.has(k))   // (<usage>'s own tags read as "key=value")
+    .map(k => k + ": " + f[k].replace(/<([\w-]{1,40})>([^<]*)<\/\1>/g, "$1=$2 ").trim()).join("\n");
+  const body = [f.result, extra].filter(Boolean).join("\n\n");
+  const det = h("div", {class: "td hidden"}, ...(body ? [h("div", {class: "a"}, md(body))] : []),
+    ...(f["output-file"] ? [h("div", {class: "tf"}, f["output-file"])] : []));
+  const el = h("div", {class: "agent task " + tone}, h("div", {class: "ah"}, "⚙ Task notification"),
+    h("div", {class: "ts"}, h("span", {class: "dot"}), f.summary || st || "finished"));
+  const btn = h("button", {class: "more", "aria-expanded": "false"}, "Show details");
+  btn.onclick = () => { const open = det.classList.toggle("hidden") === false;
+    btn.setAttribute("aria-expanded", String(open)); btn.textContent = open ? "Hide" : "Show details"; };
+  if (body || f["output-file"]) el.append(btn, det);
+  el._ctx = () => [...(el.contains(btn) ? [press(btn, btn.textContent === "Hide" ? "Hide details" : "Show details")] : []),
+    {label: "Copy", run: () => copyQuiet(body || f.summary || "")}, {label: "Quote", run: () => quoteInto(body || f.summary || "", "Claude")}];
+  return el;
+}
 function machineNode(kind, text) {
+  if (kind === "task-notification" && /<(summary|status)>/.test(text)) {
+    const notes = taskNotes(text);
+    return notes.length > 1 ? h("div", {}, ...notes.map(p => taskNode(p))) : taskNode(text);
+  }
   let body = String(text).replace(/^\s*<[^>]+>\s*/, "").replace(/<\/(agent-message|task-notification)>\s*$/, "");
   const i = body.indexOf("The report follows:");             // drop the harness preamble
   if (i >= 0) body = body.slice(i + "The report follows:".length);
