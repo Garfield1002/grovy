@@ -284,7 +284,16 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   start-up like `grovy.disable()`. The file is part of the page's reload check, so the next page load gets the change.
   It applies on reload only ("Reload to apply" shows while the switches differ from what's running), since an
   extension can't be undone live. One turned off in `custom.js` shows as such and can't be switched on here. Turning
-  off an extension whose daemon plugin stays on (git, push) only hides its page side.
+  off an extension whose daemon plugin stays on (git, push) only hides its page side. Some start off
+  (`appearance.DEFAULT_OFF`, now `idle`): switching one on is kept in `extensions-on.json`, and `extensions_off()` is
+  stored-off plus default-off minus switched-on. A plugin asks `grovy.extension_on(name)`.
+* **Idle** (`extensions/idle.js` + `plugins/idle.py`, off by default) auto-stops idle sessions. While the extension is
+  on, the plugin looks every 60 s and calls `Store.stop_if_quiet` for each local session (never `pc:` ones), which
+  re-checks under `Store.lock`: state `idle`/`error`, no background work, no pending request or question, no prompt in
+  flight, quiet for the timeout. It then kills the tmux session like Stop and records an "Idle stop" event. The timeout
+  (default 30, 1–1440 min) is `config.json` in the plugin's data dir (home menu → Idle timeout); an unusable file makes
+  the sweep wait, and nothing is stopped until the extension has been on for a whole timeout. Not counted as activity
+  (no hook): work Claude scheduled for later, an open terminal. A prompt sent during the kill is cut off.
 * **Themes** (⚙ → Theme, home menu) are CSS files: built-in ones in `themes/` in the grovy folder (`nature.css`), the
   user's in `~/.config/grovy/themes/NAME.css` (NAME `[a-z0-9][a-z0-9_-]{0,31}`; one with a built-in's name replaces
   it, unless it can't be used, e.g. a dangling link or a refused file: then the built-in shows; an empty file is used,

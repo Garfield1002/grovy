@@ -1189,6 +1189,7 @@ function eventNode(e, isLatestReply, turn) {
     case "Interrupted": return sysLine("■ interrupted from the phone");
     case "Renamed": return sysLine("renamed from " + (d.from || "?") + " to " + (d.to || "?"));
     case "Updated": return sysLine("updated from the phone, cutting off: " + (d.cut_off || []).join("; "));
+    case "Idle stop": return sysLine("stopped after being idle (" + (d.why || "auto-stop") + ")");
     case "Page": return pageCard(d.page, d.title || d.name, "page · version " + d.version);
     case "Live": return liveNode(d);
     case "Step": return stepNode(d);
