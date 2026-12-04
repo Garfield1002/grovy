@@ -20,10 +20,12 @@ PLAN_TOOL = "ExitPlanMode"
 # says what the user chose (never a fixed number: the options differ by version and mode).
 PLAN_QUESTION = "Would you like to proceed?"
 PLAN_CHOICES = {"auto": "use auto mode", "manual": "manually approve edits"}   # text of the option ("Yes, and use auto mode")
+PLAN_GONE_READS = 2   # consecutive screen reads without the dialog before a pressed option is believed
 PLAN_SETTLE = 3.0   # seconds a pressed plan option gets to make the dialog go away before we say it didn't take
-# Hook events of the main agent that prove it is past a pending ExitPlanMode (it blocks the turn): a tool finished or
-# is about to run, the turn ended. (A request for another tool is checked in open_permission.)
-PLAN_MOVED_ON = ("PreToolUse", "PostToolUse", "Stop", "StopFailure")
+# Hook events of the main agent that prove it is past a pending ExitPlanMode (it blocks the turn): a tool finished,
+# the turn ended. (A request for another tool is checked in open_permission. PreToolUse isn't one: grovy doesn't
+# register that hook, `claude.HOOK_EVENTS`, so it never arrives.)
+PLAN_MOVED_ON = ("PostToolUse", "Stop", "StopFailure")
 MESSAGE_MAX = 2000  # characters of feedback a phone may attach to a deny
 
 # Sent to Claude when the phone doesn't decide in time and the fallback is "park": decline, don't work around
@@ -150,7 +152,8 @@ class Permissions:
                 return 400, "a plan can't be allowed this way: approve it with the plan card (plan-mode extension) or in the terminal, or reject it"
             elif decision == "deny" and isinstance(message, str) and message.strip():
                 # the user's own words (e.g. plan feedback); capped, and never an approval
-                feedback = message.strip()[:MESSAGE_MAX]
+                # (a lone surrogate, e.g. from a pair cut in two by the phone, would make the event log's write fail)
+                feedback = message.strip()[:MESSAGE_MAX].encode("utf-8", "replace").decode("utf-8")
                 reply["message"] = "The user rejected this from their phone: " + feedback
             p["_message"] = feedback
             p["status"], p["decision"], p["_reply"] = "deciding", decision, reply
@@ -162,7 +165,7 @@ class Permissions:
         """Approve a plan from the phone: press the number of the option, found on the screen, in the terminal dialog
         that is open while the ExitPlanMode hook waits, then close the request (no opinion; the dialog was answered).
         Presses nothing unless the dialog is on screen with exactly one option saying what was chosen."""
-        if choice not in PLAN_CHOICES:
+        if not isinstance(choice, str) or choice not in PLAN_CHOICES:   # (a JSON list/object would be unhashable)
             return 400, "choice must be " + " or ".join(PLAN_CHOICES)
         def check():   # the request, or the error; called with the lock held
             p = self.perms.get(pid)
@@ -199,16 +202,17 @@ class Permissions:
             self._record(name, "PlanChoice", {"id": pid, "choice": choice})
         # The press is only believed once the dialog is gone: Claude Code's dialogs drop keys for a moment after they
         # open. Looked at outside the lock (tmux calls); the request stays pending (and answerable) until then.
-        deadline = time.monotonic() + PLAN_SETTLE
-        while True:
+        # Two reads in a row without the dialog: one capture can be a redraw in between, and a single "gone" would then
+        # be taken for an approval (the screen is all we have to go on, so it has to hold still).
+        deadline, gone = time.monotonic() + PLAN_SETTLE, 0
+        while gone < PLAN_GONE_READS and time.monotonic() < deadline:
             try:
-                gone = plan_option(self.screen(name), choice) is None
+                gone = gone + 1 if plan_option(self.screen(name), choice) is None else 0
             except Exception:
-                gone = False
-            if gone or time.monotonic() >= deadline:
-                break
-            time.sleep(0.2)
-        if not gone:
+                gone = 0
+            if gone < PLAN_GONE_READS:
+                time.sleep(0.2)
+        if gone < PLAN_GONE_READS:
             return 409, "the terminal didn't take it: tap again, or answer it in the terminal"
         with self.lock:
             p, err = check()

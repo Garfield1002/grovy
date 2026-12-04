@@ -66,6 +66,8 @@ class TestPermissions(StoreCase):
         bash = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
         p, t, res, keys = self.plan()   # (a Bash request opened after the plan would close it as stale: see below)
         self.assertEqual(self.store.choose_plan(p["id"], "yolo")[0], 400)
+        for odd in (["auto"], {"auto": 1}, None, 1):                             # JSON of any shape: 400, never a TypeError
+            self.assertEqual(self.store.choose_plan(p["id"], odd)[0], 400, odd)
         self.assertEqual(self.store.choose_plan(bash["id"], "auto")[0], 400)     # only a plan
         self.assertEqual(self.store.choose_plan("0" * 32, "auto")[0], 404)
         self.assertEqual(keys, [])
@@ -122,10 +124,26 @@ class TestPermissions(StoreCase):
         t.join(5)
         self.assertEqual(self.store.sessions["a"]["state"], "working")
 
+    def test_one_read_without_the_dialog_is_not_an_approval(self):
+        """A single capture without the dialog can be a redraw: the request closes only after two in a row."""
+        p, t, res, keys = self.plan()
+        reads = []
+        self.store.key = lambda n, k: keys.append((n, k))
+        # after the key: dialog, gone, dialog again (a redraw), then gone for good
+        script = iter([self.DIALOG, self.DIALOG, "❯ \n", self.DIALOG] + ["❯ \n"] * 20)
+        self.store.screen = lambda n: (reads.append(1), next(script))[1]
+        with mock.patch.object(perms, "PLAN_SETTLE", 5):
+            self.assertEqual(self.store.choose_plan(p["id"], "manual")[0], 200)
+        self.assertEqual(keys, [("a", "2")])
+        # 2 reads before the key, then: gone (1), dialog again (reset), gone (1), gone (2) = believed. A single "gone"
+        # (the old rule) would have stopped after 3 reads in total.
+        self.assertEqual(len(reads), 2 + 4)
+        t.join(5)
+
     def test_a_plan_approved_in_the_terminal_does_not_stay_pending(self):
         """Verified with Claude Code 2.1.325: approving the plan dialog in the terminal doesn't end the hook, so the
         phone's card would stay until the timeout. The main agent's next event closes it (no opinion, no approval)."""
-        for event in (ev("PostToolUse", tool_name="Edit"), ev("PreToolUse", tool_name="Edit"), ev("Stop")):
+        for event in (ev("PostToolUse", tool_name="Edit"), ev("Stop"), ev("StopFailure", error="x")):
             self.store.perms.clear()
             p, t, res, keys = self.plan()
             self.store.ingest("a", event)
@@ -141,7 +159,9 @@ class TestPermissions(StoreCase):
 
     def test_a_subagent_or_another_plan_does_not_close_a_pending_plan(self):
         p, t, res, keys = self.plan()
-        self.store.ingest("a", ev("PreToolUse", tool_name="Read", agent_id="sub1", agent_type="Explore"))
+        self.store.ingest("a", ev("Stop", agent_id="sub1", agent_type="Explore"))   # (only with GROVY_SUBAGENT_HOOKS=1)
+        self.assertNotIn("PreToolUse", claude.HOOK_EVENTS)   # never forwarded: it must not be what closes a stale plan
+        self.assertNotIn("PreToolUse", perms.PLAN_MOVED_ON)
         self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", agent_id="sub1", tool_input={"command": "ls"}))
         self.assertEqual(p["status"], "pending")
         self.store.decide(p["id"], "deny")
@@ -184,6 +204,17 @@ class TestPermissions(StoreCase):
         t.join(5)
         r = [e for e in self.store.events["a"] if e["type"] == "PermissionResult"][-1]
         self.assertEqual(r["data"]["message"], "use a queue")
+
+    def test_feedback_with_a_lone_surrogate_still_logs(self):
+        """A pair cut in two by the phone's slice() arrives as a lone surrogate; the event log is written as UTF-8, so
+        it must not get that far (the result line would otherwise fail to be recorded)."""
+        p, t, res, keys = self.plan()
+        self.assertEqual(self.store.decide(p["id"], "deny", message="use a queue \ud83d")[0], 200)
+        t.join(5)
+        self.assertEqual(p["status"], "delivered")
+        res["reply"]["message"].encode("utf-8")
+        r = [e for e in self.store.events["a"] if e["type"] == "PermissionResult"][-1]
+        json.dumps(r, ensure_ascii=False).encode("utf-8")
 
     def test_feedback_never_approves(self):
         p, t, res, peer = self.open_and_wait(ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))

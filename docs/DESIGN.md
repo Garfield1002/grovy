@@ -496,17 +496,22 @@ truncated, so Approve is never offered for a plan not shown in full).
   answered in the terminal, so no stray digit reaches Claude's input. The screen is read twice: once outside the lock
   (to refuse early) and again under it right before the key, which must give the same number (a window of one tmux
   call remains between that read and the press). Only for a pending `ExitPlanMode` request of that session, under the
-  lock. The press is believed only once the dialog is **seen to go away** (polled outside the lock for up to
-  `perms.PLAN_SETTLE` = 3 s): Claude Code's dialogs drop keys for a moment after they open, and a dropped key leaves
-  the request pending, the session state untouched and a 409 ("tap again"). Then it closes the request as no-opinion
-  and sets the session `working` ("plan approved").
+  lock. The press is believed only once the dialog is **seen to go away on two reads in a row**
+  (`perms.PLAN_GONE_READS`, polled every 0.2 s outside the lock for up to `perms.PLAN_SETTLE` = 3 s; a read that shows
+  the dialog again starts the count over, so a redraw in between isn't an approval): Claude Code's dialogs drop keys
+  for a moment after they open, and a dropped key leaves the request pending, the session state untouched and a 409
+  ("tap again"). Then it closes the request as no-opinion and sets the session `working` ("plan approved").
+  Limitation: "the dialog is gone" is all the screen says. If the key landed on a follow-up dialog, that is taken for
+  an approval too (the next hook event corrects the state).
 * **A plan answered in the terminal.** Verified (2.1.325): Esc/No ends the hook ("hook went away"), but *approving* the
   dialog (in the terminal or by our key) does **not**, so the request would stay on the phone until the timeout and
   then be "declined". So `_expire_plans` closes a pending `ExitPlanMode` request, as no-opinion, when the **main
-  agent** (events carrying `agent_id` are ignored) shows it is past the dialog: a `PreToolUse`, `PostToolUse`, `Stop` or
-  `StopFailure` (`perms.PLAN_MOVED_ON`, from `_apply`), or a request for another tool (`open_permission`). It never
-  approves or denies anything; Claude has already moved on. Limitation: nothing closes it when no such event follows
-  (an approved plan that goes straight to waiting for you), so it can stay until the timeout. Limitation: Approve
+  agent** (events carrying `agent_id` are ignored) shows it is past the dialog: a `PostToolUse`, `Stop` or
+  `StopFailure` (`perms.PLAN_MOVED_ON`, from `_apply`; not `PreToolUse`, which grovy doesn't register), or a request
+  for another tool (`open_permission`). It never approves or denies anything; Claude has already moved on.
+  Limitation: nothing closes it until such an event follows (the first tool of an approved plan is still running, or
+  it goes straight to waiting for you), so the card can stay until then, or the timeout. Tapping Reject on it then
+  reaches a hook Claude no longer waits for. A `PlanChoice` event is logged when Approve presses an option. Limitation: Approve
   depends on the dialog's wording; if Claude Code rewords it, Approve answers 409
   and the plan is approved in the terminal (Reject keeps working). Entering plan mode (Shift+Tab) isn't controlled
   from the phone: no hook reports the mode, so grovy would be guessing.
