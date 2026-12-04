@@ -193,6 +193,12 @@ class TestState(StoreCase):
         self.store.ingest("a", ev("UserPromptSubmit", prompt="<task-notification>\n<status>done</status>"))
         self.assertEqual(self.store.sessions["a"]["activity"], "task notification")
 
+    def test_another_sessions_message_is_not_shown_as_raw_xml(self):
+        """The session list's preview must not be '<cross-session-message from=...' (the page shows a card for it)."""
+        self.store.ingest("a", ev("UserPromptSubmit", prompt='<cross-session-message from="uds:/x.sock" from-name="b">\nhi</cross-session-message>'))
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+        self.assertEqual(self.store.sessions["a"]["activity"], "message from another session")
+
     def test_terminal_only_dialog(self):
         self.store.ingest("a", ev("Notification", notification_type="permission_prompt", message="x"))
         self.assertEqual(self.store.sessions["a"]["state"], "needs_input")

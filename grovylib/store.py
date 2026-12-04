@@ -323,8 +323,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             text = core.norm(payload.get("prompt", ""))
             m = tasks.MACHINE_PROMPT.match(text)  # injected by Claude Code itself, not typed by the user
             self._steps_begin(s, payload)   # (before the state changes: it tells a new turn from one going on)
-            self._set(name, "working", ("subagent report" if m.group(1) == "agent-message" else "task notification")
-                      if m else "prompt: " + text[:120])
+            self._set(name, "working", tasks.MACHINE_LABEL[m.group(1)] if m else "prompt: " + text[:120])
             done = tasks.MACHINE_TASK.match(text)
             if done:   # that task has finished (Claude Code's next list will agree)
                 self._drop_task(s, done.group(1) or done.group(2))

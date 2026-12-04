@@ -4,7 +4,9 @@ import re
 from . import core
 
 
-MACHINE_PROMPT = re.compile(r"\s*<(agent-message|task-notification)\b")
+MACHINE_PROMPT = re.compile(r"\s*<(agent-message|task-notification|cross-session-message)\b")
+MACHINE_LABEL = {"agent-message": "subagent report", "task-notification": "task notification",
+                 "cross-session-message": "message from another session"}   # what the session list shows meanwhile
 # The background task a machine prompt reports on: a subagent's report, or a task's notification (it has finished).
 MACHINE_TASK = re.compile(r'\s*<agent-message from="([\w-]{1,64})"|\s*<task-notification>\s*<task-id>([\w-]{1,64})</task-id>')
 TASK_EVENTS = ("SubagentStart", "SubagentStop")

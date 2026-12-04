@@ -116,6 +116,43 @@ class TestTaskNotification(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestCrossSessionMessage(unittest.TestCase):
+    """index.html machineNode(): another session's <cross-session-message> is a card headed by who sent it, not raw XML."""
+
+    def card(self, text):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        fns = re.search(r"^function machineNode.*?^\}", src, re.S | re.M).group(0) + "\n" + re.search(r"^const MACHINE = .*$", src, re.M).group(0)
+        js = ("const h=(t,a,...c)=>({t,a,c,append(...x){this.c.push(...x)}}),md=x=>x,press=()=>({}),copyQuiet=()=>0,quoteInto=()=>0;" + fns +
+              f"const t={json.dumps(text)};console.log(JSON.stringify([MACHINE.test(t), machineNode('cross-session-message', t)]));")
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        ok, node = json.loads(out.stdout)
+        self.assertTrue(ok)
+        return node
+
+    def test_card(self):
+        node = self.card('<cross-session-message from="uds:/x.sock" from-name="trunk-only-3e" from-mode="prompting">\nHello <b>there</b>\n</cross-session-message>')
+        self.assertEqual(node["c"][0]["c"], ["\u2709 Message from trunk-only-3e"])
+        self.assertEqual(node["c"][1]["c"], ["Hello <b>there</b>"])
+        self.assertEqual(node["c"][2]["c"], ["Show message"])
+
+    def test_sender_falls_back_and_only_whole_attribute_names_count(self):
+        self.assertEqual(self.card('<cross-session-message from="uds:/x.sock">\nhi\n</cross-session-message>')["c"][0]["c"],
+                         ["\u2709 Message from uds:/x.sock"])
+        self.assertEqual(self.card("<cross-session-message>\nhi\n</cross-session-message>")["c"][0]["c"],
+                         ["\u2709 Message from another session"])
+        self.assertEqual(self.card('<cross-session-message reply-from="x" from-name="b">\nhi\n</cross-session-message>')["c"][0]["c"],
+                         ["\u2709 Message from b"])
+        self.assertEqual(self.card('<cross-session-message reply-from="x">\nhi\n</cross-session-message>')["c"][0]["c"],
+                         ["\u2709 Message from another session"])
+
+    def test_text_before_a_report_marker_is_kept(self):
+        node = self.card('<cross-session-message from-name="b">\nsee: The report follows: later\n</cross-session-message>')
+        self.assertEqual(node["c"][1]["c"], ["see: The report follows: later"])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestRichBox(unittest.TestCase):
     """The message box's markdown-as-you-type (index.html richSegs), run in node."""
     def segs(self, *texts):
