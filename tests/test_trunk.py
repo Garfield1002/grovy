@@ -241,17 +241,22 @@ class TestTrunkOnlyWithPeer(Gateway):
 
 
 class TestTrunkOnlyPage(unittest.TestCase):
-    def off(self, trunk):
+    def page(self, trunk):
         with mock.patch.object(base.grovyd, "TRUNK_ONLY", trunk):
-            html = base.grovyd.load_index()[0].decode()
-        return set(json.loads(__import__("html").unescape(
-            __import__("re").search(r'name="grovy-off" content="([^"]*)"', html).group(1))))
+            return base.grovyd.load_index()[0].decode()
 
-    def test_extensions_that_only_act_on_this_machine_are_off_on_a_gateway(self):
-        """Idle timeout asked the idle plugin (not loaded there) for its setting: 'Couldn't read the setting: not found'."""
-        self.assertGreaterEqual(self.off(True), {"idle", "issues", "report", "update", "projects"})
-        self.assertNotIn("issues", self.off(False))   # a normal trunk is unchanged
-        self.assertNotIn("git", self.off(True))       # per-session ones go through the runner's plugins
+    def test_extensions_that_only_act_on_this_machine_are_not_offered_on_a_gateway(self):
+        """Idle timeout asked the idle plugin (not loaded there) for its setting: 'Couldn't read the setting: not found',
+        and a switch for it in Extensions that could do nothing."""
+        gw, normal = self.page(True), self.page(False)
+        for name in base.grovyd.TRUNK_HIDDEN:
+            with self.subTest(name=name):
+                with open(os.path.join(ROOT, "extensions", name + ".js"), encoding="utf-8") as f:
+                    tail = f.read().rstrip()[-200:]   # the file's own text: not every one is a named extension
+                self.assertIn(tail, normal)   # a normal trunk is unchanged
+                self.assertNotIn(tail, gw)
+        self.assertIn('grovy.extension("git"', gw)   # per-session ones go through the runner's plugins
+        self.assertLess(len(gw), len(normal))
 
 
 class TestTrunkOnlySetup(unittest.TestCase):
