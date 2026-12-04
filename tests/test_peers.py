@@ -285,6 +285,29 @@ class TestPeerLink(PeerLink):
         self.assertEqual(code, 409)
         self.assertTrue(r["error"].startswith("pc: "))
 
+    def test_plan_approved_and_rejected_through_the_hub(self):
+        """/choose and a deny's feedback `message` are routed to the peer that owns the request."""
+        dialog = "Would you like to proceed?\n ❯ 1. Yes, and use auto mode\n   2. Yes, manually approve edits\n"
+        self.peer.screen = lambda n: dialog if not self.keys else "❯ \n"   # the key closes the dialog
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        for choice, deny in (("manual", False), (None, True)):
+            p = self.peer.open_permission("a", ev("PermissionRequest", tool_name="ExitPlanMode", tool_input={"plan": "# P"}))
+            res = {}
+            t = threading.Thread(target=lambda: res.update(r=self.peer.wait_permission(p, b)))
+            t.start()
+            pid = "pc:" + p["id"]
+            if deny:
+                code, r = self.post(f"/api/permissions/{pid}/decision", {"decision": "deny", "message": "use a queue"})
+                t.join(5)
+                self.assertEqual(res["r"]["message"], "The user rejected this from their phone: use a queue")
+            else:
+                code, r = self.post(f"/api/permissions/{pid}/choose", {"choice": choice})
+                t.join(5)
+                self.assertEqual(self.keys[-1], ("a", "2"))
+            self.assertEqual(code, 200, r)
+
     def test_lifecycle_verbs(self):
         self.peer.ingest("a", ev("UserPromptSubmit", prompt="work"))
         self.assertEqual(self.post("/api/sessions/pc:a/interrupt", {})[0], 200)
@@ -1129,6 +1152,7 @@ class TestPage(unittest.TestCase):
         self.assertIsNone(re.search(r"/\$\{(p\.)?id\}", html))
         self.assertNotIn('"/p/" + id', html)
         self.assertIn("/api/permissions/${encodeURIComponent(p.id)}/decision", html)
+        self.assertIn("/api/permissions/${encodeURIComponent(p.id)}/${path}", html)   # plan card: decision or choose
 
     def test_route_accepts_peer_names(self):
         with open(os.path.join(base.ROOT, "index.html")) as f:

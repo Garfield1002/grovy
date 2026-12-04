@@ -273,7 +273,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   exactly an address becomes a link, `target=_blank` and `rel=noopener noreferrer` like markdown's; the address is read
   with `URL()` and only http(s) is touched), `math.js` (see "Math"), `voice.js` (see "Voice mode"), `swatch.js` (a dot of the colour in front of inline code that is exactly a hex colour,
   `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`: the only thing put in its `style`, after that check; code blocks are left
-  alone), `widgets.js` (the widget types, see "Widgets") and `help.js` (⚙ → Help: short reading-pane guides to grovy's
+  alone), `plan-mode.js` (see "Plan mode"), `widgets.js` (the widget types, see "Widgets") and `help.js` (⚙ → Help: short reading-pane guides to grovy's
   features drawn from markdown with `grovy.md`, one entry per topic, starting with the issue loop). Each registers with `grovy.extension(name, setup, {about})`; the setups run at start-up,
   after `custom.js`, so `grovy.disable(name)` there turns one off (or replace it: disable it and copy it under another
   name).
@@ -484,6 +484,54 @@ structured questions. The phone shows a question card: option buttons, multi-sel
 Claude to use its judgment. Verified with real Claude 2.1.325, in auto and default mode, including free-text answers.
 The terminal picker stays live in parallel, and whichever is answered first wins. A question that times out is
 parked like any other request (above): it's auto-skipped rather than left blocking.
+
+**Plan mode.** Claude's `ExitPlanMode` arrives as an ordinary `PermissionRequest` whose input is `{plan}`.
+`extensions/plan-mode.js` draws it through `grovy.permission("ExitPlanMode", render)` (`PERM_RENDER` in
+`index.html`; `permNode` asks it first, and falls back to the generic card if the renderer throws or the input is
+truncated, so Approve is never offered for a plan not shown in full).
+
+* **Reject** takes optional feedback: `decide(pid, "deny", message=...)` (HTTP `{decision:"deny", message}`) passes
+  `"The user rejected this from their phone: <message>"` (capped at `perms.MESSAGE_MAX` = 2000 chars) as the deny message,
+  and Claude revises the plan (verified with Claude Code 2.1.325). The message is ignored on allow and never turns a
+  deny into an approval.
+* **Approve** can't be a hook `allow`: verified (2.1.325) that Claude Code still shows its own "ready to execute?" dialog
+  afterwards and waits there. So `decide(.., "allow")` is refused (400) for `ExitPlanMode` (the generic card's "Allow
+  once", when the extension is off, can't claim a delivered approval), and Approve is `Store.choose_plan`
+  (`POST /api/permissions/ID/choose` `{choice: "auto"|"manual"}`). It reads the visible pane (`Store.screen`, like
+  the trust dialog in `newproject.accept_trust`), and presses the number of the option whose text says what was chosen
+  (`perms.plan_option`: the "Would you like to proceed?" question must be on screen and exactly one option must say
+  "use auto mode" / "manually approve edits"; never a fixed digit, since the options differ by version and mode). On
+  anything else it presses nothing and answers 409 ("answer it in the terminal"): that also covers a dialog already
+  answered in the terminal, so no stray digit reaches Claude's input. The screen is read twice: once outside the lock
+  (to refuse early) and again under it right before the key, which must give the same number (a window of one tmux
+  call remains between that read and the press). Only for a pending `ExitPlanMode` request of that session, under the
+  lock. The press is believed only once the dialog is **seen to go away on two reads in a row**
+  (`perms.PLAN_GONE_READS`, polled every 0.2 s outside the lock for up to `perms.PLAN_SETTLE` = 3 s; a read that shows
+  the dialog again starts the count over, so a redraw in between isn't an approval): Claude Code's dialogs drop keys
+  for a moment after they open, and a dropped key leaves the request pending, the session state untouched and a 409
+  ("tap again"). Then it closes the request as no-opinion and sets the session `working` ("plan approved").
+  Limitation: "the dialog is gone" is all the screen says. If the key landed on a follow-up dialog, that is taken for
+  an approval too (the next hook event corrects the state).
+* **A plan answered in the terminal.** Verified (2.1.325): Esc/No ends the hook ("hook went away"), but *approving* the
+  dialog (in the terminal or by our key) does **not**, so the request would stay on the phone until the timeout and
+  then be "declined". So `_expire_plans` closes a pending `ExitPlanMode` request, as no-opinion, when the **main
+  agent** (events carrying `agent_id` are ignored) shows it is past the dialog: a `PostToolUse`, `Stop` or
+  `StopFailure` (`perms.PLAN_MOVED_ON`, from `_apply`; not `PreToolUse`, which grovy doesn't register), or a request
+  for another tool (`open_permission`). It never approves or denies anything; Claude has already moved on.
+  Limitation: nothing closes it until such an event follows (the first tool of an approved plan is still running, or
+  it goes straight to waiting for you), so the card can stay until then, or the timeout. Tapping Reject on it then
+  reaches a hook Claude no longer waits for. A `PlanChoice` event is logged when Approve presses an option. Limitation: Approve
+  depends on the dialog's wording; if Claude Code rewords it, Approve answers 409
+  and the plan is approved in the terminal (Reject keeps working). Entering plan mode (Shift+Tab) isn't controlled
+  from the phone: no hook reports the mode, so grovy would be guessing.
+* **Quoting the plan.** Selecting part of the plan shows the usual "❝ Quote selection" (the card is `.perm`, so it is
+  quotable like a message). `quoteInto(text, who, from)` first offers the formatted quote to the `quote` handlers
+  (`grovy.on("quote", (block, {text, who, from}) => true | false)`, `ext.on.quote`); `plan-mode.js` takes it when `from`
+  is a plan card that isn't being decided, opens that card's reject box and appends just the selected text, `> `-quoted (no "Claude:" line), there (cut to fit
+  `MESSAGE_MAX`, so the daemon never silently shortens it). Anything else goes to the message box as before.
+* The card's buttons stay disabled while a request is out (`permNode`), re-enabled only if it failed, so a double tap
+  can't show "Failed: already…" for a request that went through. The reject feedback is kept in the
+  `PermissionResult` event (`message`) and shown in the transcript line ("✕ denied from phone: use a queue").
 
 **Prompts.** Claude Code has no input API, so grovy types into the pane. Prompts up to 20,000 characters
 are **typed** in 64-character `send-keys -l` chunks with 15ms pauses, with `C-j` for newlines and every `;` sent as a
@@ -1348,7 +1396,8 @@ the `NewProjects` part of `Store`; the page side is `extensions/projects.js`).
   behind), the first tab's Trust is refused rather than trusting a clone it never saw. Closing that sheet, Delete
   the clone, or a failed start after the sheet closed deletes the folder (only one grovy made and that never got a
   session: `fresh`, in memory). Answering: the session is started as any other, then `newproject.accept_trust`
-  reads the visible screen (`capture-pane` without scrollback, the only screen reading grovy does) and presses Down
+  reads the visible screen (`capture-pane` without scrollback; the only other screen reading grovy does is the plan
+  dialog's, see "Plan mode") and presses Down
   only while "No, exit" is the one highlighted line of that question, and Enter only while "Yes, I trust this
   folder" is (wording verified with Claude Code 2.1.328, whose default is No); a key that changed nothing in 2s is
   pressed again, 3 times at most, and only while the screen is exactly as it was when it was pressed (Claude's
@@ -1853,7 +1902,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   says to answer in the terminal. A clone left on the trust sheet when the daemon restarts stays on disk.
 * **After answering a dialog in the terminal**, state can be `unknown` until Claude's next hook event
   (e.g. its `idle_prompt` notification); see the "type anyway?" confirmation above.
-* Not every dialog emits `PermissionRequest` (e.g. MCP elicitations, plan approval). Those show as
+* Not every dialog emits `PermissionRequest` (e.g. MCP elicitations; plan approval does, see "Plan mode"). Those show as
   "needs input in terminal" at best. The page doesn't pretend to handle them.
 * Events emitted while the daemon is down are not replayed.
 * **Peers** (other machines, see "Other machines"):

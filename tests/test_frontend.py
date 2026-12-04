@@ -806,6 +806,164 @@ console.log(JSON.stringify({
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestPermNode(unittest.TestCase):
+    """index.html's permNode(), run in node with stubs. Regression: `note` was declared only inside the PERM_RENDER branch,
+    so the generic Allow/Deny card (no renderer, a truncated input, or a renderer that throws) threw ReferenceError and
+    took the whole session page down ("offline")."""
+    HARNESS = r"""
+class El { constructor(tag, attrs, kids) { this.tag = tag; this.attrs = attrs || {}; this.kids = kids; this.disabled = false; }
+  set textContent(t) { this.kids = [t]; } }
+const h = (tag, attrs, ...kids) => new El(tag, attrs, kids.flat());
+const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "string" ? n : "");
+const all = (n, out = []) => { if (n instanceof El) { out.push(n); n.kids.forEach(k => all(k, out)); } return out; };
+const PERM_RENDER = Object.create(null), errors = [];
+const waitingNote = () => {}, api = async () => ({}), refresh = () => {}, copyQuiet = () => {}, press = () => ({}),
+  toolBody = () => [], questionNode = () => { throw new Error("not a question"); },
+  showError = e => errors.push(e.message);
+"""
+
+    def run_perm(self, body):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fn = re.search(r"^function permNode\(p\) \{.*?^\}", src, re.S | re.M).group(0)
+        out = subprocess.run(["node", "-e", self.HARNESS + fn + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_generic_card_when_no_renderer_the_input_is_truncated_or_the_renderer_throws(self):
+        r = self.run_perm(r"""
+const labels = n => all(n).filter(x => x.tag === "button").map(text);
+const cards = {};
+cards.none = permNode({id: "a", tool_name: "Bash", status: "pending", tool_input: {command: "ls"}});
+PERM_RENDER.Plan = () => h("div", {}, "custom");
+cards.truncated = permNode({id: "b", tool_name: "Plan", status: "pending", truncated: true, tool_input: {}});
+PERM_RENDER.Boom = () => { throw new Error("bad plan"); };
+cards.threw = permNode({id: "c", tool_name: "Boom", status: "pending", tool_input: {}});
+cards.custom = permNode({id: "d", tool_name: "Plan", status: "pending", tool_input: {}});
+console.log(JSON.stringify({buttons: Object.fromEntries(Object.entries(cards).map(([k, v]) => [k, labels(v)])),
+  note: text(cards.truncated).includes("Too large"), custom: text(cards.custom), errors}));""")
+        for k in ("none", "truncated", "threw"):
+            self.assertEqual(r["buttons"][k], ["Deny", "Allow once"], k)       # the generic card, drawn
+        self.assertTrue(r["note"])                                              # truncated: the refusal note shows
+        self.assertEqual(r["custom"], "custom")                                 # a working renderer still wins
+        self.assertEqual(len(r["errors"]), 1)                                   # only the throwing one is reported
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestQuoteHook(unittest.TestCase):
+    """index.html's quoteInto(): an extension's grovy.on("quote") may take a quote (then the message box is left alone)."""
+
+    def run_quote(self, body):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fn = re.search(r"^function quoteInto\(.*?^\}", src, re.S | re.M).group(0)
+        harness = r"""
+const QUOTE_MAX = 1000, calls = [];
+const input = {value: "", setSelectionRange() {}, focus() {}, classList: {remove() {}, add() {}}, offsetWidth: 0};
+const draftKey = () => "k", autosize = () => {}, picker = () => {};
+const getSelection = () => ({removeAllRanges() {}});
+const ext = {on: {quote: []}};
+const runExt = (what, fn, ...a) => fn(...a);
+"""
+        out = subprocess.run(["node", "-e", harness + fn + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_an_extension_can_take_a_selection_quote(self):
+        r = self.run_quote(r"""
+quoteInto("a\nb", "Claude");                                    // nobody takes it: the message box
+const plain = input.value;
+input.value = "";
+ext.on.quote.push((q, info) => { calls.push([q, info.text, info.who, info.from]); return info.from === "card"; });
+quoteInto("use a queue", "Claude", "card");                     // taken
+const taken = input.value;
+quoteInto("whole reply", "Claude");                             // not from the card: the message box again
+console.log(JSON.stringify({plain, taken, after: input.value, calls}));""")
+        self.assertEqual(r["plain"], "> Claude:\n> a\n> b\n\n")
+        self.assertEqual(r["taken"], "")                                   # the draft was left alone
+        self.assertEqual(r["after"], "> Claude:\n> whole reply\n\n")
+        self.assertEqual(r["calls"][0], ["> Claude:\n> use a queue\n\n", "use a queue", "Claude", "card"])
+        self.assertIn("quote: []", open(os.path.join(ROOT, "index.html"), encoding="utf-8").read())   # grovy.on knows it
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestPlanMode(unittest.TestCase):
+    """extensions/plan-mode.js, run in node on a minimal DOM: the ExitPlanMode card."""
+    HARNESS = r"""
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.hidden = attrs.hidden !== undefined; this.value = ""; }
+  append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); } focus() {}
+  set textContent(t) { this.kids = [t]; } }
+const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
+const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "string" ? n : "");
+const click = n => (n.onclick || n.attrs.onclick)();
+const find = (n, tag, label) => { if (!(n instanceof El)) return null; if (n.tag === tag && text(n).includes(label)) return n;
+  for (const k of n.kids) { const r = find(k, tag, label); if (r) return r; } return null; };
+let render = null, quoteHook = null;
+El.prototype.setSelectionRange = function () {};
+const grovy = {h, css() {}, md: s => h("div", {}, s), permission(t, fn) { grovy.tool = t; render = fn; },
+  on(name, fn) { if (name === "quote") quoteHook = fn; },
+  extension(name, setup) { setup(grovy); }};
+"""
+    def run_js(self, body):
+        with open(os.path.join(ROOT, "extensions", "plan-mode.js"), encoding="utf-8") as f:
+            src = f.read()
+        out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_a_quote_selected_in_the_plan_goes_into_its_reject_box(self):
+        """Just the selected text, quoted (no "Claude:" line), in the plan card's reject box, which it opens."""
+        r = self.run_js(r"""
+const nodes = render({tool_input: {plan: "# Do it"}}, {decide() {}, choose() {}, deciding: false});
+const card = h("div", {}, ...nodes);
+card.querySelector = sel => find(card, "textarea", "");
+card.closest = () => card;
+const fb = find(card, "textarea", "");
+const q = (text, from = card) => quoteHook("> Claude:\n> " + text + "\n\n", {text, who: "Claude", from});
+const hiddenAtFirst = fb.hidden;
+const took = q("use a queue");
+const first = fb.value;
+q("and a retry\ntwice");
+const both = fb.value;
+const other = q("x", {querySelector: () => null});          // some other message
+fb.value = "x".repeat(1990);
+q("y".repeat(500));
+const len = fb.value.length;
+fb.disabled = true;                                          // a decision is on its way
+const busy = q("z");
+console.log(JSON.stringify({hiddenAtFirst, hiddenNow: fb.hidden, took, first, both, other, busy, len,
+  label: text(find(card, "button", "feedback"))}));""")
+        self.assertTrue(r["hiddenAtFirst"])
+        self.assertFalse(r["hiddenNow"])                                  # quoting opened the reject box
+        self.assertTrue(r["took"])
+        self.assertEqual(r["first"], "> use a queue\n\n")                 # no "Claude:" line
+        self.assertEqual(r["both"], "> use a queue\n\n> and a retry\n> twice\n\n")
+        self.assertFalse(r["other"])                                      # not the plan: left to the message box
+        self.assertFalse(r["busy"])                                       # being sent: left to the message box
+        self.assertLessEqual(r["len"], 2000)                              # never more than the daemon keeps
+        self.assertIn("feedback", r["label"])
+
+    def test_plan_card_approves_and_rejects_with_feedback(self):
+        r = self.run_js(r"""
+const calls = [];
+const chose = [];
+const nodes = render({tool_input: {plan: "# Do it"}}, {decide: (...a) => calls.push(a), choose: c => chose.push(c), deciding: false});
+const card = h("div", {}, ...nodes);
+click(find(card, "button", "auto mode")); click(find(card, "button", "review edits"));
+const rej = find(card, "button", "Reject");
+click(rej);                                // first tap opens the feedback box, sends nothing
+const sent = calls.length;
+find(card, "textarea", "").value = "use a queue";
+click(find(card, "button", "feedback"));
+let err = null; try { render({tool_input: {}}, {}); } catch (e) { err = e.message; }
+console.log(JSON.stringify({tool: grovy.tool, plan: text(card).includes("# Do it"), calls, chose, sent, err}));""")
+        self.assertEqual(r["tool"], "ExitPlanMode")
+        self.assertTrue(r["plan"])
+        self.assertEqual(r["sent"], 0)                                   # the first Reject tap only opens the feedback box
+        self.assertEqual(r["calls"], [["deny", "use a queue"]])
+        self.assertEqual(r["chose"], ["auto", "manual"])
+        self.assertTrue(r["err"])                                        # no plan: throws, the generic card shows
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestMath(unittest.TestCase):
     """LaTeX in replies: index.html's inline() finds it, extensions/math.js draws it as MathML (run in node, fake DOM)."""
     HARNESS = r"""

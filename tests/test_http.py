@@ -494,6 +494,19 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(self.req(p, raw=b"x" * (grovyd.MAX_BODY + 1))[0], 413)
         self.assertEqual(self.req(p, {"text": "ok"})[0], 200)
 
+    def test_plan_choose_and_reject_feedback_routes(self):
+        """/choose reaches Store.choose_plan (400 for a bad choice, 404 for an unknown id); a deny's `message` reaches
+        Store.decide."""
+        calls = []
+        with mock.patch.object(self.store, "choose_plan", lambda pid, c: (calls.append(("choose", pid, c)), (200, "ok"))[1]), \
+             mock.patch.object(self.store, "decide", lambda pid, d, a=None, m=None: (calls.append(("decide", pid, d, m)), (200, "ok"))[1]):
+            pid = "a" * 32
+            self.assertEqual(self.req(f"/api/permissions/{pid}/choose", {"choice": "auto"})[0], 200)
+            self.assertEqual(self.req(f"/api/permissions/{pid}/decision", {"decision": "deny", "message": "use a queue"})[0], 200)
+        self.assertEqual(calls, [("choose", pid, "auto"), ("decide", pid, "deny", "use a queue")])
+        self.assertEqual(self.req("/api/permissions/notanid/choose", {"choice": "auto"})[0], 404)
+        self.assertEqual(self.req("/api/permissions/" + "b" * 32 + "/choose", {"choice": "nope"})[0], 400)
+
     def test_login_page_and_enrollment(self):
         self.httpd.token = "s3cret"
         try:

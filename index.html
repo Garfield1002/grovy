@@ -813,6 +813,7 @@ function fillComposer(text) {   // interactive widgets only ever propose a messa
   else go();
 }
 
+const PERM_RENDER = Object.create(null);   // tool name -> render(p, {decide}), added with grovy.permission
 const WIDGETS = {};   // type -> render(spec, live), added with grovy.widget (the built-in ones: extensions/widgets.js)
 function md(src, opts = {}) {   // opts.widgets === false: ```widget stays code (the user's own messages)
   const lines = String(src).replace(/\r\n?/g, "\n").split("\n"), root = h("div", {class: "md"});
@@ -1247,7 +1248,7 @@ function eventNode(e, isLatestReply, turn) {
       if (d.kind === "question") return sysLine(d.status === "delivered"
         ? (d.decision === "answer" ? "✓ answered from phone: " + Object.values(d.answers || {}).join(" · ") : "skipped from phone")
         : d.status === "timeout" ? "question timed out: answer it in the terminal" : "answered in the terminal");
-      const n = d.status === "delivered" ? (d.decision === "allow" ? "✓ allowed from phone" : "✕ denied from phone")
+      const n = d.status === "delivered" ? (d.decision === "allow" ? "✓ allowed from phone" : "✕ denied from phone" + (d.message ? ": " + d.message : ""))
         : d.status === "timeout" ? "permission timed out: answer it in the terminal"
         : /terminal|went away/.test(d.note || "") ? "answered in the terminal" : (d.note || d.status);
       return sysLine(n);
@@ -1396,8 +1397,26 @@ function questionNode(p) {
 function permNode(p) {
   if (p.kind === "question") return questionNode(p);
   const deciding = p.status !== "pending";
-  const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");
+  const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");   // both cards use it
   if (deciding) waitingNote(note, Date.now());
+  if (PERM_RENDER[p.tool_name] && !p.truncated) {   // an extension draws this tool's card
+    let card = null;
+    const send = (path, body, ok) => async () => {   // buttons stay off while a request is out; back on only if it failed
+      const btns = [...card.querySelectorAll("button")];
+      btns.forEach(b => b.disabled = true); note.textContent = "Sending…";
+      try { await api(`/api/permissions/${encodeURIComponent(p.id)}/${path}`, body); note.textContent = ok; if (path === "decision") waitingNote(note, Date.now()); }
+      catch (err) { note.textContent = "Failed: " + err.message; btns.forEach(b => b.disabled = false); }
+      refresh();
+    };
+    // decide("allow"|"deny", message?) and choose("auto"|"manual") (a numbered option of Claude Code's own dialog)
+    const decide = (d, message) => send("decision", {decision: d, message}, "Sent, waiting for Claude…")();
+    const choose = choice => send("choose", {choice}, "Sent to the terminal…")();
+    try {
+      card = h("div", {class: "perm"}, PERM_RENDER[p.tool_name](structuredClone(p), {decide, choose, deciding}), note);
+      return card;
+    }
+    catch (e) { showError(new Error(`extension (permission ${p.tool_name}): ${e && e.message || e}`), true); }   // falls back to the generic card
+  }
   const allow = h("button", {class: "btn allow"}, "Allow once"), deny = h("button", {class: "btn deny"}, "Deny");
   const decide = async d => {
     allow.disabled = deny.disabled = true; note.textContent = "Sending…";
@@ -2187,7 +2206,7 @@ function picker() {
 // own menu: a page can't hide or extend it on phones, so a floating bar of ours only stacked menus on menus.
 const quoteBtn = h("button", {id: "quotesel", class: "hidden"}, "❝ Quote selection");
 $("hint").before(quoteBtn);
-let selText = "", selWho = "Claude", selHide = null;
+let selText = "", selWho = "Claude", selHide = null, selBox = null;   // selBox: the message (or card) the selection is in
 const QUOTABLE = ".u, .a, .agent, .wg, .err, .perm";
 const paneSheetOpen = () => sheetOpen() && $("sheet").classList.contains("pane");
 // What you can quote: text inside a conversation message, or — when a file is open in the reading pane — the file's
@@ -2201,12 +2220,14 @@ function selectedText() {
   if (paneSheetOpen() && $("sheetbody").contains(a) && $("sheetbody").contains(f)) {
     const t = $("sheetbody").querySelector("[data-quote], h2");   // the pane's title names what is being quoted
     selWho = t ? (t.getAttribute("data-quote") || t.textContent.trim()) : "File";
+    selBox = null;
     return sel.toString().trim();
   }
   if (!view) return "";
   const box = a.closest(QUOTABLE);
   if (!box || !$("main").contains(a) || !$("main").contains(f) || !f.closest(QUOTABLE)) return "";
   selWho = box.closest(".u") ? "You" : "Claude";
+  selBox = box;
   return sel.toString().trim();
 }
 document.addEventListener("selectionchange", () => {
@@ -2217,10 +2238,12 @@ document.addEventListener("selectionchange", () => {
 });
 for (const ev of ["pointerdown", "mousedown"]) quoteBtn.addEventListener(ev, e => e.preventDefault());   // keep the selection
 const QUOTE_MAX = 1000;   // a whole long reply is quoted in part: Claude has the rest in its context
-function quoteInto(text, who) {   // add "> Who:" and the quoted lines to the draft
+function quoteInto(text, who, from) {   // add "> Who:" and the quoted lines to the draft (from: the message a selection is in)
   text = String(text).trim();
   if (text.length > QUOTE_MAX) text = text.slice(0, QUOTE_MAX).trimEnd() + "…";
   const q = [who + ":", ...text.split("\n")].map(l => l.trim() ? "> " + l : ">").join("\n") + "\n\n";
+  for (const fn of ext.on.quote)   // an extension may take it (e.g. the plan card's reject box); then the draft stays as it is
+    if (runExt("quote", fn, q, {text, who, from: from || null}) === true) { getSelection().removeAllRanges(); return; }
   const had = input.value;
   input.value = had + (had && !had.endsWith("\n\n") ? (had.endsWith("\n") ? "\n" : "\n\n") : "") + q;
   try { localStorage.setItem(draftKey(), input.value); } catch (e) {}
@@ -2234,12 +2257,12 @@ function closeSelbar() { $("selbar").classList.add("hidden"); $("selbar").replac
 document.addEventListener("pointerup", e => {
   if (e.pointerType !== "mouse" || e.button !== 0 || !wide.matches || (sheetOpen() && !paneSheetOpen()) || viewing) return;
   setTimeout(() => {   // after the browser has settled the selection (a click inside it clears it)
-    const text = selectedText(), who = selWho, sel = getSelection();
+    const text = selectedText(), who = selWho, from = selBox, sel = getSelection();
     if (!text || !sel.rangeCount) return closeSelbar();
     const r = sel.getRangeAt(0).getBoundingClientRect(), bar = $("selbar");
     const done = () => { closeSelbar(); };
     bar.replaceChildren(
-      h("button", {onclick: () => { done(); selText = ""; quoteBtn.classList.add("hidden"); quoteInto(text, who); }}, "❝ Quote"),
+      h("button", {onclick: () => { done(); selText = ""; quoteBtn.classList.add("hidden"); quoteInto(text, who, from); }}, "❝ Quote"),
       h("button", {onclick: e2 => { copyText(text, e2.currentTarget); setTimeout(done, 700); }}, "Copy"));
     bar.classList.remove("hidden");
     const b = bar.getBoundingClientRect();
@@ -2256,7 +2279,7 @@ quoteBtn.onclick = () => {
   if (!selText) return;
   const t = selText;
   selText = ""; quoteBtn.classList.add("hidden");
-  quoteInto(t, selWho);
+  quoteInto(t, selWho, selBox);
 };
 
 // ---------------------------------------------------------------- sheets
@@ -3005,8 +3028,8 @@ document.addEventListener("contextmenu", e => {
   if (!t || viewing || t.closest("#ctx, input, textarea, select, [contenteditable]")) return;
   const sel = getSelection();
   if (sel && !sel.isCollapsed && String(sel).trim()) {   // text selected in a message: quote or copy it; else the browser's
-    const text = !sheetOpen() && selectedText(), who = selWho;
-    if (text && openCtx(e.clientX, e.clientY, "", [{label: "Quote selection", run: () => { selText = ""; quoteBtn.classList.add("hidden"); quoteInto(text, who); }},
+    const text = !sheetOpen() && selectedText(), who = selWho, from = selBox;
+    if (text && openCtx(e.clientX, e.clientY, "", [{label: "Quote selection", run: () => { selText = ""; quoteBtn.classList.add("hidden"); quoteInto(text, who, from); }},
         {label: "Copy", run: () => copyQuiet(text)}])) e.preventDefault();
     return;
   }
@@ -3177,7 +3200,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: []}, named: [], off: new Set(), steps: [], groups: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: []}, named: [], off: new Set(), steps: [], groups: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3326,6 +3349,14 @@ window.grovy = Object.freeze({
     refresh();
     return true;
   },
+  // a card of your own for a tool's permission request: render(p, {decide, choose, deciding}) returns a node (or an array);
+  // p is the request ({tool_name, tool_input, status}); decide("allow"|"deny", message?) sends the decision (a deny
+  // message is passed to Claude). Requests too large to show completely keep the generic card.
+  permission(tool, render) {
+    if (!/^[A-Za-z][\w-]{0,60}$/.test(tool)) throw new Error(`grovy.permission: bad tool name "${tool}"`);
+    PERM_RENDER[tool] = fnArg(render, "grovy.permission");
+    if (booted) { cache.clear(); refresh(); }
+  },
   widget(type, render) {   // a ```widget type Claude can use: render(spec, live) returns a node (or an array of them)
     if (!/^[a-z][a-z0-9-]{0,30}$/.test(type)) throw new Error(`grovy.widget: bad type name "${type}"`);
     fnArg(render, "grovy.widget");
@@ -3385,7 +3416,7 @@ window.grovy = Object.freeze({
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.
   sessionGroup(fn) { ext.groups.push(fnArg(fn, "grovy.sessionGroup")); },
-  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false · remove(sessions)
+  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false · remove(sessions) · quote(block, {text, who, from}) -> true if you took it
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
   },

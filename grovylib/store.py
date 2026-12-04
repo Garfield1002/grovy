@@ -63,12 +63,13 @@ def _owner(r):
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
             Steps, SideQueries):
     def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=tmuxctl.paste_prompt, notifier=None,
-                 key=tmuxctl.send_key, lifecycle=None, oom=None, side_run=sidequery.run):
+                 key=tmuxctl.send_key, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run):
         self.dir = sdir
         self.lock = threading.RLock()
         self.tmux_live = tmux_live
         self.paste = paste
         self.key = key
+        self.screen = screen    # name -> the visible pane (to check a dialog before answering it)
         self.lifecycle = lifecycle or manage.Lifecycle()
         self.notifier = notifier
         self.oom = oom          # OomGuard or None (tests, systems without systemd)
@@ -280,6 +281,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         if isinstance(tp, str) and os.path.isabs(tp):   # between turns, after s["tx"] is gone (steps.py)
             s["transcript"] = tp
         self._steps_follow(s, payload)
+        if ev in perms.PLAN_MOVED_ON:
+            self._expire_plans(name, payload)
         if ev != "PostToolUse":
             data = {k: core.clip(payload[k]) for k in KEEP.get(ev, ()) if k in payload}
             if ev in ("Stop", "StopFailure"):
