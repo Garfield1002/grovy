@@ -294,7 +294,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   (default 30, 1–1440 min) is `config.json` in the plugin's data dir (home menu → Idle timeout); an unusable file makes
   the sweep wait, and nothing is stopped until the extension has been on for a whole timeout. Not counted as activity
   (no hook): work Claude scheduled for later, an open terminal. A prompt sent during the kill is cut off.
-* **Rewind** (`extensions/rewind.js` + `plugins/rewind.py`) adds "⟲ Rewind to here" under each message you typed. It
+* **Rewind** (`extensions/rewind.js` + `plugins/rewind.py`) adds a small ⟲ icon after the time and ticks of each message you typed (inside that line, so no extra height; a larger invisible tap area) and a "Rewind to here" item to its right-click menu (`grovy.contextMenu(.., {append: true})`, keeping Copy and Quote). No long press: on touch it selects text. It
   never rewinds in place (Claude Code doesn't re-read a transcript it runs on): `POST /api/x/rewind/fork {session,
   prompt, ts}` reads the session's transcript (`Api.conversation`), finds the record of yours with that text nearest in
   time to `ts` and within two minutes of it (so a repeated "continue" is told apart, and a "yes" from before a `/clear`
@@ -1454,7 +1454,7 @@ same ＋ (New…) and ⋯ (settings) as the phone's home screen. There is no hea
 (over the margin beside the conversation; on a window just over 1000px they can overlap a message's corner). The grove
 backdrop stays, fainter, behind every route. Right-click (a mouse only: the event's `pointerType`, or `pointer: fine`
 when it has none) does what ⋯ menus and an item's own small buttons do on the phone (`#ctx`). Any node can carry items
-(`h(..., {ctx: el => [...]})`; extensions: `grovy.contextMenu(node, items)`); the menu lists the nearest one's, then
+(`h(..., {ctx: el => [...]})`; extensions: `grovy.contextMenu(node, items, {append})`: `append` adds to the node's own items instead of replacing them); the menu lists the nearest one's, then
 each enclosing one's below a divider (a code block's Copy code, then its reply's Copy, Quote, Show tool calls). Items
 that mirror a button go through `press(button)`, which clicks that button, so its checks hold (Allow on a card too large
 to show stays disabled), and on a permission card the first, focused item is a Copy, so Enter in the menu never

@@ -51,7 +51,8 @@
                                         for a shortcut (as for grovy.key), shown at the right of the item on a
                                         keyboard; it runs the item only where the menu would offer it
      grovy.contextMenu(node, items)     right-click items (a mouse only) for a node you drew, e.g. in render:
-                                        items() returns [{label, run, sub, danger, disabled}]
+                                        items() returns [{label, run, sub, danger, disabled}];
+                                        a third argument {append: true} keeps the node's own items (Copy, Quote)
      grovy.tip(node, label, {combo})    a button's hover tooltip and accessible name; with a combo (written as for
                                         grovy.key) the tooltip shows it too, "Send (Ctrl+Enter)", on a keyboard.
                                         Returns the node, so wrap a button you build. grovy's own buttons get one free.

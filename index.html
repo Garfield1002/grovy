@@ -3385,13 +3385,14 @@ window.grovy = Object.freeze({
       runExt("menu " + m.label, m.run, view);
     }});
   },
-  // right-click items for a node you drew (a mouse only): items() returns [{label, run, sub, danger, disabled}]
-  contextMenu(node, items) {
+  // right-click items for a node you drew (a mouse only): items() returns [{label, run, sub, danger, disabled}];
+  // {append: true} adds them to the items the node already has (a message's Copy, Quote) instead of replacing them
+  contextMenu(node, items, {append = false} = {}) {   // append: add to the node's own items instead of replacing them
     if (!(node instanceof Element)) throw new Error("grovy.contextMenu: node must be an element");
-    const fn = fnArg(items, "grovy.contextMenu");
-    node._ctx = () => { const r = runExt("contextMenu", fn); return Array.isArray(r) ? r.map(x => x && {
+    const fn = fnArg(items, "grovy.contextMenu"), prev = append ? node._ctx : null;
+    node._ctx = el => [...(prev ? prev(el) || [] : []), ...(() => { const r = runExt("contextMenu", fn); return Array.isArray(r) ? r.map(x => x && {
       label: String(x.label), sub: x.sub ? String(x.sub) : null, danger: !!x.danger, disabled: !!x.disabled,
-      run: () => runExt("contextMenu " + x.label, fnArg(x.run, "grovy.contextMenu item"))}) : []; };
+      run: () => runExt("contextMenu " + x.label, fnArg(x.run, "grovy.contextMenu item"))}) : []; })()];
   },
   key(combo, run, {label = ""} = {}) {   // a keyboard shortcut (see combosOf above); label names it in the shortcuts list
     ext.keys.push({combo: normCombo(combo), run: fnArg(run, "grovy.key"), label: String(label)});
