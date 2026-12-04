@@ -581,6 +581,10 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   box; tapping it lists each task with how long it has run, its command or agent type, and the subagent's last tool.
   `Stop` events also log `background_names`. Limitation: a background shell started by a *paused* subagent can't be
   attributed to it (the list has no owner field).
+* Another session's message arrives as a `<cross-session-message from-name="N">` prompt. Like the two above it is not
+  drawn as your message: `MACHINE` in `index.html` makes it a collapsed card headed "✉ Message from N"
+  (`machineNode`), and the session list says `message from another session` (`tasks.MACHINE_PROMPT`: keep the two in
+  step). Limitation: several in one prompt show as one card; the search sheet lists all three as "You".
 * "Worked for …" (in the reply's action row, before Copy and Quote; tap for the list): `UserPromptSubmit` starts `s["turn"]`; each main-agent `PostToolUse` appends `tool_summary` (tool name + its most telling argument, ≤120 chars; first `TURN_TOOLS`=100 kept, all counted); `Stop` records `worked`, `tools`, `tool_count` and ends the turn. In memory only: a daemon restart mid-turn loses that turn's list. Subagents' tools aren't listed there (they show in the background list).
   A turn with steps (below) folds those instead of the tool list.
 * **Steps** (`grovylib/steps.py`): what Claude writes between tool calls, and the calls, read live from Claude Code's
