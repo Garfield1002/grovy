@@ -104,6 +104,16 @@ console.log(JSON.stringify(jumps));""")
         self.assertRegex(route, r"first = true; stuck = true;")
 
 
+class TestDialogCloseButton(unittest.TestCase):
+    """On a wide screen the ✕ sits over the dialog's top-right corner: a message (ask, say) must keep clear of it, as
+    the heading does (found in a real browser: a long confirm question ran under the ✕)."""
+    def test_messages_keep_clear_of_the_close_button(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertEqual(src.count('h("p", {class: "sm", style: "margin:4px 0 16px;white-space:pre-line"}, msg)'), 2)   # ask and say
+        wide = src[src.index("@media (min-width: 1000px)"):]
+        self.assertRegex(wide[:wide.index("\n}\n")], r"#sheet \.sm \{ margin-right:\d+px !important;")
+
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestInlineMarkdown(unittest.TestCase):

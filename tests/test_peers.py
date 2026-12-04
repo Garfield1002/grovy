@@ -26,7 +26,7 @@ from unittest import mock
 import _base as base   # shared bootstrap (private state, config, tmux) + slow
 
 import grovyd  # noqa: E402
-from grovylib import core, graft, pages, peers, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
+from grovylib import core, graft, pages, peers, plugins, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
 
 TMP = base.TMP
 PEER_TOKEN = "peer-token-0123456789"
@@ -474,6 +474,43 @@ class TestPeerLink(PeerLink):
         code, d = self.get("/api/sessions")
         self.assertNotIn("peers", d)
         self.assertEqual([s["name"] for s in d["sessions"]], ["a"])
+
+
+class TestRewindThroughPeer(PeerLink):
+    """Rewind on a session of another machine (or behind a gateway): the hub sends the plugin POST on with `session`
+    rewritten to the peer's own name; the peer's plugin and transcript do the work and it answers with a local name."""
+
+    def test_fork_runs_on_the_machine_that_has_the_conversation(self):
+        tdir = tempfile.mkdtemp(dir=TMP)
+        src = os.path.join(tdir, "old.jsonl")
+        recs = [{"type": "user", "uuid": "u1", "timestamp": "2026-01-01T10:00:00.000Z", "sessionId": "old",
+                 "message": {"role": "user", "content": "hello"}},
+                {"type": "assistant", "uuid": "a1", "timestamp": "2026-01-01T10:00:01.000Z", "sessionId": "old",
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}]}},
+                {"type": "user", "uuid": "u2", "timestamp": "2026-01-01T10:05:00.000Z", "sessionId": "old",
+                 "message": {"role": "user", "content": "second"}}]
+        with open(src, "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in recs))
+        with open(src) as f:
+            before = f.read()
+        self.peer.ingest("a", ev("SessionStart", source="startup", cwd="/x", transcript_path=src))
+        self.life.conversations.side_effect = lambda path: [{"id": n[:-6]} for n in os.listdir(tdir)]
+        self.life.live_conversations.return_value = set()
+        builtin = tempfile.mkdtemp(dir=TMP)
+        os.symlink(os.path.join(base.ROOT, "plugins", "rewind.py"), os.path.join(builtin, "rewind.py"))
+        self.peer.plugins = plugins.Plugins(self.peer, tempfile.mkdtemp(dir=TMP), builtin=builtin).load()
+        ts = 1767261900.0   # 2026-01-01T10:05:00Z
+        code, raw, _ = self.req("/api/x/rewind/fork", {"session": "pc:a", "prompt": "second", "ts": ts},
+                                headers={"X-Grovy": "1"})
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(json.loads(raw), {"name": "a-rw", "text": "second"})   # the peer's own name, not pc:a-rw
+        name, folder, extra = self.life.start.call_args.args
+        self.assertEqual((name, folder), ("a-rw", "/x"))
+        sid = extra[extra.index("--resume") + 1]
+        with open(os.path.join(tdir, sid + ".jsonl")) as f:   # the copy is on the peer: the messages before "second"
+            self.assertEqual([json.loads(x)["uuid"] for x in f], ["u1", "a1"])
+        with open(src) as f:
+            self.assertEqual(f.read(), before)   # the original is untouched
 
 
 class TestRemoteCli(PeerLink):

@@ -21,6 +21,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
   [guide →](docs/guide.md)
 - **Rich answers:** tables, code, math, charts, checklists, and full HTML pages Claude publishes for you.
 - **Start, resume and stop** sessions in any trusted folder, with the model you pick; continue or fork past conversations.
+- **Rewind:** start a new session from the conversation as it was before any of your messages ([guide](docs/guide.md)).
 - **Idle** (optional, off by default): stop sessions that have sat idle for a while ([guide](docs/customize.md)).
 - **Worktrees:** start a session in any git worktree or make one (files like `.env` copied in), with a project's sessions listed together.
   [guide →](docs/guide.md)

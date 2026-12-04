@@ -433,6 +433,34 @@ class TestLifecycle(StoreCase):
         self.assertEqual(self.store.create("z", "/ok", False, model="")[0], 200)   # "" is the default: no flag
         self.assertEqual(started[-1], ("z", "/ok", []))
 
+    def test_a_failed_start_leaves_no_session_behind(self):
+        """Regression: claude dying at once ("exited immediately") raised after sessions.start_session had written the
+        registry entry, so every failed start left an ended session in the list that blocked its name."""
+        def boom(n, p, e):
+            with sessions.registry_locked() as reg:
+                reg[n] = {"name": n, "cwd": p}
+            raise RuntimeError("claude exited immediately; to see why run: ...")
+
+        class Fake:
+            trusted_projects = staticmethod(lambda: ["/ok"])
+            start = staticmethod(boom)
+
+        def on_disk():   # (StoreCase stubs sessions.registry(); the real file is what a restart would list)
+            return core.read_json(sessions.registry_path(), {})
+
+        def clean():
+            with sessions.registry_locked() as reg:
+                reg.pop("dead", None)
+        self.addCleanup(clean)
+        self.store.lifecycle = Fake()
+        code, msg = self.store.create("dead", "/ok", False)
+        self.assertEqual(code, 409)
+        self.assertIn("exited immediately", msg)
+        self.assertNotIn("dead", on_disk())
+        self.assertNotIn("dead", self.store.sessions)
+        self.assertEqual(self.store.create("dead", "/ok", False)[0], 409)   # the name is free again: this is its own error
+        self.assertNotIn("dead", on_disk())
+
     def test_history_and_search(self):
         self.store.ingest("a", ev("SessionStart"))
         for i in range(5):

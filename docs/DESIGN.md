@@ -294,6 +294,33 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   (default 30, 1–1440 min) is `config.json` in the plugin's data dir (home menu → Idle timeout); an unusable file makes
   the sweep wait, and nothing is stopped until the extension has been on for a whole timeout. Not counted as activity
   (no hook): work Claude scheduled for later, an open terminal. A prompt sent during the kill is cut off.
+* **Rewind** (`extensions/rewind.js` + `plugins/rewind.py`) adds a small ⟲ icon after the time and ticks of each message you typed (inside that line, so no extra height; a larger invisible tap area) and a "Rewind to here" item to its right-click menu (`grovy.contextMenu(.., {append: true})`, keeping Copy and Quote). No long press: on touch it selects text. It
+  never rewinds in place (Claude Code doesn't re-read a transcript it runs on): `POST /api/x/rewind/fork {session,
+  prompt, ts}` reads the session's transcript (`Api.conversation`), finds the record of yours with that text nearest in
+  time to `ts` and within two minutes of it (so a repeated "continue" is told apart, and a "yes" from before a `/clear`
+  is never mistaken for a later one; tool results, subagent and task prompts are not yours; a prompt
+  over 20000 characters, which the event log cuts short, matches by its start), writes the records before it (found again by the message's `uuid` on the second read of the file, since Claude may have rewritten it since the first: if the uuid is gone the answer is 409 "try again", never a cut at some other record; a record without a uuid falls back to its line number) (mode 0600,
+  ASCII-escaped, so a lone surrogate in the text can't fail the write; the answer's text is made UTF-8-safe for the same
+  reason) as a new conversation (new id in `sessionId` and `session_id`, which Claude writes on most records)
+  beside the original, and starts a session on it in the folder the session was *started* in (`start_cwd`, not where
+  Claude has `cd`'d since: that is where Claude filed the transcript and what `create` looks the copy up under)
+  (`Api.start_session(.., resume=)`, as Continue here does; name `NAME-rw`, `-rw2`... up to `-rw99` (`NAME` cut to 26
+  characters): only a "the name .. is taken" answer tries the next one; a `ts` that isn't a finite number is refused). The
+  answer is `{name, text}` (the whole message): the page opens the session and puts the text in
+  the box (one rewind at a time: a second tap meanwhile does nothing; an answer without a name is an error, not a page).
+  Any failure after the copy is written, even an exception, deletes it; the original is never opened for
+  writing. **Files are not restored.** Limits: the transcript format is undocumented (a line that isn't JSON is dropped,
+  a record of an unexpected shape is not a message of yours; a changed format, a `/command` or a skill, whose transcript
+  record is not the text you typed, makes the message "not found"; so does one typed in the terminal while Claude
+  worked, which the transcript keeps as a queued-command attachment, not a message), the first message has nothing
+  before it (nor does one that only a meta record or a `/model`-style wrapper precedes: `create` lists a conversation
+  only with a message of yours in it), over
+  200 MB is refused (it is read a line at a time, so only your messages are held in memory, but the route has 30 s),
+  the new session keeps the old one's model and "ask before tools" (`start_session(.., like=)`, from its registry
+  args) but no other permission mode: it never asks less than the old one, and a session whose folder isn't a listed
+  trusted one is refused by `create`. A session of another computer (`pc:NAME`, or any session behind a gateway) works too: `Peers._post` forwards the
+  plugin POST (its `session` rewritten to the peer's own name) to that machine's daemon, whose plugin and transcript do
+  the work (it needs a grovy with Rewind), and the page opens the answer's name as `MACHINE:NAME`. A session that has ended has none either (`SessionEnd` forgets it): resume it first.
 * **Themes** (⚙ → Theme, home menu) are CSS files: built-in ones in `themes/` in the grovy folder (`nature.css`), the
   user's in `~/.config/grovy/themes/NAME.css` (NAME `[a-z0-9][a-z0-9_-]{0,31}`; one with a built-in's name replaces
   it, unless it can't be used, e.g. a dangling link or a refused file: then the built-in shows; an empty file is used,
@@ -374,6 +401,9 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     offers live in a bounded in-memory registry on the plugins host, so they are lost on a restart.
   * `sessions()` and `session(name)`, as copies.
   * `send(session, text)`: the phone's rules, never forced, with a copy as its result.
+  * `conversation(session)` (`{id, path, cwd}` of a local session's transcript, `cwd` being the folder it was started
+    in, or `None`: nothing said yet, ended, or another computer's) and `start_session(name, folder, resume=None, like=None)`
+    (`Store.create`; `like`: a session whose model and "ask before tools" it keeps, other modes are dropped).
   * `projects()`, `start_issue(folder, text, start=, name=, note=)`, `close_issue(name, idle_only=True)`, `issues()`:
     issues owned by the plugin (see "Issues"): started from a given commit, with the plugin's own SessionStart note
     instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and
@@ -1431,7 +1461,7 @@ same ＋ (New…) and ⋯ (settings) as the phone's home screen. There is no hea
 (over the margin beside the conversation; on a window just over 1000px they can overlap a message's corner). The grove
 backdrop stays, fainter, behind every route. Right-click (a mouse only: the event's `pointerType`, or `pointer: fine`
 when it has none) does what ⋯ menus and an item's own small buttons do on the phone (`#ctx`). Any node can carry items
-(`h(..., {ctx: el => [...]})`; extensions: `grovy.contextMenu(node, items)`); the menu lists the nearest one's, then
+(`h(..., {ctx: el => [...]})`; extensions: `grovy.contextMenu(node, items, {append})`: `append` adds to the node's own items instead of replacing them); the menu lists the nearest one's, then
 each enclosing one's below a divider (a code block's Copy code, then its reply's Copy, Quote, Show tool calls). Items
 that mirror a button go through `press(button)`, which clicks that button, so its checks hold (Allow on a card too large
 to show stays disabled), and on a permission card the first, focused item is a Copy, so Enter in the menu never
@@ -1866,7 +1896,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 | daemon restarted | sessions untouched; state reloaded and reconciled against tmux; `needs_input` stays `needs_input` (Claude falls back to its terminal dialog); in-flight prompts → `unconfirmed`; a "type anyway" consent never survives a restart |
 | daemon crashes during a permission | hook sees EOF → no output → terminal dialog |
 | Claude exits / tmux killed by hand | `SessionEnd` or reconciliation → `exited`; pending permissions expire; queued prompts → `failed` |
-| Claude dies at once on start (bad flag, unresolved `--resume` id, a `GROVY_CLAUDE` wrapper that fails its own setup) | the tmux session is already gone before `start_session` tags it, so `set-option` would fail with "no such session"; that's swallowed (only a tagging failure on a still-live session is raised) and `check_started` reports "claude exited immediately; to see why run: …" instead |
+| Claude dies at once on start (bad flag, unresolved `--resume` id, a `GROVY_CLAUDE` wrapper that fails its own setup) | the tmux session is already gone before `start_session` tags it, so `set-option` would fail with "no such session"; that's swallowed (only a tagging failure on a still-live session is raised) and `check_started` reports "claude exited immediately; to see why run: …" instead; `Store.create` then forgets the registry entry that start had already written (the name was free, so it is that failed start's), so no ended session is left in the list holding the name |
 | resumed with a new Claude session_id | `SessionStart` updates the id; history stays under the grovy name |
 | prompt while busy | queued, typed after `Stop` |
 | two clients send prompts | each is queued (under a lock) and delivered one at a time, in order |

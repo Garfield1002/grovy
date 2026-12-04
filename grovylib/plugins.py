@@ -19,7 +19,7 @@ import sys
 import threading
 import traceback
 
-from . import appearance, core
+from . import appearance, core, sessions
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROUTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,3}")
@@ -145,6 +145,33 @@ class Api:
         Returns (status, message); 409 means it was left alone."""
         self._alive("stop_if_quiet")
         return self._host.store.stop_if_quiet(session, seconds, str(why)[:200])
+
+    def conversation(self, session):
+        """A local session's Claude conversation: {id, path, cwd} (path: its transcript file, which Claude owns: read
+        it, never change it; cwd: the folder the session was started in, where Claude files the conversation, not
+        wherever Claude has `cd`'d since), or None until Claude has said something there, once the session has ended,
+        and for another computer's session."""
+        self._alive("conversation")
+        with self._host.store.lock:
+            s = self._host.store.sessions.get(session)
+            folder = s and (s.get("start_cwd") or s.get("cwd"))
+            if not s or not s.get("transcript") or not folder:
+                return None
+            return {"id": s.get("claude_session_id"), "path": s["transcript"], "cwd": folder}
+
+    def start_session(self, name, folder, resume=None, like=None):
+        """Start a session in `folder` (one of trusted_projects()), as ＋ → New session does. resume: the id of a saved
+        conversation of that folder to continue (it must be in the folder's Claude project dir). like: another session
+        whose model and "ask before running tools" it keeps (other permission modes are not carried over: the new
+        session asks nothing it wasn't asked to, never less). (status, message)"""
+        self._alive("start_session")
+        args = (sessions.registry().get(like) or {}).get("args") if like else None
+        args = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
+
+        def flag(f):
+            return args[args.index(f) + 1] if f in args[:-1] else None
+        return self._host.store.create(name, folder, flag("--permission-mode") == "default", resume=resume,
+                                       model=flag("--model"))
 
     def extension_on(self, name):
         """Whether the page extension NAME is switched on in ⚙ → Extensions (some start off). For a plugin that

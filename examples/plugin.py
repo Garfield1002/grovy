@@ -20,6 +20,11 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              behind its login, always as a download. (grovy's built-in share plugin uses both of these.)
     grovy.sessions(), grovy.session(name)   the session list / one session's detail (copies)
     grovy.send(session, text)               send a message, with the phone's rules (never forced)
+    grovy.conversation(session)             {id, path, cwd} of a local session's Claude transcript (read only; cwd: the
+                                            folder it was started in), or None (nothing said yet, ended, other computer)
+    grovy.start_session(name, folder, resume=None, like=None)   start a session like ＋ → New session; resume: a
+                                            saved conversation id of that folder; like: a session whose model and
+                                            "ask before tools" it keeps; (status, message)
     grovy.stop_if_quiet(session, seconds)   stop a session only if it is idle/error, has no background work, no pending
                                             request or prompt, and was quiet for `seconds`; (status, message)
     grovy.extension_on(name)                whether a page extension is switched on in ⚙ → Extensions
