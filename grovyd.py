@@ -28,11 +28,10 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, client, core, notify, pages, peers, plugins, tls
+from grovylib import appearance, client, core, notify, pages, peers, plugins, tls, trunk
 
 TRUNK_ONLY = core.trunk_only()   # a gateway to other machines' sessions: none of its own (grovylib/trunk.py)
 if TRUNK_ONLY:   # nothing that could start or touch a session is imported: there is nothing to reach
-    from grovylib.trunk import TrunkStore, refuse
     claude = commands = newproject = oom = projects = terminal = tmuxctl = update = Store = None
 else:
     from grovylib import claude, commands, newproject, oom, projects, terminal, tmuxctl, update
@@ -60,7 +59,7 @@ class SockHandler(socketserver.StreamRequestHandler):
         t = msg.get("type") if isinstance(msg, dict) else None
         if TRUNK_ONLY and t not in ("status", "peers"):   # hooks, pages, live cards...: there are no sessions here
             try:
-                self._reply(refuse()[1])
+                self._reply(trunk.refuse()[1])
             except OSError:
                 pass
             return
@@ -195,6 +194,8 @@ def load_index():
     # what ⚙ → Extensions turned off, read by the page before its extensions start
     off = html_escape(json.dumps(appearance.extensions_off())).encode()
     html = html.replace(b"</head>", b'<meta name="grovy-off" content="' + off + b'">\n</head>', 1)
+    if TRUNK_ONLY:   # the page hides what only works on a machine with sessions of its own (grovy.trunkOnly)
+        html = html.replace(b"</head>", b'<meta name="grovy-trunk-only" content="1">\n</head>', 1)
     theme = appearance.current_theme()
     html = html.replace(b"</head>", b'<meta name="grovy-theme" content="'
                         + html_escape(json.dumps({"theme": theme, "themes": appearance.themes()})).encode() + b'">\n</head>', 1)
@@ -232,10 +233,11 @@ PLUGIN_PATH = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")   # a plugin
 # the page, the session list and its live stream, the page list, settings, and the push plugin. Anything else is refused.
 TRUNK_FLAG = {"trunk_only": True} if TRUNK_ONLY else {}   # only a gateway adds it: no change for everyone else
 # Page extensions that only act on the machine whose page it is: not shipped by a gateway (so not in ⚙ → Extensions
-# either), which has no sessions, issues or plugins for them. Settings aren't passed on to the machines (grovylib/trunk.py).
+# either), which has no sessions, issues or plugins for them.
 TRUNK_HIDDEN = {"idle", "issues", "report", "update", "projects"}
 TRUNK_GET = {"/", "/api/sessions", "/api/events", "/api/pages"}
-TRUNK_CANNED = {"/api/permissions": {"permissions": []}, "/api/update": {"enabled": False}}   # asked by every page
+# Answers for the local lists this page's own code no longer asks for here (a cached older page or a custom.js might)
+TRUNK_CANNED = {"/api/permissions": {"permissions": []}, "/api/update": {"enabled": False}}
 TRUNK_POST = {"/api/client-error", "/api/login-link", "/api/extensions", "/api/theme", "/api/restart"}
 
 
@@ -573,7 +575,7 @@ class Http(http.server.BaseHTTPRequestHandler):
             if got:
                 return self._peer_reply(got)
         if TRUNK_ONLY and path not in TRUNK_GET and not PLUGIN_PATH.fullmatch(path):   # nothing local to show
-            return self._send(200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else self._send(*refuse())
+            return self._send(200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else self._send(*trunk.refuse())
         if path == "/":
             self.server.refresh_index()
             index, csp = self.server.page   # one read: a reload in between can't pair a page with another's CSP
@@ -811,7 +813,7 @@ class Http(http.server.BaseHTTPRequestHandler):
                     return self._err(400, "bad Content-Length")
                 return self._send(*target[0].upload(target[1], self.headers.get("X-Filename", ""), self.rfile.read, n))
         if TRUNK_ONLY:
-            return self._send(*refuse())
+            return self._send(*trunk.refuse())
         if not core.valid_name(name):
             return self._err(404, "no such session")
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
@@ -827,7 +829,7 @@ class Http(http.server.BaseHTTPRequestHandler):
     def _report_shot(self):
         self.close_connection = True   # an error leaves the body unread
         if TRUNK_ONLY:
-            return self._send(*refuse())
+            return self._send(*trunk.refuse())
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
             return self._err(415, "Content-Type must be application/octet-stream")
         try:
@@ -842,7 +844,7 @@ class Http(http.server.BaseHTTPRequestHandler):
         path in the issue's first message. Hub only; no peer proxy (New issue works on the hub)."""
         self.close_connection = True   # an error leaves the body unread
         if TRUNK_ONLY:
-            return self._send(*refuse())
+            return self._send(*trunk.refuse())
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
             return self._err(415, "Content-Type must be application/octet-stream")
         try:
@@ -862,7 +864,7 @@ class Http(http.server.BaseHTTPRequestHandler):
             if got:
                 return got
         if TRUNK_ONLY and path not in TRUNK_POST and not PLUGIN_PATH.fullmatch(path):
-            return (200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else refuse()
+            return (200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else trunk.refuse()
         wrap = lambda code, res: (code, {"status": res} if code == 200 else {"error": res})  # noqa: E731
         m = re.fullmatch(r"/api/sessions/([^/]+)/prompts", path)
         if m and core.valid_name(m.group(1)):
@@ -957,7 +959,7 @@ class Http(http.server.BaseHTTPRequestHandler):
         only with GROVY_TERMINAL=on, only from a client that sends the Upgrade header (a browser page can't), then
         relayed until either side ends it."""
         if TRUNK_ONLY:
-            return self._send(*refuse())
+            return self._send(*trunk.refuse())
         if not terminal.enabled():
             return self._err(403, "the terminal is off on this computer (its grovy setup, or GROVY_TERMINAL=on)")
         if self.headers.get("X-Grovy") != "1" or self.headers.get("Upgrade") != terminal.UPGRADE:
@@ -1207,7 +1209,7 @@ def serve(bind, port):
     notifier = None
     if core.env("NOTIFY_CMD"):
         notifier = notify.Notifier(core.env("NOTIFY_CMD"), core.env("PUBLIC_URL"))
-    st = TrunkStore(sdir, notifier=notifier) if TRUNK_ONLY else \
+    st = trunk.TrunkStore(sdir, notifier=notifier) if TRUNK_ONLY else \
         Store(sdir, notifier=notifier, oom=oom.OomGuard() if oom.OomGuard.available() else None)
 
     sp = core.sock_path()

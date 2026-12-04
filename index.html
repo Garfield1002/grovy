@@ -2466,7 +2466,7 @@ function themeSheet() {
 }
 // ⋯ → Model: the model grovy starts sessions with on this machine (`claude --model`), or Claude Code's own choice.
 // New session can pick another for one session. Kept for every device; running sessions get it on ⋯ → Update session.
-const modelCmd = () => ({label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet});
+const modelCmd = () => trunkOnly ? null : ({label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet});
 const modelName = (m, choices) => { const c = (choices || []).find(c => c.id === m); return c ? c.label : m; };
 async function modelSheet() {
   let info;
@@ -3219,6 +3219,8 @@ const loadedOff = (() => {
   try { return new Set(JSON.parse(document.querySelector('meta[name="grovy-off"]').content)); } catch (e) { return new Set(); }
 })();
 let savedOff = new Set(loadedOff);
+// A trunk-only grovy (a gateway) has no sessions, plugins or model setting of its own: what needs them is hidden.
+const trunkOnly = !!document.querySelector('meta[name="grovy-trunk-only"]');
 const extRuns = name => !ext.off.has(name) && !loadedOff.has(name);
 function runExt(what, fn, ...args) {
   try { return fn(...args); }
@@ -3437,6 +3439,7 @@ window.grovy = Object.freeze({
     ext.named.push({name: String(name), setup: fnArg(setup, "grovy.extension"), about: String(about)});
   },
   disable(name) { ext.off.add(String(name)); },   // e.g. grovy.disable("context-bar"), from custom.js
+  get trunkOnly() { return trunkOnly; },   // true on a gateway (no sessions of its own): don't offer what needs them
   get extensions() { return ext.named.map(x => ({name: x.name, on: extRuns(x.name), about: x.about})); },
 });
 

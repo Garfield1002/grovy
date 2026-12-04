@@ -1837,17 +1837,20 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
 ## Trunk-only (gateway)
 
 A trunk with no sessions of its own, for a tiny always-on VM that only fronts other machines' grovy. It needs Python 3.11
-and nothing else: no tmux, no `claude`.
+(and the `openssl` command, which the push plugin signs with) and nothing else: no tmux, no `claude`.
 
 * **On/off.** `core.trunk_only()`: `GROVY_TRUNK_ONLY=1` (`0`: off, whatever the file says), else the file `trunk-only` in
   the config folder, which `grovy setup` (`--trunk-only`, or the "Gateway" answer) writes so the CLI and the daemon
   agree; `grovy cleanup` removes it (the record says `trunk_only`; it looks in the home setup ran with), and setting up a
   normal trunk, or a graft, again takes it off. The daemon reads it once, when it starts, so setup restarts the service
   whenever the answer changes (a running daemon would otherwise keep the old mode: a trunk-only one refuses every hook,
-  so the sessions a normal trunk then starts would be blind). Setup then checks only Python.
-* **No tmux.** A gateway needn't have it: `tmuxctl.tmux_managed()` takes a missing tmux for no sessions, so `grovy ls`,
-  `grovy cleanup` and the "is NAME here?" question of `grovy kill NAME` work, and `grovy doctor` skips the tmux and
-  claude checks.
+  so the sessions a normal trunk then starts would be blind). Setup then checks only Python (and warns, without
+  stopping, when `openssl` is missing). The same blindness is why it warns when it turns a computer with running grovy
+  sessions into a gateway: they run on, unlisted, with every hook refused.
+* **No tmux.** A gateway needn't have it: on a gateway (`core.trunk_only()`), `tmuxctl.tmux_managed()` takes a missing
+  tmux for no sessions, so `grovy ls`, `grovy cleanup` and the "is NAME here?" question of `grovy kill NAME` work, and
+  `grovy doctor` skips the tmux and claude checks. Anywhere else a missing tmux still raises: read as "no sessions", it
+  would make `reconcile` mark every running session exited.
 * **Nothing local is loaded.** `grovyd.py` imports `store`, `sessions`, `manage`, `tmuxctl`, `claude`, `terminal`,
   `projects`, `oom`, `newproject`, `commands` and `update` only when the flag is off, and builds a `TrunkStore`
   (`grovylib/trunk.py`: the live-stream subscribers and `_notify`, which is all `Peers` and the push plugin use) instead of
@@ -1861,6 +1864,11 @@ and nothing else: no tmux, no `claude`.
   `forget`, `logs`, `page`, `x`, `image`, `note`, `show`, `progress`, `tail` for local names; `MACHINE:NAME` goes on as
   usual. `GET /api/sessions` carries `trunk_only: true`: the page's New session then starts on the first online runner and
   doesn't offer this machine.
+* **Page.** The extensions that act only on the machine whose page it is (`idle`, `issues`, `report`, `update`, `projects`:
+  `grovyd.TRUNK_HIDDEN`) aren't sent to a gateway's page, so they're not in ⚙ → Extensions either; settings aren't passed on to
+  the machines. The page gets `<meta name="grovy-trunk-only">` and `grovy.trunkOnly`: ⚙ → Model and GitHub's inbox (⚙ →
+  GitHub pull requests, Alt+G) are hidden there (the model setting and `gh` are the machine's own); ⋯ → GitHub on a
+  runner's session is proxied as before.
 * **Plugins.** Only the built-in `push` is loaded (`Plugins(only=("push",))`), never the user's own folder: they act on
   local sessions. Push still gets the notifications peers send up.
 * **Cost.** Measured (Python 3.14, fresh state): about 32 MB RSS and 4 threads, against 34 MB and 6 for a full daemon with

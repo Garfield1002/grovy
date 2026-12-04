@@ -255,8 +255,23 @@ class TestTrunkOnlyPage(unittest.TestCase):
                     tail = f.read().rstrip()[-200:]   # the file's own text: not every one is a named extension
                 self.assertIn(tail, normal)   # a normal trunk is unchanged
                 self.assertNotIn(tail, gw)
+        self.assertIn('<meta name="grovy-trunk-only" content="1">', gw)   # what the page hides on a gateway (grovy.trunkOnly)
+        self.assertNotIn('<meta name="grovy-trunk-only"', normal)
         self.assertIn('grovy.extension("git"', gw)   # per-session ones go through the runner's plugins
         self.assertLess(len(gw), len(normal))
+
+
+class TestTrunkOnlyPageSource(unittest.TestCase):
+    def test_model_and_the_github_inbox_check_trunk_only(self):
+        """⚙ → Model got the trunk-only 403 and the GitHub inbox 'restart grovy' on a gateway, every time."""
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            gh = f.read()
+        self.assertIn('document.querySelector(\'meta[name="grovy-trunk-only"]\')', page)
+        self.assertIn("const modelCmd = () => trunkOnly ? null :", page)
+        self.assertIn("get trunkOnly()", page)
+        self.assertRegex(gh, r'if \(!grovy\.trunkOnly\)[^\n]*\n\s*grovy\.menu\("GitHub pull requests"')
 
 
 class TestTrunkOnlySetup(unittest.TestCase):
@@ -341,7 +356,7 @@ class TestTrunkOnlySetup(unittest.TestCase):
 
     def test_a_gateway_needs_neither_tmux_nor_claude(self):
         with mock.patch.object(setupflow.shutil, "which", lambda n: None), \
-                mock.patch.object(tui, "fail"), mock.patch.object(tui, "ok"):
+                mock.patch.object(tui, "fail"), mock.patch.object(tui, "ok"), mock.patch.object(tui, "warn"):
             setupflow.checks(sessions=False)   # would exit on a missing tmux
             with self.assertRaises(SystemExit):
                 setupflow.checks()
@@ -365,10 +380,28 @@ class TestTrunkOnlySetup(unittest.TestCase):
         self.assertIn("trunk-only", r.stderr)
         self.assertEqual(run(["grovy.py", "peer", "ls"]).returncode, 0)
 
-    def test_tmux_missing_is_no_sessions_not_a_crash(self):
+    def test_tmux_missing_is_no_sessions_not_a_crash_on_a_gateway(self):
+        open(self.marker, "w").close()
         with mock.patch.object(tmuxctl.subprocess, "run", side_effect=FileNotFoundError("tmux")):
             self.assertEqual(tmuxctl.tmux_managed(), {})
             self.assertFalse(tmuxctl.tmux_alive("a"))
+
+    def test_tmux_missing_is_not_no_sessions_on_a_normal_trunk(self):
+        """Review: tmux gone from the daemon's PATH read as "no sessions", so reconcile marked every running session
+        exited (and expired its permissions). Off a gateway the error must reach reconcile's caller, which skips."""
+        life = mock.Mock()
+        life.trusted_projects.return_value = []
+        with mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/x"}}):
+            s = store.Store(tempfile.mkdtemp(dir=base.TMP), tmux_live=lambda: {"a": "%1"}, paste=lambda *a, **k: None,
+                            key=lambda n, k: None, lifecycle=life)
+            s.reconcile()
+            s.ingest("a", base.ev("SessionStart", source="startup", cwd="/x"))
+            self.assertEqual(s.sessions["a"]["state"], "idle")
+            s.tmux_live = tmuxctl.tmux_managed
+            with mock.patch.object(tmuxctl.subprocess, "run", side_effect=FileNotFoundError("tmux")):
+                with self.assertRaises(FileNotFoundError):
+                    s.reconcile()
+            self.assertEqual(s.sessions["a"]["state"], "idle")
 
     def test_the_cli_works_on_a_computer_without_tmux(self):
         """A gateway has none: ls, doctor and cleanup used to end in a traceback from the first tmux call, and
@@ -402,9 +435,28 @@ class TestTrunkOnlySetup(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("--trunk-only", r.stderr)
 
+    def test_a_gateway_without_openssl_is_warned_not_stopped(self):
+        """The push plugin (a gateway's notifications) signs with the openssl command."""
+        warned = []
+        with mock.patch.object(setupflow.shutil, "which", lambda n: None), mock.patch.object(tui, "fail"), \
+                mock.patch.object(tui, "ok"), mock.patch.object(tui, "warn", lambda m, *a, **k: warned.append(m)):
+            setupflow.checks(sessions=False)   # no SystemExit: only a warning
+        self.assertTrue(any("openssl" in w for w in warned), warned)
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_turning_a_computer_with_running_sessions_into_a_gateway_warns(self):
+        """Review: they would run on, unlisted, with every hook refused (their permission requests wait in the terminal)."""
+        fake = tempfile.mkdtemp(dir=base.TMP)
+        tm = os.path.join(fake, "tmux")   # `tmux list-panes`: one managed session of this state dir
+        with open(tm, "w") as f:
+            f.write(f"#!/bin/sh\nprintf 'grovy-a\\ta\\t%%1\\t{os.environ['GROVY_STATE_DIR']}\\n'\n")
+        os.chmod(tm, 0o700)
+        args = ["grovy.py", "setup", "--trunk-only", "--dry-run", "-y", "--no-service", "--bind", "127.0.0.1",
+                "--port", "7399", "--no-https"]
+        r = run(args, PATH=fake + os.pathsep + os.environ["PATH"])
+        self.assertIn("running grovy sessions (a)", r.stdout + r.stderr)
+        os.unlink(tm)   # no tmux, no sessions: nothing to say
+        r = run(args, PATH=fake + os.pathsep + os.environ["PATH"])
+        self.assertNotIn("running grovy sessions", r.stdout + r.stderr)
 
 
 class TestTrunkOnlyEntryPoint(unittest.TestCase):
@@ -418,3 +470,7 @@ class TestTrunkOnlyEntryPoint(unittest.TestCase):
         *mods, bind, port = r.stdout.split()
         self.assertEqual({m.split(".")[1] for m in mods} & (set(LOCAL) | {"cli"}), set())
         self.assertEqual((bind, port), ("127.0.0.1", "7391"))
+
+
+if __name__ == "__main__":
+    unittest.main()

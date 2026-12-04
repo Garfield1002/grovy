@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-from . import claude, cleanup, client, completion, core, graft, install, qr, tls, tui
+from . import claude, cleanup, client, completion, core, graft, install, qr, tls, tmuxctl, tui
 
 UNIT = os.path.expanduser("~/.config/systemd/user/grovy.service")
 
@@ -100,10 +100,20 @@ def checks(sessions=True):
             tui.ok(f"claude ({c})")
         else:
             bad.append(f"claude: {claude.claude_cmd()!r} is not on PATH (install Claude Code, or set GROVY_CLAUDE)")
+    if not sessions and not shutil.which("openssl"):   # notifications (the push plugin) sign with it; the rest works
+        tui.warn("openssl is not installed: push notifications from this gateway won't work (e.g. sudo apt install openssl)")
     for b in bad:
         tui.fail("missing: " + b)
     if bad:
         core.die("install what's missing, then run grovy setup again")
+
+
+def live_sessions():
+    """Names of this computer's running grovy sessions (none where tmux isn't installed)."""
+    try:
+        return sorted(tmuxctl.tmux_managed()) if shutil.which("tmux") else []
+    except RuntimeError:   # tmux not answering: nothing to tell
+        return []
 
 
 def ask_role(rec):
@@ -428,6 +438,10 @@ def _setup(a):
     role = "trunk" if trunk_only else role
     tui.step(2, total, "Checking what grovy needs")
     checks(sessions=not trunk_only)
+    if trunk_only and not rec.get("trunk_only") and live_sessions():   # they would run on, unseen and with hooks refused
+        tui.warn("this computer has running grovy sessions (" + ", ".join(live_sessions()) + "): a gateway doesn't list "
+                 "them and refuses their hooks, so they run unseen and their permission requests wait in their "
+                 "terminals. End them (or run this as a trunk) first.")
     if role == "graft":
         return _setup_graft(a, rec, total)
     tui.step(3, total, "Network")
