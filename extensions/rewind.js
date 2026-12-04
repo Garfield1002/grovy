@@ -26,17 +26,20 @@ grovy.extension("rewind", grovy => {
     grovy.draft(text);
   });
   const rewind = async (session, e) => {
+    // a session of another computer (or behind a gateway) is "MACHINE:NAME": grovy sends the request on to that
+    // machine, which answers with the new session's own name; shown here it is MACHINE:NAME too
+    const machine = session.slice(0, session.indexOf(":") + 1);
     if (!await grovy.ask("Start a new session from the conversation as it was before this message? This session stays as it is, and files are not restored.", "Rewind")) return;
     try {
       const r = await grovy.api("/api/x/rewind/fork", {session, prompt: e.data.prompt, ts: e.ts});
-      pending = {name: r.name, text: typeof r.text === "string" ? r.text : e.data.prompt};   // r.text: whole, never cut short
-      location.hash = "#/s/" + encodeURIComponent(r.name);
+      pending = {name: machine + r.name, text: typeof r.text === "string" ? r.text : e.data.prompt};   // r.text: whole, never cut short
+      location.hash = "#/s/" + encodeURIComponent(pending.name);
     } catch (err) { grovy.say("Couldn't rewind: " + err.message); }
   };
   grovy.on("render", (node, e) => {
     if (e.type !== "UserPromptSubmit" || !e.data || !e.data.prompt || !node.classList.contains("u")) return;
     const session = grovy.session;
-    if (!session || session.includes(":")) return;   // (another computer's session, "pc:NAME", has no transcript here)
+    if (!session) return;
     const stamp = node.querySelector(".st");
     if (stamp) {
       const b = h("button", {class: "rw", onclick: () => rewind(session, e)}, icon());

@@ -122,7 +122,7 @@ def setup(grovy):
         conv = grovy.conversation(session)
         if not conv:
             return 409, {"error": "no saved conversation to rewind: Claude hasn't replied in this session yet, "
-                                  "the session has ended, or it runs on another computer"}
+                                  "or the session has ended"}
         try:
             msgs = scan(conv["path"])
         except (OSError, ValueError) as e:

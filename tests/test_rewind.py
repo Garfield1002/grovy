@@ -3,6 +3,8 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import tracemalloc
 import types
@@ -247,6 +249,16 @@ class TestApi(unittest.TestCase):
             "a": {"transcript": "/t/x.jsonl", "cwd": "/w/src", "start_cwd": "/w", "claude_session_id": "cid"}})
         api = plugins.Api(types.SimpleNamespace(store=store), "rewind")
         self.assertEqual(api.conversation("a")["cwd"], "/w")
+
+
+class TestPage(unittest.TestCase):
+    def test_a_machines_session_is_rewound_on_that_machine(self):
+        """tests/rewind_check.js: extensions/rewind.js on a MACHINE:NAME session, in plain node with a fake grovy."""
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        r = subprocess.run(["node", os.path.join(ROOT, "tests", "rewind_check.js")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS it opens the runner's new session under the same machine", r.stdout)
 
 
 if __name__ == "__main__":

@@ -316,8 +316,9 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   200 MB is refused (it is read a line at a time, so only your messages are held in memory, but the route has 30 s),
   the new session keeps the old one's model and "ask before tools" (`start_session(.., like=)`, from its registry
   args) but no other permission mode: it never asks less than the old one, and a session whose folder isn't a listed
-  trusted one is refused by `create`. Another computer's (`pc:`) sessions have no local transcript: the page doesn't
-  offer it. A session that has ended has none either (`SessionEnd` forgets it): resume it first.
+  trusted one is refused by `create`. A session of another computer (`pc:NAME`, or any session behind a gateway) works too: `Peers._post` forwards the
+  plugin POST (its `session` rewritten to the peer's own name) to that machine's daemon, whose plugin and transcript do
+  the work (it needs a grovy with Rewind), and the page opens the answer's name as `MACHINE:NAME`. A session that has ended has none either (`SessionEnd` forgets it): resume it first.
 * **Themes** (⚙ → Theme, home menu) are CSS files: built-in ones in `themes/` in the grovy folder (`nature.css`), the
   user's in `~/.config/grovy/themes/NAME.css` (NAME `[a-z0-9][a-z0-9_-]{0,31}`; one with a built-in's name replaces
   it, unless it can't be used, e.g. a dangling link or a refused file: then the built-in shows; an empty file is used,
