@@ -93,6 +93,10 @@ class SessionLifecycle:
         try:
             self.lifecycle.start(name, path, extra)
         except (ValueError, RuntimeError) as e:
+            # claude can die after the registry entry was written ("exited immediately"): the name was free above, so
+            # whatever is held under it is this failed start, and it must not stay in the list, blocking the name.
+            # (forget refuses a session that is still running, so a session of someone else's is never touched.)
+            self.forget(name)
             return 409, str(e)
         self.reconcile()
         return 200, "started"

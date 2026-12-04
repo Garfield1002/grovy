@@ -10,6 +10,7 @@ the record is the one with that text nearest in time, so repeated messages ("con
 """
 import datetime
 import json
+import math
 import os
 import re
 import uuid
@@ -47,7 +48,7 @@ def when(rec):
 
 
 def scan(path):
-    """[(line number, text, time)] of the messages you typed, read line by line: only those are kept in memory, not the
+    """[(line number, text, time, uuid)] of the messages you typed, read line by line: only those are kept in memory, not the
     (possibly huge) conversation. Lines that aren't JSON objects are skipped, never guessed."""
     if os.path.getsize(path) > MAX_BYTES:
         raise ValueError("this conversation is too large to rewind")
@@ -60,7 +61,7 @@ def scan(path):
                 continue
             t = human_text(rec) if isinstance(rec, dict) else None
             if t is not None:
-                out.append((n, t, when(rec)))
+                out.append((n, t, when(rec), rec.get("uuid") if isinstance(rec.get("uuid"), str) else None))
     return out
 
 
@@ -71,7 +72,7 @@ def find(msgs, prompt, ts):
     clipped = CLIPPED.search(prompt)
     want = (prompt[:clipped.start()] if clipped else prompt).strip()
     best = None
-    for n, t, at in msgs:
+    for n, t, at, *_ in msgs:
         if not (t.strip().startswith(want) if clipped else t.strip() == want):
             continue
         d = WINDOW if at is None else abs(at - ts)
@@ -89,13 +90,21 @@ def counts(rec):
     return bool(t) and not t.startswith("<")
 
 
-def cut(src, n, sid, out):
-    """Write the lines of `src` before line n to the open file `out` as the new conversation `sid`, one line at a time.
-    Returns whether a message of yours was written (False: nothing to rewind to, and Store.create would refuse it)."""
-    kept = False
+class Changed(Exception):
+    """The conversation no longer holds the message that was found in it."""
+
+
+def cut(src, n, sid, out, uid=None):
+    """Write the lines of `src` before the message to the open file `out` as the new conversation `sid`, one line at a
+    time. The message is the record whose uuid is `uid`: the file is read a second time, and Claude may have rewritten
+    it since scan (a compaction), so a line number could by now be another record. Without a uuid (an older format)
+    it is line n. Raises Changed when the uuid is no longer there. Returns whether a message of yours was written
+    (False: nothing to rewind to, and Store.create would refuse it)."""
+    kept = found = False
     with open(src, encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
-            if i >= n:
+            if uid is None and i >= n:
+                found = True
                 break
             try:
                 rec = json.loads(line)
@@ -103,12 +112,17 @@ def cut(src, n, sid, out):
                 continue
             if not isinstance(rec, dict):
                 continue
+            if uid is not None and rec.get("uuid") == uid:
+                found = True
+                break
             for k in ("sessionId", "session_id"):   # (Claude writes both, on messages, attachments and system records)
                 if rec.get(k):
                     rec[k] = sid
             kept = kept or counts(rec)
             # ASCII-escaped: a lone surrogate (\ud83d, from text cut mid-emoji) parses fine but can't be written as UTF-8
             out.write(json.dumps(rec) + "\n")
+    if not found:
+        raise Changed()
     return kept
 
 
@@ -117,7 +131,9 @@ def setup(grovy):
     def fork(request):
         b = request.body or {}
         session, prompt, ts = b.get("session"), b.get("prompt"), b.get("ts")
-        if not isinstance(session, str) or not isinstance(prompt, str) or type(ts) not in (int, float):
+        # (ts finite: JSON's NaN makes every distance compare false, so the two-minute window would let anything in)
+        if (not isinstance(session, str) or not isinstance(prompt, str) or type(ts) not in (int, float)
+                or not math.isfinite(ts)):
             return 400, {"error": "session, prompt and ts are needed"}
         conv = grovy.conversation(session)
         if not conv:
@@ -128,6 +144,7 @@ def setup(grovy):
         except (OSError, ValueError) as e:
             return 409, {"error": f"can't read the conversation: {e}"}
         n = find(msgs, prompt, ts)
+        uid = next((m[3] for m in msgs if m[0] == n), None)
         if n is None:
             return 404, {"error": "that message isn't in the saved conversation (a compacted or cleared one, "
                                   "or a /command?)"}
@@ -137,13 +154,15 @@ def setup(grovy):
         try:
             try:
                 with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-                    kept = cut(conv["path"], n, sid, f)   # private, like Claude's own transcripts
-            except OSError as e:   # (only the writing: an OSError from starting the session is not "can't write")
-                return 500, {"error": f"can't write the new conversation: {e}"}
+                    kept = cut(conv["path"], n, sid, f, uid)   # private, like Claude's own transcripts
+            except Changed:
+                return 409, {"error": "the conversation changed while it was being copied (compacted?): try again"}
+            except OSError as e:   # (only the copying, reading the original included: not an OSError from starting)
+                return 500, {"error": f"can't copy the conversation: {e}"}
             if not kept:
                 return 409, {"error": "nothing comes before that message: start a new session instead"}
             stem = session[:26] + "-rw"
-            for k in range(1, 10):
+            for k in range(1, 100):   # (-rw99 still fits a name's 32 characters; a start that failed keeps its name too)
                 name = stem + (str(k) if k > 1 else "")
                 code, msg = grovy.start_session(name, conv["cwd"], resume=sid, like=session)
                 if code != 409 or not str(msg).startswith(f"the name {name} is taken"):   # (not any 409 that mentions it)
@@ -158,5 +177,5 @@ def setup(grovy):
         if not started:
             return code, {"error": msg}
         # the whole message (the page's copy may be cut short); a lone surrogate (text cut mid-emoji) can't go in the answer
-        text = next(t for m, t, _ in msgs if m == n)
+        text = next(m[1] for m in msgs if m[0] == n)
         return {"name": name, "text": text.encode("utf-8", "replace").decode("utf-8")}

@@ -299,14 +299,16 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   prompt, ts}` reads the session's transcript (`Api.conversation`), finds the record of yours with that text nearest in
   time to `ts` and within two minutes of it (so a repeated "continue" is told apart, and a "yes" from before a `/clear`
   is never mistaken for a later one; tool results, subagent and task prompts are not yours; a prompt
-  over 20000 characters, which the event log cuts short, matches by its start), writes the records before it (mode 0600,
+  over 20000 characters, which the event log cuts short, matches by its start), writes the records before it (found again by the message's `uuid` on the second read of the file, since Claude may have rewritten it since the first: if the uuid is gone the answer is 409 "try again", never a cut at some other record; a record without a uuid falls back to its line number) (mode 0600,
   ASCII-escaped, so a lone surrogate in the text can't fail the write; the answer's text is made UTF-8-safe for the same
   reason) as a new conversation (new id in `sessionId` and `session_id`, which Claude writes on most records)
   beside the original, and starts a session on it in the folder the session was *started* in (`start_cwd`, not where
   Claude has `cd`'d since: that is where Claude filed the transcript and what `create` looks the copy up under)
-  (`Api.start_session(.., resume=)`, as Continue here does; name `NAME-rw`, `-rw2`...: only a "the name .. is taken" answer
-  tries the next one). The answer is `{name, text}` (the whole message): the page opens the session and puts the text in
-  the box. Any failure after the copy is written, even an exception, deletes it; the original is never opened for
+  (`Api.start_session(.., resume=)`, as Continue here does; name `NAME-rw`, `-rw2`... up to `-rw99` (`NAME` cut to 26
+  characters): only a "the name .. is taken" answer tries the next one; a `ts` that isn't a finite number is refused). The
+  answer is `{name, text}` (the whole message): the page opens the session and puts the text in
+  the box (one rewind at a time: a second tap meanwhile does nothing; an answer without a name is an error, not a page).
+  Any failure after the copy is written, even an exception, deletes it; the original is never opened for
   writing. **Files are not restored.** Limits: the transcript format is undocumented (a line that isn't JSON is dropped,
   a record of an unexpected shape is not a message of yours; a changed format, a `/command` or a skill, whose transcript
   record is not the text you typed, makes the message "not found"; so does one typed in the terminal while Claude
@@ -1890,7 +1892,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 | daemon restarted | sessions untouched; state reloaded and reconciled against tmux; `needs_input` stays `needs_input` (Claude falls back to its terminal dialog); in-flight prompts → `unconfirmed`; a "type anyway" consent never survives a restart |
 | daemon crashes during a permission | hook sees EOF → no output → terminal dialog |
 | Claude exits / tmux killed by hand | `SessionEnd` or reconciliation → `exited`; pending permissions expire; queued prompts → `failed` |
-| Claude dies at once on start (bad flag, unresolved `--resume` id, a `GROVY_CLAUDE` wrapper that fails its own setup) | the tmux session is already gone before `start_session` tags it, so `set-option` would fail with "no such session"; that's swallowed (only a tagging failure on a still-live session is raised) and `check_started` reports "claude exited immediately; to see why run: …" instead |
+| Claude dies at once on start (bad flag, unresolved `--resume` id, a `GROVY_CLAUDE` wrapper that fails its own setup) | the tmux session is already gone before `start_session` tags it, so `set-option` would fail with "no such session"; that's swallowed (only a tagging failure on a still-live session is raised) and `check_started` reports "claude exited immediately; to see why run: …" instead; `Store.create` then forgets the registry entry that start had already written (the name was free, so it is that failed start's), so no ended session is left in the list holding the name |
 | resumed with a new Claude session_id | `SessionStart` updates the id; history stays under the grovy name |
 | prompt while busy | queued, typed after `Stop` |
 | two clients send prompts | each is queued (under a lock) and delivered one at a time, in order |

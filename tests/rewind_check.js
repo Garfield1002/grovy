@@ -48,6 +48,26 @@ const ev = {type: "UserPromptSubmit", ts: 1767261900, data: {prompt: "second"}};
   reg.on.route("t2-rw");
   ok("and the clipped prompt is used when no text comes back", drafted.at(-1) === "second", drafted.join());
 
+  // two taps while the request is on its way start one session, not two
+  let release; const slow = new Promise(r => { release = r; });
+  posted.length = 0; grovy.session = "t2"; location.hash = "#/s/t2"; reply = {name: "t2-rw"};
+  grovy.api = async (p, body) => { posted.push([p, body]); await slow; return reply; };
+  const m4 = message();
+  reg.on.render(m4, ev);
+  const twice = [m4.menu.fn()[0].run(), m4.menu.fn()[0].run()];
+  release();
+  await Promise.all(twice);
+  ok("two taps make one request", posted.length === 1, JSON.stringify(posted));
+
+  // an answer that names no session (a machine's, not ours to trust) says so and does not move the page
+  reply = {}; location.hash = "#/s/t2"; grovy.said = "";
+  grovy.api = async (p, body) => { posted.push([p, body]); return reply; };
+  await m4.menu.fn()[0].run();
+  ok("an answer without a name stays put and says so", location.hash === "#/s/t2" && /unexpected/.test(grovy.said), location.hash + " " + grovy.said);
+  reply = {name: "t2-rw2"};
+  await m4.menu.fn()[0].run();
+  ok("and the next tap works again", location.hash === "#/s/t2-rw2", location.hash);
+
   // a failure says so and does not move the page
   grovy.session = "laptop:t1"; location.hash = "#/s/laptop:t1";
   grovy.api = async () => { throw new Error("not found"); };

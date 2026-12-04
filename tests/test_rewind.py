@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from _base import ROOT
-from grovylib import plugins
+from grovylib import core, plugins
 
 spec = importlib.util.spec_from_file_location("rewind_plugin", os.path.join(ROOT, "plugins", "rewind.py"))
 rewind = importlib.util.module_from_spec(spec)
@@ -59,7 +59,7 @@ class TestRewind(unittest.TestCase):
         self.addCleanup(os.unlink, self.path)
 
     def test_only_typed_messages_are_yours(self):
-        self.assertEqual([t for _, t, _ in rewind.scan(self.path)], ["hello", "continue", "continue"])
+        self.assertEqual([m[1] for m in rewind.scan(self.path)], ["hello", "continue", "continue"])
 
     def test_repeated_message_is_told_apart_by_time(self):
         msgs = rewind.scan(self.path)
@@ -107,6 +107,26 @@ class TestRewind(unittest.TestCase):
         self.assertEqual(rewind.find([(5, "x", None)], "x", TS(T3)), 5)   # no time recorded: taken, as before
         self.assertEqual(rewind.find([(5, "x", None), (9, "x", TS(T3) + 1)], "x", TS(T3)), 9)   # but behind a timed one
 
+    def test_cut_follows_the_message_if_the_file_was_rewritten_after_the_scan(self):
+        # scan found "continue" (T3) at line 7; Claude then compacted: two lines went, so line 7 is now another record
+        msgs = rewind.scan(self.path)
+        n = rewind.find(msgs, "continue", TS(T3))
+        uid = next(m[3] for m in msgs if m[0] == n)
+        self.assertEqual(uid, "u3")
+        with open(self.path) as f:
+            lines = f.read().split("\n")
+        with open(self.path, "w") as f:
+            f.write("\n".join(lines[3:]))
+        out = io.StringIO()
+        rewind.cut(self.path, n, "new", out, uid)
+        self.assertEqual([json.loads(x)["uuid"] for x in out.getvalue().splitlines()], ["r1", "u2", "a2", "m1"])
+
+    def test_a_message_that_is_gone_is_an_error_not_the_whole_file(self):
+        with self.assertRaises(rewind.Changed):
+            rewind.cut(self.path, 7, "new", io.StringIO(), "no-such-uuid")
+        with self.assertRaises(rewind.Changed):
+            rewind.cut(self.path, 99, "new", io.StringIO())   # a file that has shrunk below the line
+
     def test_a_big_conversation_is_not_held_in_memory(self):
         pad = dict(assistant("a"), pad="x" * 8000)
         big = write([RECS[0]] * 1 + [pad] * 3000 + [RECS[3]])   # ~24 MB
@@ -119,7 +139,7 @@ class TestRewind(unittest.TestCase):
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        self.assertEqual([t for _, t, _ in msgs], ["hello", "continue"])
+        self.assertEqual([m[1] for m in msgs], ["hello", "continue"])
         self.assertLess(peak, 4 << 20)   # one line at a time
 
 
@@ -145,6 +165,14 @@ class TestFork(unittest.TestCase):
     def post(self, **body):
         return self.route(types.SimpleNamespace(body=body))
 
+    def test_a_conversation_rewritten_while_copying_is_refused_and_leaves_no_copy(self):
+        with mock.patch.object(rewind, "cut", side_effect=rewind.Changed):
+            res = self.post(session="s", prompt="continue", ts=TS(T3))
+        self.assertEqual(res[0], 409)
+        self.assertIn("try again", res[1]["error"])
+        self.assertEqual(os.listdir(self.d.name), ["old.jsonl"])
+        self.grovy.start_session.assert_not_called()
+
     def test_fork_writes_the_cut_conversation_and_leaves_the_original(self):
         before = self.read()
         res = self.post(session="s", prompt="continue", ts=TS(T3))
@@ -161,6 +189,28 @@ class TestFork(unittest.TestCase):
         self.grovy.start_session.side_effect = [(409, "the name s-rw is taken"), (200, "started")]
         self.assertEqual(self.post(session="s", prompt="hello", ts=TS(T1)), (409, {"error": "nothing comes before that message: start a new session instead"}))
         self.assertEqual(self.post(session="s", prompt="continue", ts=TS(T3)), {"name": "s-rw2", "text": "continue"})
+
+    def test_the_name_search_goes_well_past_nine(self):
+        # a tenth rewind of one session (or names burnt by starts that failed) must still find a free name
+        taken = {"s-rw"} | {f"s-rw{k}" for k in range(2, 13)}
+        self.grovy.start_session.side_effect = lambda name, *a, **kw: \
+            (409, f"the name {name} is taken (by a session)") if name in taken else (200, "started")
+        res = self.post(session="s", prompt="continue", ts=TS(T3))
+        self.assertEqual(res, {"name": "s-rw13", "text": "continue"})
+        self.assertLessEqual(len(res["name"]), 32)
+
+    def test_a_ts_that_is_not_a_finite_number_is_refused(self):
+        # NaN compares false with everything, so it would skip the two-minute window and take the first "continue"
+        for ts in (float("nan"), float("inf"), True, "1"):
+            self.assertEqual(self.post(session="s", prompt="continue", ts=ts)[0], 400, ts)
+        self.assertEqual(os.listdir(self.d.name), ["old.jsonl"])
+
+    def test_an_unreadable_original_is_a_copy_failure_not_a_write_failure(self):
+        with mock.patch.object(rewind, "cut", side_effect=FileNotFoundError("old.jsonl")):
+            code, body = self.post(session="s", prompt="continue", ts=TS(T3))
+        self.assertEqual(code, 500)
+        self.assertIn("can't copy", body["error"])
+        self.assertEqual(os.listdir(self.d.name), ["old.jsonl"])   # and no half-written copy is left
 
     def test_a_409_that_merely_mentions_taken_is_not_a_name_clash(self):
         # claude's own failure text carries the folder and flags: a folder called ".../taken" must not make us retry
@@ -186,7 +236,7 @@ class TestFork(unittest.TestCase):
         self.assertEqual(os.listdir(self.d.name), ["old.jsonl"])
 
     def test_an_oserror_from_starting_is_not_reported_as_a_write_failure(self):
-        self.grovy.start_session.side_effect = FileNotFoundError("tmux")   # not "can't write the new conversation"
+        self.grovy.start_session.side_effect = FileNotFoundError("tmux")   # not "can't copy the conversation"
         with self.assertRaises(FileNotFoundError):
             self.post(session="s", prompt="continue", ts=TS(T3))
         self.assertEqual(os.listdir(self.d.name), ["old.jsonl"])
@@ -203,7 +253,7 @@ class TestFork(unittest.TestCase):
         long = "x" * 30000
         with open(self.path, "w") as f:
             f.write("".join(json.dumps(r) + "\n" for r in [RECS[0], RECS[1], user(long, T2, "u9", "human"), RECS[4]]))
-        cut_short = long[:20000] + "\n… [10000 chars truncated]"   # core.clip, as the page has it
+        cut_short = core.clip(long)   # exactly what the event log keeps, so a change to its marker breaks this test
         self.assertEqual(self.post(session="s", prompt=cut_short, ts=TS(T2)), {"name": "s-rw", "text": long})
 
     def test_failed_start_leaves_no_stray_conversation(self):
