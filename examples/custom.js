@@ -78,6 +78,7 @@
      grovy.disable(name)                turn off a built-in extension, e.g. grovy.disable("context-bar") (or switch
                                         it off in ⚙ → Extensions, which needs no code)
      grovy.extensions                   the named extensions, whether each is on, and their about lines
+     grovy.trunkOnly                    true on a gateway (no sessions of its own): don't offer what needs them
      grovy.newSessionStep(fn)           ＋ → New session, after a folder is picked: fn(folder, {machine, done, back})
                                         returns the nodes of a step to show instead (or nothing to carry on); done(path)
                                         carries on with that folder, back() returns to New session. May be async.

@@ -14,6 +14,8 @@ Setup asks a few questions (use arrow keys and enter), then shows everything it 
 
 * **Trunk or graft.** A *trunk* is a grovy of its own: pick it unless you already have grovy on another machine. A
   *graft* (worker) joins this computer to that trunk instead (see [Another computer](#another-computer)).
+* **Gateway.** A trunk that runs no sessions itself, for a tiny always-on server: no tmux and no Claude Code needed. It
+  only shows the grafts' sessions (see [A gateway](#a-gateway)).
 * **Who can reach it.** "This computer only" is the default; to use grovy from your phone, pick your VPN or local
   network. The port is checked, and a free one suggested if 7333 is taken.
 * **HTTPS**, if other devices can reach it: off by default (it means installing a certificate on each device;
@@ -75,6 +77,15 @@ running, and the next `grovy shell` picks it up. Setup asks whether the trunk ma
 the page says so. What works on the trunk only (new issues, new projects) and other limits are in
 [`DESIGN.md`](DESIGN.md) ("Other machines"). By hand, without setup:
 `grovy peer token | ssh HUB '~/.local/bin/grovy peer add pc'`, then `grovy peer tunnel HUB --name pc` on the PC.
+
+### A gateway
+
+Pick **Gateway** (or `grovy setup --trunk-only`) on a small server that only needs to be the one place your phone opens:
+it needs just Python 3.11 (and `openssl`, for notifications), no tmux and no Claude Code, and it can never start a
+session of its own (every route that would answers "trunk-only"). Add your runners as grafts, as above; "New session"
+then starts on one of them. Notifications still come from it. Serve HTTPS with your own certificate (`GROVY_TLS_CERT`,
+`GROVY_TLS_KEY`, e.g. from `tailscale cert`). Run it on a computer without running sessions: a gateway doesn't list them.
+Running `grovy setup` again and picking Trunk turns it back into a normal one.
 
 ## Uninstalling
 

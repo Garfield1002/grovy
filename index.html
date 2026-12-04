@@ -2467,7 +2467,7 @@ function themeSheet() {
 }
 // ⋯ → Model: the model grovy starts sessions with on this machine (`claude --model`), or Claude Code's own choice.
 // New session can pick another for one session. Kept for every device; running sessions get it on ⋯ → Update session.
-const modelCmd = () => ({label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet});
+const modelCmd = () => trunkOnly ? null : ({label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet});
 const modelName = (m, choices) => { const c = (choices || []).find(c => c.id === m); return c ? c.label : m; };
 async function modelSheet() {
   let info;
@@ -2711,12 +2711,16 @@ function palette() {
 }
 
 async function newSession(state = {}) {
-  let folders = [], taken = new Set(), machines = [], host = "";
+  let folders = [], taken = new Set(), machines = [], host = "", trunkOnly = false;
   const machine = state.machine || null;   // null: this machine; else a peer's name (its sessions are "pc:NAME")
   const on = machine ? "peer=" + encodeURIComponent(machine) : "";
   try {
     const all = await api("/api/sessions");
-    machines = all.peers || []; host = all.host || "this machine";
+    machines = all.peers || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
+    if (all.trunk_only && !machine) {   // a trunk-only grovy has no sessions of its own: start one on a connected machine
+      if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner).");
+      return newSession({...state, machine: (machines.find(m => m.state === "online") || machines[0]).name});
+    }
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
     // an extension's folder step (worktrees) offers a repository's linked worktrees itself: hide them from this list,
     // but only for this machine's, whose step runs (a peer's are listed as before)
@@ -2791,7 +2795,7 @@ async function newSession(state = {}) {
   valid(); if (picked) loadConvs();
   const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m}); };
   const where = machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
-    h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
+    trunkOnly ? null : h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
       m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
@@ -3216,6 +3220,8 @@ const loadedOff = (() => {
   try { return new Set(JSON.parse(document.querySelector('meta[name="grovy-off"]').content)); } catch (e) { return new Set(); }
 })();
 let savedOff = new Set(loadedOff);
+// A trunk-only grovy (a gateway) has no sessions, plugins or model setting of its own: what needs them is hidden.
+const trunkOnly = !!document.querySelector('meta[name="grovy-trunk-only"]');
 const extRuns = name => !ext.off.has(name) && !loadedOff.has(name);
 function runExt(what, fn, ...args) {
   try { return fn(...args); }
@@ -3435,6 +3441,7 @@ window.grovy = Object.freeze({
     ext.named.push({name: String(name), setup: fnArg(setup, "grovy.extension"), about: String(about)});
   },
   disable(name) { ext.off.add(String(name)); },   // e.g. grovy.disable("context-bar"), from custom.js
+  get trunkOnly() { return trunkOnly; },   // true on a gateway (no sessions of its own): don't offer what needs them
   get extensions() { return ext.named.map(x => ({name: x.name, on: extRuns(x.name), about: x.about})); },
 });
 

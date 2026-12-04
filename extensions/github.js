@@ -827,6 +827,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   grovy.menu("GitHub", openRepo, {section: "Conversation", sub: "This repository's pull requests"});
   // where "both" with a key: Alt+G works on the home screen and in a session, but not over an open dialog
-  grovy.menu("GitHub pull requests", openInbox, {where: "both", section: "Conversation", key: "Alt+G",
-    sub: "Waiting on your review, and on your projects"});
+  if (!grovy.trunkOnly)   // the inbox is this machine's own (gh here): a gateway has none, its runners' sessions keep ⋯ → GitHub
+    grovy.menu("GitHub pull requests", openInbox, {where: "both", section: "Conversation", key: "Alt+G",
+      sub: "Waiting on your review, and on your projects"});
 }, {about: "Review and merge GitHub pull requests: ⚙ → GitHub pull requests (Alt+G), ⋯ → GitHub; Claude can draft the review."});

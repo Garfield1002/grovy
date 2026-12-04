@@ -493,7 +493,14 @@ def main(argv=None):
             core.die(f"{a.name!r} is on more than one machine: say which, " + " or ".join(found))
         for n in notes:
             print(n, file=sys.stderr)
+    if core.trunk_only() and a.cmd in LOCAL_ONLY:
+        core.die("this is a trunk-only grovy: it has no sessions of its own (use MACHINE:NAME for a connected machine's)")
     return a.fn(a)
+
+
+# What needs a session of this computer's: refused on a trunk-only install (grovylib/trunk.py)
+LOCAL_ONLY = ("new", "resume", "attach", "kill", "rename", "forget", "logs", "page", "x", "image", "note", "show",
+              "progress", "tail")
 
 
 def here(name):

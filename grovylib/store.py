@@ -39,9 +39,7 @@ KEEP = {
 }
 
 
-def session_order(s):
-    """How the session list is sorted: waiting on you first, then by state, then the most recently active."""
-    return (states.STATE_RANK.get(s["state"], 9) if not s["pending_permissions"] else -1, -(s["last_event"] or 0))
+session_order = states.session_order   # moved to states.py so the trunk-only daemon needn't import this module
 
 
 def _last(events, limit):
