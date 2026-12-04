@@ -240,6 +240,20 @@ class TestTrunkOnlyWithPeer(Gateway):
             self.assertIn("[pc:a] finished", f.read())
 
 
+class TestTrunkOnlyPage(unittest.TestCase):
+    def off(self, trunk):
+        with mock.patch.object(base.grovyd, "TRUNK_ONLY", trunk):
+            html = base.grovyd.load_index()[0].decode()
+        return set(json.loads(__import__("html").unescape(
+            __import__("re").search(r'name="grovy-off" content="([^"]*)"', html).group(1))))
+
+    def test_extensions_that_only_act_on_this_machine_are_off_on_a_gateway(self):
+        """Idle timeout asked the idle plugin (not loaded there) for its setting: 'Couldn't read the setting: not found'."""
+        self.assertGreaterEqual(self.off(True), {"idle", "issues", "report", "update", "projects"})
+        self.assertNotIn("issues", self.off(False))   # a normal trunk is unchanged
+        self.assertNotIn("git", self.off(True))       # per-session ones go through the runner's plugins
+
+
 class TestTrunkOnlySetup(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(dir=base.TMP)   # setup touches ~/.local/bin, the unit and the record: none of them real

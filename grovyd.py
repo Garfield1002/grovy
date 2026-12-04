@@ -193,7 +193,7 @@ def load_index():
         html = f.read().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     scripts = re.findall(rb"<script>(.*?)</script>", html, re.S)   # grovy's own script (taken before anything is added)
     # what ⚙ → Extensions turned off, read by the page before its extensions start
-    off = html_escape(json.dumps(appearance.extensions_off())).encode()
+    off = html_escape(json.dumps(sorted(set(appearance.extensions_off()) | (TRUNK_HIDDEN if TRUNK_ONLY else set())))).encode()
     html = html.replace(b"</head>", b'<meta name="grovy-off" content="' + off + b'">\n</head>', 1)
     theme = appearance.current_theme()
     html = html.replace(b"</head>", b'<meta name="grovy-theme" content="'
@@ -230,6 +230,7 @@ PLUGIN_PATH = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")   # a plugin
 # A trunk-only daemon (grovylib/trunk.py) answers only these (a peer's own routes are proxied before this is asked):
 # the page, the session list and its live stream, the page list, settings, and the push plugin. Anything else is refused.
 TRUNK_FLAG = {"trunk_only": True} if TRUNK_ONLY else {}   # only a gateway adds it: no change for everyone else
+TRUNK_HIDDEN = {"idle", "issues", "report", "update", "projects"}   # page extensions that only act on this machine
 TRUNK_GET = {"/", "/api/sessions", "/api/events", "/api/pages"}
 TRUNK_CANNED = {"/api/permissions": {"permissions": []}, "/api/update": {"enabled": False}}   # asked by every page
 TRUNK_POST = {"/api/client-error", "/api/login-link", "/api/extensions", "/api/theme", "/api/restart"}
