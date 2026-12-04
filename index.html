@@ -1455,7 +1455,6 @@ async function renderDetail(name) {
   if (view !== name || seq !== renderSeq) return;
   const s = d.session; cur = s;
   if (typeof d.now === "number") skew = d.now - Date.now() / 1000;
-  const nearBottom = innerHeight + scrollY >= document.documentElement.scrollHeight - 160;
   const stalled = s.state === "working" && serverNow() - s.last_event > STALL;
   const bgn = s.state !== "exited" ? s.background || 0 : 0;
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
@@ -1541,11 +1540,9 @@ async function renderDetail(name) {
   // answer from the phone (needs_input with no phone-answerable permission above).
   canStop = (s.state === "working" || s.state === "needs_input") && !d.permissions.length; syncSend();
 
-  // scrolling: new reply -> its first line; otherwise stick to the bottom if we were there
+  // scrolling: stick to the bottom if we were there (`stuck`, kept by the scroll handler and the ResizeObserver below)
   const maxId = d.events.length ? d.events[d.events.length - 1].id : 0;
-  const newReply = lastEventId && lastStop && lastStop.id > lastEventId;
-  if (newReply) cache.get("e" + lastStop.id + "L")?.scrollIntoView({block: "start", behavior: "smooth"});
-  else if (first || nearBottom) scrollTo(0, document.documentElement.scrollHeight);
+  if (first || stuck) scrollTo(0, document.documentElement.scrollHeight);
   else if (lastEventId && maxId > lastEventId) $("tobottom").classList.add("new");   // arrived while you read further up
   first = false; lastEventId = maxId;
   syncToBottom();
@@ -2114,6 +2111,16 @@ function syncToBottom() {
   $("tobottom").classList.toggle("hidden", !far);
   if (!far) $("tobottom").classList.remove("new");
 }
+// `stuck`: the reader is at the bottom, so anything that makes the page taller (a render, a late-laid-out widget or
+// image, a growing live card) keeps them there. Only the reader's own scrolling changes it: reaching the bottom
+// sticks, and scrolling up away from it (by more than 160px) unsticks. Our own scrollTo moves down, so growth that
+// lands between it and its scroll event (the page then looks "not at the bottom") must not unstick; `route()` resets it.
+let stuck = true, lastY = 0;
+const atBottom = () => innerHeight + scrollY >= document.documentElement.scrollHeight - 160;
+addEventListener("scroll", () => { if (atBottom()) stuck = true; else if (scrollY < lastY) stuck = false; lastY = scrollY; }, {passive: true});
+let tapAt = 0;   // growth right after a tap in the conversation is the reader's own (an expander): leave the page where it is
+main.addEventListener("click", () => { tapAt = Date.now(); }, true);
+new ResizeObserver(() => { if (stuck && view && Date.now() - tapAt > 400) scrollTo(0, document.documentElement.scrollHeight); }).observe(main);
 addEventListener("scroll", syncToBottom, {passive: true});
 addEventListener("resize", syncToBottom);
 $("tobottom").onclick = () => scrollTo({top: document.documentElement.scrollHeight, behavior: "smooth"});
@@ -3093,7 +3100,7 @@ function route() {
   let hash = location.hash;
   try { hash = decodeURIComponent(hash); } catch (e) {}   // a notification's link encodes a peer's "pc:NAME"
   const m = hash.match(/^#\/s\/((?:[a-z0-9][a-z0-9_-]{0,15}:)?[A-Za-z0-9_-]+)$/);
-  view = m ? m[1] : null; lastEventId = 0; cur = null; first = true; lastTool = ""; cache.clear();
+  view = m ? m[1] : null; lastEventId = 0; cur = null; first = true; stuck = true; lastTool = ""; cache.clear();
   older = []; noMore = false; closeSheet(); $("quick").replaceChildren(); canStop = false;
   for (const id of ["add", "find", "gear"]) $(id).classList.toggle("hidden", !!view);
   $("menu").classList.toggle("hidden", !view);

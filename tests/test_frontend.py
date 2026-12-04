@@ -49,6 +49,63 @@ console.log(JSON.stringify(box.childNodes.map(x => x.n)));""")
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestStickToBottom(unittest.TestCase):
+    """index.html's `stuck` (the conversation stays at the bottom as it grows), run in node with a fake window."""
+    FAKE = r"""
+const L = {}, jumps = []; let ro = null, view = "a";
+const doc = {scrollHeight: 2000};
+globalThis.innerHeight = 800; globalThis.scrollY = 1200;   // at the bottom of a 2000px page
+globalThis.document = {documentElement: doc};
+globalThis.addEventListener = (n, f) => { L[n] = f; };
+globalThis.ResizeObserver = function (f) { ro = f; this.observe = () => {}; };
+globalThis.scrollTo = (x, y) => { jumps.push(y); scrollY = Math.min(y, doc.scrollHeight - innerHeight); };
+const main = {addEventListener: (n, f) => { L["main." + n] = f; }};
+"""
+
+    def run_stuck(self, body):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        block = re.search(r"^let stuck = .*?^new ResizeObserver\(.*?$", src, re.S | re.M).group(0)
+        out = subprocess.run(["node", "-e", self.FAKE + block + "\n" + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_follows_growth_until_scrolled_up_and_again_once_back(self):
+        r = self.run_stuck("""
+const out = {};
+doc.scrollHeight = 2600; ro(); out.followed = jumps.splice(0);                  // grew while at the bottom: follows
+scrollY = 1800 - 100; L.scroll(); doc.scrollHeight = 3000; ro(); out.small = jumps.splice(0);   // 100px up: still stuck
+scrollY = 1000; L.scroll(); doc.scrollHeight = 3400; ro(); out.up = jumps.splice(0);          // read up: left alone
+scrollY = 3400 - 800 - 50; L.scroll(); doc.scrollHeight = 3800; ro(); out.back = jumps.splice(0);  // back near the bottom
+console.log(JSON.stringify(out));""")
+        self.assertEqual(r, {"followed": [2600], "small": [3000], "up": [], "back": [3800]})
+
+    def test_growth_right_after_a_tap_is_not_followed(self):
+        """Tapping 'show all N lines' near the bottom must not throw the page to the end of the expanded text."""
+        r = self.run_stuck("""
+L["main.click"](); doc.scrollHeight = 2600; ro();    // a tap expanded something: stay put
+console.log(JSON.stringify(jumps));""")
+        self.assertEqual(r, [])
+
+    def test_growth_between_our_own_scroll_and_its_event_does_not_unstick(self):
+        """A late-laid-out widget or picture landing after scrollTo(bottom) but before its scroll event made the page
+        look "not at the bottom" (more than 160px away), so the event unstuck it and the page stopped following."""
+        r = self.run_stuck("""
+doc.scrollHeight = 2600; ro();                       // we scrolled to the bottom (1800) ...
+doc.scrollHeight = 3200;                             // ... a picture then lays out, 600px taller, before the scroll event
+L.scroll(); ro();                                    // the event arrives: not "at the bottom", but it was not the reader
+console.log(JSON.stringify(jumps));""")
+        self.assertEqual(r, [2600, 3200])
+
+    def test_opening_a_session_sticks_again(self):
+        """Scrolling up the session list (or a conversation) left `stuck` off; the next session opened short, with no scroll
+        event to turn it back on, then never followed its own growth."""
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        route = re.search(r"^function route\(\) \{.*?^\}", src, re.S | re.M).group(0)
+        self.assertRegex(route, r"first = true; stuck = true;")
+
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestInlineMarkdown(unittest.TestCase):
     """index.html's inline(), run in node with h() making plain [tag, ...children] lists."""
     def inline(self, *texts):
