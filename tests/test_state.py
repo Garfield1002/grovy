@@ -393,7 +393,7 @@ class TestStatusLine(StoreCase):
         self.store.publish = lambda name=None: sent.append(name)
         self.store.status("a", self.SAMPLE)
         self.assertEqual(self.store.sessions["a"]["meta"],
-                         {"model": "Opus 5.5", "effort": "medium", "fast": False, "context": 34})
+                         {"limits": None, "model": "Opus 5.5", "effort": "medium", "fast": False, "context": 34})
         self.store.status("a", self.SAMPLE)                      # unchanged: no browser update
         self.assertEqual(sent, ["a"])
         self.store.status("a", {**self.SAMPLE, "context_window": {"used_percentage": 12.9}})
@@ -401,6 +401,15 @@ class TestStatusLine(StoreCase):
         self.store.status("a", {**self.SAMPLE, "context_window": {"current_usage": None}, "model": "junk"})
         self.assertEqual(self.store.sessions["a"]["meta"]["context"], None)
         self.assertEqual(self.store.sessions["a"]["meta"]["model"], None)
+        self.store.status("a", {**self.SAMPLE, "rate_limits": {"five_hour": {"used_percentage": 41.5, "resets_at": 1780000000},
+                                                               "seven_day": {"used_percentage": "x"}}})
+        self.assertEqual(self.store.sessions["a"]["meta"]["limits"], {"5h": {"used": 41, "resets": 1780000000}})
+        nan, inf = float("nan"), float("inf")                    # json.loads accepts these; int() of them raises
+        self.store.status("a", {**self.SAMPLE, "context_window": {"used_percentage": nan},
+                                "rate_limits": {"five_hour": {"used_percentage": 7, "resets_at": inf},
+                                                "seven_day": {"used_percentage": inf}}})
+        self.assertEqual(self.store.sessions["a"]["meta"]["limits"], {"5h": {"used": 7, "resets": None}})
+        self.assertEqual(self.store.sessions["a"]["meta"]["context"], None)
         self.store.status("zz", self.SAMPLE)                     # unknown session: ignored
 
     def test_command_forwards_and_prints_users_statusline(self):
@@ -410,13 +419,15 @@ class TestStatusLine(StoreCase):
         msgs, out = [], io.StringIO()
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}), \
                 mock.patch.object(client, "sock_request", lambda m, **k: msgs.append(m)), \
-                mock.patch("sys.stdin", io.StringIO(json.dumps({**self.SAMPLE, "transcript_path": "/secret"}))), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps({**self.SAMPLE, "transcript_path": "/secret",
+                                                                "rate_limits": {"five_hour": {"used_percentage": 3}}}))), \
                 redirect_stdout(out):
             hook.cmd_statusline("a")
             settings = json.load(open(claude.hook_settings("sl")))
         self.assertEqual(out.getvalue(), "my-own-status-line\n")
         self.assertEqual(msgs[0]["type"], "statusline")
         self.assertNotIn("transcript_path", msgs[0]["data"])     # only the fields grovy uses are forwarded
+        self.assertEqual(msgs[0]["data"]["rate_limits"], {"five_hour": {"used_percentage": 3}})
         self.assertEqual(settings["statusLine"]["padding"], 2)
         self.assertTrue(settings["statusLine"]["command"].endswith("'statusline' 'sl'"))
 

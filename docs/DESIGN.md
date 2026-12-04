@@ -739,7 +739,17 @@ the reply chips, replacing the composer's top line, tap for details; and as "con
 configured status line, so the terminal looks the same. Your status line is looked up in your user settings and the
 session's own project folder, never in the folder Claude happens to be in: a cloned repo's `.claude/settings.json`
 must not get its command run without Claude's trust dialog. Sessions started before this existed report it after
-their next start.
+their next start. The same payload's `rate_limits` (5-hour and 7-day usage with reset time; account-wide, and only present for
+subscription logins after the first reply) is shown in the same details sheet, and by `context-bar.js` as a header button (slot `header`): a disc filled to the fuller of the two
+windows (amber past 75%, red past 90%), with "5h 41% · 7d 12%" beside it from 1000px up. Hidden without usage data. The
+numbers are the last ones *this session* heard (kept per session in `meta.limits`, and persisted like the rest of `meta`), so an
+idle or exited session can be behind the account; the extension therefore never shows a window whose `resets_at` has passed
+(unknown, not guessed), and a hub shows a peer's `limits` after `peers.rewrite_summary` re-validates them. Non-finite numbers
+(`json.loads` accepts NaN/Infinity) are dropped in `Store.status`, which would otherwise raise in `int()`. The goal banner's right padding on a wide screen is measured, not hard-coded: `fitGoalbar()` (index.html) pads it by what the floating
+header cluster covers, re-run on a header mutation or resize. On a phone (≤600px) the
+status pill is hidden and the header's slot buttons (usage, PR; the Git chip is laptop-only) are identical icon-only 36px squares
+(`.gh-num`, the PR number, is hidden), so the state in words (and the background-run count) is not on the header there; on a laptop the floating top-right cluster gets a fade behind it so conversation text
+scrolling under the chips isn't left cluttered (not drawn over the goal banner, which the header would otherwise hide, nor on the home screen).
 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
 and does one write: pushing the current branch when the user asks (below).

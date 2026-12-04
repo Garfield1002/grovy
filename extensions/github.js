@@ -71,8 +71,6 @@ grovy.extension("github", grovy => {
 .gh-badge { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; font-size:13px; font-weight:600; padding:3px 9px 3px 7px;
   border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
 .gh-badge[hidden] { display:none; }
-/* the goal banner stays clear of the wider cluster when the Git chip (extensions/git.js, 660px) and this badge both show */
-@media (min-width: 1000px) { body:has(.gg-top:not([hidden])):has(.gh-badge:not([hidden])) #goalbar { padding-right:740px; } }
 .gh-badge .gh-pr { margin-right:2px; width:17px; height:17px; vertical-align:0; flex:none; }
 a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }`);
 
@@ -799,7 +797,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (e && e.preventDefault) e.preventDefault();
       openPR({repo: pr.repo, session: grovy.session}, pr.number, {url: pr.url});   // session: a peer's is asked on the peer
     };
-    badge.replaceChildren(prGlyph(b), "#" + pr.number);
+    badge.replaceChildren(prGlyph(b), h("span", {class: "gh-num"}, "#" + pr.number));   // icon-only on a phone (see context-bar.js)
   }
   async function loadBadge(fresh, retry = true) {
     const s = grovy.session;
