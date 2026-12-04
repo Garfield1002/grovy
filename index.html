@@ -238,6 +238,7 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
   #sheet .grab { display:none; }
   #sheetbody { overflow-y:auto; min-height:0; padding:16px 20px 20px; }
   #sheet h2 { margin:0 40px 14px 0; font-size:18px; }
+  #sheet .sm { margin-right:40px !important; }   /* a message (ask, say) keeps clear of the close button, as the heading does */
   #sclose { display:grid; place-items:center; position:absolute; top:10px; right:10px; z-index:1; width:32px; height:32px;
     border:0; border-radius:8px; background:none; color:var(--mut); font-size:16px; }
   #sclose:hover { background:var(--code); color:var(--fg); }
@@ -2304,7 +2305,7 @@ function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidde
 // Resolves true for ok, "alt" for the optional third button (alt: its label), and false when dismissed.
 function ask(msg, ok, {danger = false, cancel = "Cancel", alt = null} = {}) {
   return new Promise(res => {
-    openSheet(h("p", {style: "margin:4px 0 16px;white-space:pre-line"}, msg),
+    openSheet(h("p", {class: "sm", style: "margin:4px 0 16px;white-space:pre-line"}, msg),
       h("div", {style: "display:flex;gap:10px"},
         h("button", {class: "btn", onclick: closeSheet}, cancel),
         ...(alt ? [h("button", {class: "btn", onclick: () => { sheetDone = null; closeSheet(); res("alt"); }}, alt)] : []),
@@ -2313,7 +2314,7 @@ function ask(msg, ok, {danger = false, cancel = "Cancel", alt = null} = {}) {
   });
 }
 function say(msg) {
-  openSheet(h("p", {style: "margin:4px 0 16px;white-space:pre-line"}, msg),
+  openSheet(h("p", {class: "sm", style: "margin:4px 0 16px;white-space:pre-line"}, msg),
     h("div", {style: "display:flex"}, h("button", {class: "btn", onclick: closeSheet}, "OK")));
 }
 $("sheet").addEventListener("click", e => { if (e.target.id === "sheet") closeSheet(); });
