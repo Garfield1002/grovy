@@ -347,6 +347,47 @@ class TestPeerLink(PeerLink):
         self.assertEqual(self.hub.notifier.sent[0][:2], ("pc:a", "done"))
         self.assertIn(("notify", "pc:a", "done", self.hub.notifier.sent[0][2]), seen)   # plugins' notify callbacks see it
 
+    def test_the_graft_stays_quiet_while_the_hub_follows_it_and_the_hub_tells_once(self):
+        """G-17: with the hub's ?notify=1 stream attached, the peer's notifier and plugins don't fire; the hub's do, once."""
+        self.peer.notifier = Recorder()
+        self.peer.plugins = mock.Mock(loaded=[])
+        self.assertTrue(wait_for(lambda: any(getattr(q, "notify", False) for q in list(self.peer.subscribers))))
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.peer.ingest("a", ev("Stop", last_assistant_message="all done"))
+        self.assertTrue(wait_for(lambda: self.hub.notifier.sent))
+        time.sleep(0.3)
+        self.assertEqual(len(self.hub.notifier.sent), 1)
+        self.assertEqual(self.peer.notifier.sent, [])
+        emits = [c for c in self.peer.plugins.emit.call_args_list if c.args[0] == "notify"]
+        self.assertTrue(emits)
+        self.assertTrue(all(c.kwargs.get("skip") == ("push",) for c in emits))   # others still get it, push doesn't
+
+    def test_a_followed_hub_still_tells_its_peers_events(self):
+        """A hub that is itself followed (a gateway in front of it) streams only its own sessions' events: the follower
+        drops a peer's pc:NAME, so the hub must notify it itself or it is lost."""
+        follower = grovyd.Subscriber(maxlen=10)
+        follower.notify = True
+        self.hub.subscribers.add(follower)
+        self.addCleanup(self.hub.subscribers.discard, follower)
+        n = len(self.hub.notifier.sent)
+        self.hub._notify("pc:a", "done", "finished")
+        self.assertEqual(self.hub.notifier.sent[n:], [("pc:a", "done", "finished")])
+        self.assertFalse(any('"notify"' in m for m in follower))
+
+    def test_the_graft_notifies_itself_when_no_hub_follows(self):
+        """G-17: the link is down (no ?notify=1 subscriber): the event isn't lost, it is told locally; a browser's
+        stream doesn't count as a hub."""
+        self.peer.notifier = Recorder()
+        self.peer.plugins = mock.Mock(loaded=[])
+        for q in list(self.peer.subscribers):
+            if getattr(q, "notify", False):
+                self.peer.subscribers.discard(q)
+        browser = grovyd.Subscriber(maxlen=10)
+        self.peer.subscribers.add(browser)
+        self.peer._notify("a", "done", "finished")
+        self.assertEqual(self.peer.notifier.sent, [("a", "done", "finished")])
+        self.peer.plugins.emit.assert_called_with("notify", "a", "done", "finished")
+
     def test_offline_then_recovery(self):
         q = self.subscribe()
         self.fwd.stop()
@@ -1465,6 +1506,15 @@ class TestPeerRound2(PeerLink):
             pc.sessions = [{"name": "b", "state": "idle"}]
         pc._missed(pc.sessions, [{"name": "b", "state": "needs_input"}])
         self.assertEqual([x[:2] for x in self.hub.notifier.sent][-1], ("pc:b", "input"))
+
+    def test_finished_or_failed_while_the_link_was_down_is_told_after(self):
+        pc = self.pc()
+        before = [{"name": "a", "state": "working"}, {"name": "b", "state": "working"},
+                  {"name": "c", "state": "idle"}, {"name": "d", "state": "error"}]
+        after = [{"name": "a", "state": "idle"}, {"name": "b", "state": "error"},
+                 {"name": "c", "state": "idle"}, {"name": "d", "state": "error"}]
+        pc._missed(before, after)
+        self.assertEqual([x[:2] for x in self.hub.notifier.sent], [("pc:a", "done"), ("pc:b", "error")])
 
     def test_full_resync_happens_under_steady_hints(self):
         pc = self.pc()

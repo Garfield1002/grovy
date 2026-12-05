@@ -71,6 +71,15 @@ class TestPlugins(StoreCase):
         self.store._notify("a", "done", "finished")
         self.assertTrue(self.wait_for(lambda: ("notify", "a", "done") in seen))
 
+    def test_emit_can_skip_a_plugin_by_name(self):
+        code = "def setup(grovy):\n    grovy.on('notify', lambda *a: SEEN.append(a))\nSEEN = []\n"
+        host, _ = self.load({"push.py": code, "mine.py": code})
+        host.emit("notify", "a", "done", "x", skip=("push",))
+        mine = sys.modules["grovy_plugin_mine"].SEEN
+        self.assertTrue(self.wait_for(lambda: mine))
+        time.sleep(0.1)
+        self.assertEqual(sys.modules["grovy_plugin_push"].SEEN, [])
+
     def test_slow_or_failing_plugin_never_blocks_the_store(self):
         gate = threading.Event()
         slow = "import threading\nGATE = None\ndef setup(grovy):\n    grovy.on('event', lambda s, r: GATE.wait(5))\n"

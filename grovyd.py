@@ -57,7 +57,7 @@ class SockHandler(socketserver.StreamRequestHandler):
         except (ValueError, OSError):
             return
         t = msg.get("type") if isinstance(msg, dict) else None
-        if TRUNK_ONLY and t not in ("status", "peers"):   # hooks, pages, live cards...: there are no sessions here
+        if TRUNK_ONLY and t not in ("status", "peers", "config"):   # hooks, pages, live cards...: there are no sessions here
             try:
                 self._reply(trunk.refuse()[1])
             except OSError:
@@ -88,6 +88,11 @@ class SockHandler(socketserver.StreamRequestHandler):
             store.reconcile()
         elif t == "peers":   # `grovy peer ls`
             self._reply(store.peers.status() if store.peers is not None else {"peers": [], "problems": []})
+        elif t == "config":   # `grovy config`: the settings document, or {body: {key, value}} applied (grovylib/settings.py)
+            body = msg.get("body")
+            code, res = settings.apply(body, TRUNK_ONLY, "grovy config") if isinstance(body, dict) else (
+                200, settings.document(TRUNK_ONLY))
+            self._reply({"code": code, "body": res})
         elif t == "statusline":
             name = msg.get("session")
             if core.valid_name(name) and isinstance(msg.get("data"), dict):

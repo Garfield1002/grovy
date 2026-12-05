@@ -112,10 +112,12 @@ def _check(s, v):
         return isinstance(v, bool)
     if t == "int":
         return type(v) is int and s["min"] <= v <= s["max"]
-    return isinstance(v, str)   # choice: the backend knows what it accepts (free: any valid name)
+    if s.get("free"):   # any valid model name, checked here so a refusal never comes after another key was saved
+        return v == "" or (isinstance(v, str) and bool(_claude().MODEL_RE.fullmatch(v)))
+    return isinstance(v, str)
 
 
-def apply(body, trunk_only):
+def apply(body, trunk_only, src="the API"):
     """POST /api/config {key, value} or {values: {key: value}}: all validated before any is applied.
     Returns (code, body); the body is the new document."""
     values = body.get("values") if isinstance(body.get("values"), dict) else (
@@ -135,5 +137,5 @@ def apply(body, trunk_only):
         code, res = SETTINGS[key]["set"](v)
         if code != 200:
             return code, res
-        print(f"grovyd: setting {key} = {v!r} (from the API)", file=sys.stderr, flush=True)
+        print(f"grovyd: setting {key} = {v!r} (from {src})", file=sys.stderr, flush=True)
     return 200, document(trunk_only)

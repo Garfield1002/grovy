@@ -562,15 +562,24 @@ class Peer:
         return {"api": 0} if code in (403, 404) else None
 
     def _missed(self, before, after):
-        """After the link was down: a session that needs you now and didn't before gets the notification it would
-        have had (its real one may have been lost with the link). Read from the peer's state, not guessed."""
+        """After the link was down: a session that needs you now and didn't before, or that was working and has
+        finished or failed since, gets the notification it would have had (its real one may have been lost with the
+        link). Read from the peer's states then and now, not guessed."""
         def waiting(s):
             n = s.get("pending_permissions")
             return (isinstance(n, int) and n > 0) or s.get("state") == "needs_input"
         old = {s["name"]: waiting(s) for s in before}
+        was = {s["name"]: s.get("state") for s in before}
         for s in after:
-            if waiting(s) and not old.get(s["name"]) and self._may_notify("input"):
-                self.hub.notify(join(self.name, s["name"]), "input", "needs you (while the link was down)")
+            n, st = s["name"], s.get("state")
+            if waiting(s) and not old.get(n) and self._may_notify("input"):
+                self.hub.notify(join(self.name, n), "input", "needs you (while the link was down)")
+            # its own "finished"/"failed" may have gone into the dead link (a followed peer stays quiet): the state
+            # it is in now says what happened, from what it was in when the link dropped
+            elif was.get(n) == "working" and st == "idle" and self._may_notify("done"):
+                self.hub.notify(join(self.name, n), "done", "finished (while the link was down)")
+            elif was.get(n) in ("working", "idle", "starting") and st == "error" and self._may_notify("error"):
+                self.hub.notify(join(self.name, n), "error", "failed (while the link was down)")
 
     # -- what the hub shows
     def status(self):

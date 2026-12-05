@@ -1906,8 +1906,9 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
 * **Notifications.** On the peer, a stream opened with `?notify=1` (a hub) also receives `{"notify": {session, kind,
   text}}` at each `Store._notify` (browsers' streams never do, so they are unchanged); it is counted apart from the
   browsers at the same address in the per-client stream cap (through the tunnel that address is 127.0.0.1). The hub
-  passes each one to its own `_notify` as `pc:NAME`: `GROVY_NOTIFY_CMD`, and plugins' `notify` callbacks. After the link was down, a session that now waits on you and didn't before gets one "needs you (while the
-  link was down)" notification, read from the peer's state. At most 20 per peer per minute of each class are passed
+  passes each one to its own `_notify` as `pc:NAME`: `GROVY_NOTIFY_CMD`, and plugins' `notify` callbacks (push). **The hub notifies, the peer doesn't:** `Store._notify` decides per event, at the moment it fires: if a `?notify=1` subscriber is attached it streams the event and runs neither `GROVY_NOTIFY_CMD` nor the built-in `push` plugin's `notify` callback on the peer (`plugins.emit(..., skip=("push",))`: the hub pushes); every other plugin's `notify` callback still runs there, as the gateway loads none of the user's plugins; with none attached (the link is down) it notifies locally, so nothing is lost while the hub is unreachable. The flood throttle is the hub's (`_may_notify`); the peer's own `Notifier` gap is not consumed while it stays quiet. A dead link whose stream the peer hasn't noticed yet still counts as attached: events in that window are streamed into the void. Through the tunnel the peer's end of the stream is a local socket to its `ssh`, which keeps taking writes until ssh gives up on the hub (`ServerAliveInterval=30`, `ServerAliveCountMax=3`: about 90 s). Only its own sessions' events are streamed: a follower drops a `pc:NAME`, so a hub that is itself followed (a gateway in front of a trunk with grafts) notifies its peers' events itself. After the link was down, a session that now waits on you and didn't before gets one "needs you (while the
+  link was down)" notification, and one that was working then and is idle or in error now gets "finished"/"failed (while
+  the link was down)", read from the peer's state. At most 20 per peer per minute of each class are passed
   on (the rest are dropped and logged): "needs you" has a budget of its own, so a burst of "finished" can never
   swallow a permission request; and a peer removed or replaced in peers.json delivers nothing more, even from a stream that was
   still connecting.
@@ -1929,6 +1930,14 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   `GROVY_NOTIFY_CMD`, `GROVY_CLAUDE`, the plugins folder, `instructions.md`, `custom.css`/`custom.js`, HOME and the state
   dir: each runs code or injects prompts, so they change only with `grovy setup` on that machine and are shown, at
   most, as yes/no. `grovy setup` for a graft asks about the terminal with the default No.
+* **`grovy config` (break-glass).** `grovy config` lists this daemon's settings (key, value, allowed range or choices)
+  and the read-only items; `grovy config KEY` prints one value; `grovy config KEY VALUE` sets it. The CLI reads the
+  typed document, parses VALUE by the setting's type (bool on/off/true/false/yes/no/1/0, int, choice text) and sends
+  it to the daemon's socket (`config` message, allowed on a gateway), which runs the same `settings.apply` as
+  `/api/config`: same validation, and the change is logged (`from grovy config`). A stopped daemon is reported, never
+  worked around. `grovy config MACHINE: [KEY [VALUE]]` (or `MACHINE:KEY`) does the same on a graft from the hub through the hub's link to
+  it (`GET/POST /api/config` with that peer's token, as `remote.py` does for sessions); on a graft `grovy config trunk:`
+  runs `grovy config` on the trunk over ssh. Only the allowlist is reachable this way, so it is no wider than the phone.
 * **Trust: what the link gives a peer.** Through grovy, nothing: the hub connects to the peer, never the reverse, and
   no route lets a peer reach the hub's sessions, files or plugins. **The SSH login is another matter.** By default
   `grovy peer tunnel` logs in to the hub with an ordinary key and runs `sh -c` there, so whoever controls the PC (or
@@ -1975,7 +1984,7 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   list, event stream, page list), `TRUNK_POST` (settings, login link, client errors, restart), canned answers for
   `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push`, so any other plugin without `peer=` or a `pc:` session is `404`
   with `"code": "no-plugin"`); everything else, and uploads, terminals and
-  the report/issue uploads, is `403 "this is a trunk-only grovy…"`. The Unix socket answers only `status` and `peers`; a hook
+  the report/issue uploads, is `403 "this is a trunk-only grovy…"`. The Unix socket answers only `status`, `peers` and `config` (`grovy config`); a hook
   or any other message gets the same refusal (never a hang). The CLI refuses `new`, `resume`, `attach`, `kill`, `rename`,
   `forget`, `logs`, `page`, `x`, `image`, `note`, `show`, `progress`, `tail` for local names; `MACHINE:NAME` goes on as
   usual. `GET /api/sessions` carries `trunk_only: true`: the page's New session then starts on the first online runner and
@@ -2094,8 +2103,10 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
     themselves (git push, GitHub, Overleaf); the core API keeps 20 s.
   * `GET /api/sessions` carries `problems` (what is wrong with `peers.json`: unreadable, group/world-readable, bad entries)
     next to `peers`, whenever the file had any; the page shows them as warning lines in the list and the new-session sheet.
-  * Notifications sent while the link is down are lost; on reconnect only "needs you" is made up for (from the peer's
-    state). A "finished" or "failed" during the gap shows in the list, not as a notification.
+  * While the link is down the peer notifies on its own machine (its `GROVY_NOTIFY_CMD`, its push) but the hub does not
+    hear it; on reconnect the hub makes up, from the peer's states then and now, "needs you" for a session that waits now
+    and didn't, and "finished"/"failed" for one that was working and is now idle/in error (no event cursor: a session
+    that finished and started again during the gap, or a turn finished in an idle session, isn't told).
   * Timestamps are the peer's: the clocks are assumed in sync (NTP). The phone keeps the hub's clock offset.
   * A peer running an older grovy works, without its notifications (it ignores `?notify=1`).
   * A peer's shared page link goes through the hub and works only while the peer is reachable.

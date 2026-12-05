@@ -180,3 +180,7 @@ with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.
 bash-completion package, add `eval "$(grovy completion bash)"` to `~/.bashrc`.
 
 With [another computer](setup.md#another-computer) joined, these commands work on its sessions too.
+
+`grovy config` lists this computer's settings (idle timeout, default model); `grovy config idle.minutes 45` changes
+one, and `grovy config pc:` does the same on a joined computer, with no phone needed. It is the way to look at a
+computer you only reach over ssh.

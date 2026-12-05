@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -213,6 +214,8 @@ class TestTrunkOnlyWithPeer(Gateway):
                                paste=lambda *a, **k: None, key=lambda n, k: cls.keys.append((n, k)), lifecycle=life)
         cls.peer.reconcile()
         cls.peer.ingest("a", base.ev("SessionStart", source="startup", cwd="/pc/a"))
+        cls.peer_notified = []
+        cls.peer.notifier = types.SimpleNamespace(send=lambda *a: cls.peer_notified.append(a))   # the graft's own
         install_echo(cls.peer, "pc")   # a plugin only the peer has
         phttpd = serve(cls.peer, PEER_TOKEN)
         cls.addClassCleanup(phttpd.shutdown)
@@ -293,8 +296,33 @@ class TestTrunkOnlyWithPeer(Gateway):
             if os.path.exists(self.notified):
                 break
             time.sleep(0.1)
+        time.sleep(0.5)   # a second copy would be here by now
         with open(self.notified) as f:
-            self.assertIn("[pc:a] finished", f.read())
+            self.assertEqual(f.read().count("[pc:a] finished"), 1)   # the gateway told it, once
+        self.assertEqual(self.peer_notified, [])   # the graft, followed by it, stayed quiet (G-17)
+
+    def test_grovy_config_here_and_on_the_graft(self):
+        """`grovy config` on a gateway (socket allowed) and `grovy config pc:` through the link."""
+        self.online()
+        env = {**os.environ, **self.env}
+        env.pop("GROVY_HOME", None)
+
+        def cfg(*args):
+            return subprocess.run([sys.executable, os.path.join(ROOT, "grovy.py"), "config", *args], env=env, cwd=ROOT,
+                                  capture_output=True, text=True, timeout=30)
+        r = cfg()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no settings", r.stdout)   # a gateway has none of its own
+        self.assertIn("terminal", r.stdout)
+        self.assertEqual(cfg("idle.on", "on").returncode, 1)
+        r = cfg("pc:")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("idle.minutes", r.stdout)
+        r = cfg("pc:", "idle.minutes", "7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(cfg("pc:", "idle.minutes").stdout.strip(), "7")
+        self.assertEqual(cfg("pc:", "idle.minutes", "0").returncode, 1)
+        self.assertEqual(cfg("nope:").returncode, 1)
 
 
 class TestTrunkOnlyPage(unittest.TestCase):

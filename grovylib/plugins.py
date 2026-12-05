@@ -358,12 +358,12 @@ class Plugins:
                 sys.modules.pop(modname, None)
         return err
 
-    def emit(self, event, *args):
-        """Called by Store, often under its lock: only queues, never waits."""
+    def emit(self, event, *args, skip=()):
+        """Called by Store, often under its lock: only queues, never waits. `skip`: plugin names that don't get it."""
         if not self.handlers[event]:
             return
         try:
-            self.q.put_nowait((event, copy.deepcopy(args)))
+            self.q.put_nowait((event, copy.deepcopy(args), skip))
         except queue.Full:
             self.dropped += 1
             if self.dropped in (1, 100) or self.dropped % 1000 == 0:
@@ -373,8 +373,10 @@ class Plugins:
 
     def _run(self):
         while True:
-            event, args = self.q.get()
+            event, args, skip = self.q.get()
             for name, fn in list(self.handlers[event]):
+                if name in skip:
+                    continue
                 try:
                     fn(*args)
                 except BaseException as e:   # SystemExit included: the worker must outlive any plugin

@@ -113,6 +113,9 @@ class TestApply(Sandbox):
         code, _ = settings.apply({"values": {"idle.on": True, "terminal": True}}, False)
         self.assertEqual(code, 400)
         self.assertIn("idle", appearance.extensions_off())
+        code, _ = settings.apply({"values": {"idle.on": True, "model.default": "not a model!"}}, False)
+        self.assertEqual(code, 400)   # the model backend's refusal is checked up front, before idle.on is saved
+        self.assertIn("idle", appearance.extensions_off())
 
     def test_each_change_is_logged_on_the_daemon(self):
         with mock.patch("sys.stderr") as err:
