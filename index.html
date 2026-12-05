@@ -677,6 +677,7 @@ const serverNow = () => Date.now() / 1000 + skew;
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
+let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
 const machineOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; };
 const localOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(i + 1) : n; };
 const nameNode = n => machineOf(n) ? [h("span", {class: "mach"}, machineOf(n)), localOf(n)] : [n];
@@ -702,7 +703,10 @@ function paint(box, ...kids) {
   if (t) t.focus({preventScroll: true});
 }
 const reqId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
-async function api(path, body) {
+async function api(path, body, opts) {
+  // opts.machine: run the route on that machine (a graft's name), not the one the page came from (peer= / body.peer)
+  const mach = opts && opts.machine;
+  if (mach) { if (body === undefined) path += (path.includes("?") ? "&" : "?") + "peer=" + encodeURIComponent(mach); else body = Object.assign({}, body, {peer: mach}); }
   // Actions carry a request id; the daemon runs each id once and replays its outcome, so a network
   // retry can never start two sessions or send a prompt twice. (crypto.randomUUID needs HTTPS.)
   // X-Grovy: a link or a navigation can't send it, so plugin GET routes answer only the page itself.
@@ -716,7 +720,7 @@ async function api(path, body) {
     catch (e2) { throw new Error("Network error: couldn't reach grovy (" + e2.message + ")"); }
   }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), j.code ? {code: j.code} : {});   // code: machine-readable ("no-plugin")
   return j;
 }
 
@@ -965,7 +969,9 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
 
 let showAllPages = false;
 // The session list: the home screen on a phone, the sidebar on a wide screen (the same cards in both).
-const problemNodes = problems => (problems || []).map(t => h("div", {class: "warnline"}, "peers.json: " + t));
+// a problem may already name the file (its whole path): "peers.json: " only in front of one that doesn't
+const problemText = t => /peers\.json/.test(t) ? t : "peers.json: " + t;
+const problemNodes = problems => (problems || []).map(t => h("div", {class: "warnline"}, problemText(t)));
 function listNodes(sessions, all, machines, problems) {
   const down = (machines || []).filter(m => m.state !== "online").map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
     m.state === "offline" ? `${m.name} is offline (last seen ${m.last_seen ? ago(m.last_seen) + (ago(m.last_seen) === "now" ? "" : " ago") : "never"})`
@@ -990,6 +996,7 @@ async function renderList() {
     return;
   }
   const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  machineList = machines || [];
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   if (view !== null) return;
   pages = Object.fromEntries(all.map(p => [p.id, p]));
@@ -2720,7 +2727,7 @@ async function newSession(state = {}) {
     machines = all.peers || []; problems = all.problems || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
     if (all.trunk_only && !machine) {   // a trunk-only grovy has no sessions of its own: start one on a connected machine
       if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner)."
-        + problems.map(t => " peers.json: " + t).join(""));
+        + problems.map(t => " " + problemText(t)).join(""));
       return newSession({...state, machine: (machines.find(m => m.state === "online") || machines[0]).name});
     }
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
@@ -2953,6 +2960,7 @@ function refreshSide(now = false) {
 }
 async function renderSide() {
   const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  machineList = machines || [];
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   sideList = orderSessions(sessions).map(([s]) => s); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
   if (!wide.matches) return;
@@ -3319,6 +3327,11 @@ window.grovy = Object.freeze({
   version: 1,
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
   h, md, api,
+  machineOf,   // "pc:NAME" -> "pc"; a session of this machine -> null (what grovy.api's {machine} takes)
+  // the machines this page can address: [{name, state, local}]. The hub itself (name null, local: true) is listed
+  // unless this is a gateway with no sessions of its own. Filled by the session list: [] until it first arrives.
+  machines: () => [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]),
+                   ...machineList.map(m => ({name: m.name, state: m.state, local: false}))],
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
   sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead

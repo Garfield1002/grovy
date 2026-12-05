@@ -372,6 +372,8 @@ class Plugins:
         a deadline, so one that never returns costs a thread, not one of the server's connection slots."""
         fn = self.routes.get((plugin, method, path))
         if fn is None:
+            if plugin not in self.loaded:   # not this route: the plugin itself isn't loaded on this machine
+                return 404, {"error": f"no plugin {plugin!r} is loaded here", "code": "no-plugin"}
             return 404, {"error": "not found"}
         if not self.running.acquire(blocking=False):
             return 503, {"error": f"too many plugin requests are still running (at most {ROUTES_RUNNING})"}

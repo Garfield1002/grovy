@@ -886,6 +886,20 @@ class Peers:
             raise Answer(404, "not found")
         return p, local
 
+    def _plugin_target(self, session, peer):
+        """(Peer, the session's name there or None) for a plugin route: a `pc:NAME` session says which machine, and so
+        does an explicit `peer=NAME` (a route with no session: a machine-wide call, or a session named on that machine
+        without the prefix). Both must agree. None: neither, the hub's own plugin answers."""
+        t = self.target(quote(session), core.valid_name) if session else None
+        if not peer:
+            return (t[0], t[1]) if t else None
+        p = self.peers.get(peer)
+        if p is None:
+            raise Answer(404, f"no machine named {peer!r}")
+        if t and t[0] is not p:
+            raise Answer(400, f"session {session!r} is on {t[0].name}, not {peer}")
+        return p, (t[1] if t else None)
+
     @staticmethod
     def query(query, session=None):
         q = [(k, v) for k, v in parse_qsl(query or "", keep_blank_values=True) if k != "peer"]
@@ -909,8 +923,10 @@ class Peers:
                 log(f"{p.name}: unexpected answer to {method} {path.split('?')[0]}: {e!r}")
                 return 502, {"error": f"{p.name} answered something unexpected"}
         elif code != 200:
-            err = obj.get("error")
+            err, why = obj.get("error"), obj.get("code")
             obj = {"error": f"{p.name}: {err}" if isinstance(err, str) else f"{p.name} answered HTTP {code}"}
+            if isinstance(why, str) and re.fullmatch(r"[a-z0-9-]{1,32}", why):   # e.g. "no-plugin": a word, never prose
+                obj["code"] = why
         return code, obj
 
     def handle_get(self, path, query, xgrovy=False):
@@ -987,7 +1003,7 @@ class Peers:
         m = PLUGIN.fullmatch(path)
         if m:
             q = dict(parse_qsl(query or ""))
-            t = self.target(quote(q.get("session", "")), core.valid_name) if q.get("session") else None
+            t = self._plugin_target(q.get("session"), q.get("peer"))
             if not t:
                 return None
             if not xgrovy:   # as for the hub's own plugin routes: a tapped link or a navigation can't add it
@@ -1067,11 +1083,15 @@ class Peers:
             rest = path.replace("/" + seg + "/", "/" + local + "/", 1)
             return self._json(p, "POST", rest, body, _shared if rest.endswith("/share") else None, headers)
         m = PLUGIN.fullmatch(path)
-        if m and isinstance(body.get("session"), str):
-            t = self.target(quote(body["session"]), core.valid_name)
+        if m:
+            sess = body.get("session") if isinstance(body.get("session"), str) else None
+            t = self._plugin_target(sess, body.get("peer") if isinstance(body.get("peer"), str) else None)
             if not t:
                 return None
-            return self._json(t[0], "POST", path, dict(body, session=t[1]), headers=headers, timeout=PLUGIN_TIMEOUT)
+            body = {k: v for k, v in body.items() if k != "peer"}
+            if t[1] is not None:
+                body["session"] = t[1]
+            return self._json(t[0], "POST", path, body, headers=headers, timeout=PLUGIN_TIMEOUT)
         return None
 
     def upload_target(self, path):

@@ -386,7 +386,10 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   plugins (`plugins/*.py` in the grovy folder, such as `git.py`, see "Git") load first, the same way and with the same
   `Api`. A user plugin with the same file name (or the same module name: `a-b.py` for `a_b.py`) replaces the
   built-in one. Until plugins have loaded, `/api/x/...` answers 503 "still loading" (404 only with `GROVY_PLUGINS=0`),
-  so a page asking just after a restart can tell "not yet" from "no such plugin". If loading itself fails (not one
+  so a page asking just after a restart can tell "not yet" from "no such plugin". A route of a plugin that isn't
+  loaded on that machine answers 404 `{"error": ..., "code": "no-plugin"}`, distinct from a loaded plugin's missing route
+  (404 "not found", no code): the extensions (git, github, doc, overleaf) key their "plugin unavailable" state on that
+  code, per machine (`grovy.machineOf(session)`), not on the error text. If loading itself fails (not one
   plugin: the loader), it's logged and the routes answer 404, never "still loading" for good. Each defines `setup(grovy)` and uses the `Api`
   it is given (`grovylib/plugins.py`, example in `examples/plugin.py`):
   * `on("event" | "state" | "notify", fn)`.
@@ -1793,12 +1796,18 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   resume, kill, forget; permission and question answers; prompt cancel; page view/share/delete and shared pages;
   attachment and image thumbnails (only `image/png|jpeg|gif|webp`, re-served with `default-src 'none'`); uploads
   (streamed to the peer, never held in memory); offered downloads (streamed, re-served as `attachment`
-  octet-stream); an issue's status/finish/discard; plugin routes whose `session` (query or body) is a peer's (sent to
-  the peer's plugin of the same name; GETs still need `X-Grovy`); new sessions (`POST /api/sessions` with name
+  octet-stream); an issue's status/finish/discard; plugin routes whose `session` (query or body) is a peer's, or that carry
+  `peer=NAME` (query for a GET, a string `peer` key in a POST body: for a route with no session, a machine-wide call; `peer`
+  is stripped, the session loses its prefix; unknown machine 404 "no machine named", `session=pc:x` with another `peer`
+  400). The route is sent to the peer's plugin of the same name, so it runs on the machine addressed, never on the hub;
+  plugin state (settings, caches, tokens) is per machine. GETs still need `X-Grovy`, and work the same on a gateway
+  and on a mixed trunk; new sessions (`POST /api/sessions` with name
   `pc:NAME`), with `/api/projects?peer=pc` and `/api/conversations?…&peer=pc` for the ＋ sheet. A peer's answer keeps
-  its status code, its error text gets `pc: ` in front; a peer that refuses the token gives 502 (never 401, which the
+  its status code, its error text gets `pc: ` in front and a machine-readable `code` (a short `[a-z0-9-]` word, e.g.
+  `no-plugin`) is kept; a peer that refuses the token gives 502 (never 401, which the
   phone would take for its own login), an unreachable one 502 `pc is offline (last seen …): no tunnel (is grovy peer
-  tunnel running on pc?)`. Answers are capped at 16 MB. Requests time out after 20s.
+  tunnel running on pc?)` (a POST to a peer already `offline`: 503 `pc is offline` at once). Answers are capped at
+  16 MB. Requests time out after 20s (plugin routes 35s).
 * **Pages from a peer** are served by the hub with the hub's own `PAGE_CSP` (and `X-Frame-Options: SAMEORIGIN`), only
   if the peer says `text/html`; the peer's headers are dropped. Shared ones (`/s/pc:<hex>`) need no login, exactly
   like the hub's own, and work while the peer is reachable.
@@ -1888,7 +1897,8 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   no reconcile, steps-tail or update-check loop. `states.session_order` (not `store`) sorts the merged list.
 * **Refusals.** After peer proxying (a `pc:NAME` route still works), the HTTP layer answers only `TRUNK_GET` (page, session
   list, event stream, page list), `TRUNK_POST` (settings, login link, client errors, restart), canned answers for
-  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes; everything else, and uploads, terminals and
+  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push`, so any other plugin without `peer=` or a `pc:` session is `404`
+  with `"code": "no-plugin"`); everything else, and uploads, terminals and
   the report/issue uploads, is `403 "this is a trunk-only grovy…"`. The Unix socket answers only `status` and `peers`; a hook
   or any other message gets the same refusal (never a hang). The CLI refuses `new`, `resume`, `attach`, `kill`, `rename`,
   `forget`, `logs`, `page`, `x`, `image`, `note`, `show`, `progress`, `tail` for local names; `MACHINE:NAME` goes on as

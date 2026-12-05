@@ -674,6 +674,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             if self.headers.get("X-Grovy") != "1":   # only fetch() can add it: a tapped link or a navigation can't
                 return self._err(403, "plugin routes are for grovy.api() (X-Grovy header missing)")
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            if query.get("peer"):   # a machine named, and no peer to proxy to (Peers answers when there is one)
+                return self._err(404, f"no machine named {query['peer']!r}")
             return self._send(*store.plugins.handle("GET", m.group(1), m.group(2), query, None))
         m = re.fullmatch(r"/api/sessions/([^/]+)/pages", path)
         if m and core.valid_name(m.group(1)):
@@ -950,6 +952,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         if m and store.plugins is None and plugins_on():
             return 503, {"error": "plugins are still loading: try again in a moment"}
         if m and store.plugins:
+            if isinstance(body.get("peer"), str) and body["peer"]:   # as for a GET: never run on the wrong machine
+                return 404, {"error": f"no machine named {body['peer']!r}"}
             return store.plugins.handle("POST", m.group(1), m.group(2), {}, body)
         m = re.fullmatch(r"/api/prompts/([^/]+)/cancel", path)
         if m and core.ID_RE.match(m.group(1)):

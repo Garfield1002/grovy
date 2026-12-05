@@ -7,7 +7,13 @@
 
      grovy.h(tag, attrs, ...children)   build DOM safely (text is never parsed as HTML)
      grovy.md(text)                     markdown -> DOM, the way replies are drawn
-     grovy.api(path, body?)             call grovy's API (GET, or POST with a JSON body), plugins' routes included
+     grovy.api(path, body?, {machine}?) call grovy's API (GET, or POST with a JSON body), plugins' routes included.
+                                        {machine: "pc"} runs it on that machine (adds peer= / body.peer), for a route
+                                        with no session; a "pc:NAME" session already goes to its machine. A failed call's
+                                        Error has .code when the daemon sent one (e.g. "no-plugin")
+     grovy.machines()                   [{name, state, local}]: the machines this page can address. The hub itself is
+                                        {name: null, local: true} (pass no machine for it), absent on a gateway
+     grovy.machineOf(session)           "pc:NAME" -> "pc"; a session of this machine -> null
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the

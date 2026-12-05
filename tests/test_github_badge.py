@@ -247,6 +247,7 @@ let answer = () => ({pr: null}), session = "a";
 const noop = () => {};
 const grovy = new Proxy({h, css: noop, md: t => ({childNodes: [String(t)], firstChild: null}), slot(n) { return slots[n]; }, on(n, f) { (on[n] ||= []).push(f); },
   get session() { return session; },
+  machineOf: n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; },
   api(path, body) { calls.push(path); return Promise.resolve().then(() => answer(path)); },
   sheet(...kids) { opened.push(kids.flat().filter(k => k != null && k !== "")); },
   extension(name, setup) { setup(grovy); }}, {get: (t, k) => k in t ? t[k] : noop});
@@ -549,6 +550,23 @@ route(); await flush();
 route(); await flush();                                        // a plugin marked missing would not be asked again
 console.log(JSON.stringify({asked: calls.filter(c => c.startsWith("/api/x/github/current")).length}));""")
         self.assertEqual(r, {"asked": 2})
+
+    def test_no_plugin_switches_off_only_that_machine_and_a_plain_not_found_not_at_all(self):
+        r = self.run_js(r"""
+const none = () => Object.assign(new Error("pc: no plugin 'github' is loaded here"), {code: "no-plugin"});
+const asked = () => calls.filter(c => c.startsWith("/api/x/github/current")).length;
+session = "pc:a"; answer = () => { throw none(); };
+route(); await flush(); route(); await flush();                // pc has no plugin: asked once, then left alone
+const onPc = asked();
+session = "b"; answer = () => ({pr: null}); route(); await flush();   // this machine has it: not held back by pc
+const local = asked();
+session = "pc:a"; route(); await flush();                      // still off
+console.log(JSON.stringify({onPc, local, still: asked()}));""")
+        self.assertEqual(r, {"onPc": 1, "local": 2, "still": 2})
+
+    def test_a_github_link_in_a_reply_is_opened_on_the_machine_of_the_session_viewed(self):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"openPR\(Object\.assign\(\{repo: `github\.com/[^`]*`\}, grovy\.session \? \{session: grovy\.session\} : \{\}\)")
 
     def test_a_late_answer_for_a_session_left_is_dropped_and_the_slot_is_shared(self):
         r = self.run_js(r"""

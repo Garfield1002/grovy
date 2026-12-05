@@ -173,8 +173,10 @@ class TestTrunkOnly(Gateway):
             time.sleep(0.1)
         self.assertNotEqual(code, 403)   # a plugin route, not a refused local one
         self.assertNotIn("trunk-only", json.dumps(res))
-        self.assertEqual(self.call("/api/x/git/status")[0], 404)   # the other built-ins are not loaded
-        self.assertEqual(self.call("/api/x/mine/hello")[0], 404)   # nor the user's own, which act on local sessions
+        for path in ("/api/x/git/status", "/api/x/mine/hello"):   # the other built-ins are not loaded, nor the user's own
+            code, res = self.call(path)                           # (they act on local sessions): not this machine's
+            self.assertEqual((code, res.get("code")), (404, "no-plugin"), path)
+        self.assertEqual(self.call("/api/x/push/nothing-here")[1].get("code"), None)   # a missing route of a loaded one
 
 
 @base.slow   # a real peer HTTP server and a forwarder, as test_peers: skipped under GROVY_FAST
@@ -183,7 +185,7 @@ class TestTrunkOnlyWithPeer(Gateway):
 
     @classmethod
     def prepare(cls):
-        from test_peers import Forwarder, PEER_TOKEN, serve   # not at the top: its test classes stay out of this module
+        from test_peers import Forwarder, PEER_TOKEN, install_echo, serve   # not at the top: its test classes stay out of this module
         reg = mock.patch.object(sessions, "registry", lambda: {})
         reg.start()
         cls.addClassCleanup(reg.stop)
@@ -194,6 +196,7 @@ class TestTrunkOnlyWithPeer(Gateway):
                                paste=lambda *a, **k: None, key=lambda n, k: cls.keys.append((n, k)), lifecycle=life)
         cls.peer.reconcile()
         cls.peer.ingest("a", base.ev("SessionStart", source="startup", cwd="/pc/a"))
+        install_echo(cls.peer, "pc")   # a plugin only the peer has
         phttpd = serve(cls.peer, PEER_TOKEN)
         cls.addClassCleanup(phttpd.shutdown)
         sock = os.path.join(cls.dir, "pc.sock")
@@ -227,6 +230,19 @@ class TestTrunkOnlyWithPeer(Gateway):
         code, res = self.call("/api/sessions", {"name": "x", "path": "/tmp"})   # a name without a machine is this one's
         self.assertEqual(code, 403)
         self.assertIn("trunk-only", res["error"])
+
+    def test_plugin_routes_reach_the_machine_asked_for_and_only_that_one(self):
+        self.online()
+        code, res = self.call("/api/x/echo/hello?peer=pc&a=1")
+        self.assertEqual((code, res), (200, {"where": "pc", "query": {"a": "1"}}))
+        code, res = self.call("/api/x/echo/echo", {"peer": "pc", "n": 1})
+        self.assertEqual((code, res), (200, {"where": "pc", "body": {"n": 1}}))
+        code, res = self.call("/api/x/echo/hello")   # no machine: the gateway's own plugins, which lack it
+        self.assertEqual((code, res.get("code")), (404, "no-plugin"))
+        code, res = self.call("/api/x/nope/hello?peer=pc")   # the machine lacks it: the code comes through
+        self.assertEqual((code, res.get("code")), (404, "no-plugin"))
+        self.assertEqual(self.call("/api/x/echo/hello?peer=nope")[0], 404)
+        self.assertEqual(self.call("/api/x/echo/hello?peer=pc", headers={"X-Grovy": "0"})[0], 403)
 
     def test_its_notifications_reach_the_gateways_notifier(self):
         self.online()

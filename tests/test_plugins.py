@@ -1181,6 +1181,13 @@ class TestPluginRoutes(unittest.TestCase):
         self.assertEqual(self.req("/api/x/good/notjson")[0], 500)
         self.assertEqual(self.req("/api/sessions")[0], 200)                          # the daemon is still fine
 
+    def test_a_machine_named_with_no_peers_is_refused_not_run_here(self):
+        """Review: with no peer configured, `peer=pc` (grovy.api's {machine}) skipped the proxy and ran on this machine."""
+        code, res = self.req("/api/x/good/hello?who=me&peer=pc")
+        self.assertEqual((code, res["error"]), (404, "no machine named 'pc'"))
+        code, res = self.req("/api/x/good/echo/body", {"a": 1, "peer": "pc"})
+        self.assertEqual((code, res["error"]), (404, "no machine named 'pc'"))
+
 
 
 def gitc(cwd, *args):

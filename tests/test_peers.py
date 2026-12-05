@@ -524,6 +524,72 @@ class TestPeerLink(PeerLink):
         self.assertEqual([s["name"] for s in d["sessions"]], ["a"])
 
 
+ECHO = ("def setup(grovy):\n"
+        "    grovy.route('GET', 'hello', lambda r: {'where': WHERE, 'query': r.query})\n"
+        "    grovy.route('POST', 'echo', lambda r: {'where': WHERE, 'body': r.body})\n")
+
+
+def install_echo(st, where):
+    """A user plugin `echo` on a store that says where it ran (WHERE), to tell the machines apart."""
+    folder = tempfile.mkdtemp(dir=TMP)
+    with open(os.path.join(folder, "echo.py"), "w") as f:
+        f.write(f"WHERE = {where!r}\n" + ECHO)
+    st.plugins = plugins.Plugins(st, folder).load()
+
+
+class TestPluginRouteByMachine(PeerLink):
+    """`peer=NAME` (query for GET, body for POST) sends a plugin route that names no session to that machine."""
+
+    def setUp(self):
+        super().setUp()
+        install_echo(self.peer, "pc")
+        install_echo(self.hub, "hub")
+        self.X = {"X-Grovy": "1"}
+
+    def test_get_goes_to_the_machine_asked_for_and_peer_is_not_forwarded(self):
+        code, raw, _ = self.req("/api/x/echo/hello?peer=pc&a=1", headers=self.X)
+        self.assertEqual((code, json.loads(raw)), (200, {"where": "pc", "query": {"a": "1"}}))
+        code, raw, _ = self.req("/api/x/echo/hello?a=1", headers=self.X)   # no machine: the hub's own
+        self.assertEqual(json.loads(raw)["where"], "hub")
+
+    def test_post_goes_to_the_machine_asked_for_and_peer_is_not_forwarded(self):
+        code, raw, _ = self.req("/api/x/echo/echo", {"peer": "pc", "n": 2}, headers=self.X)
+        self.assertEqual((code, json.loads(raw)), (200, {"where": "pc", "body": {"n": 2}}))
+        code, raw, _ = self.req("/api/x/echo/echo", {"n": 2}, headers=self.X)
+        self.assertEqual(json.loads(raw)["where"], "hub")
+
+    def test_a_session_of_that_machine_may_come_with_or_without_the_prefix(self):
+        code, raw, _ = self.req("/api/x/echo/hello?peer=pc&session=pc:a", headers=self.X)
+        self.assertEqual(json.loads(raw)["query"], {"session": "a"})
+        code, raw, _ = self.req("/api/x/echo/hello?peer=pc&session=a", headers=self.X)
+        self.assertEqual(json.loads(raw)["query"], {"session": "a"})
+        code, raw, _ = self.req("/api/x/echo/echo", {"peer": "pc", "session": "pc:a"}, headers=self.X)
+        self.assertEqual(json.loads(raw)["body"], {"session": "a"})
+
+    def test_get_needs_the_x_grovy_header(self):
+        self.assertEqual(self.req("/api/x/echo/hello?peer=pc")[0], 403)
+
+    def test_an_unknown_machine_is_a_404_and_a_conflict_a_400(self):
+        for code, raw, _ in (self.req("/api/x/echo/hello?peer=nope", headers=self.X),
+                             self.req("/api/x/echo/echo", {"peer": "nope"}, headers=self.X)):
+            self.assertEqual(code, 404)
+            self.assertIn("no machine named 'nope'", json.loads(raw)["error"])
+        self.assertEqual(self.req("/api/x/echo/hello?peer=pd&session=pc:a", headers=self.X)[0], 404)   # unknown first
+        p = peers.Peer("pd", {"socket": self.sock, "token": PEER_TOKEN, "tls": False}, None)
+        self.hub.peers.peers["pd"] = p
+        self.addCleanup(self.hub.peers.peers.pop, "pd", None)
+        self.assertEqual(self.req("/api/x/echo/hello?peer=pd&session=pc:a", headers=self.X)[0], 400)
+        self.assertEqual(self.req("/api/x/echo/echo", {"peer": "pd", "session": "pc:a"}, headers=self.X)[0], 400)
+
+    def test_a_machine_without_the_plugin_says_so_with_a_code_that_survives_the_proxy(self):
+        code, raw, _ = self.req("/api/x/nope/hello?peer=pc", headers=self.X)
+        self.assertEqual((code, json.loads(raw)["code"]), (404, "no-plugin"))
+        self.assertTrue(json.loads(raw)["error"].startswith("pc: "))
+        code, raw, _ = self.req("/api/x/echo/missing?peer=pc", headers=self.X)   # a missing route is not a missing plugin
+        self.assertEqual(code, 404)
+        self.assertNotIn("code", json.loads(raw))
+
+
 class TestRewindThroughPeer(PeerLink):
     """Rewind on a session of another machine (or behind a gateway): the hub sends the plugin POST on with `session`
     rewritten to the peer's own name; the peer's plugin and transcript do the work and it answers with a local name."""
