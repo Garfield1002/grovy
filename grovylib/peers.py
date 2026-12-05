@@ -44,6 +44,7 @@ from . import core, states
 
 SEP = ":"
 PEER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,15}")    # short: it is part of every name and of the socket path
+PLUGIN_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")   # as plugins.NAME_RE
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{8,256}")   # what goes into the Authorization header: no spaces, no CR LF
 SOCK_MAX = 100        # AF_UNIX paths are limited to 108 bytes (less on some systems)
 REQUEST_TIMEOUT = 20  # seconds for one proxied request
@@ -226,6 +227,7 @@ class Peer:
         self.failures = 0           # list refreshes failed in a row on a live stream
         self.notified, self.throttled = {}, set()   # notification class -> recent times; classes over budget
         self.full_at = None         # monotonic time of the last full refresh that worked
+        self.info = None            # its /api/info (a 404 -> {"api": 0}: an older grovy); None until first learned
 
     # -- requests
     def connection(self, timeout=REQUEST_TIMEOUT):
@@ -518,6 +520,7 @@ class Peer:
         except (PeerError, Malformed) as e:
             self._failed(gen, names, full, str(e))
             return
+        learned = self._learn() if full or self.info is None or self.info.get("plugins_loading") else None
         sessions = [s for s in got["sessions"] if summary_ok(s)]
         page_list = [p for p in pg["pages"] if isinstance(p, dict) and is_id(p.get("id"))]
         with self.lock:
@@ -526,6 +529,8 @@ class Peer:
             before, was = self.sessions, self.state
             self.sessions, self.pages = sessions, page_list
             self.failures = 0
+            if learned is not None:
+                self.info = learned
             if full:
                 self.full_at = time.monotonic()
             if full or was == "stale":
@@ -540,6 +545,21 @@ class Peer:
             for n in names:
                 self.hub.publish(join(self.name, n))
 
+    def _learn(self):
+        """Its /api/info: a dict, {"api": 0} when it has none (an older grovy), None when it couldn't be read now (the
+        last answer stays). A hiccup here never fails the refresh."""
+        try:
+            code, got = self.call("GET", "/api/info", timeout=5)   # never holds the fresh list back long
+        except PeerError:
+            return None
+        api, v, pl = got.get("api"), got.get("version"), got.get("plugins")
+        if code == 200 and isinstance(api, int) and not isinstance(api, bool) and api > 0:   # the peer's word: checked
+            return {"api": api, "version": v if isinstance(v, str) and re.fullmatch(r"[\w.+-]{1,64}", v) else None,
+                    "plugins": [p["name"] for p in pl[:100] if isinstance(p, dict) and isinstance(p.get("name"), str)
+                                and PLUGIN_NAME.fullmatch(p["name"])] if isinstance(pl, list) else [],
+                    "plugins_loading": got.get("plugins_loading") is True}
+        return {"api": 0} if code in (403, 404) else None
+
     def _missed(self, before, after):
         """After the link was down: a session that needs you now and didn't before gets the notification it would
         have had (its real one may have been lost with the link). Read from the peer's state, not guessed."""
@@ -553,8 +573,14 @@ class Peer:
 
     # -- what the hub shows
     def status(self):
+        mine = core.version()   # outside the lock: its first call runs git. skew: another release, or too old to say
         with self.lock:
-            return {"name": self.name, "state": self.state, "last_seen": self.last_seen, "error": self.error}
+            i = self.info or {}   # as _learn checked it
+            st = {"name": self.name, "state": self.state, "last_seen": self.last_seen, "error": self.error,
+                  "version": i.get("version"), "api": i.get("api"),   # plugins: None while not known (unread, api 0, loading)
+                  "plugins": list(i.get("plugins") or []) if i.get("api") and not i.get("plugins_loading") else None}
+            st["skew"] = bool(self.info is not None and (i.get("api") == 0 or (mine and i.get("version") and i["version"] != mine)))
+        return st
 
     def listed(self):
         """This peer's sessions for the hub's list: named pc:NAME; `unknown` unless the link is up and fresh."""

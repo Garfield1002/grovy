@@ -129,6 +129,21 @@ class TestTrunkOnly(Gateway):
         self.assertEqual(self.call("/api/permissions"), (200, {"permissions": []}))
         self.assertEqual(self.call("/api/update"), (200, {"enabled": False}))
 
+    def test_info_says_what_it_is_and_nothing_secret(self):
+        for _ in range(100):   # plugins load a moment after the page is up
+            code, res = self.call("/api/info")
+            if res.get("plugins"):
+                break
+            time.sleep(0.1)
+        self.assertEqual((code, res["role"], res["api"]), (200, "trunk-only", 1))
+        self.assertEqual(res["plugins"], [{"name": "push", "builtin": True}])   # a gateway runs push only
+        self.assertEqual(res["plugins_failed"], [])
+        self.assertNotIn("idle", [e["name"] for e in res["extensions"]])   # hidden on a gateway
+        self.assertFalse(res["terminal"])
+        self.assertEqual(self.call("/api/info", headers={"X-Grovy": ""})[0], 403)
+        for secret in (self.token(), self.dir):
+            self.assertNotIn(secret, json.dumps(res))
+
     def test_every_local_session_route_is_refused(self):
         for method, path in [("GET", "/api/sessions/a"), ("GET", "/api/sessions/a/history?q=x"),
                              ("GET", "/api/sessions/a/screen?lines=5"), ("GET", "/api/projects"),

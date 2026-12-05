@@ -677,6 +677,7 @@ const serverNow = () => Date.now() / 1000 + skew;
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
+const machineSections = [];   // grovy.machineSettings()
 let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
 const machineOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; };
 const localOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(i + 1) : n; };
@@ -3328,10 +3329,21 @@ window.grovy = Object.freeze({
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
   h, md, api,
   machineOf,   // "pc:NAME" -> "pc"; a session of this machine -> null (what grovy.api's {machine} takes)
-  // the machines this page can address: [{name, state, local}]. The hub itself (name null, local: true) is listed
-  // unless this is a gateway with no sessions of its own. Filled by the session list: [] until it first arrives.
+  // the machines this page can address: [{name, state, local, version, api, plugins, skew}]. The hub itself (name null,
+  // local: true; its /api/info is its own) is listed unless this is a gateway with no sessions of its own. Filled by
+  // the session list: [] until it first arrives. A graft's version/api/plugins are null until the hub has read its
+  // /api/info; api 0 is a grovy too old to have one; skew: it runs another release than this trunk.
   machines: () => [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]),
-                   ...machineList.map(m => ({name: m.name, state: m.state, local: false}))],
+                   ...machineList.map(m => ({name: m.name, state: m.state, local: false, version: m.version ?? null,
+                                             api: m.api ?? null, plugins: m.plugins ?? null, skew: !!m.skew}))],
+  // does that graft have the plugin? true/false, or null when not known (this machine: always null, never asked, or an
+  // older grovy): treat null as "try it" (the route answers code "no-plugin" when it is missing)
+  machineHas: (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
+                                     return machine == null || !m || !m.api ? null : (m.plugins || []).includes(plugin); },
+  // Sections of the ⚙ → Machines → NAME sheet: machineSettings(fn) adds one; fn(machine, info) returns a node (or null
+  // to skip this machine). `machine` is a grovy.machines() entry, `info` that machine's /api/info (null if unavailable).
+  // With no argument it returns the registered functions (what the sheet draws).
+  machineSettings: fn => fn === undefined ? machineSections.slice() : (machineSections.push(fnArg(fn, "grovy.machineSettings")), undefined),
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
   sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead

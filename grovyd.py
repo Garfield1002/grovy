@@ -28,7 +28,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, client, core, notify, pages, peers, plugins, tls, trunk
+from grovylib import appearance, client, core, info, notify, pages, peers, plugins, tls, trunk
 
 TRUNK_ONLY = core.trunk_only()   # a gateway to other machines' sessions: none of its own (grovylib/trunk.py)
 if TRUNK_ONLY:   # nothing that could start or touch a session is imported: there is nothing to reach
@@ -235,7 +235,7 @@ TRUNK_FLAG = {"trunk_only": True} if TRUNK_ONLY else {}   # only a gateway adds 
 # Page extensions that only act on the machine whose page it is: not shipped by a gateway (so not in ⚙ → Extensions
 # either), which has no sessions, issues or plugins for them.
 TRUNK_HIDDEN = {"idle", "issues", "report", "update", "projects"}
-TRUNK_GET = {"/", "/api/sessions", "/api/events", "/api/pages"}
+TRUNK_GET = {"/", "/api/sessions", "/api/events", "/api/pages", "/api/info"}
 # Answers for the local lists this page's own code no longer asks for here (a cached older page or a custom.js might)
 TRUNK_CANNED = {"/api/permissions": {"permissions": []}, "/api/update": {"enabled": False}}
 TRUNK_POST = {"/api/client-error", "/api/login-link", "/api/extensions", "/api/theme", "/api/restart"}
@@ -593,6 +593,12 @@ class Http(http.server.BaseHTTPRequestHandler):
                                         "host": socket.gethostname().split(".")[0],
                                         "peers": st["peers"], "problems": st["problems"], **TRUNK_FLAG})
             return self._send(200, {"sessions": store.list_sessions(), "now": time.time(), **TRUNK_FLAG})
+        if path == "/api/info":   # what this machine is and has (the hub's ⚙ → Machines): no secrets
+            if self.headers.get("X-Grovy") != "1":
+                return self._err(403, "X-Grovy header missing")
+            names = [os.path.basename(p)[:-3] for p in builtin_extensions()]
+            return self._send(200, info.info(store, [n for n in names if n != "prism" and not (TRUNK_ONLY and n in TRUNK_HIDDEN)],
+                                             TRUNK_ONLY))
         if path == "/api/permissions":
             return self._send(200, {"permissions": store.permissions()})
         if path == "/api/events":
@@ -1260,6 +1266,7 @@ def serve(bind, port):
         except Exception as e:   # never leave st.plugins None: its routes would answer "still loading" for good
             print(f"grovyd: plugins failed to load: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             st.plugins = plugins.Plugins(st, folder="/nonexistent")
+        st.publish(None)   # a hub that read /api/info while they loaded (plugins_loading) asks again
 
     threading.Thread(target=load_plugins, name="grovy-plugin-load", daemon=True).start()
 

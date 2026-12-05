@@ -505,7 +505,8 @@ class TestPeerLink(PeerLink):
         pc = self.pc()
         with mock.patch.object(pc, "call", side_effect=[(200, {"sessions": [
                 {"name": "../x", "state": "idle"}, {"name": "ok", "state": "weird", "pending_permissions": "9",
-                                                    "last_event": 1}]}), (200, {"pages": [{"id": "nope"}]})]):
+                                                    "last_event": 1}]}), (200, {"pages": [{"id": "nope"}]}),
+                (404, {})]):   # and no /api/info
             with pc.lock:
                 pc.full = True
             pc.wake.set()
@@ -588,6 +589,91 @@ class TestPluginRouteByMachine(PeerLink):
         code, raw, _ = self.req("/api/x/echo/missing?peer=pc", headers=self.X)   # a missing route is not a missing plugin
         self.assertEqual(code, 404)
         self.assertNotIn("code", json.loads(raw))
+
+
+class TestInfo(PeerLink):
+    """/api/info and the hub's copy of a peer's (version, api, plugins, skew)."""
+    X = {"X-Grovy": "1"}
+
+    def resync(self):
+        self.pc().full = True
+        self.pc()._refresh()
+
+    def test_a_normal_daemon_answers_with_names_and_booleans(self):
+        install_echo(self.hub, "hub")
+        code, res = self.get("/api/info", headers=self.X)
+        self.assertEqual(code, 200)
+        self.assertEqual((res["api"], res["role"]), (1, "trunk"))
+        self.assertEqual(res["version"], core.version())
+        self.assertEqual(res["plugins"], [{"name": "echo", "builtin": False}])
+        self.assertIn({"name": "machines", "on": True}, res["extensions"])
+        self.assertIsInstance(res["terminal"], bool)
+        self.assertEqual(self.req("/api/info")[0], 403)   # like the other API reads: X-Grovy
+
+    def test_the_hub_learns_the_peers_info(self):
+        install_echo(self.peer, "pc")
+        self.resync()
+        st = self.pc().status()
+        self.assertEqual((st["api"], st["version"], st["skew"]), (1, core.version(), False))
+        peers_ = self.get("/api/sessions")[1]["peers"]
+        self.assertEqual(peers_[0]["plugins"], ["echo"])
+
+    def test_an_older_peer_without_info_is_api_0_and_still_works(self):
+        real = peers.Peer.call
+
+        def call(p, method, path, *a, **k):
+            return (404, {"error": "not found"}) if path == "/api/info" else real(p, method, path, *a, **k)
+        with mock.patch.object(peers.Peer, "call", call):
+            self.pc().info = None
+            self.resync()
+            st = self.pc().status()
+        self.assertEqual((st["api"], st["version"], st["state"], st["skew"]), (0, None, "online", True))
+
+    def test_info_read_while_the_peers_plugins_load_is_asked_again(self):
+        install_echo(self.peer, "pc")
+        self.pc().info = {"api": 1, "version": core.version(), "plugins": [], "plugins_loading": True}
+        self.pc().dirty = {"a"}   # a hint for one session, not a full resync: asked again since they were loading
+        self.pc()._refresh()
+        self.assertEqual(self.pc().status()["plugins"], ["echo"])
+
+    def test_a_different_version_is_skew(self):
+        self.pc().info = {"api": 1, "version": "v0.0.1", "plugins": []}
+        st = self.pc().status()
+        self.assertEqual((st["version"], st["skew"]), ("v0.0.1", True))
+        self.pc().info = {"api": 1, "version": core.version(), "plugins": []}
+        self.assertFalse(self.pc().status()["skew"])
+
+    def test_a_hostile_info_never_breaks_the_list(self):
+        for bad in ({"api": 1, "plugins": 5, "version": 7}, {"api": 1, "plugins": "x", "version": "a" * 9999},
+                    {"api": True, "plugins": [{"name": "../x"}]}):
+            with mock.patch.object(self.pc(), "call", return_value=(200, bad)):
+                self.pc().info = self.pc()._learn()
+            st = self.pc().status()
+            self.assertIsNone(st["version"])
+            self.assertIn(st["plugins"], ([], None))
+            self.assertEqual(self.get("/api/sessions")[0], 200)
+
+    def test_plugins_are_unknown_until_read(self):
+        for i in (None, {"api": 0}, {"api": 1, "plugins": ["git"], "plugins_loading": True}):
+            self.pc().info = i
+            self.assertIsNone(self.pc().status()["plugins"])
+
+    def test_peer_ls_shows_the_version(self):
+        live = {"peers": [{"name": "pc", "state": "online", "version": "v1.2.3", "api": 1, "skew": True}]}
+        out = io.StringIO()
+        with mock.patch.object(peers, "read_config", lambda: ({"pc": {"socket": "/s"}}, [])), \
+                mock.patch.object(tunnel, "_sock_request", lambda msg: live), mock.patch("sys.stdout", out):
+            tunnel.cmd_ls(None)
+        self.assertEqual(out.getvalue(), "pc\t/s\tonline, v1.2.3 (differs from this trunk)\n")
+
+
+class TestMachinesPage(unittest.TestCase):
+    def test_machines_list_and_sheet(self):
+        """tests/machines_check.js: extensions/machines.js in plain node with a fake grovy."""
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        r = subprocess.run(["node", os.path.join(base.ROOT, "tests", "machines_check.js")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 class TestRewindThroughPeer(PeerLink):
@@ -942,7 +1028,8 @@ class TestHostilePeer(PeerLink):
         with mock.patch.object(self.pc(), "call", return_value=(200, {"page": {"id": self.EVIL, "share": "x"}})):
             self.assertEqual(self.post(f"/api/pages/pc:{self.HX}/share", {"shared": True})[0], 502)
         with mock.patch.object(self.pc(), "call", side_effect=[(200, {"sessions": []}),
-                                                               (200, {"pages": [{"id": self.EVIL}, {"id": self.HX}]})]):
+                                                               (200, {"pages": [{"id": self.EVIL}, {"id": self.HX}]}),
+                                                               (404, {})]):   # and no /api/info
             with self.pc().lock:
                 self.pc().full = True
             self.pc().wake.set()

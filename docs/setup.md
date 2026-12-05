@@ -53,7 +53,8 @@ Each new `grovy tls init` needs installing again.
 One grovy (the *trunk*, or hub, say your server) can also show the sessions of another computer (a *graft*, or
 worker, say your PC, even one with no public address), next to its own. Each computer runs its own grovy and keeps
 working on its own; the PC connects to the trunk over SSH, so it needs no open port. Its sessions show as `pc:NAME`
-with a small "pc" label, and ＋ asks which machine to start on.
+with a small "pc" label, and ＋ asks which machine to start on. ⚙ → Machines lists them with their grovy version, and
+warns when one runs a different version than the trunk (update it on that machine with `grovy update`).
 
 1. Set up the trunk first (`grovy setup` there, "Trunk").
 2. On the PC, run `grovy setup` and pick **Graft**. It asks which machine is the trunk (from your `~/.ssh/config`, or

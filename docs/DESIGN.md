@@ -1808,6 +1808,21 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   phone would take for its own login), an unreachable one 502 `pc is offline (last seen …): no tunnel (is grovy peer
   tunnel running on pc?)` (a POST to a peer already `offline`: 503 `pc is offline` at once). Answers are capped at
   16 MB. Requests time out after 20s (plugin routes 35s).
+* **Version and capabilities.** Every daemon (normal and trunk-only) answers `GET /api/info` (token and `X-Grovy`; also
+  passes a gateway's gate): `{api: 1, version, role: "trunk"|"trunk-only", host, plugins: [{name, builtin}], plugins_failed,
+  extensions: [{name, on}], terminal}` (`grovylib/info.py`: names and booleans only, no paths or env values). `version` is
+  the newest tag reachable from the checkout (`core.version()`, one `git describe` per process, cached: the code on disk
+  changes only with a restart); it is null outside a tagged checkout. A `Peer` reads it at connect and on every full
+  resync, tolerating failure: a 404/403 (an older grafted grovy) is `info = {api: 0}`, any other failure keeps the last
+  answer, and neither fails the refresh. The answer is the peer's word: only a checked `api`, `version` (a short
+  tag-like string), plugin names and `plugins_loading` are kept. `Peer.status()` (so `peers[]` in `/api/sessions`, and `grovy peer ls`) carries
+  `version`, `api` (null until learned), `plugins` (names; null while unknown: not read, api 0, or still loading) and `skew`: true when the peer is api 0 or both versions are
+  known and differ. A gateway shows it, never acts on it: grafts are updated on their own machine (`grovy update`).
+  `grovy.machines()` entries carry `version`, `api`, `plugins`, `skew`; `grovy.machineHas(machine, plugin)` is true/false,
+  or null when unknown (this machine, older graft, not yet read: callers should try the route, which answers `no-plugin`).
+  ⚙ → Machines (`extensions/machines.js`, shown only when a machine besides this one exists) lists the machines and
+  opens Machines → NAME (state, version with the skew warning, plugins); `grovy.machineSettings(fn)` lets other code add
+  sections to that sheet.
 * **Pages from a peer** are served by the hub with the hub's own `PAGE_CSP` (and `X-Frame-Options: SAMEORIGIN`), only
   if the peer says `text/html`; the peer's headers are dropped. Shared ones (`/s/pc:<hex>`) need no login, exactly
   like the hub's own, and work while the peer is reachable.

@@ -11,8 +11,12 @@
                                         {machine: "pc"} runs it on that machine (adds peer= / body.peer), for a route
                                         with no session; a "pc:NAME" session already goes to its machine. A failed call's
                                         Error has .code when the daemon sent one (e.g. "no-plugin")
-     grovy.machines()                   [{name, state, local}]: the machines this page can address. The hub itself is
-                                        {name: null, local: true} (pass no machine for it), absent on a gateway
+     grovy.machines()                   [{name, state, local, version, api, plugins, skew}]: the machines this page can
+                                        address. The hub itself is {name: null, local: true} (pass no machine for it),
+                                        absent on a gateway. version/api/plugins are null until read; api 0 is an older
+                                        grovy; skew: it runs another release than this trunk
+     grovy.machineHas(machine, plugin)  true/false: does that graft have the plugin? null when unknown (always for this machine): try the route
+     grovy.machineSettings(fn)          add a section to ⚙ → Machines → NAME: fn(machine, info) returns a node or null
      grovy.machineOf(session)           "pc:NAME" -> "pc"; a session of this machine -> null
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
