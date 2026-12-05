@@ -293,7 +293,7 @@ class TestTrunkOnlyPage(unittest.TestCase):
 
 
 class TestTrunkOnlyPageSource(unittest.TestCase):
-    def test_model_and_the_github_inbox_check_trunk_only(self):
+    def test_model_checks_trunk_only_and_the_github_inbox_does_not(self):
         """⚙ → Model got the trunk-only 403 and the GitHub inbox 'restart grovy' on a gateway, every time."""
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             page = f.read()
@@ -302,7 +302,8 @@ class TestTrunkOnlyPageSource(unittest.TestCase):
         self.assertIn('document.querySelector(\'meta[name="grovy-trunk-only"]\')', page)
         self.assertIn("const modelCmd = () => trunkOnly ? null :", page)
         self.assertIn("get trunkOnly()", page)
-        self.assertRegex(gh, r'if \(!grovy\.trunkOnly\)[^\n]*\n\s*grovy\.menu\("GitHub pull requests"')
+        self.assertRegex(gh, r'\n\s*grovy\.menu\("GitHub pull requests"')
+        self.assertNotIn("trunkOnly", gh)   # the inbox asks every machine instead (TestInboxAcrossMachines)
 
 
 class TestTrunkOnlySetup(unittest.TestCase):

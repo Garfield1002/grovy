@@ -502,13 +502,13 @@ def setup(grovy):
     def gh(repo, *args, stdin=None, limit=OUT_MAX, as_json=True, allow_cut=False, with_cut=False):
         exe = shutil.which("gh")
         if not exe:
-            raise GhError("the GitHub CLI (gh) isn't installed on this computer: install it, then run `gh auth login`")
+            raise GhError("the GitHub CLI (gh) isn't installed here: install it, then run `gh auth login`")
         argv = [exe, *args] + (["-R", full(repo)] if repo else [])
         code, out, err, cut = run(argv, home, stdin=stdin, limit=limit, allow_cut=allow_cut)
         if code != 0:
             msg = err or out.strip() or f"gh {args[0]} failed"
             if "auth login" in msg or "not logged" in msg.lower():
-                msg = f"gh isn't logged in to {repo['host'] if repo else 'GitHub'}: run `gh auth login` on this computer"
+                msg = f"gh isn't logged in to {repo['host'] if repo else 'GitHub'}: run `gh auth login` here"
             raise GhError(msg[:500])
         if not as_json:
             return (out, cut) if with_cut else out

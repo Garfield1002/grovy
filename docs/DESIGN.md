@@ -1125,6 +1125,17 @@ git; `extensions/overleaf.js` is the UI.
 the UI). ⚙ → GitHub pull requests (Alt+G) is the inbox; ⋯ → GitHub lists the session's repository's open PRs, or, in a
 review session, opens its PR.
 
+* **Machines.** On a gateway or a mixed trunk the inbox asks `inbox` of every machine that may have the plugin (a
+  graft known to lack it is skipped; this computer too on a mixed trunk), in parallel, 15 s each (one machine alone gets
+  its route's own deadline), and merges the rows (newest first; repositories counted once). A machine that is offline, lacks the plugin, has no `gh` login or doesn't answer is one warning line
+  ("pc: ..."), not a failed inbox. A row remembers its machine, which every later call carries (`{machine}` for routes
+  with no session; a session of a graft is `pc:NAME` and goes to pc by itself); rows are named by machine only when more
+  than one answered, and a PR on two machines is two rows (drafts and reviews are each machine's own). The plugin answers
+  with its machine's own session names (`sessions`, `closed_sessions`, `started`): the page prefixes them (`here()`)
+  before opening one or sending it back, never sending a bare name (on a mixed trunk it would act on a same-named local
+  session). Rewind does the same for `name`; the graft's session is fetched directly through the proxy, so it needs no
+  wait for the list. On one machine nothing changes.
+
 * **gh, never a token.** Everything goes through the GitHub CLI over the user's own `gh auth login`; grovy stores no
   credential. gh runs in the plugin's data folder with `-R HOST/OWNER/NAME`, never inside a repository, so nothing a
   repository's config or hooks name is run by it; `GH_REPO`, pagers, prompts and colour are switched off. The
@@ -1929,9 +1940,9 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   doesn't offer this machine.
 * **Page.** The extensions that act only on the machine whose page it is (`idle`, `issues`, `report`, `update`, `projects`:
   `grovyd.TRUNK_HIDDEN`) aren't sent to a gateway's page, so they're not in ⚙ → Extensions either; settings aren't passed on to
-  the machines. The page gets `<meta name="grovy-trunk-only">` and `grovy.trunkOnly`: ⚙ → Model and GitHub's inbox (⚙ →
-  GitHub pull requests, Alt+G) are hidden there (the model setting and `gh` are the machine's own); ⋯ → GitHub on a
-  runner's session is proxied as before. ⚙ → Help leaves out the topics about hidden features (the issue loop), and
+  the machines. The page gets `<meta name="grovy-trunk-only">` and `grovy.trunkOnly`: ⚙ → Model is
+  hidden there (the model setting is the machine's own); GitHub's inbox (⚙ → GitHub pull requests, Alt+G) asks every
+  runner, and ⋯ → GitHub on a runner's session is proxied. ⚙ → Help leaves out the topics about hidden features (the issue loop), and
   ⚙ → Notifications' HTTPS hint says "this gateway's computer".
 * **Plugins.** Only the built-in `push` is loaded (`Plugins(only=("push",))`), never the user's own folder: they act on
   local sessions. Push still gets the notifications peers send up.
