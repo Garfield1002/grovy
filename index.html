@@ -981,9 +981,14 @@ let showAllPages = false;
 // The session list: the home screen on a phone, the sidebar on a wide screen (the same cards in both).
 // a problem may already name the file (its whole path): "peers.json: " only in front of one that doesn't
 const problemText = t => /peers\.json/.test(t) ? t : "peers.json: " + t;
+const OFFLINE_WARN = 3600;   // seconds an offline machine stays a warning line on the home screen
+// A machine just lost is worth a line; one offline for over an hour (or never seen) isn't: its state stays in
+// ⚙ → Machines and the new-session machine list, not as a warning on the home screen for good.
+const warnMachines = (machines, now) => (machines || []).filter(m => m.state !== "online"
+  && (m.state !== "offline" || (m.last_seen && now - m.last_seen < OFFLINE_WARN)));
 const problemNodes = problems => (problems || []).map(t => h("div", {class: "warnline"}, problemText(t)));
 function listNodes(sessions, all, machines, problems) {
-  const down = (machines || []).filter(m => m.state !== "online").map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
+  const down = warnMachines(machines, serverNow()).map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
     m.state === "offline" ? `${m.name} is offline (last seen ${m.last_seen ? ago(m.last_seen) + (ago(m.last_seen) === "now" ? "" : " ago") : "never"})`
       + (m.error ? `: ${m.error}` : "") : m.state === "stale" ? `${m.name} isn't answering: ${m.error || "?"}`
       : `Connecting to ${m.name}…` + (m.error ? ` (${m.error})` : "")));
@@ -2485,9 +2490,10 @@ function themeSheet() {
 }
 // ⋯ → Model: the model grovy starts sessions with on this machine (`claude --model`), or Claude Code's own choice.
 // New session can pick another for one session. Kept for every device; running sessions get it on ⋯ → Update session.
-// On a gateway there is no model of its own: the command opens the machines' settings, where each one's is.
-const modelCmd = () => trunkOnly ? (machineList.length ? {label: "Model", section: "grovy", sub: "Per machine: Machines", run: () => grovy.openMachine()} : null)
-  : {label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet};
+// With other machines (a gateway, or a trunk with grafts) it is each machine's setting, in ⚙ → Machines instead.
+// With other machines and the Machines sheet on, the model is set there (⚙ → Machines): no second entry for it.
+const modelCmd = () => machineList.some(m => !m.local) && (trunkOnly || machineOpener) ? null
+  : trunkOnly ? null : {label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet};
 const modelName = (m, choices) => { const c = (choices || []).find(c => c.id === m); return c ? c.label : m; };
 async function modelSheet() {
   let info;

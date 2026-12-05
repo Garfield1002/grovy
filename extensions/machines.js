@@ -107,7 +107,8 @@ grovy.extension("machines", grovy => {
   });
 
   // only where there is a machine besides this one
-  grovy.menu("Machines", list, {where: "home", section: "grovy", when: () => grovy.machines().some(m => !m.local)});
+  grovy.menu("Machines", list, {where: "home", section: "grovy", sub: "Idle timeout, default model, versions",
+                                when: () => grovy.machines().some(m => !m.local)});
   grovy.css(`
 .mch-rows { margin:10px 0; }
 .mch-kv { display:flex; justify-content:space-between; gap:12px; padding:5px 0; border-top:1px solid var(--line); font-size:14px; }

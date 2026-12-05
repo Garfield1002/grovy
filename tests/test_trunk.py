@@ -389,7 +389,7 @@ class TestTrunkOnlyPageSource(unittest.TestCase):
         with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
             gh = f.read()
         self.assertIn('document.querySelector(\'meta[name="grovy-trunk-only"]\')', page)
-        self.assertIn("const modelCmd = () => trunkOnly ? (machineList.length ?", page)   # a gateway's opens Machines
+        self.assertRegex(page, r"const modelCmd = \(\) => [^\n]*\n\s*: trunkOnly \? null")   # never on a gateway (Machines has it)
         self.assertIn("get trunkOnly()", page)
         self.assertRegex(gh, r'\n\s*grovy\.menu\("GitHub pull requests"')
         self.assertNotIn("trunkOnly", gh)   # the inbox asks every machine instead (TestInboxAcrossMachines)

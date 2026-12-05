@@ -1474,3 +1474,41 @@ class TestGithubNumbers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMachineMenus(unittest.TestCase):
+    """With other machines, ⚙ shows one Machines entry, not Idle timeout and Model opening the same sheet; and a
+    machine offline for long (or never seen) is no longer a warning on the home screen for good."""
+
+    def node(self, js):
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_idle_entry_only_where_it_has_a_sheet_of_its_own(self):
+        src = open(os.path.join(ROOT, "extensions", "idle.js"), encoding="utf-8").read()
+        r = self.node("""
+let opts, machines, trunkOnly, canOpen;
+const grovy = {h: () => null, machines: () => machines, canOpenMachine: () => canOpen,
+  menu: (l, fn, o) => { opts = o; }, extension: (n, fn) => fn(grovy)};
+Object.defineProperty(grovy, "trunkOnly", {get: () => trunkOnly});
+""" + src + """
+const at = (ms, t, c) => { machines = ms; trunkOnly = t; canOpen = c; return opts.when(); };
+const pc = {name: "pc", local: false}, me = {name: null, local: true};
+console.log(JSON.stringify([at([me], false, true), at([me, pc], false, true), at([pc], true, true),
+                            at([me, pc], false, false)]));""")
+        self.assertEqual(r, [True, False, False, True])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_long_offline_machines_leave_the_home_screen(self):
+        html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        m = re.search(r"const OFFLINE_WARN = \d+;", html)
+        w = re.search(r"const warnMachines = [\s\S]*?\)\);", html)
+        self.assertTrue(m and w)
+        r = self.node(m.group(0) + w.group(0) + """
+const now = 100000, ms = [{name: "a", state: "online"}, {name: "b", state: "offline", last_seen: now - 60},
+  {name: "c", state: "offline", last_seen: now - 7200}, {name: "d", state: "offline", last_seen: null},
+  {name: "e", state: "stale"}, {name: "f", state: "connecting"}];
+console.log(JSON.stringify(warnMachines(ms, now).map(m => m.name)));""")
+        self.assertEqual(r, ["b", "e", "f"])

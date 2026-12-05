@@ -1859,7 +1859,8 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   or null when unknown (this machine, older graft, not yet read: callers should try the route, which answers `no-plugin`).
   ⚙ → Machines (`extensions/machines.js`, shown only when a machine besides this one exists) lists the machines and
   opens Machines → NAME (state, version with the skew warning, plugins, that machine's settings); `grovy.machineSettings(fn)`
-  lets other code add sections to that sheet, and `grovy.openMachine(name?)` opens it (Idle and Model use it).
+  lets other code add sections to that sheet, and `grovy.openMachine(name?)` opens it. With other machines, ⚙ → Idle timeout and ⚙ → Model are
+  not shown: those settings are in it.
 * **Settings by machine (`GET/POST /api/config`).** Every daemon answers `GET /api/config` (needs `X-Grovy`) with a typed
   document keyed by setting name, `{settings: [{key, type: bool|int|choice, value, default, label, help?, min?, max?,
   choices?, free?}], readonly: [{key, label, value}]}`, and `POST /api/config {key, value}` (or `{values: {...}}`)
@@ -2026,9 +2027,10 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   `grovyd.TRUNK_HIDDEN`, by the name the extension registers, `ext_name()`, not its file name) aren't sent to a gateway's
   page, so they're not in ⚙ → Extensions either; the ones that have a machine path are sent. Machine settings are the
   allowlisted `/api/config` above, never a pass-through. The page gets `<meta name="grovy-trunk-only">` and
-  `grovy.trunkOnly`: ⚙ → Model opens ⚙ → Machines there (each machine's model is its own; the new-session picker asks
+  `grovy.trunkOnly`: there is no ⚙ → Model there, it is in ⚙ → Machines (each machine's model is its own; the new-session picker asks
   the chosen machine, `/api/model?peer=`); **Idle** is sent too (and on, since `appearance.default_off()` is empty on a
-  gateway): its entry opens Machines → NAME, where the switch and the timeout are that machine's, and the sweep keeps
+  gateway): its ⚙ entry is hidden wherever other machines exist and Machines can open (one entry, not three opening
+  the same sheet): Machines → NAME is where the switch and the timeout are that machine's, and the sweep keeps
   running on the machine with the sessions, never as a remote kill; GitHub's inbox (⚙ → GitHub pull requests, Alt+G) asks every
   runner, and ⋯ → GitHub on a runner's session is proxied. New issue, New project and Report are sent: they show a
   *Machine* choice (`grovy.machineBar`, starting at `grovy.defaultMachine()`: the first online runner on a gateway, this
@@ -2086,7 +2088,8 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 | truncated event log | bad lines skipped; a newline is added so the next record isn't corrupted |
 | duplicate hook delivery | identical payloads are deduplicated (except permission requests, which are each a live hook) |
 | you type in the terminal while the page is open | hooks report it like any other prompt; the page follows |
-| a peer's tunnel drops (PC asleep, network change) | its sessions show `unknown`, "pc is offline (last seen …)" on the home screen, actions answer 502; the PC keeps working on its own; the tunnel and the hub reconnect by themselves and the hub re-fetches everything |
+| a peer's tunnel drops (PC asleep, network change) | its sessions show `unknown`, "pc is offline (last seen …)" on the home screen for its first hour (`OFFLINE_WARN`; one offline longer, or never
+  seen, is shown only in ⚙ → Machines and the new-session machine list), actions answer 502; the PC keeps working on its own; the tunnel and the hub reconnect by themselves and the hub re-fetches everything |
 | a peer's grovyd restarts | the stream ends: offline, then online with a fresh list once it's back |
 | the hub's grovyd restarts | the peer is unaffected; the hub reconnects at start (peers.json is read then) |
 | stale socket left on the hub | removed by `grovy peer tunnel` before each connect |

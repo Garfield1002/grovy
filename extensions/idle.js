@@ -3,13 +3,14 @@
 // or plan waiting for your answer. A stopped session can be resumed (＋ → Resume); the stop shows in its history.
 //
 // A built-in extension that uses only window.grovy; the stopping is done by plugins/idle.py (/api/x/idle/...).
-// With other machines connected (a gateway, or a trunk with grafts) the entry opens ⚙ → Machines instead: the timeout
-// and the switch are each machine's own, set there; the stopping always runs on the machine that has the sessions.
+// With other machines connected (a gateway, or a trunk with grafts) the entry is not shown: the timeout and the switch
+// are each machine's own, set in ⚙ → Machines; the stopping always runs on the machine that has the sessions.
 grovy.extension("idle", grovy => {
   const {h} = grovy;
+  // in ⚙ → Machines when there are other machines (unless Machines is off on a trunk: then its own sheet stays)
+  const elsewhere = () => grovy.machines().some(m => !m.local) && (grovy.trunkOnly || grovy.canOpenMachine());
   grovy.menu("Idle timeout", async () => {
-    // Machines turned off: a gateway has nothing local to show (openMachine says so); a trunk keeps its own sheet
-    if (grovy.machines().some(m => !m.local) && (grovy.trunkOnly || grovy.canOpenMachine())) return grovy.openMachine();
+    if (elsewhere()) return grovy.openMachine();
     if (grovy.trunkOnly) return grovy.say("No machine is connected to this trunk yet.");
     let c;
     try { c = await grovy.api("/api/x/idle/config"); } catch (e) { return grovy.say("Couldn't read the setting: " + e.message); }
@@ -24,5 +25,5 @@ grovy.extension("idle", grovy => {
           } catch (e) { grovy.say("Not saved: " + e.message); }
         }}, "Save"),
         h("button", {class: "btn", onclick: grovy.closeSheet}, "Close")));
-  }, {where: "home", sub: "Auto-stop idle sessions"});
+  }, {where: "home", sub: "Auto-stop idle sessions", when: () => !elsewhere()});
 }, {about: "Auto-stop idle sessions"});
