@@ -11,6 +11,9 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
   or waiting for your answer is never stopped, and a stopped one can be resumed. After you switch it on, nothing is
   stopped until it has been on for the whole timeout. grovy can't see work Claude scheduled for later (a loop, a
   cron job) or a terminal you are reading, so those don't count as activity.
+  With a gateway or other machines connected, Idle's entry opens ⚙ → Machines → the machine: its switch and timeout are
+  set there for each machine, from wherever you are (a machine's own page isn't needed). A machine on an older grovy is
+  updated first (`grovy update` on it).
 - **Where new worktrees go:** `~/.config/grovy/worktrees.json`, for example
   `{"path": "~/Documents/worktrees/{repo}/{name}"}`. `{repo}` is the project's folder name, `{repo_path}` its full
   path, `{name}` what you called the worktree. Add `"repos": {"/path/to/project": "/elsewhere/{name}"}` to differ for

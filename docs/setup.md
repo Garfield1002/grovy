@@ -72,7 +72,8 @@ On the trunk, grovy's commands work on the PC's sessions too: `grovy ls` lists t
 
 `grovy shell pc` (or `grovy shell trunk` on the PC) opens a shell on the other machine, in tmux: Ctrl-b d leaves it
 running, and the next `grovy shell` picks it up. Setup asks whether the trunk may open a terminal on the PC
-(`attach` and `shell`); without it, the rest still works.
+(`attach` and `shell`; the default is no); without it, the rest still works. Idle and the default model of a PC
+are set from the trunk, in ⚙ → Machines → PC.
 
 `grovy peer ls` on the trunk says whether the PC is online. While the PC is off, its sessions show as "unknown" and
 the page says so. What works on the trunk only (new issues, new projects) and other limits are in

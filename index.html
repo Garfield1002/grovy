@@ -678,6 +678,7 @@ const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit",
 const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
 const machineSections = [];   // grovy.machineSettings()
+let machineOpener = null;   // grovy.openMachine: set by extensions/machines.js
 let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
 const machineHas = (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
   return machine == null || !m || !m.api || !Array.isArray(m.plugins) ? null : m.plugins.includes(plugin); };   // plugins null: still loading
@@ -723,7 +724,7 @@ async function api(path, body, opts) {
     catch (e2) { throw new Error("Network error: couldn't reach grovy (" + e2.message + ")"); }
   }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), j.code ? {code: j.code} : {});   // code: machine-readable ("no-plugin")
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), {status: r.status}, j.code ? {code: j.code} : {});   // code: machine-readable ("no-plugin")
   return j;
 }
 
@@ -2478,7 +2479,9 @@ function themeSheet() {
 }
 // ⋯ → Model: the model grovy starts sessions with on this machine (`claude --model`), or Claude Code's own choice.
 // New session can pick another for one session. Kept for every device; running sessions get it on ⋯ → Update session.
-const modelCmd = () => trunkOnly ? null : ({label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet});
+// On a gateway there is no model of its own: the command opens the machines' settings, where each one's is.
+const modelCmd = () => trunkOnly ? (machineList.length ? {label: "Model", section: "grovy", sub: "Per machine: Machines", run: () => grovy.openMachine()} : null)
+  : {label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet};
 const modelName = (m, choices) => { const c = (choices || []).find(c => c.id === m); return c ? c.label : m; };
 async function modelSheet() {
   let info;
@@ -2754,11 +2757,11 @@ async function newSession(state = {}) {
   if (picked && !name.value) name.value = unique(base(picked));   // back from an extension's step with a folder chosen
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
-  // Model: ⋯ → Model's default (this machine's; a peer's own isn't known here), or one for this session only.
+  // Model: ⋯ → Model's default (that machine's own), or one for this session only.
   let minfo = {model: null, choices: []};
-  if (!machine) try { minfo = await api("/api/model"); } catch (e) { /* the picker still offers the default */ }
+  try { minfo = await api("/api/model", undefined, {machine}); } catch (e) { if (machine) minfo.model = undefined; /* the picker still offers the default (an older graft has no /api/model?peer=) */ }
   const model = h("select", {class: "field", "aria-label": "Model"},
-    h("option", {value: ""}, "Default" + (machine ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
+    h("option", {value: ""}, "Default" + (machine && minfo.model === undefined ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
     ...minfo.choices.map(c => h("option", {value: c.id}, c.label)));
   model.value = state.model && [...model.options].some(o => o.value === state.model) ? state.model : "";
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
@@ -3347,6 +3350,11 @@ window.grovy = Object.freeze({
   // to skip this machine). `machine` is a grovy.machines() entry, `info` that machine's /api/info (null if unavailable).
   // With no argument it returns the registered functions (what the sheet draws).
   machineSettings: fn => fn === undefined ? machineSections.slice() : (machineSections.push(fnArg(fn, "grovy.machineSettings")), undefined),
+  // open ⚙ → Machines → NAME (null: this computer; no argument: the only machine's, or the list): the home of per-machine settings (idle, model). The
+  // machines extension supplies it with onOpenMachine(fn), fn(name | undefined)
+  openMachine: (...a) => machineOpener ? machineOpener(...a) : say("Machines is turned off (⚙ → Extensions)."),
+  canOpenMachine: () => !!machineOpener,   // false while the machines extension is turned off
+  onOpenMachine: fn => { machineOpener = fnArg(fn, "grovy.onOpenMachine"); },
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
   sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead

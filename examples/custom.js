@@ -17,6 +17,8 @@
                                         grovy; skew: it runs another release than this trunk
      grovy.machineHas(machine, plugin)  true/false: does that graft have the plugin? null when unknown (always for this machine): try the route
      grovy.machineSettings(fn)          add a section to ⚙ → Machines → NAME: fn(machine, info) returns a node or null
+     grovy.openMachine(name?)           open ⚙ → Machines → NAME (null: this computer; no argument: the only machine's sheet, or the list)
+     grovy.canOpenMachine() (whether a Machines sheet can open), grovy.onOpenMachine(fn)            what openMachine runs (the Machines extension sets it; a later call replaces it)
      grovy.machineOf(session)           "pc:NAME" -> "pc"; a session of this machine -> null
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading

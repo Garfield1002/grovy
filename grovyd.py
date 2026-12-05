@@ -28,7 +28,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, client, core, info, notify, pages, peers, plugins, tls, trunk
+from grovylib import appearance, client, core, info, notify, pages, peers, plugins, settings, tls, trunk
 
 TRUNK_ONLY = core.trunk_only()   # a gateway to other machines' sessions: none of its own (grovylib/trunk.py)
 if TRUNK_ONLY:   # nothing that could start or touch a session is imported: there is nothing to reach
@@ -165,6 +165,17 @@ def builtin_extensions():
         return []
 
 
+def ext_name(path):
+    """The name a built-in extension registers with grovy.extension (what ⚙ → Extensions and TRUNK_HIDDEN use):
+    usually its file name, not always (update.js registers "updates")."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            m = re.search(r'^grovy\.extension\("([^"]+)"', f.read(), re.M)
+    except OSError:
+        m = None
+    return m.group(1) if m else os.path.basename(path)[:-3]
+
+
 def custom_file(name):
     """The user's custom.css or custom.js (see appearance.page_file)."""
     return appearance.page_file(custom_path(name), appearance.CUSTOM[name])
@@ -207,7 +218,7 @@ def load_index():
         html = html.replace(b"</style>", b"</style>\n<style id=\"theme-css\">\n" + css + b"\n</style>", 1)
     # After grovy's script, which starts the page only once it is all parsed: built-in extensions, then custom.js.
     added = [b"\n" + js + b"\n" for js in [appearance.page_file(p, appearance.CUSTOM["custom.js"]) for p in builtin_extensions()
-                                                                 if not (TRUNK_ONLY and os.path.basename(p)[:-3] in TRUNK_HIDDEN)]
+                                                                 if not (TRUNK_ONLY and ext_name(p) in TRUNK_HIDDEN)]
              + [custom_file("custom.js")] if js]
     if added:
         i = html.rindex(b"</script>") + len(b"</script>")
@@ -235,11 +246,18 @@ PLUGINS_OFF = {"error": "plugins are turned off here (GROVY_PLUGINS=0)", "code":
 TRUNK_FLAG = {"trunk_only": True} if TRUNK_ONLY else {}   # only a gateway adds it: no change for everyone else
 # Page extensions that only act on the machine whose page it is: not shipped by a gateway (so not in ⚙ → Extensions
 # either), which has no sessions, issues or plugins for them.
-TRUNK_HIDDEN = {"idle", "issues", "report", "update", "projects"}
-TRUNK_GET = {"/", "/api/sessions", "/api/events", "/api/pages", "/api/info"}
+TRUNK_HIDDEN = {"issues", "report", "updates", "projects"}
+def unproxied(store, peer):
+    """Why a request naming a machine (peer=) wasn't sent there: the hub never runs it itself instead."""
+    if store.peers and store.peers.get(peer):
+        return f"this can't be sent to another machine ({peer})"
+    return f"no machine named {peer!r}"
+
+
+TRUNK_GET = {"/", "/api/sessions", "/api/events", "/api/pages", "/api/info", "/api/config"}
 # Answers for the local lists this page's own code no longer asks for here (a cached older page or a custom.js might)
 TRUNK_CANNED = {"/api/permissions": {"permissions": []}, "/api/update": {"enabled": False}}
-TRUNK_POST = {"/api/client-error", "/api/login-link", "/api/extensions", "/api/theme", "/api/restart"}
+TRUNK_POST = {"/api/client-error", "/api/login-link", "/api/extensions", "/api/theme", "/api/restart", "/api/config"}
 
 
 HOST_PAGE = (b"<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -575,6 +593,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             got = store.peers.handle_get(path, url.query, self.headers.get("X-Grovy") == "1")
             if got:
                 return self._peer_reply(got)
+        if path.startswith("/api/") and parse_qs(url.query).get("peer", [""])[0]:   # a machine named and not proxied above:
+            return self._err(404, unproxied(store, parse_qs(url.query)["peer"][0]))   # never run it here instead
         if TRUNK_ONLY and path not in TRUNK_GET and not PLUGIN_PATH.fullmatch(path):   # nothing local to show
             return self._send(200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else self._send(*trunk.refuse())
         if path == "/":
@@ -597,9 +617,13 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/info":   # what this machine is and has (the hub's ⚙ → Machines): no secrets
             if self.headers.get("X-Grovy") != "1":
                 return self._err(403, "X-Grovy header missing")
-            names = [os.path.basename(p)[:-3] for p in builtin_extensions()]
+            names = [ext_name(p) for p in builtin_extensions()]
             return self._send(200, info.info(store, [n for n in names if n != "prism" and not (TRUNK_ONLY and n in TRUNK_HIDDEN)],
                                              TRUNK_ONLY))
+        if path == "/api/config":   # what other machines may read and set here (grovylib/settings.py)
+            if self.headers.get("X-Grovy") != "1":
+                return self._err(403, "X-Grovy header missing")
+            return self._send(200, settings.document(TRUNK_ONLY))
         if path == "/api/permissions":
             return self._send(200, {"permissions": store.permissions()})
         if path == "/api/events":
@@ -681,8 +705,6 @@ class Http(http.server.BaseHTTPRequestHandler):
             if self.headers.get("X-Grovy") != "1":   # only fetch() can add it: a tapped link or a navigation can't
                 return self._err(403, "plugin routes are for grovy.api() (X-Grovy header missing)")
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
-            if query.get("peer"):   # a machine named, and no peer to proxy to (Peers answers when there is one)
-                return self._err(404, f"no machine named {query['peer']!r}")
             return self._send(*store.plugins.handle("GET", m.group(1), m.group(2), query, None))
         if m:   # plugins turned off (GROVY_PLUGINS=0): say so in the code extensions back off on
             return self._send(404, PLUGINS_OFF)
@@ -876,6 +898,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             got = store.peers.handle_post(path, body, rid if REQ_ID_RE.fullmatch(rid) else None)
             if got:
                 return got
+        if isinstance(body.get("peer"), str) and body["peer"]:   # a machine named and not proxied above: never run it here
+            return 404, {"error": unproxied(store, body["peer"])}
         if TRUNK_ONLY and path not in TRUNK_POST and not PLUGIN_PATH.fullmatch(path):
             return (200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else trunk.refuse()
         wrap = lambda code, res: (code, {"status": res} if code == 200 else {"error": res})  # noqa: E731
@@ -908,6 +932,8 @@ class Http(http.server.BaseHTTPRequestHandler):
                                       body.get("resume"), body.get("fork"), body.get("model")))
         if path == "/api/model":   # ⚙ → Model: what new sessions start with
             return claude.set_default_model(body.get("model"))
+        if path == "/api/config":
+            return settings.apply(body, TRUNK_ONLY)
         if path == "/api/extensions":   # ⚙ → Extensions
             return appearance.set_extension(body.get("name"), body.get("on"))
         if path == "/api/theme":   # ⚙ → Theme
@@ -961,8 +987,6 @@ class Http(http.server.BaseHTTPRequestHandler):
         if m and store.plugins is None and plugins_on():
             return 503, {"error": "plugins are still loading: try again in a moment"}
         if m and store.plugins:
-            if isinstance(body.get("peer"), str) and body["peer"]:   # as for a GET: never run on the wrong machine
-                return 404, {"error": f"no machine named {body['peer']!r}"}
             return store.plugins.handle("POST", m.group(1), m.group(2), {}, body)
         if m:
             return 404, dict(PLUGINS_OFF)

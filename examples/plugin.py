@@ -14,7 +14,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              can't trigger it); keep GET routes read-only all the same. 30s deadline.
                              A route runs on the machine it is addressed to (a session "pc:NAME", or grovy.api's
                              {machine}): your plugin's state (files, settings, caches) is per machine, and a machine
-                             without your plugin answers 404 with code "no-plugin".
+                             without your plugin answers 404 with code "no-plugin". `peer` is reserved: a query or
+                             body field of that name picks the machine and never reaches your route.
     grovy.command(fn)        fn(cmd) answers `grovy x PLUGIN ...` run inside a session (one handler per plugin): give
                              the session's Claude a verb. cmd.args (the words after the plugin name), cmd.session,
                              cmd.cwd (for a relative path). Return the text to print, or (status, text). 30s deadline.
@@ -31,6 +32,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.stop_if_quiet(session, seconds)   stop a session only if it is idle/error, has no background work, no pending
                                             request or prompt, and was quiet for `seconds`; (status, message)
     grovy.extension_on(name)                whether a page extension is switched on in ⚙ → Extensions
+    grovy.setting(key)                      one of this machine's settings (⚙ → Machines, e.g. "idle.minutes")
+    grovy.set_setting(key, value)           change it, validated as from ⚙ → Machines -> (status, body)
     grovy.trusted_projects()                 the folders a session may start in (main checkouts and worktrees), a list
     grovy.config_dir()                       the folder of your own grovy files (~/.config/grovy)
     grovy.projects()                         the projects an issue can start in: [{path, base, recent}] (runs git)

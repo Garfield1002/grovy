@@ -8,28 +8,14 @@ Switching the extension on starts a fresh clock: nothing is stopped until it has
 there is time to set the timeout first. Not seen by grovy, so not counted as activity: work Claude scheduled for
 later (/loop, cron, Monitor) and a terminal someone is looking at.
 
-Routes: GET config, POST config {minutes}. The setting is kept in config.json in the plugin's data folder.
+Routes: GET config, POST config {minutes}. The timeout is the machine setting "idle.minutes" (Api.setting, also
+changed from ⚙ → Machines on another machine); None while its file is unusable, which pauses the sweep.
 """
-import json
-import os
 import threading
 import time
 
 DEFAULT_MINUTES, MIN_MINUTES, MAX_MINUTES = 30, 1, 1440
 SWEEP_EVERY = 60   # seconds between looks at the sessions
-
-
-def load_minutes(path):
-    """The saved timeout; the default when none was saved; None when the file is there but unusable (the sweep then
-    waits rather than fall back to a timeout the user never chose)."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            m = json.load(f)["minutes"]
-    except FileNotFoundError:
-        return DEFAULT_MINUTES
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return m if type(m) is int and MIN_MINUTES <= m <= MAX_MINUTES else None
 
 
 def sweep(grovy, minutes):
@@ -51,23 +37,18 @@ def due(on_since, minutes, now):
 
 
 def setup(grovy):
-    path = os.path.join(grovy.data_dir(), "config.json")
-
     @grovy.route("GET", "config")
     def get(request):
-        return {"minutes": load_minutes(path) or DEFAULT_MINUTES, "default": DEFAULT_MINUTES, "min": MIN_MINUTES,
-                "max": MAX_MINUTES}
+        return {"minutes": grovy.setting("idle.minutes") or DEFAULT_MINUTES, "default": DEFAULT_MINUTES,
+                "min": MIN_MINUTES, "max": MAX_MINUTES}
 
     @grovy.route("POST", "config")
     def post(request):
         m = (request.body or {}).get("minutes")
         if type(m) is not int or not MIN_MINUTES <= m <= MAX_MINUTES:
             return 400, {"error": f"minutes must be a whole number from {MIN_MINUTES} to {MAX_MINUTES}"}
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"minutes": m}, f)
-        os.replace(tmp, path)   # a sweep never reads a half-written file
-        return {"minutes": m}
+        code, res = grovy.set_setting("idle.minutes", m)
+        return (200, {"minutes": m}) if code == 200 else (code, res)
 
     def loop():
         on_since = None
@@ -78,7 +59,7 @@ def setup(grovy):
                     on_since = None
                     continue
                 on_since = on_since if on_since is not None else time.time()
-                minutes = load_minutes(path)
+                minutes = grovy.setting("idle.minutes")
                 if due(on_since, minutes, time.time()):
                     sweep(grovy, minutes)
             except Exception as e:   # one bad pass must not end the loop

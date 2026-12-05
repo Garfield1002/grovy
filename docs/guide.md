@@ -16,7 +16,7 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
   (marked with a small pin), renames or stops it; an ended session can be resumed later.
   The small ⟲ after the time on a message you sent (or **Rewind to here** when you right-click it) starts a new session from the conversation as it was before that
   message and gives you the message back to edit. The old session stays as it is, and files are not restored.
-  To stop idle sessions automatically, switch on Idle in ⚙ → Extensions (see [customize](customize.md)).
+  To stop idle sessions automatically, switch on Idle in ⚙ → Extensions (see [customize](customize.md)). With other machines, ⚙ → Machines → NAME sets Idle and the default model of each one.
 - **Command palette:** ⚡ on the session list (⋯ → Search commands in a session), or `Ctrl`/`⌘`+`K` on a keyboard,
   opens one searchable list of everything you can do here plus a jump to any session or page — start typing and press Enter.
   *Restart grovy* there reloads grovy's daemon (after you change grovy itself); your sessions keep running.

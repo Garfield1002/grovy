@@ -27,7 +27,7 @@ from unittest import mock
 import _base as base   # shared bootstrap (private state, config, tmux) + slow
 
 import grovyd  # noqa: E402
-from grovylib import core, graft, pages, peers, plugins, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
+from grovylib import appearance, core, graft, pages, peers, plugins, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
 
 TMP = base.TMP
 PEER_TOKEN = "peer-token-0123456789"
@@ -744,6 +744,91 @@ class TestInfo(PeerLink):
                 mock.patch.object(tunnel, "_sock_request", lambda msg: live), mock.patch("sys.stdout", out):
             tunnel.cmd_ls(None)
         self.assertEqual(out.getvalue(), "pc\t/s\tonline, v1.2.3 (differs from this trunk)\n")
+
+
+class TestConfigThroughPeer(PeerLink):
+    """/api/config and /api/model by machine: validated on the peer, which keeps the setting; and a peer= that nothing
+    proxied is refused instead of running on the hub."""
+    X = {"X-Grovy": "1"}
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        real = peers.Peer.call
+
+        def call(p, method, path, body=None, *a, **k):
+            self.calls.append((method, path, body))
+            return real(p, method, path, body, *a, **k)
+        m = mock.patch.object(peers.Peer, "call", call)
+        m.start()
+        self.addCleanup(m.stop)
+        self.state = tempfile.mkdtemp(dir=TMP)
+        e = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.state})   # both daemons are this process: one state dir
+        e.start()
+        self.addCleanup(e.stop)
+
+    def test_the_document_comes_from_the_peer_and_a_change_lands_there(self):
+        code, doc = self.get("/api/config?peer=pc", headers=self.X)
+        self.assertEqual(code, 200)
+        self.assertEqual({s["key"] for s in doc["settings"]}, {"idle.on", "idle.minutes", "model.default"})
+        self.assertIn(("GET", "/api/config", None), self.calls)   # peer= is not passed on
+        code, raw, _ = self.req("/api/config", {"peer": "pc", "values": {"idle.on": True, "idle.minutes": 7}}, headers=self.X)
+        self.assertEqual(code, 200)
+        self.assertEqual({s["key"]: s["value"] for s in json.loads(raw)["settings"]}["idle.minutes"], 7)
+        self.assertIn(("POST", "/api/config", {"values": {"idle.on": True, "idle.minutes": 7}}), self.calls)
+        self.assertNotIn("idle", appearance.extensions_off())
+        with open(os.path.join(self.state, "plugins", "idle", "config.json")) as f:
+            self.assertEqual(json.load(f), {"minutes": 7})
+
+    def test_the_peers_validation_answers_with_its_name(self):
+        for body in ({"key": "idle.minutes", "value": 0}, {"key": "terminal", "value": True}):
+            code, raw, _ = self.req("/api/config", dict(body, peer="pc"), headers=self.X)
+            self.assertEqual(code, 400)
+            self.assertTrue(json.loads(raw)["error"].startswith("pc: "))
+
+    def test_without_a_machine_it_is_the_hubs_own(self):
+        self.get("/api/config", headers=self.X)
+        self.assertNotIn("/api/config", [c[1] for c in self.calls])
+        self.assertEqual(self.req("/api/config")[0], 403)   # X-Grovy, like /api/info
+
+    def test_an_unknown_machine_is_a_404_and_an_older_peer_is_too(self):
+        self.assertEqual(self.req("/api/config?peer=nope", headers=self.X)[0], 404)
+        self.assertEqual(self.req("/api/config", {"peer": "nope", "key": "idle.on", "value": True}, headers=self.X)[0], 404)
+        real = peers.Peer.call
+        with mock.patch.object(peers.Peer, "call", lambda p, m, path, *a, **k: (404, {"error": "not found"})
+                               if path == "/api/config" else real(p, m, path, *a, **k)):
+            code, raw, _ = self.req("/api/config?peer=pc", headers=self.X)
+        self.assertEqual((code, json.loads(raw)["error"]), (404, "pc: not found"))
+
+    def test_the_model_choices_and_default_are_the_peers(self):
+        code, res = self.get("/api/model?peer=pc")
+        self.assertEqual((code, res["model"]), (200, None))
+        self.assertTrue(res["choices"])
+        code, res = self.post("/api/model", {"peer": "pc", "model": "claude-haiku-5-5"})
+        self.assertEqual((code, res["model"]), (200, "claude-haiku-5-5"))
+        self.assertIn(("POST", "/api/model", {"model": "claude-haiku-5-5"}), self.calls)
+        self.assertEqual(self.get("/api/model?peer=nope")[0], 404)
+        self.assertEqual(self.post("/api/model", {"peer": "pc", "model": "-x"})[0], 400)
+
+    def test_a_peer_nothing_proxied_is_never_run_on_the_hub(self):
+        """Any route, not a list of them: the generic check in the dispatch."""
+        for path in ("/api/sessions?peer=pc", "/api/pages?peer=pc", "/api/update?peer=pc", "/api/permissions?peer=nope"):
+            code, raw, _ = self.req(path, headers=self.X)
+            self.assertEqual(code, 404, path)
+            self.assertIn("no machine named" if "nope" in path else "can't be sent to another machine (pc)",
+                          json.loads(raw)["error"])
+        for path, body in (("/api/extensions", {"name": "git", "on": False}), ("/api/theme", {"theme": None}),
+                           ("/api/restart", {}), ("/api/sessions/a/interrupt", {})):
+            code, raw, _ = self.req(path, dict(body, peer="pc"), headers=self.X)
+            self.assertEqual(code, 404, path)
+            self.assertIn("can't be sent to another machine (pc)", json.loads(raw)["error"])
+        self.assertNotIn("git", appearance.extensions_off())
+        kept, self.hub.peers = self.hub.peers, None   # no peers at all: the same refusal
+        try:
+            self.assertEqual(self.req("/api/projects?peer=pc", headers=self.X)[0], 404)
+            self.assertEqual(self.req("/api/extensions", {"name": "git", "on": False, "peer": "pc"})[0], 404)
+        finally:
+            self.hub.peers = kept
 
 
 class TestMachinesPage(unittest.TestCase):

@@ -174,6 +174,19 @@ class Api:
         return self._host.store.create(name, folder, flag("--permission-mode") == "default", resume=resume,
                                        model=flag("--model"))
 
+    def setting(self, key):
+        """The value of one of this machine's settings (grovylib/settings.py: e.g. "idle.minutes"), the same one
+        ⚙ → Machines shows and other machines may change. KeyError for an unknown key."""
+        self._alive("setting")
+        from . import settings
+        return settings.get(key)
+
+    def set_setting(self, key, value):
+        """Change one of this machine's settings, validated as from ⚙ → Machines. (status, body)."""
+        self._alive("set_setting")
+        from . import settings
+        return settings.apply({"key": key, "value": value}, core.trunk_only())
+
     def extension_on(self, name):
         """Whether the page extension NAME is switched on in ⚙ → Extensions (some start off). For a plugin that
         belongs to an extension and should do nothing while it is off."""

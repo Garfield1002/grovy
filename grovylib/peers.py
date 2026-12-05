@@ -964,7 +964,7 @@ class Peers:
             return "json", a.code, a.body
 
     def _get(self, path, query, xgrovy):
-        if path in ("/api/projects", "/api/conversations"):
+        if path in ("/api/projects", "/api/conversations", "/api/config", "/api/model"):
             peer = dict(parse_qsl(query or "")).get("peer")
             if not peer:
                 return None
@@ -1076,6 +1076,11 @@ class Peers:
             if p is None:
                 raise Answer(404, f"no machine named {got[0]!r}")
             return self._json(p, "POST", path, dict(body, name=got[1]), headers=headers)
+        if path in ("/api/config", "/api/model") and isinstance(body.get("peer"), str) and body["peer"]:
+            p = self.peers.get(body["peer"])   # that machine's settings (its daemon validates: grovylib/settings.py)
+            if p is None:
+                raise Answer(404, f"no machine named {body['peer']!r}")
+            return self._json(p, "POST", path, {k: v for k, v in body.items() if k != "peer"}, headers=headers)
         m = SESSION_POST.fullmatch(path)
         if m:
             t = self.target(m.group(1), core.valid_name)

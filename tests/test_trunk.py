@@ -138,7 +138,9 @@ class TestTrunkOnly(Gateway):
         self.assertEqual((code, res["role"], res["api"]), (200, "trunk-only", 1))
         self.assertEqual(res["plugins"], [{"name": "push", "builtin": True}])   # a gateway runs push only
         self.assertEqual(res["plugins_failed"], [])
-        self.assertNotIn("idle", [e["name"] for e in res["extensions"]])   # hidden on a gateway
+        names = [e["name"] for e in res["extensions"]]
+        self.assertIn("idle", names)   # reachable from a gateway: its entry opens Machines
+        self.assertNotIn("updates", names)   # hidden, by its registered name
         self.assertFalse(res["terminal"])
         self.assertEqual(self.call("/api/info", headers={"X-Grovy": ""})[0], 403)
         for secret in (self.token(), self.dir):
@@ -259,6 +261,30 @@ class TestTrunkOnlyWithPeer(Gateway):
         self.assertEqual(self.call("/api/x/echo/hello?peer=nope")[0], 404)
         self.assertEqual(self.call("/api/x/echo/hello?peer=pc", headers={"X-Grovy": "0"})[0], 403)
 
+    def test_a_machines_settings_are_read_and_set_through_the_gateway(self):
+        self.online()
+        with tempfile.TemporaryDirectory(dir=base.TMP) as d, mock.patch.dict(os.environ, {"GROVY_STATE_DIR": d}):   # the peer is this process
+            code, res = self.call("/api/config?peer=pc")
+            self.assertEqual(code, 200)
+            self.assertEqual({x["key"] for x in res["settings"]}, {"idle.on", "idle.minutes", "model.default"})
+            code, res = self.call("/api/config", {"peer": "pc", "values": {"idle.on": True, "idle.minutes": 15}})
+            self.assertEqual(code, 200)
+            self.assertEqual({x["key"]: x["value"] for x in res["settings"]}["idle.minutes"], 15)
+            self.assertEqual(base.appearance.extensions_off(), [])   # on, on the peer
+            self.assertEqual(self.call("/api/config", {"peer": "pc", "key": "terminal", "value": True})[0], 400)
+            code, res = self.call("/api/model?peer=pc")
+            self.assertEqual((code, res["model"]), (200, None))
+            self.assertEqual(self.call("/api/model", {"peer": "pc", "model": "claude-haiku-5-5"})[1]["model"], "claude-haiku-5-5")
+        self.assertEqual(self.call("/api/config?peer=nope")[0], 404)
+
+    def test_the_gateways_own_settings_are_none_and_it_never_runs_a_machines_on_itself(self):
+        code, res = self.call("/api/config")
+        self.assertEqual((code, res["settings"]), (200, []))
+        self.assertTrue(res["readonly"])
+        self.assertEqual(self.call("/api/config", {"key": "idle.on", "value": True})[0], 400)
+        self.assertEqual(self.call("/api/model")[0], 403)   # no model of its own: its page opens the machine's
+        self.assertEqual(self.call("/api/update?peer=pc")[0], 404)   # not proxied, so not answered by the gateway
+
     def test_its_notifications_reach_the_gateways_notifier(self):
         self.online()
         self.peer.ingest("a", base.ev("UserPromptSubmit", prompt="hi"))
@@ -280,16 +306,44 @@ class TestTrunkOnlyPage(unittest.TestCase):
         """Idle timeout asked the idle plugin (not loaded there) for its setting: 'Couldn't read the setting: not found',
         and a switch for it in Extensions that could do nothing."""
         gw, normal = self.page(True), self.page(False)
+        by_name = {base.grovyd.ext_name(p): p for p in base.grovyd.builtin_extensions()}
         for name in base.grovyd.TRUNK_HIDDEN:
             with self.subTest(name=name):
-                with open(os.path.join(ROOT, "extensions", name + ".js"), encoding="utf-8") as f:
+                self.assertIn(name, by_name)   # the registered name, not the file's: update.js registers "updates"
+                with open(by_name[name], encoding="utf-8") as f:
                     tail = f.read().rstrip()[-200:]   # the file's own text: not every one is a named extension
                 self.assertIn(tail, normal)   # a normal trunk is unchanged
                 self.assertNotIn(tail, gw)
+        self.assertEqual(by_name["updates"], os.path.join(ROOT, "extensions", "update.js"))
         self.assertIn('<meta name="grovy-trunk-only" content="1">', gw)   # what the page hides on a gateway (grovy.trunkOnly)
         self.assertNotIn('<meta name="grovy-trunk-only"', normal)
         self.assertIn('grovy.extension("git"', gw)   # per-session ones go through the runner's plugins
         self.assertLess(len(gw), len(normal))
+
+    def test_idle_is_reachable_from_a_gateway_and_on_unless_switched_off(self):
+        """Idle was hidden on a gateway, so a graft's could only be set on the graft's own page."""
+        self.assertIn('grovy.extension("idle"', self.page(True))
+        self.assertIn('grovy.extension("machines"', self.page(True))
+        with mock.patch.object(base.grovyd.core, "trunk_only", return_value=True):
+            self.assertNotIn("idle", base.appearance.extensions_off())   # a shortcut to Machines, not a hidden feature
+        with mock.patch.object(base.grovyd.core, "trunk_only", return_value=False):
+            self.assertIn("idle", base.appearance.extensions_off())   # a computer with sessions: off until switched on
+
+    def test_idle_switched_on_at_a_gateway_stays_off_once_it_runs_sessions(self):
+        """Idle toggled off and on at a gateway was kept as switched on: the computer, made a trunk with sessions later,
+        auto-stopped them without anyone choosing it there."""
+        a = base.appearance
+        try:
+            with mock.patch.object(a.core, "trunk_only", return_value=True):
+                self.assertEqual(a.set_extension("idle", False)[0], 200)
+                self.assertEqual(a.set_extension("idle", True)[0], 200)
+                self.assertNotIn("idle", a.extensions_off())
+            with mock.patch.object(a.core, "trunk_only", return_value=False):
+                self.assertIn("idle", a.extensions_off())
+        finally:
+            for p in (a.extensions_off_path(), a.extensions_on_path()):
+                if os.path.exists(p):
+                    os.remove(p)
 
 
 class TestTrunkOnlyPageSource(unittest.TestCase):
@@ -300,7 +354,7 @@ class TestTrunkOnlyPageSource(unittest.TestCase):
         with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
             gh = f.read()
         self.assertIn('document.querySelector(\'meta[name="grovy-trunk-only"]\')', page)
-        self.assertIn("const modelCmd = () => trunkOnly ? null :", page)
+        self.assertIn("const modelCmd = () => trunkOnly ? (machineList.length ?", page)   # a gateway's opens Machines
         self.assertIn("get trunkOnly()", page)
         self.assertRegex(gh, r'\n\s*grovy\.menu\("GitHub pull requests"')
         self.assertNotIn("trunkOnly", gh)   # the inbox asks every machine instead (TestInboxAcrossMachines)
