@@ -76,7 +76,7 @@ running, and the next `grovy shell` picks it up. Setup asks whether the trunk ma
 are set from the trunk, in ⚙ → Machines → PC.
 
 `grovy peer ls` on the trunk says whether the PC is online. While the PC is off, its sessions show as "unknown" and
-the page says so. What works on the trunk only (new issues, new projects) and other limits are in
+the page says so. New issues, new projects and reports can be started on the PC from the trunk (they ask which machine). Other limits are in
 [`DESIGN.md`](DESIGN.md) ("Other machines"). By hand, without setup:
 `grovy peer token | ssh HUB '~/.local/bin/grovy peer add pc'`, then `grovy peer tunnel HUB --name pc` on the PC.
 

@@ -48,6 +48,7 @@ PLUGIN_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")   # as plugins.NAME_RE
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{8,256}")   # what goes into the Authorization header: no spaces, no CR LF
 SOCK_MAX = 100        # AF_UNIX paths are limited to 108 bytes (less on some systems)
 REQUEST_TIMEOUT = 20  # seconds for one proxied request
+CLONE_TIMEOUT = 330   # a New project clone may run 300 s on its own side (newproject.CLONE_TIMEOUT)
 PLUGIN_TIMEOUT = 35   # a plugin route (git push, overleaf, github) may run 25-30 s on its own side
 STREAM_TIMEOUT = 45   # the peer's event stream pings every 15s: this much silence means the link is dead
 ANSWER_MAX = 16 * 1024 * 1024
@@ -783,6 +784,13 @@ def _prompt(peer, d):
     return p
 
 
+def _created(peer, d):
+    """The answer to a new issue, project session or report: its session's name there is `pc:NAME` here."""
+    if not core.valid_name(d.get("name")):
+        raise Malformed("no session name in the answer")
+    return dict(d, name=join(peer, d["name"]))
+
+
 def _renamed(peer, d):
     if not core.valid_name(d.get("status")):
         raise Malformed("no new name in the answer")
@@ -809,6 +817,13 @@ SESSION_POST = re.compile(r"/api/sessions/([^/]+)/(prompts|rename|restart|resume
 ISSUE_POST = re.compile(r"/api/issues/([^/]+)/(finish|rebase|discard)")
 ID_POST = re.compile(r"/api/(permissions/([^/]+)/(?:decision|choose)|prompts/([^/]+)/cancel|pages/([^/]+)/(?:share|delete))")
 UPLOAD = re.compile(r"/api/sessions/([^/]+)/attachments")
+# Session-less POSTs a machine can be named for (body key `peer`): path -> (rewrite of the answer, timeout)
+MACHINE_POST = {"/api/config": (None, None), "/api/model": (None, None),
+                "/api/issues": (_created, None), "/api/report": (_created, None),
+                "/api/projects/new": (None, CLONE_TIMEOUT), "/api/projects/start": (_created, None),
+                "/api/projects/discard": (None, None)}
+# Uploads with no session yet, addressed by `?peer=NAME`: a New issue's file and Report's screenshot
+UPLOAD_ANON = ("/api/issues/attachments", "/api/report/screenshot")
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
 
 
@@ -964,10 +979,13 @@ class Peers:
             return "json", a.code, a.body
 
     def _get(self, path, query, xgrovy):
-        if path in ("/api/projects", "/api/conversations", "/api/config", "/api/model"):
+        if path in ("/api/projects", "/api/conversations", "/api/config", "/api/model", "/api/issues/projects",
+                    "/api/projects/new"):
             peer = dict(parse_qsl(query or "")).get("peer")
             if not peer:
                 return None
+            if path == "/api/config" and not xgrovy:   # as the hub's own /api/config: a link can't read it
+                raise Answer(403, "X-Grovy header missing")
             p = self.peers.get(peer)
             if p is None:
                 raise Answer(404, f"no machine named {peer!r}")
@@ -990,7 +1008,7 @@ class Peers:
             return ("json",) + self._json(t[0], "GET", f"/api/issues/{quote(t[1])}")
         m = FILE_GET.fullmatch(path)
         if m:
-            t = self.target(m.group(2), core.valid_name)
+            t = self.target(m.group(2), lambda n: core.valid_name(n) or n == ".report")   # .report: Report's screenshots
             if not t:
                 return None
             f = unquote(m.group(3))
@@ -1076,11 +1094,15 @@ class Peers:
             if p is None:
                 raise Answer(404, f"no machine named {got[0]!r}")
             return self._json(p, "POST", path, dict(body, name=got[1]), headers=headers)
-        if path in ("/api/config", "/api/model") and isinstance(body.get("peer"), str) and body["peer"]:
-            p = self.peers.get(body["peer"])   # that machine's settings (its daemon validates: grovylib/settings.py)
+        if path in MACHINE_POST and isinstance(body.get("peer"), str) and body["peer"]:
+            p = self.peers.get(body["peer"])   # run on that machine (its daemon validates; a new session's name is `pc:NAME` here)
             if p is None:
                 raise Answer(404, f"no machine named {body['peer']!r}")
-            return self._json(p, "POST", path, {k: v for k, v in body.items() if k != "peer"}, headers=headers)
+            rw, timeout = MACHINE_POST[path]
+            body = {k: v for k, v in body.items() if k != "peer"}
+            if path == "/api/report":
+                body["routed"] = True   # the user chose this machine: its "grafted onto a trunk" refusal doesn't apply
+            return self._json(p, "POST", path, body, rw, headers, timeout)
         m = SESSION_POST.fullmatch(path)
         if m:
             t = self.target(m.group(1), core.valid_name)
@@ -1125,8 +1147,17 @@ class Peers:
             return self._json(t[0], "POST", path, body, headers=headers, timeout=PLUGIN_TIMEOUT)
         return None
 
-    def upload_target(self, path):
-        """(Peer, peer path) for a file sent to a peer's session, or None."""
+    def upload_target(self, path, query=""):
+        """(Peer, peer path) for a file sent to a peer's session, or addressed to a machine (?peer=NAME, for the
+        uploads that have no session yet), or None."""
+        if path in UPLOAD_ANON:
+            peer = dict(parse_qsl(query or "")).get("peer")
+            if not peer:
+                return None
+            p = self.peers.get(peer)
+            if p is None:
+                raise Answer(404, f"no machine named {peer!r}")
+            return p, path
         m = UPLOAD.fullmatch(path)
         if not m:
             return None

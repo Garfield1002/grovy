@@ -28,11 +28,19 @@ grovy.extension("issues", grovy => {
     location.hash = "#/";
   }
 
-  async function newIssue() {
-    let projects;
-    try { projects = (await grovy.api("/api/issues/projects")).projects; } catch (e) { return grovy.say(e.message); }
-    if (!projects.length) return grovy.say("No project to start an issue in: an issue needs a git repository Claude " +
-      "already trusts (run claude once in it on the computer, and accept its trust prompt).");
+  // machine: the one the issue runs on (null: this computer). Where there are several, the sheet says so and can change it.
+  async function newIssue(machine = grovy.defaultMachine()) {
+    if (grovy.trunkOnly && !grovy.machines().length) return grovy.say("No machine is connected to this trunk yet.");
+    const opts = machine ? {machine} : undefined;
+    const bar = grovy.machineBar(machine, newIssue);
+    const where = machine || "the computer";
+    let projects, err = null;
+    try { projects = (await grovy.api("/api/issues/projects", undefined, opts)).projects; } catch (e) { projects = []; err = e.message; }
+    if (!projects.length) {
+      const why = err || "No project to start an issue in: an issue needs a git repository Claude already trusts " +
+        `(run claude once in it on ${where}, and accept its trust prompt).`;
+      return bar ? grovy.sheet(h("h2", {}, "New issue"), bar, h("p", {class: err ? "errline" : "note"}, why)) : grovy.say(why);
+    }
     // On a phone, two steps, so neither screen overflows: first pick the project, then describe the issue (the text
     // box wants the room, and the keyboard eats half the viewport). A wide screen (a PC) has room for both on one
     // sheet, so there they go together. With only one project there's nothing to pick either way, so the issue step
@@ -49,12 +57,14 @@ grovy.extension("issues", grovy => {
     const box = grovy.promptBox({
       placeholder: "What to fix, e.g. “the time shown twice above my messages”",
       upload: async f => {
-        const r = await fetch("/api/issues/attachments", {method: "POST", body: f,
+        const r = await fetch("/api/issues/attachments" + (machine ? "?peer=" + encodeURIComponent(machine) : ""), {method: "POST", body: f,
           headers: {"Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name)}});
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || r.statusText);
         return {path: j.path, size: j.size};
       },
+      thumb: machine ? p => { const [d, f] = p.split("/").slice(-2); return `/api/attachments/${encodeURIComponent(machine + ":" + d)}/${encodeURIComponent(f)}`; }
+                     : undefined,   // a graft's staged file is on the graft
       onInput: () => valid(), onAttachments: () => valid(),
       onSubmit: () => { if (!start.disabled) start.click(); },
     });
@@ -67,7 +77,7 @@ grovy.extension("issues", grovy => {
       busy = true; valid(); note.className = "note"; note.textContent = "Making the worktree, starting Claude…";
       const words = box.outgoingText();   // the words plus any "Attached: <path>" lines, as the message box composes them
       try {
-        const r = await grovy.api("/api/issues", {path: picked.path, text: words, ask: ask.checked});
+        const r = await grovy.api("/api/issues", {path: picked.path, text: words, ask: ask.checked}, opts);
         grovy.closeSheet();
         // couldn't be queued: once the session is open, put it in the message box to send yourself
         if (!r.queued) addEventListener("hashchange", () => grovy.draft(words), {once: true});
@@ -79,7 +89,7 @@ grovy.extension("issues", grovy => {
     };
     const meta = () => h("p", {class: "iss-meta", style: "margin-top:0"}, "A branch in a worktree of its own, a " +
       "session for it. When Claude has committed the fix, ⋯ → Finish issue merges it and cleans up.");
-    const projectStep = () => grovy.sheet(h("h2", {}, "New issue"), meta(),
+    const projectStep = () => grovy.sheet(h("h2", {}, "New issue"), bar, meta(),
       h("div", {class: "lbl"}, "Project"), list, h("div", {class: "row"}, next));
     function issueStep() {
       // On a multi-project issue the chosen project rides along as a back pill, inlined with the title to save a
@@ -90,7 +100,7 @@ grovy.extension("issues", grovy => {
             h("button", {class: "iss-back", onclick: projectStep}, h("span", {class: "chev"}, "‹"), base(picked.path)),
             h("h2", {}, "New issue"))
         : h("h2", {}, "New issue");
-      grovy.sheet(head, several ? null : meta(),
+      grovy.sheet(head, several ? null : bar, several ? null : meta(),
         h("div", {class: "lbl"}, "The issue"), box.el,
         h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, start));
       valid();
@@ -99,7 +109,7 @@ grovy.extension("issues", grovy => {
     function singleStep() {
       // A wide screen fits the project picker and the issue box on one sheet (the picker's list scrolls at 38vh), so
       // there's no project step to step back from and no back pill: title, picker, box, Ask and Start all together.
-      grovy.sheet(h("h2", {}, "New issue"), meta(),
+      grovy.sheet(h("h2", {}, "New issue"), bar, meta(),
         h("div", {class: "lbl"}, "Project"), list,
         h("div", {class: "lbl"}, "The issue"), box.el,
         h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, start));
@@ -110,7 +120,7 @@ grovy.extension("issues", grovy => {
     if (single) singleStep(); else if (several) projectStep(); else issueStep();
   }
   // Alt+N opens the same sheet from anywhere (shown beside the item in the ＋ menu, with a keyboard)
-  grovy.menu("New issue", newIssue, {where: "new", sub: "A quick fix in a worktree of its own", key: "Alt+N"});
+  grovy.menu("New issue", () => newIssue(), {where: "new", sub: "A quick fix in a worktree of its own", key: "Alt+N"});
 
   const draftRebase = base => `Rebase this branch onto ${base}, run the tests, and fix anything that breaks.`;
   async function finishSheet(session) {

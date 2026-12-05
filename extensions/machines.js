@@ -46,7 +46,7 @@ grovy.extension("machines", grovy => {
           x.help ? h("div", {class: "sub"}, x.help) : null)), err);
       }
       if (x.type === "int") {
-        ctl = h("input", {type: "number", min: x.min, max: x.max, step: 1, value: x.value, class: "field", style: "width:7em"});
+        ctl = h("input", {type: "number", min: x.min, max: x.max, step: 1, value: x.value ?? "", class: "field", style: "width:7em"});
         ctl.onchange = () => save(ctl.value === "" ? null : Number(ctl.value));
       } else if (x.type === "choice") {
         const ch = x.choices || [];

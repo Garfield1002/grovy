@@ -20,6 +20,8 @@
      grovy.openMachine(name?)           open ⚙ → Machines → NAME (null: this computer; no argument: the only machine's sheet, or the list)
      grovy.canOpenMachine() (whether a Machines sheet can open), grovy.onOpenMachine(fn)            what openMachine runs (the Machines extension sets it; a later call replaces it)
      grovy.machineOf(session)           "pc:NAME" -> "pc"; a session of this machine -> null
+     grovy.defaultMachine()             where a one-machine flow starts: null (this computer), on a gateway the first online graft
+     grovy.machineBar(cur, pick)        a "Machine" chooser for a sheet (pick(name), null: this computer), or null with one machine
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the

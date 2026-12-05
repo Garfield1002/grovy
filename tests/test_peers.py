@@ -791,6 +791,10 @@ class TestConfigThroughPeer(PeerLink):
         self.assertNotIn("/api/config", [c[1] for c in self.calls])
         self.assertEqual(self.req("/api/config")[0], 403)   # X-Grovy, like /api/info
 
+    def test_a_machines_settings_need_x_grovy_too(self):   # the peer gets it from the hub: the hub must check it
+        self.assertEqual(self.req("/api/config?peer=pc")[0], 403)
+        self.assertNotIn("/api/config", [c[1] for c in self.calls])
+
     def test_an_unknown_machine_is_a_404_and_an_older_peer_is_too(self):
         self.assertEqual(self.req("/api/config?peer=nope", headers=self.X)[0], 404)
         self.assertEqual(self.req("/api/config", {"peer": "nope", "key": "idle.on", "value": True}, headers=self.X)[0], 404)
@@ -829,6 +833,121 @@ class TestConfigThroughPeer(PeerLink):
             self.assertEqual(self.req("/api/extensions", {"name": "git", "on": False, "peer": "pc"})[0], 404)
         finally:
             self.hub.peers = kept
+
+
+class TestIssuesThroughPeer(PeerLink):
+    """New issue, New project and Report by machine (peer=): the peer makes the session, the hub shows it as pc:NAME;
+    uploads without a session yet go to the machine they name; nothing named a machine is ever run on the hub."""
+    X = {"X-Grovy": "1"}
+
+    def setUp(self):
+        super().setUp()
+        self.dev = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        e = mock.patch.dict(os.environ, {"GROVY_PROJECTS_DIR": self.dev})
+        e.start()
+        self.addCleanup(e.stop)
+        self.calls = []
+        real = peers.Peer.call
+
+        def call(p, method, path, body=None, *a, **k):
+            self.calls.append((method, path, body, k.get("timeout") or (a[1] if len(a) > 1 else None)))
+            return real(p, method, path, body, *a, **k)
+        m = mock.patch.object(peers.Peer, "call", call)
+        m.start()
+        self.addCleanup(m.stop)
+
+    def test_the_peers_projects_and_projects_folder_are_listed(self):
+        with mock.patch.object(store.Store, "issue_projects", lambda s: (200, [{"path": "/x", "base": "main", "recent": 0}])):
+            code, d = self.get("/api/issues/projects?peer=pc", headers=self.X)
+        self.assertEqual((code, d["projects"][0]["path"]), (200, "/x"))
+        self.assertIn(("GET", "/api/issues/projects", None, None), self.calls)   # peer= is not passed on
+        code, d = self.get("/api/projects/new?peer=pc", headers=self.X)
+        self.assertEqual((code, d), (200, {"dir": self.dev}))
+        self.assertEqual(self.get("/api/issues/projects?peer=nope", headers=self.X)[0], 404)
+
+    def test_a_new_issue_is_made_on_the_peer_and_named_there(self):
+        made = []
+        self.peer.create_issue = lambda folder, text, ask=False, **k: made.append((folder, text, ask)) or (200, {"name": "issue-fix", "queued": True})
+        code, r = self.post("/api/issues", {"peer": "pc", "path": "/x", "text": "fix it", "ask": True})
+        self.assertEqual((code, r), (200, {"name": "pc:issue-fix", "queued": True}))
+        self.assertEqual(made, [("/x", "fix it", True)])
+        self.assertNotIn("peer", self.calls[-1][2])
+        self.assertEqual(self.post("/api/issues", {"peer": "nope", "path": "/x", "text": "x"})[0], 404)
+        self.peer.create_issue = lambda *a, **k: (409, "too many issues with this name")
+        code, r = self.post("/api/issues", {"peer": "pc", "path": "/x", "text": "fix it"})
+        self.assertEqual((code, r["error"]), (409, "pc: too many issues with this name"))
+        self.peer.create_issue = lambda *a, **k: (200, {"name": "../x"})   # a hostile answer
+        self.assertEqual(self.post("/api/issues", {"peer": "pc", "path": "/x", "text": "fix it"})[0], 502)
+
+    def test_without_a_machine_an_issue_is_the_hubs_own(self):
+        with mock.patch.object(store.Store, "create_issue", lambda *a, **k: (200, {"name": "issue-here", "queued": False})):
+            self.assertEqual(self.post("/api/issues", {"path": "/x", "text": "fix it"})[1]["name"], "issue-here")
+        self.assertEqual(self.calls, [])
+
+    def test_issue_and_report_uploads_go_to_the_named_machine(self):
+        for path, body in (("/api/issues/attachments", b"hello"), ("/api/report/screenshot", b"\x89PNG\r\n\x1a\n....")):
+            code, raw, _ = self.req(path + "?peer=pc", raw=body, ctype="application/octet-stream",
+                                    headers={"X-Filename": "a%20b.png"})
+            r = json.loads(raw)
+            self.assertEqual((code, r["size"]), (200, len(body)), r)
+            with open(r["path"], "rb") as f:
+                self.assertEqual(f.read(), body)
+            self.addCleanup(os.unlink, r["path"])
+        code, raw, _ = self.req("/api/issues/attachments?peer=nope", raw=b"x", ctype="application/octet-stream")
+        self.assertEqual(code, 404)
+        code, raw, _ = self.req("/api/issues/attachments?peer=pc", raw=b"x", ctype="text/plain")
+        self.assertEqual(code, 415)
+        with mock.patch.object(peers.Peer, "upload", side_effect=AssertionError("proxied")):
+            self.assertEqual(self.req("/api/issues/attachments", raw=b"x", ctype="application/octet-stream")[0], 200)   # the hub's own
+        kept, self.hub.peers = self.hub.peers, None   # no peers: never staged here instead
+        try:
+            self.assertEqual(self.req("/api/issues/attachments?peer=pc", raw=b"x", ctype="application/octet-stream")[0], 404)
+            self.assertEqual(self.req("/api/report/screenshot?peer=pc", raw=b"x", ctype="application/octet-stream")[0], 404)
+        finally:
+            self.hub.peers = kept
+
+    def test_the_report_screenshot_shows_through_the_hub(self):
+        code, raw, _ = self.req("/api/report/screenshot?peer=pc", raw=b"\x89PNG\r\n\x1a\n" + b"0" * 8,
+                                ctype="application/octet-stream")
+        r = json.loads(raw)
+        self.addCleanup(os.unlink, r["path"])
+        fname = r["path"].split("/")[-1]
+        self.assertEqual(r["path"].split("/")[-2], ".report")
+        code, body, h = self.req(f"/api/attachments/pc%3A.report/{fname}")
+        self.assertEqual((code, h["Content-Type"]), (200, "image/png"))
+
+    def test_a_new_project_is_made_started_and_discarded_on_the_peer(self):
+        code, made = self.post("/api/projects/new", {"peer": "pc", "kind": "blank", "name": "fresh"})
+        self.assertEqual((code, made["path"]), (200, os.path.join(self.dev, "fresh")))
+        self.assertEqual(self.calls[-1][3], peers.CLONE_TIMEOUT)   # a clone may take minutes there
+        self.assertTrue(os.path.isdir(os.path.join(made["path"], ".git")))
+        self.peer.start_project = lambda path, token, text="", ask=False, trust=False: (200, {"name": "fresh", "queued": True})
+        code, r = self.post("/api/projects/start", {"peer": "pc", "path": made["path"], "token": made["token"]})
+        self.assertEqual((code, r["name"]), (200, "pc:fresh"))
+        code, again = self.post("/api/projects/new", {"peer": "pc", "kind": "blank", "name": "second"})
+        code, r = self.post("/api/projects/discard", {"peer": "pc", "path": again["path"], "token": "wrong"})
+        self.assertEqual(code, 404)
+        code, r = self.post("/api/projects/discard", {"peer": "pc", "path": again["path"], "token": again["token"]})
+        self.assertEqual((code, r), (200, {"message": "deleted"}))
+        self.assertFalse(os.path.lexists(again["path"]))
+        self.assertEqual(self.post("/api/projects/new", {"peer": "nope", "kind": "blank", "name": "x"})[0], 404)
+
+    def test_a_report_runs_on_the_chosen_machine_even_when_that_one_is_grafted(self):
+        """The graft refuses a report from its own page (its repo isn't the trunk's); sent by the trunk's page, the
+        user chose it, so only the repo checks remain (here the grovy repo isn't trusted there: a clear error)."""
+        with mock.patch.object(remote, "trunk_host", lambda: "the-trunk"):
+            code, r = self.post("/api/report", {"note": "x"})   # the hub's own run (no peer): graft refusal
+            self.assertEqual(code, 409)
+            self.assertIn("pick this machine", r["error"])
+            code, r = self.post("/api/report", {"peer": "pc", "note": "the button is off"})
+        self.assertEqual(code, 409)
+        self.assertNotIn("grafted", r["error"])
+        self.assertTrue(r["error"].startswith("pc: "), r)
+        self.assertIn(self.calls[-1][2].get("routed"), (True,))
+        made = []
+        self.peer.report_grovy_issue = lambda note, ctx="", ask=False, routed=False: made.append((note, routed)) or (200, {"name": "issue-r", "queued": True})
+        code, r = self.post("/api/report", {"peer": "pc", "note": "n", "context": "c"})
+        self.assertEqual((code, r["name"], made), (200, "pc:issue-r", [("n", True)]))
 
 
 class TestMachinesPage(unittest.TestCase):

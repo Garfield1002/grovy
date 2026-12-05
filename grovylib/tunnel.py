@@ -42,7 +42,7 @@ def cmd_ls(_):
     rows = []
     for name, e in sorted(conf.items()):
         st = live.get(name)
-        ver = "" if not st or st.get("api") is None else (st.get("version") or "older grovy") + (" (differs from this trunk)" if st.get("skew") else "")
+        ver = "" if not st or st.get("api") is None else (st.get("version") or ("older grovy" if st.get("api") == 0 else "untagged")) + (" (differs from this trunk)" if st.get("skew") else "")
         why = "" if st is None or st["state"] == "online" else (
             f"last seen {peers.ago(st.get('last_seen'))}" + (f": {st['error']}" if st.get("error") else ""))
         if not fancy:

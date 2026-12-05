@@ -16,10 +16,10 @@ grovy.extension("help", grovy => {
   // One entry per topic. `body` is markdown (bold, lists, `code`, --- rules), drawn like a reply by grovy.md; `blurb`
   // is the one dimmed line under its title on the topic list (shown once there's more than one topic).
   // `needsSessions`: about a feature a gateway hides (TRUNK_HIDDEN in grovyd.py), so it isn't offered there.
+  // (none today: issues, projects and report work on a gateway by naming a machine)
   const TOPICS = [
     {
       title: "The issue loop",
-      needsSessions: true,
       blurb: "File a small fix; Claude lands it on its own branch for you to merge.",
       body: `grovy can take a small fix from start to finish on its own. An **issue** is one change, made in a copy of your project — its own branch and folder, its own Claude session — so your main branch isn't touched until you say so.
 

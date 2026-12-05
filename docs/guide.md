@@ -95,11 +95,13 @@ plan and tap Quote to put it in the Reject box.
   ⋯ → Finish issue shows the commits; one tap merges them into your main branch and cleans everything up. When Claude's
   answer sounds finished, a **Review · Finish issue** bar appears above the message box as a shortcut: Finish issue
   opens that same merge sheet, and Review fills the box with a prompt asking Claude to double-check its work first.
+  With several machines connected the sheet asks which one to start it on.
 - **Report (for grovy itself):** press **Alt+R**, or hold two fingers on the screen for a moment, to paint over
   anything in grovy's own UI you don't like, add a line about what's wrong, and file it as an issue in your grovy
-  repo; the agent gets a screenshot with your paint on it. It paints on top of what you were doing and leaves it untouched, so cancelling puts you right back.
+  repo; the agent gets a screenshot with your paint on it. It paints on top of what you were doing and leaves it untouched, so cancelling puts you right back. With several machines, you pick the one whose grovy repo it is filed in.
 - **New projects:** ＋ → New project (or Alt+P) makes a blank repository or clones one into `~/dev` and starts Claude in it.
   For a clone, you see first which of its files Claude would load (some can run commands) and say whether to trust it.
+  With several machines connected you choose which one makes it.
 - **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
   and diff. On a computer, a chip at the top says how your branch compares with the remote's main branch
   (`↑3 ↓1 origin/main`: 3 commits ahead, 1 behind, as of the last fetch); tap it for the graph. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is

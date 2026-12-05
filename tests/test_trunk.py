@@ -320,6 +320,13 @@ class TestTrunkOnlyPage(unittest.TestCase):
         self.assertIn('grovy.extension("git"', gw)   # per-session ones go through the runner's plugins
         self.assertLess(len(gw), len(normal))
 
+    def test_issues_projects_and_report_are_offered_on_a_gateway(self):
+        """They run on a machine the user picks (peer=), so a gateway ships them; only Updates stays local."""
+        gw = self.page(True)
+        for name in ("issues", "projects", "report"):
+            self.assertIn(f'grovy.extension("{name}"', gw)
+        self.assertEqual(base.grovyd.TRUNK_HIDDEN, {"updates"})
+
     def test_idle_is_reachable_from_a_gateway_and_on_unless_switched_off(self):
         """Idle was hidden on a gateway, so a graft's could only be set on the graft's own page."""
         self.assertIn('grovy.extension("idle"', self.page(True))

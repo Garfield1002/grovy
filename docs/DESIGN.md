@@ -1285,7 +1285,9 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   are attached before the session exists, so they can't key by it: `POST /api/issues/attachments`
   (`Store.save_issue_attachment`) stages each in a bucket of its own in the shared attachments folder and returns its
   absolute path; the first message names them as `Attached: <path>` lines (`box.outgoingText()`), which the new
-  session's Claude reads like any attachment. Hub only (no peer proxy), pruned by the same attachment TTL.
+  session's Claude reads like any attachment. Pruned by the same attachment TTL. With `?peer=NAME` the upload is streamed to that
+  machine (`Peers.upload_target`, same size limits there), so the file is staged where the issue is made; the page reads its
+  thumbnail back as `pc:issue-<hex>`.
 * ⋯ → Finish issue (shown only in an issue's session, `grovy.menu(..., {when})`) shows the commits and merges them:
   **a fast-forward done by grovy**, never by Claude, so nothing lands on the base branch without your tap. The page
   sends the commit the sheet showed (`tip`), and only that is merged: if Claude committed again since, it's refused
@@ -1393,7 +1395,12 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   * *Limits.* Removing a worktree is by name from a list; creating and removing aren't in the
     session ⋯ menu. A worktree whose folder was deleted by hand (`git worktree prune` pending) is left out of the lists.
 * **Report** (the built-in extension `extensions/report.js`, for bootstrapping grovy on itself) files an issue in
-  grovy's *own* repo straight from a picture of the screen. `Alt+R`, or a two-finger press-and-hold anywhere (~0.55s; a
+  grovy's *own* repo straight from a picture of the screen. With several machines (a trunk, a gateway) the overlay has a
+  machine choice: the report, its screenshot and the issue are made on that machine, in the grovy repo it has trusted
+  (not trusted there: that machine answers "trust the grovy repo first…", shown in the overlay). A graft refuses a report
+  made from its *own* page (`remote.trunk_host()`, the setup record: its copy isn't the one that gets merged and deployed)
+  and says to pick the machine from the trunk's page; the hub sends `routed: true` with a report it proxies, which skips only
+  that refusal (the user chose the machine). `Alt+R`, or a two-finger press-and-hold anywhere (~0.55s; a
   finger moving over 12px, lifting, or the browser cancelling the touch drops it: fingers always jitter a little), opens a
   paint overlay *on top of* the current page — a canvas plus a top action bar and a bottom note panel, appended to the
   body at a very high `z-index`. While it is open the page is shrunk into the space between the bars (each other
@@ -1823,7 +1830,14 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   400). The route is sent to the peer's plugin of the same name, so it runs on the machine addressed, never on the hub;
   plugin state (settings, caches, tokens) is per machine. GETs still need `X-Grovy`, and work the same on a gateway
   and on a mixed trunk; new sessions (`POST /api/sessions` with name
-  `pc:NAME`), with `/api/projects?peer=pc` and `/api/conversations?…&peer=pc` for the ＋ sheet. A peer's answer keeps
+  `pc:NAME`), with `/api/projects?peer=pc` and `/api/conversations?…&peer=pc` for the ＋ sheet. **Issues, new projects and
+  Report by machine** (`peers.MACHINE_POST`, a string `peer` in the body): `POST /api/issues`, `/api/projects/start` and
+  `/api/report` run on that machine and the `name` they return is rewritten to `pc:NAME` (so the page opens the session
+  there); `/api/projects/new` waits as long as a clone may take (330 s), `/api/projects/discard` goes to the same machine as
+  the `new` (the token is the graft's); `GET /api/issues/projects?peer=` and `GET /api/projects/new?peer=` (the projects
+  folder, named in the sheet) list that machine's; the issue and screenshot uploads take `?peer=` (`UPLOAD_ANON`). The
+  clone's trust review stays on the graft (it reads that machine's files and presses its trust dialog). A request
+  naming a machine that nothing proxied is refused, never run on the hub. A peer's answer keeps
   its status code, its error text gets `pc: ` in front and a machine-readable `code` (a short `[a-z0-9-]` word, e.g.
   `no-plugin`) is kept; a peer that refuses the token gives 502 (never 401, which the
   phone would take for its own login), an unreachable one 502 `pc is offline (last seen …): no tunnel (is grovy peer
@@ -1966,7 +1980,7 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   `forget`, `logs`, `page`, `x`, `image`, `note`, `show`, `progress`, `tail` for local names; `MACHINE:NAME` goes on as
   usual. `GET /api/sessions` carries `trunk_only: true`: the page's New session then starts on the first online runner and
   doesn't offer this machine.
-* **Page.** The extensions that act only on the machine whose page it is (`issues`, `report`, `updates`, `projects`:
+* **Page.** The extensions that act only on the machine whose page it is (`updates`: no remote update, decided;
   `grovyd.TRUNK_HIDDEN`, by the name the extension registers, `ext_name()`, not its file name) aren't sent to a gateway's
   page, so they're not in ⚙ → Extensions either; the ones that have a machine path are sent. Machine settings are the
   allowlisted `/api/config` above, never a pass-through. The page gets `<meta name="grovy-trunk-only">` and
@@ -1974,8 +1988,10 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   the chosen machine, `/api/model?peer=`); **Idle** is sent too (and on, since `appearance.default_off()` is empty on a
   gateway): its entry opens Machines → NAME, where the switch and the timeout are that machine's, and the sweep keeps
   running on the machine with the sessions, never as a remote kill; GitHub's inbox (⚙ → GitHub pull requests, Alt+G) asks every
-  runner, and ⋯ → GitHub on a runner's session is proxied. ⚙ → Help leaves out the topics about hidden features (the issue loop), and
-  ⚙ → Notifications' HTTPS hint says "this gateway's computer".
+  runner, and ⋯ → GitHub on a runner's session is proxied. New issue, New project and Report are sent: they show a
+  *Machine* choice (`grovy.machineBar`, starting at `grovy.defaultMachine()`: the first online runner on a gateway, this
+  computer on a trunk; no choice with one machine) and send `peer=` with every call. ⚙ → Help's topics tagged `needsSessions`
+  (none today) would be left out, and ⚙ → Notifications' HTTPS hint says "this gateway's computer".
 * **Plugins.** Only the built-in `push` is loaded (`Plugins(only=("push",))`), never the user's own folder: they act on
   local sessions. Push still gets the notifications peers send up.
 * **Cost.** Measured (Python 3.14, fresh state): about 32 MB RSS and 4 threads, against 34 MB and 6 for a full daemon with
@@ -2063,8 +2079,8 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 * Events emitted while the daemon is down are not replayed.
 * **Peers** (other machines, see "Other machines"):
   * `/btw` (`POST .../side`) is proxied like the other session verbs (`SESSION_POST`), on a mixed trunk and a gateway.
-  * ＋ → New issue and ＋ → New project work on the hub only (an issue session that already exists on a peer can be
-    finished or discarded from the hub). ⚙ Settings (Extensions, Theme, the login link), `custom.css`/`custom.js` are the hub's.
+  * ＋ → New issue, ＋ → New project and Report run on the machine chosen in their sheet (see `peer=NAME` above); the new-session
+    empty state names the machine ("On pc, run claude once…"). ⚙ Settings (Extensions, Theme, the login link), `custom.css`/`custom.js` are the hub's.
   * The hub's plugins see peers' sessions only through `notify`; `grovy.on("event")`,
     `grovy.on("state")`, `grovy.sessions()`, `grovy.session()` and `grovy.send()` cover local sessions only. The hub's
     `grovy` command reaches a peer's sessions as `grovy attach|logs|kill|resume|forget|rename|new pc:NAME` and `grovy ls`

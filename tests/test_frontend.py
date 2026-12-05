@@ -626,8 +626,9 @@ const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.appen
 globalThis.location = {hash: ""};
 globalThis.addEventListener = () => {};
 globalThis.matchMedia = q => ({matches: wideScreen});   // a test flips wideScreen to put New issue on one sheet
-let wideScreen = false;
-globalThis.fetch = () => Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})});
+let wideScreen = false, defMachine = null;
+const fetched = [];
+globalThis.fetch = url => { fetched.push(url); return Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})}); };
 let newIssue = null, pbOpts = null, pb = null, pickOpts = null;
 const keys = [];   // every grovy.key(combo, fn, opts) the extension registers
 const slotEl = new El("div");   // grovy.slot("composer"): where the finish/review bar is appended
@@ -642,9 +643,10 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
   // grovy.menu's key: index.html binds it to the item (browser-tested in palette_check.js); grovy.key for any other
   menu(label, fn, opts = {}) { if (label === "New issue") newIssue = fn; if (opts.key) keys.push({combo: opts.key, fn, opts: {label}}); },
   key(combo, fn, opts) { keys.push({combo, fn, opts}); },
+  trunkOnly: false, machines: () => [{name: null, local: true}], defaultMachine: () => defMachine, machineBar: () => null,
   picker(opts) { pickOpts = opts; return new El("div"); },   // main's searchable project list
   sheet(...kids) { sheets.push(kids.flat().filter(k => k != null)); },
-  api(path, body) { apiCalls.push([path, body]);
+  api(path, body, opts) { apiCalls.push([path, body, opts]);
     return Promise.resolve(path === "/api/issues/projects"
       ? {projects: [{path: "/repo", base: "main"}]} : {queued: true, name: "issue-x"}); },
   promptBox(opts) {   // the real component (index.html) is browser-tested; this stub honours the same contract
@@ -662,6 +664,24 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
         out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
+
+    def test_new_issue_runs_on_the_chosen_machine(self):
+        """On a gateway (or a trunk with a machine picked) the project list, the attachment upload and the issue itself
+        all name that machine, and the staged file's thumbnail is read from it."""
+        r = self.run_issues(r"""
+(async () => {
+  defMachine = "pc";
+  await newIssue();
+  pb.input.value = "fix it"; pbOpts.onInput();
+  await pbOpts.upload({name: "a b.png"});
+  const thumb = pbOpts.thumb("/x/issue-ab12/20240101-0000-aa-a.png");
+  pbOpts.onSubmit();
+  await new Promise(r => setTimeout(r, 0));
+  console.log(JSON.stringify({calls: apiCalls.map(c => [c[0], c[2]]), fetched, thumb}));
+})();""")
+        self.assertEqual(r["calls"], [["/api/issues/projects", {"machine": "pc"}], ["/api/issues", {"machine": "pc"}]])
+        self.assertEqual(r["fetched"], ["/api/issues/attachments?peer=pc"])
+        self.assertEqual(r["thumb"], "/api/attachments/pc%3Aissue-ab12/20240101-0000-aa-a.png")
 
     def test_new_issue_starts_from_the_prompt_box(self):
         """The form uses grovy.promptBox, Start is gated on it, Ctrl/Cmd+Enter (the box's onSubmit) starts the issue,

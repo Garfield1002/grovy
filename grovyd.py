@@ -246,7 +246,7 @@ PLUGINS_OFF = {"error": "plugins are turned off here (GROVY_PLUGINS=0)", "code":
 TRUNK_FLAG = {"trunk_only": True} if TRUNK_ONLY else {}   # only a gateway adds it: no change for everyone else
 # Page extensions that only act on the machine whose page it is: not shipped by a gateway (so not in ⚙ → Extensions
 # either), which has no sessions, issues or plugins for them.
-TRUNK_HIDDEN = {"issues", "report", "updates", "projects"}
+TRUNK_HIDDEN = {"updates"}
 def unproxied(store, peer):
     """Why a request naming a machine (peer=) wasn't sent there: the hub never runs it itself instead."""
     if store.peers and store.peers.get(peer):
@@ -829,24 +829,34 @@ class Http(http.server.BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _peer_upload(self, path):
+        """An upload for a session on a machine (pc:NAME) or addressed to one (?peer=NAME): streamed there. Returns
+        True once answered, else None (the hub's own); a machine named but not reachable by proxy is refused."""
+        store = self.server.store
+        query = urlsplit(self.path).query
+        try:
+            target = store.peers.upload_target(path, query) if store.peers else None
+        except peers.Answer as a:
+            return self._send(a.code, a.body) or True
+        if not target:
+            named = parse_qs(query).get("peer", [""])[0]
+            return (self._err(404, unproxied(store, named)) or True) if named else None
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
+            return self._err(415, "Content-Type must be application/octet-stream") or True
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self._err(411, "Content-Length required") or True
+        if n < 0:
+            return self._err(400, "bad Content-Length") or True
+        self._send(*target[0].upload(target[1], self.headers.get("X-Filename", ""), self.rfile.read, n))
+        return True
+
     def _upload(self, name, path):
         self.close_connection = True   # an error leaves the body unread
-        store = self.server.store
-        if store.peers:
-            try:
-                target = store.peers.upload_target(path)
-            except peers.Answer as a:
-                return self._send(a.code, a.body)
-            if target:
-                if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
-                    return self._err(415, "Content-Type must be application/octet-stream")
-                try:
-                    n = int(self.headers.get("Content-Length", ""))
-                except ValueError:
-                    return self._err(411, "Content-Length required")
-                if n < 0:
-                    return self._err(400, "bad Content-Length")
-                return self._send(*target[0].upload(target[1], self.headers.get("X-Filename", ""), self.rfile.read, n))
+        done = self._peer_upload(path)
+        if done:
+            return done
         if TRUNK_ONLY:
             return self._send(*trunk.refuse())
         if not core.valid_name(name):
@@ -863,6 +873,8 @@ class Http(http.server.BaseHTTPRequestHandler):
 
     def _report_shot(self):
         self.close_connection = True   # an error leaves the body unread
+        if self._peer_upload("/api/report/screenshot"):
+            return
         if TRUNK_ONLY:
             return self._send(*trunk.refuse())
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
@@ -876,8 +888,10 @@ class Http(http.server.BaseHTTPRequestHandler):
 
     def _upload_issue(self):
         """A New issue's attachment (no session yet): staged in the shared attachments folder, named by absolute
-        path in the issue's first message. Hub only; no peer proxy (New issue works on the hub)."""
+        path in the issue's first message. ?peer=NAME stages it on that machine, where the issue is made."""
         self.close_connection = True   # an error leaves the body unread
+        if self._peer_upload("/api/issues/attachments"):
+            return
         if TRUNK_ONLY:
             return self._send(*trunk.refuse())
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/octet-stream":
@@ -957,7 +971,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             restart_in_place(self.server)
             return 200, {"status": "restarting"}
         if path == "/api/report":   # the "report" paint overlay (extensions/report.js): an issue in grovy's own repo
-            return _res(*store.report_grovy_issue(body.get("note"), body.get("context"), body.get("ask")))
+            return _res(*store.report_grovy_issue(body.get("note"), body.get("context"), body.get("ask"),
+                                            body.get("routed") is True))
         m = re.fullmatch(r"/api/issues/([^/]+)/(finish|rebase|discard)", path)
         if m and core.valid_name(m.group(1)):
             if m.group(2) == "finish":

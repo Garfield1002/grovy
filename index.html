@@ -2785,8 +2785,8 @@ async function newSession(state = {}) {
   const folderPick = pickList({
     items: folders, title: f => base(f.path), sub: f => f.path, recent: f => f.recent,
     selected: folders.find(f => f.path === picked) || null, placeholder: "Filter folders…",
-    empty: "No trusted folders yet. On the computer, run claude once in a project folder and accept its trust "
-      + "prompt; the folder then appears here.",
+    empty: "No trusted folders yet. On " + (machine ? machine : trunkOnly ? "the machine" : "the computer") + ", run claude once in a project "
+      + "folder and accept its trust prompt; the folder then appears here.",
     ctx: (f, el) => [press(el, "Start a session here"), {label: "Copy path", sub: f.path, run: () => copyQuiet(f.path)}],
     onPick: async f => {
       // an extension (grovy.newSessionStep) may ask something about the folder first, e.g. which worktree
@@ -3343,6 +3343,17 @@ window.grovy = Object.freeze({
   machines: () => [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]),
                    ...machineList.map(m => ({name: m.name, state: m.state, local: false, version: m.version ?? null,
                                              api: m.api ?? null, plugins: m.plugins ?? null, skew: !!m.skew}))],
+  // For a flow that runs on ONE machine (New issue, New project, Report): defaultMachine() is where it starts (null: this
+  // computer; on a gateway the first graft that is online), machineBar(current, pick) the "Machine" choice to put in its
+  // sheet, or null when there is nothing to choose (one machine). pick(name) is called with null for this computer.
+  defaultMachine: () => trunkOnly ? ((machineList.find(m => m.state === "online") || machineList[0] || {}).name ?? null) : null,
+  machineBar: (cur, pick) => {
+    const ms = [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]), ...machineList];
+    if (ms.length < 2) return null;
+    return h("div", {}, h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"}, ms.map(m =>
+      h("button", {class: "btn" + (m.name === cur ? " sel" : ""), onclick: () => { if (m.name !== cur) pick(m.name); }},
+        m.local ? "This computer" : m.name + (m.state === "online" ? "" : " (offline)")))));
+  },
   // does that graft have the plugin? true/false, or null when not known (this machine: always null, never asked, or an
   // older grovy): treat null as "try it" (the route answers code "no-plugin" when it is missing)
   machineHas,
