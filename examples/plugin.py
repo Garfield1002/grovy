@@ -14,8 +14,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              can't trigger it); keep GET routes read-only all the same. 30s deadline.
                              A route runs on the machine it is addressed to (a session "pc:NAME", or grovy.api's
                              {machine}): your plugin's state (files, settings, caches) is per machine, and a machine
-                             without your plugin answers 404 with code "no-plugin". `peer` is reserved: a query or
-                             body field of that name picks the machine and never reaches your route.
+                             without your plugin answers 404 with code "no-plugin". The machine is named by an
+                             X-Grovy-Machine header (grovy.api sends it): a `peer` query or body field is yours.
     grovy.command(fn)        fn(cmd) answers `grovy x PLUGIN ...` run inside a session (one handler per plugin): give
                              the session's Claude a verb. cmd.args (the words after the plugin name), cmd.session,
                              cmd.cwd (for a relative path). Return the text to print, or (status, text). 30s deadline.

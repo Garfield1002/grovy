@@ -87,7 +87,7 @@ class SockHandler(socketserver.StreamRequestHandler):
             self._reply({"sessions": {s["name"]: s for s in store.list_sessions()}, "url": self.server.url,
                          "tls": self.server.tls_cert,
                          "claude": None if TRUNK_ONLY else shutil.which(claude.claude_cmd()),
-                         **TRUNK_FLAG, "pid": os.getpid()})
+                         **TRUNK_FLAG, "headless": HEADLESS, "pid": os.getpid()})
         elif t == "refresh":
             store.reconcile()
         elif t == "peers":   # `grovy peer ls`
@@ -607,11 +607,13 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._err(401, "token required: open /?token=...")
         store = self.server.store
         if store.peers:   # a peer's session, id or file (pc:...): proxied to it (grovylib/peers.py)
-            got = store.peers.handle_get(path, url.query, self.headers.get("X-Grovy") == "1")
+            got = store.peers.handle_get(path, url.query, self.headers.get("X-Grovy") == "1",
+                                         self.headers.get("X-Grovy-Machine") or None)
             if got:
                 return self._peer_reply(got)
-        if path.startswith("/api/") and parse_qs(url.query).get("peer", [""])[0]:   # a machine named and not proxied above:
-            return self._err(404, unproxied(store, parse_qs(url.query)["peer"][0]))   # never run it here instead
+        named = self._unproxied(path, parse_qs(url.query).get("peer", [""])[0])   # a machine named and not proxied above:
+        if named:   # never run it here instead
+            return self._err(404, named)
         if TRUNK_ONLY and path not in TRUNK_GET and not PLUGIN_PATH.fullmatch(path):   # nothing local to show
             return self._send(200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else self._send(*trunk.refuse())
         if path == "/":
@@ -921,6 +923,15 @@ class Http(http.server.BaseHTTPRequestHandler):
                                                             self.rfile.read, n)
         return self._send(code, res if code == 200 else {"error": res})
 
+    def _unproxied(self, path, peer):
+        """Why a request naming a machine wasn't sent there, or "". Plugin routes name it with X-Grovy-Machine (their
+        own `peer=`/`peer` is theirs); every other route with peer=."""
+        if PLUGIN_PATH.fullmatch(path):
+            peer = self.headers.get("X-Grovy-Machine") or ""
+        elif not path.startswith("/api/"):
+            return ""
+        return unproxied(self.server.store, peer) if peer else ""
+
     def _route_post(self, path, body):
         """Run one POST action; returns (status, JSON body). Never sends anything itself."""
         store = self.server.store
@@ -928,11 +939,13 @@ class Http(http.server.BaseHTTPRequestHandler):
             return 403, {"error": headless_answer()}
         if store.peers:   # an action on a peer's session or id (pc:...): proxied to it (grovylib/peers.py)
             rid = self.headers.get("X-Request-Id", "")
-            got = store.peers.handle_post(path, body, rid if REQ_ID_RE.fullmatch(rid) else None)
+            got = store.peers.handle_post(path, body, rid if REQ_ID_RE.fullmatch(rid) else None,
+                                          self.headers.get("X-Grovy-Machine") or None)
             if got:
                 return got
-        if isinstance(body.get("peer"), str) and body["peer"]:   # a machine named and not proxied above: never run it here
-            return 404, {"error": unproxied(store, body["peer"])}
+        named = self._unproxied(path, body.get("peer") if isinstance(body.get("peer"), str) else "")
+        if named:   # a machine named and not proxied above: never run it here
+            return 404, {"error": named}
         if TRUNK_ONLY and path not in TRUNK_POST and not PLUGIN_PATH.fullmatch(path):
             return (200, TRUNK_CANNED[path]) if path in TRUNK_CANNED else trunk.refuse()
         wrap = lambda code, res: (code, {"status": res} if code == 200 else {"error": res})  # noqa: E731
@@ -991,7 +1004,9 @@ class Http(http.server.BaseHTTPRequestHandler):
             return 200, {"status": "restarting"}
         if path == "/api/report":   # the "report" paint overlay (extensions/report.js): an issue in grovy's own repo
             return _res(*store.report_grovy_issue(body.get("note"), body.get("context"), body.get("ask"),
-                                            body.get("routed") is True))
+                                            # sent on by a hub (Bearer: its Peer); a page can't claim it
+                                            body.get("routed") is True
+                                            and self.headers.get("Authorization", "").startswith("Bearer ")))
         m = re.fullmatch(r"/api/issues/([^/]+)/(finish|rebase|discard)", path)
         if m and core.valid_name(m.group(1)):
             if m.group(2) == "finish":
@@ -1313,6 +1328,7 @@ def serve(bind, port):
         h.strip().lower() for h in core.env("HOSTS", "").split(",") if h.strip()}
     httpd.enforce = core.env("AUTH", "on") != "off"
     httpd.refresh_index()
+    threading.Thread(target=core.version, daemon=True).start()   # the first call runs git: not in a request handler
     url = f"{'https' if httpd.ssl_ctx else 'http'}://{bind}:{port}/"
     sock.url = url
     sock.tls_cert = tls_paths[0] if tls_paths else None

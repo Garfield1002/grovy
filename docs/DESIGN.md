@@ -1385,7 +1385,7 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     indented, a pin raising the block): a worktree's session is tagged `⎇ NAME` after the repository's name, a main
     checkout `⎇ main` only when the repo has other sessions. Sessions with no `repo` keep the Issues nesting.
   * *Other machines.* The step works for any machine (`ctx.machine`; `grovy.api(..., {machine})` sends the plugin's
-    routes as `peer=NAME`, see the `peer=NAME` paragraph under *Other machines*), so a gateway or trunk can list, create and remove a
+    routes with an `X-Grovy-Machine` header, see the plugin-routes paragraph under *Other machines*), so a gateway or trunk can list, create and remove a
     graft's worktrees. Everything stays on the graft: its `plugins/worktrees.py` checks trust, `seen` and running
     sessions against its own disk and sessions (the proxy keeps the two stateless calls, check then confirm, apart).
     The plugin names sessions as the graft knows them (`sessions` in the check): the page shows and stops them as
@@ -1826,9 +1826,10 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   attachment and image thumbnails (only `image/png|jpeg|gif|webp`, re-served with `default-src 'none'`); uploads
   (streamed to the peer, never held in memory); offered downloads (streamed, re-served as `attachment`
   octet-stream); an issue's status/finish/discard; plugin routes whose `session` (query or body) is a peer's, or that carry
-  `peer=NAME` (query for a GET, a string `peer` key in a POST body: for a route with no session, a machine-wide call; `peer`
-  is stripped, the session loses its prefix; unknown machine 404 "no machine named", `session=pc:x` with another `peer`
-  400). The route is sent to the peer's plugin of the same name, so it runs on the machine addressed, never on the hub;
+  an `X-Grovy-Machine: NAME` header (`grovy.api(path, body, {machine})` sends it for plugin routes: for a route with no
+  session, a machine-wide call; the session loses its prefix; unknown machine 404 "no machine named", `session=pc:x`
+  with another machine 400). A plugin's own `peer` query param or body field is its own: it passes through untouched,
+  locally and through the proxy. The route is sent to the peer's plugin of the same name, so it runs on the machine addressed, never on the hub;
   plugin state (settings, caches, tokens) is per machine. GETs still need `X-Grovy`, and work the same on a gateway
   and on a mixed trunk; new sessions (`POST /api/sessions` with name
   `pc:NAME`), with `/api/projects?peer=pc` and `/api/conversations?…&peer=pc` for the ＋ sheet. **Issues, new projects and
@@ -1876,9 +1877,10 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   generically (toggle, number field with bounds, select), the machine's refusal under the field, and the read-only
   items greyed with "change it on that machine with `grovy setup`". This is the transport a declared-schema overhaul
   would keep: it only adds entries.
-* **`peer=` is never ignored.** A GET carrying `peer=` or a POST with `peer` in its body that no proxy handled (a route
+* **A named machine is never ignored.** A GET carrying `peer=` or a POST with `peer` in its body that no proxy handled (a route
   with no machine form, an unknown name) is refused `404` in the dispatch (`grovyd.unproxied`: "no machine named …", or
-  "this can't be sent to another machine" for a known one), after the proxy, for every `/api/` route: it must never run on the hub instead (`/api/restart`, `/api/extensions`).
+  "this can't be sent to another machine" for a known one), after the proxy, for every non-plugin `/api/` route: it must never run on the hub instead (`/api/restart`, `/api/extensions`).
+  A plugin route (`/api/x/…`) names its machine with `X-Grovy-Machine` instead, and is refused the same way if that header wasn't proxied.
 * **Pages from a peer** are served by the hub with the hub's own `PAGE_CSP` (and `X-Frame-Options: SAMEORIGIN`), only
   if the peer says `text/html`; the peer's headers are dropped. Shared ones (`/s/pc:<hex>`) need no login, exactly
   like the hub's own, and work while the peer is reachable.
@@ -1907,7 +1909,7 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
 * **Notifications.** On the peer, a stream opened with `?notify=1` (a hub) also receives `{"notify": {session, kind,
   text}}` at each `Store._notify` (browsers' streams never do, so they are unchanged); it is counted apart from the
   browsers at the same address in the per-client stream cap (through the tunnel that address is 127.0.0.1). The hub
-  passes each one to its own `_notify` as `pc:NAME`: `GROVY_NOTIFY_CMD`, and plugins' `notify` callbacks (push). **The hub notifies, the peer doesn't:** `Store._notify` decides per event, at the moment it fires: if a `?notify=1` subscriber is attached it streams the event and runs neither `GROVY_NOTIFY_CMD` nor the built-in `push` plugin's `notify` callback on the peer (`plugins.emit(..., skip=("push",))`: the hub pushes); every other plugin's `notify` callback still runs there, as the gateway loads none of the user's plugins; with none attached (the link is down) it notifies locally, so nothing is lost while the hub is unreachable. The flood throttle is the hub's (`_may_notify`); the peer's own `Notifier` gap is not consumed while it stays quiet. A dead link whose stream the peer hasn't noticed yet still counts as attached: events in that window are streamed into the void. Through the tunnel the peer's end of the stream is a local socket to its `ssh`, which keeps taking writes until ssh gives up on the hub (`ServerAliveInterval=30`, `ServerAliveCountMax=3`: about 90 s). Only its own sessions' events are streamed: a follower drops a `pc:NAME`, so a hub that is itself followed (a gateway in front of a trunk with grafts) notifies its peers' events itself. After the link was down, a session that now waits on you and didn't before gets one "needs you (while the
+  passes each one to its own `_notify` as `pc:NAME`: `GROVY_NOTIFY_CMD`, and plugins' `notify` callbacks (push). **The hub pushes; the graft's own notify command still runs:** `Store._notify` decides per event, at the moment it fires: if a `?notify=1` subscriber is attached it streams the event and skips only the built-in `push` plugin's `notify` callback on the peer (`plugins.emit(..., skip=("push",))`: the phone subscribes on the hub); the peer's own `GROVY_NOTIFY_CMD` (explicit per-machine config) and every other plugin's `notify` callback still run there, so setting the same command on both machines notifies twice; with none attached (the link is down) everything runs, as unfollowed, so nothing is lost while the hub is unreachable. The flood throttle on the hub is its own (`_may_notify`); the peer's `Notifier` has its own gap. A dead link whose stream the peer hasn't noticed yet still counts as attached: events in that window are streamed into the void. Through the tunnel the peer's end of the stream is a local socket to its `ssh`, which keeps taking writes until ssh gives up on the hub (`ServerAliveInterval=30`, `ServerAliveCountMax=3`: about 90 s). Only its own sessions' events are streamed: a follower drops a `pc:NAME`, so a hub that is itself followed (a gateway in front of a trunk with grafts) notifies its peers' events itself. After the link was down, a session that now waits on you and didn't before gets one "needs you (while the
   link was down)" notification, and one that was working then and is idle or in error now gets "finished"/"failed (while
   the link was down)", read from the peer's state. At most 20 per peer per minute of each class are passed
   on (the rest are dropped and logged): "needs you" has a budget of its own, so a burst of "finished" can never
@@ -1985,7 +1987,7 @@ the proxy: routes by `peer=`, `/api/info`, `/api/config`, ⚙ → Machines; `gro
   hub proxies the pre-login `/s/pc:` there), attachments and images, the hook socket, the terminal relay (if consented), plugin routes.
 * **Also.** `GET /api/info` says `role: "graft"` (also with `GROVY_GRAFT_UI=1`). No update-check thread (the trunk shows
   version skew). `grovy url`, setup's finish screen and "show the login link" print that it is managed from the trunk
-  instead of a link or QR code; `grovy doctor` says so too.
+  instead of a link or QR code; `grovy doctor` says so too. Which of them applies is asked of the running daemon (the socket `status` reply has `headless`, as the daemon read its own unit's `GROVY_GRAFT_UI`); only with no daemon running does the shell's own environment and the marker decide (`install.headless_note`).
 * **Limitations.** The listener is still a loopback TCP port. Read by the CLI from the marker or its own environment, so
   `GROVY_GRAFT_UI=1` set only in the unit isn't seen by `grovy url` (which then still says there is no link).
 
@@ -2013,7 +2015,7 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   no reconcile, steps-tail or update-check loop. `states.session_order` (not `store`) sorts the merged list.
 * **Refusals.** After peer proxying (a `pc:NAME` route still works), the HTTP layer answers only `TRUNK_GET` (page, session
   list, event stream, page list), `TRUNK_POST` (settings, login link, client errors, restart), canned answers for
-  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push`, so any other plugin without `peer=` or a `pc:` session is `404`
+  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push`, so any other plugin without `X-Grovy-Machine` or a `pc:` session is `404`
   with `"code": "no-plugin"`); everything else, and uploads, terminals and
   the report/issue uploads, is `403 "this is a trunk-only grovy…"`. The Unix socket answers only `status`, `peers` and `config` (`grovy config`); a hook
   or any other message gets the same refusal (never a hang). The CLI refuses `new`, `resume`, `attach`, `kill`, `rename`,
@@ -2030,7 +2032,7 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   running on the machine with the sessions, never as a remote kill; GitHub's inbox (⚙ → GitHub pull requests, Alt+G) asks every
   runner, and ⋯ → GitHub on a runner's session is proxied. New issue, New project and Report are sent: they show a
   *Machine* choice (`grovy.machineBar`, starting at `grovy.defaultMachine()`: the first online runner on a gateway, this
-  computer on a trunk; no choice with one machine) and send `peer=` with every call. ⚙ → Help's topics tagged `needsSessions`
+  computer on a trunk; no choice with one machine) and send the machine with every call (`peer=`, or `X-Grovy-Machine` on plugin routes). ⚙ → Help's topics tagged `needsSessions`
   (none today) would be left out, and ⚙ → Notifications' HTTPS hint says "this gateway's computer".
 * **Plugins.** Only the built-in `push` is loaded (`Plugins(only=("push",))`), never the user's own folder: they act on
   local sessions. Push still gets the notifications peers send up.

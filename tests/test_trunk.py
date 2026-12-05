@@ -253,16 +253,16 @@ class TestTrunkOnlyWithPeer(Gateway):
 
     def test_plugin_routes_reach_the_machine_asked_for_and_only_that_one(self):
         self.online()
-        code, res = self.call("/api/x/echo/hello?peer=pc&a=1")
+        code, res = self.call("/api/x/echo/hello?a=1", headers={"X-Grovy-Machine": "pc"})
         self.assertEqual((code, res), (200, {"where": "pc", "query": {"a": "1"}}))
-        code, res = self.call("/api/x/echo/echo", {"peer": "pc", "n": 1})
+        code, res = self.call("/api/x/echo/echo", {"n": 1}, headers={"X-Grovy-Machine": "pc"})
         self.assertEqual((code, res), (200, {"where": "pc", "body": {"n": 1}}))
         code, res = self.call("/api/x/echo/hello")   # no machine: the gateway's own plugins, which lack it
         self.assertEqual((code, res.get("code")), (404, "no-plugin"))
-        code, res = self.call("/api/x/nope/hello?peer=pc")   # the machine lacks it: the code comes through
+        code, res = self.call("/api/x/nope/hello", headers={"X-Grovy-Machine": "pc"})   # the machine lacks it: the code comes through
         self.assertEqual((code, res.get("code")), (404, "no-plugin"))
-        self.assertEqual(self.call("/api/x/echo/hello?peer=nope")[0], 404)
-        self.assertEqual(self.call("/api/x/echo/hello?peer=pc", headers={"X-Grovy": "0"})[0], 403)
+        self.assertEqual(self.call("/api/x/echo/hello", headers={"X-Grovy-Machine": "nope"})[0], 404)
+        self.assertEqual(self.call("/api/x/echo/hello", headers={"X-Grovy-Machine": "pc", "X-Grovy": "0"})[0], 403)
 
     def test_a_machines_settings_are_read_and_set_through_the_gateway(self):
         self.online()
@@ -299,7 +299,7 @@ class TestTrunkOnlyWithPeer(Gateway):
         time.sleep(0.5)   # a second copy would be here by now
         with open(self.notified) as f:
             self.assertEqual(f.read().count("[pc:a] finished"), 1)   # the gateway told it, once
-        self.assertEqual(self.peer_notified, [])   # the graft, followed by it, stayed quiet (G-17)
+        self.assertEqual(len(self.peer_notified), 1)   # the graft's own notifier still ran (only its push is the hub's)
 
     def test_grovy_config_here_and_on_the_graft(self):
         """`grovy config` on a gateway (socket allowed) and `grovy config pc:` through the link."""

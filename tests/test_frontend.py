@@ -183,6 +183,43 @@ class TestTaskNotification(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestMachineAddressing(unittest.TestCase):
+    """index.html api() names a machine for a plugin route in an X-Grovy-Machine header (a plugin's own `peer` stays
+    theirs) and for grovy's own routes with peer=; isNoPlugin() also reads a bare "not found" from an api-0 graft."""
+
+    def run_js(self, body):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        fns = (re.search(r"^async function api\(.*?^\}", src, re.S | re.M).group(0) + "\n"
+               + re.search(r"^const isNoPlugin = .*?;\n", src, re.S | re.M).group(0))
+        js = ("const reqId=()=>'r';let machineList=[{name:'old',api:0},{name:'new',api:2}],seen=[];"
+              "const fetch=async(p,o)=>{seen.push([p,o.headers['X-Grovy-Machine']||null,o.body||null]);return {ok:true,json:async()=>({})};};"
+              + fns + "(async()=>{" + body + "console.log(JSON.stringify(seen));})();")
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_plugin_routes_use_the_header_and_leave_peer_alone(self):
+        seen = self.run_js("""
+await api('/api/x/git/log?peer=alice', undefined, {machine: 'pc'});
+await api('/api/x/git/do', {peer: 'alice'}, {machine: 'pc'});
+await api('/api/projects', undefined, {machine: 'pc'});
+await api('/api/model', {a: 1}, {machine: 'pc'});
+await api('/api/x/git/log');""")
+        self.assertEqual(seen, [["/api/x/git/log?peer=alice", "pc", None],
+                                ["/api/x/git/do", "pc", '{"peer":"alice"}'],
+                                ["/api/projects?peer=pc", None, None],
+                                ["/api/model", None, '{"a":1,"peer":"pc"}'],
+                                ["/api/x/git/log", None, None]])
+
+    def test_not_found_means_no_plugin_only_from_an_api_0_graft(self):
+        r = self.run_js("""
+const nf = new Error('old: not found'), code = Object.assign(new Error('x'), {code: 'no-plugin'});
+seen = [isNoPlugin(nf, 'old'), isNoPlugin(nf, 'new'), isNoPlugin(nf, null), isNoPlugin(nf), isNoPlugin(code, 'new'), isNoPlugin(code, null)];""")
+        self.assertEqual(r, [True, False, False, False, True, True])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestCrossSessionMessage(unittest.TestCase):
     """index.html machineNode(): another session's <cross-session-message> is a card headed by who sent it, not raw XML."""
 
@@ -1297,6 +1334,7 @@ const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls 
 let session = null, cur = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
 let gate = null;   // a promise the next review_of answer waits on, so a test can change things mid-lookup
 const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); }, machineOf: () => null,
+  isNoPlugin: e => !!e && e.code === "no-plugin",
   get session() { return session; }, get state() { return cur; }, slot: n => slots[n], on(n, fn) { (on[n] ||= []).push(fn); },
   api(path) {
     if (path.startsWith("/api/x/github/current")) return Promise.reject(new Error("no"));   // the badge: not under test here

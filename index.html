@@ -682,6 +682,10 @@ let machineOpener = null;   // grovy.openMachine: set by extensions/machines.js
 let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
 const machineHas = (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
   return machine == null || !m || !m.api || !Array.isArray(m.plugins) ? null : m.plugins.includes(plugin); };   // plugins null: still loading
+// an error that says the plugin isn't on that machine: code "no-plugin", or "not found" from a graft whose api is 0 (older
+// than the code: it answers a missing plugin with a plain 404 and never says no-plugin)
+const isNoPlugin = (err, machine) => !!err && (err.code === "no-plugin" || (machine != null && /not found/i.test(err.message || "")
+  && (machineList.find(x => x.name === machine) || {}).api === 0));
 const machineOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; };
 const localOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(i + 1) : n; };
 const nameNode = n => machineOf(n) ? [h("span", {class: "mach"}, machineOf(n)), localOf(n)] : [n];
@@ -708,14 +712,16 @@ function paint(box, ...kids) {
 }
 const reqId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 async function api(path, body, opts) {
-  // opts.machine: run the route on that machine (a graft's name), not the one the page came from (peer= / body.peer)
-  const mach = opts && opts.machine;
-  if (mach) { if (body === undefined) path += (path.includes("?") ? "&" : "?") + "peer=" + encodeURIComponent(mach); else body = Object.assign({}, body, {peer: mach}); }
+  // opts.machine: run the route on that machine (a graft's name), not the one the page came from: plugin routes
+  // (/api/x/...) name it in an X-Grovy-Machine header (their own `peer` param stays theirs), grovy's own with peer=.
+  const mach = opts && opts.machine, plug = path.startsWith("/api/x/");
+  if (mach && !plug) { if (body === undefined) path += (path.includes("?") ? "&" : "?") + "peer=" + encodeURIComponent(mach); else body = Object.assign({}, body, {peer: mach}); }
   // Actions carry a request id; the daemon runs each id once and replays its outcome, so a network
   // retry can never start two sessions or send a prompt twice. (crypto.randomUUID needs HTTPS.)
   // X-Grovy: a link or a navigation can't send it, so plugin GET routes answer only the page itself.
   const opt = body === undefined ? {headers: {"X-Grovy": "1"}} :
     {method: "POST", headers: {"Content-Type": "application/json", "X-Request-Id": reqId(), "X-Grovy": "1"}, body: JSON.stringify(body)};
+  if (mach && plug) opt.headers["X-Grovy-Machine"] = mach;
   let r;
   try { r = await fetch(path, opt); }
   catch (e) {   // a dropped connection (e.g. one the server had just closed): retry once, same id
@@ -2740,7 +2746,7 @@ async function newSession(state = {}) {
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
     // an extension's folder step (worktrees) offers a repository's linked worktrees itself: hide them from this list,
     // (the graft's own list applies it: its linked worktrees are reached through the step, which runs for any machine)
-    const main = ext.steps.length && machineHas(machine, "worktrees") !== false ? "main=1" : "";   // a graft without the plugin has no step to reach them
+    const main = ext.steps.length && (!machine || machineHas(machine, "worktrees") === true) ? "main=1" : "";   // a graft not known to have the plugin has no step to reach them (an older one would refuse the parameter)
     const qs = [on, main].filter(Boolean).join("&");
     folders = (await api("/api/projects" + (qs ? "?" + qs : ""))).projects
       .map(f => typeof f === "string" ? {path: f, recent: 0} : f);   // an older peer sends bare paths
@@ -3357,6 +3363,9 @@ window.grovy = Object.freeze({
   // does that graft have the plugin? true/false, or null when not known (this machine: always null, never asked, or an
   // older grovy): treat null as "try it" (the route answers code "no-plugin" when it is missing)
   machineHas,
+  // does this error (from grovy.api on `machine`: null/none for this computer) mean the plugin isn't there? true for code
+  // "no-plugin", and for "not found" from a graft too old to send that code (api 0)
+  isNoPlugin,
   // Sections of the ⚙ → Machines → NAME sheet: machineSettings(fn) adds one; fn(machine, info) returns a node (or null
   // to skip this machine). `machine` is a grovy.machines() entry, `info` that machine's /api/info (null if unavailable).
   // With no argument it returns the registered functions (what the sheet draws).

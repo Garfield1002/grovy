@@ -338,10 +338,13 @@ def review_and_apply(title, steps, dry):
 
 # --- the end ------------------------------------------------------------------------------------------------------
 
-def finish_trunk(bind, port, systemd, trunk_only=False):
-    if install.headless_note():   # a graft: no phone page to link to
+def finish_trunk(bind, port, systemd, trunk_only=False, set_up=False):
+    # set_up: this run just made it a trunk, so a daemon not restarted yet (no systemd, or one outside the service)
+    # may still say it is a headless graft: it isn't any more
+    note = None if set_up else install.headless_note()
+    if note:   # a graft: no phone page to link to
         tui.say()
-        tui.say(install.headless_note())
+        tui.say(note)
         return next_steps(graft=True)
     if not systemd:
         tui.say()
@@ -478,7 +481,7 @@ def _setup(a):
         return 0 if a.dry_run or tui.interactive() else 2
     if os.path.expanduser("~/.local/bin") not in os.environ.get("PATH", "").split(os.pathsep):
         tui.warn("~/.local/bin is not on your PATH; add it in your shell profile: export PATH=\"$HOME/.local/bin:$PATH\"")
-    finish_trunk(bind, port, systemd, trunk_only)
+    finish_trunk(bind, port, systemd, trunk_only, set_up=True)
     return 0
 
 

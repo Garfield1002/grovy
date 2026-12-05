@@ -1149,8 +1149,9 @@ class TestPluginRoutes(unittest.TestCase):
         cls.httpd.shutdown()
         cls.reg.stop()
 
-    def req(self, path, body=None, token=True, header=True):
+    def req(self, path, body=None, token=True, header=True, headers=None):
         h = {"Cookie": "grovy_token=" + "t" * 32} if token else {}
+        h.update(headers or {})
         if header:
             h["X-Grovy"] = "1"
         data = None
@@ -1195,10 +1196,12 @@ class TestPluginRoutes(unittest.TestCase):
 
     def test_a_machine_named_with_no_peers_is_refused_not_run_here(self):
         """Review: with no peer configured, `peer=pc` (grovy.api's {machine}) skipped the proxy and ran on this machine."""
-        code, res = self.req("/api/x/good/hello?who=me&peer=pc")
+        code, res = self.req("/api/x/good/hello?who=me", headers={"X-Grovy-Machine": "pc"})
         self.assertEqual((code, res["error"]), (404, "no machine named 'pc'"))
-        code, res = self.req("/api/x/good/echo/body", {"a": 1, "peer": "pc"})
+        code, res = self.req("/api/x/good/echo/body", {"a": 1}, headers={"X-Grovy-Machine": "pc"})
         self.assertEqual((code, res["error"]), (404, "no machine named 'pc'"))
+        # a plugin's own `peer` is its business: it runs here, untouched
+        self.assertEqual(self.req("/api/x/good/hello?who=me&peer=pc")[0], 200)
 
 
 

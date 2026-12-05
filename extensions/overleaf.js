@@ -59,7 +59,7 @@ grovy.extension("overleaf", grovy => {
   async function call(path, body) {
     const m = grovy.machineOf(sessOf(path, body)) || "";
     try { const r = await grovy.api("/api/x/overleaf/" + path, body); off[m] = 0; return r; }
-    catch (e) { if (e.code === "no-plugin") off[m] = Date.now() + 60000; throw e; }
+    catch (e) { if (grovy.isNoPlugin(e, m || null)) off[m] = Date.now() + 60000; throw e; }
   }
   // status is a GET route: its args go in the query string. A body would make grovy.api send a POST, which 404s (the
   // same bug the doc extension had); pull/push are POST and keep using call() with a body.
@@ -176,7 +176,7 @@ grovy.extension("overleaf", grovy => {
     grovy.sheet(h("h2", {}, "Overleaf"), note("Loading…"));
     let r;
     try { r = await get("status", {session: s, _: Date.now()}); }
-    catch (e) { return grovy.sheet(h("h2", {}, "Overleaf"), note(/not found/i.test(e.message) ? "The Overleaf plugin isn't loaded." : e.message, "ol-warn")); }
+    catch (e) { return grovy.sheet(h("h2", {}, "Overleaf"), note(grovy.isNoPlugin(e, grovy.machineOf(grovy.session)) ? "The Overleaf plugin isn't loaded." : e.message, "ol-warn")); }
     if (r.repo === null) return grovy.sheet(h("h2", {}, "Overleaf"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
     if (r.repo === false) return grovy.sheet(h("h2", {}, "Overleaf"),
       note("This session's folder isn't a git repository. Clone your Overleaf project into it (its git URL is under Overleaf → Menu → Git), then reopen this."));

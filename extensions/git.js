@@ -82,7 +82,7 @@ button.gref { cursor:pointer; background:none; }
   async function call(path, body) {
     const m = grovy.machineOf(sessOf(path, body)) || "";
     try { const r = await grovy.api("/api/x/git/" + path, body); off[m] = 0; return r; }
-    catch (e) { if (e.code === "no-plugin") off[m] = Date.now() + 60000; throw e; }
+    catch (e) { if (grovy.isNoPlugin(e, m || null)) off[m] = Date.now() + 60000; throw e; }
   }
   const short = x => String(x).slice(0, 8);
   function age(t) {
@@ -321,6 +321,7 @@ button.gref { cursor:pointer; background:none; }
     catch (e) {
       if (!loading.isConnected) return;
       return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, !isOff(session) ? "Couldn't read the repository: " + e.message
+        : grovy.machineOf(session) ? `The git plugin isn't running on ${grovy.machineOf(session)}: restart grovy there, and check its GROVY_PLUGINS isn't 0.`
         : "The git plugin isn't running. Restart grovy (systemctl --user restart grovy), and check GROVY_PLUGINS isn't 0."));
     }
     if (grovy.session !== session || !loading.isConnected) return;   // moved on, or closed it, while it loaded

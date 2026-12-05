@@ -295,7 +295,8 @@ def allowed(entry):
         return "on|off"
     if t == "int":
         return f"{entry['min']}-{entry['max']}"
-    names = [c.get("value") for c in entry.get("choices", []) if c.get("value")]
+    ch = entry.get("choices")   # another machine's word: only the dict items of a list count, anything else is no choices
+    names = [c.get("value") for c in ch if isinstance(c, dict) and c.get("value")] if isinstance(ch, list) else []
     return "any model name" if entry.get("free") else "|".join(map(str, names)) or "text"
 
 
@@ -360,7 +361,7 @@ def cmd_config(a):
     if entry is None:
         ro = [e.get("key") for e in doc.get("readonly") or [] if isinstance(e, dict)]
         core.die(f"{args[0]!r} is " + ("read-only here" if args[0] in ro else "not a setting") +
-                 f" on {where}; settings: {', '.join(e['key'] for e in doc['settings']) or 'none'}")
+                 f" on {where}; settings: {', '.join(terminal.clean(e['key'], line=True) for e in doc['settings']) or 'none'}")
     if len(args) == 1:
         print(terminal.clean(show_value(entry), line=True))
         return 0

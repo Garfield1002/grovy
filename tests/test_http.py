@@ -564,10 +564,6 @@ class TestHttp(unittest.TestCase):
         r.close()
 
 
-
-@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
-@slow
-@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
 class TestHeadlessGraft(unittest.TestCase):
     """A graft serves no phone page: only the Bearer token opens the API; the browser-only routes are refused."""
     TOKEN = "g" * 32
@@ -654,6 +650,9 @@ class TestHeadlessGraft(unittest.TestCase):
         self.assertEqual(load(GROVY_GRAFT="1", GROVY_TRUNK_ONLY="1"), ["False", "False"])   # a gateway is never a graft
 
 
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+@slow
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
 class TestHttps(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

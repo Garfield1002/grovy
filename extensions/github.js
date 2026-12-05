@@ -91,14 +91,14 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (path === "merge" || path === "ready") loadBadge(true);   // the session's badge shows it now, not in two minutes
       return r;
     }
-    catch (e) { if (e.code === "no-plugin") off[m] = Date.now() + 60000; throw e; }
+    catch (e) { if (grovy.isNoPlugin(e, m || null)) off[m] = Date.now() + 60000; throw e; }
   }
   const get = (path, args) => {
     const {machine, ...rest} = args || {};   // (machine: null for this computer)
     return call(path + "?" + new URLSearchParams(Object.assign({_: Date.now()}, rest)), undefined, machine);
   };
   const note = (msg, cls = "gh-dim") => h("p", {class: cls}, msg);
-  const offMsg = e => e.code === "no-plugin"
+  const offMsg = (e, m) => grovy.isNoPlugin(e, m || null)   // m: the machine asked (none: this one)
     ? "The GitHub plugin isn't loaded (restart grovy after updating)." : e.message;
   const ago = t => {
     const s = (Date.now() - Date.parse(t)) / 1000;
@@ -180,7 +180,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const nRepos = new Set(ok.flatMap(g => g.r.repos || [])).size;   // two machines with the same project: one repo
     const skipped = [...new Set(ok.flatMap(g => g.r.skipped || []))];
     const errs = got.filter(g => g.e).map(g => {
-      const msg = offMsg(g.e);
+      const msg = offMsg(g.e, g.m.name);
       // the hub's own words may already name it ("pc: ...", "pc is offline ...")
       const named = g.m.name && (msg.startsWith(g.m.name + ":") || msg.startsWith(g.m.name + " "));
       return note(asked.length === 1 && !g.m.name || named ? msg : nameOf(g.m) + ": " + msg, "gh-warn");
@@ -204,7 +204,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (isOff(s)) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."));
     const marker = loading(title);
     let r;
-    try { r = await get("prs", {session: s}); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
+    try { r = await get("prs", {session: s}); } catch (e) { return show(marker, title, note(offMsg(e, grovy.machineOf(s)), "gh-warn")); }
     if (!marker.isConnected) return;
     if (r.repo === null) return show(marker, title, note(NO_FOLDER));
     if (r.repo === false) return show(marker, title, note(NO_REPO));
@@ -361,7 +361,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const marker = loading(title);
     let p;
     try { p = await get("pr", Object.assign({number}, ctx)); }
-    catch (e) { return show(marker, title, note(offMsg(e), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
+    catch (e) { return show(marker, title, note(offMsg(e, grovy.machineOf(ctx.session) || ctx.machine), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
     if (p.repo === null) return show(marker, title, note(NO_FOLDER));
     if (!p.repo || !p.repo.full) return show(marker, title, note(NO_REPO));
     if (!marker.isConnected) return;

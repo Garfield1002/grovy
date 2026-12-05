@@ -227,8 +227,9 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
 
     def _notify(self, name, kind, text):
         # A hub following this daemon (grovylib/peers.py) asked for these on its event stream (?notify=1).
-        # Decided per event: with a hub attached it notifies (its notifier, its push), so this daemon stays quiet and
-        # the event isn't told twice (other plugins' notify callbacks still run: only the hub's push is the hub's); with none attached (link down) it notifies locally, so nothing is lost.
+        # Decided per event: with a hub attached the hub pushes (the phone subscribes there), so this daemon skips only
+        # the built-in push; its own GROVY_NOTIFY_CMD (explicit per-machine config) and other plugins' notify callbacks
+        # still run (the same command on both machines notifies twice); with none attached (link down) all run, as unfollowed.
         # Only this daemon's own sessions: a follower drops a peer's "pc:NAME" (core.valid_name), so a hub that is itself
         # followed (a gateway in front of a trunk with grafts) still tells its grafts' events itself.
         msg = None
@@ -237,14 +238,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 msg = msg or json.dumps({"notify": {"session": name, "kind": kind, "text": str(text)[:300]}})
                 q.append(msg)
                 q.wake.set()
-        if msg:   # followed: not the notifier, not push; any other plugin still gets it
-            if self.plugins:
-                self.plugins.emit("notify", name, kind, text, skip=("push",))
-            return
         if self.notifier:
             self.notifier.send(name, kind, text)
         if self.plugins:
-            self.plugins.emit("notify", name, kind, text)
+            self.plugins.emit("notify", name, kind, text, skip=("push",) if msg else ())
 
     # ------------------------------------------------------------ hook ingestion
     def ingest(self, name, payload):

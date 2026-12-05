@@ -639,6 +639,27 @@ class TestSetupFlow(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):
             self.assertIsNone(install.headless_note())
 
+    def test_a_machines_malformed_choices_never_crash_grovy_config(self):
+        entry = {"key": "model.default", "type": "text", "label": "m"}
+        for bad in (None, "opus", 5, {"value": "x"}, [None, "x", 3], [[1]]):
+            self.assertEqual(remote.allowed(dict(entry, choices=bad)), "text")
+        self.assertEqual(remote.allowed(dict(entry, choices=["junk", {"value": "a"}, {"value": "b"}])), "a|b")
+
+    def test_headless_is_what_the_running_daemon_says_not_this_shells_env(self):
+        """The daemon read its unit's GROVY_GRAFT_UI, this shell may not have it: the status reply decides, and only with
+        no daemon is it the markers and this environment."""
+        os.makedirs(core.config_dir())
+        open(os.path.join(core.config_dir(), "graft"), "w").close()
+        with mock.patch.object(client, "sock_request", return_value={"headless": False}):   # the unit has GROVY_GRAFT_UI=1
+            self.assertIsNone(install.headless_note())
+        with mock.patch.object(client, "sock_request", return_value={"headless": True}), \
+                mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):   # this shell has it, the unit doesn't
+            self.assertIn("managed from its trunk", install.headless_note())
+        with mock.patch.object(client, "sock_request", side_effect=OSError):   # no daemon: the env and the marker
+            self.assertIn("managed from its trunk", install.headless_note())
+            with mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):
+                self.assertIsNone(install.headless_note())
+
     real_addresses = staticmethod(setupflow.addresses)   # setUp stubs it; this test checks the real one
 
     def test_addresses_without_a_hostname_command(self):
