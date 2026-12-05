@@ -19,7 +19,7 @@ import sys
 import threading
 import traceback
 
-from . import appearance, core, sessions
+from . import appearance, core
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROUTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,3}")
@@ -165,6 +165,7 @@ class Api:
         whose model and "ask before running tools" it keeps (other permission modes are not carried over: the new
         session asks nothing it wasn't asked to, never less). (status, message)"""
         self._alive("start_session")
+        from . import sessions   # here, not at the top: a trunk-only daemon loads plugins but no session module
         args = (sessions.registry().get(like) or {}).get("args") if like else None
         args = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
 
