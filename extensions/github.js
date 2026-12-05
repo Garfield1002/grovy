@@ -443,7 +443,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         return ok ? askClaude(b, r.risky) : null;   // the yes covers exactly this list
       }
       const left = r.left && r.left.length ? ` (${r.left.join(", ")} is still working: it closes once it's done.)` : "";
-      await reload({text: `${r.started} is reviewing #${number}: open it from here, or wait for its draft below.` + left, tone: "ok"});
+      await reload({text: `${here(r.started)} is reviewing #${number}: open it from here, or wait for its draft below.` + left, tone: "ok"});
     }
 
     // the draft review: edited one change at a time (the plugin keeps it; Claude may be adding to it meanwhile)

@@ -1163,6 +1163,9 @@ class TestPluginRoutes(unittest.TestCase):
             self.assertEqual(self.req("/api/x/good/echo/body", {"a": 1})[0], 503)
             with mock.patch.dict(os.environ, {"GROVY_PLUGINS": "0"}):
                 self.assertEqual(self.req("/api/x/good/hello")[0], 404)   # plugins off: there will be none
+                # with the code the extensions back off on (they no longer read "not found" in the message)
+                self.assertEqual(self.req("/api/x/good/hello")[1].get("code"), "no-plugin")
+                self.assertEqual(self.req("/api/x/good/echo/body", {"a": 1})[1].get("code"), "no-plugin")
         finally:
             self.store.plugins = was
 

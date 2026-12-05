@@ -679,6 +679,8 @@ const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
 const machineSections = [];   // grovy.machineSettings()
 let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
+const machineHas = (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
+  return machine == null || !m || !m.api || !Array.isArray(m.plugins) ? null : m.plugins.includes(plugin); };   // plugins null: still loading
 const machineOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; };
 const localOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(i + 1) : n; };
 const nameNode = n => machineOf(n) ? [h("span", {class: "mach"}, machineOf(n)), localOf(n)] : [n];
@@ -2726,6 +2728,7 @@ async function newSession(state = {}) {
   try {
     const all = await api("/api/sessions");
     machines = all.peers || []; problems = all.problems || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
+    machineList = machines;   // machineHas below reads it: the list may not have been drawn yet (a session opened by link)
     if (all.trunk_only && !machine) {   // a trunk-only grovy has no sessions of its own: start one on a connected machine
       if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner)."
         + problems.map(t => " " + problemText(t)).join(""));
@@ -2733,9 +2736,10 @@ async function newSession(state = {}) {
     }
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
     // an extension's folder step (worktrees) offers a repository's linked worktrees itself: hide them from this list,
-    // but only for this machine's, whose step runs (a peer's are listed as before)
-    const main = !machine && ext.steps.length ? "main=1" : "";
-    folders = (await api("/api/projects" + (on || main ? "?" + (on || main) : ""))).projects
+    // (the graft's own list applies it: its linked worktrees are reached through the step, which runs for any machine)
+    const main = ext.steps.length && machineHas(machine, "worktrees") !== false ? "main=1" : "";   // a graft without the plugin has no step to reach them
+    const qs = [on, main].filter(Boolean).join("&");
+    folders = (await api("/api/projects" + (qs ? "?" + qs : ""))).projects
       .map(f => typeof f === "string" ? {path: f, recent: 0} : f);   // an older peer sends bare paths
   } catch (e) {
     if (!machine) return say(e.message);
@@ -3338,8 +3342,7 @@ window.grovy = Object.freeze({
                                              api: m.api ?? null, plugins: m.plugins ?? null, skew: !!m.skew}))],
   // does that graft have the plugin? true/false, or null when not known (this machine: always null, never asked, or an
   // older grovy): treat null as "try it" (the route answers code "no-plugin" when it is missing)
-  machineHas: (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
-                                     return machine == null || !m || !m.api ? null : (m.plugins || []).includes(plugin); },
+  machineHas,
   // Sections of the ⚙ → Machines → NAME sheet: machineSettings(fn) adds one; fn(machine, info) returns a node (or null
   // to skip this machine). `machine` is a grovy.machines() entry, `info` that machine's /api/info (null if unavailable).
   // With no argument it returns the registered functions (what the sheet draws).

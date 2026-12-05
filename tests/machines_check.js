@@ -24,7 +24,8 @@ setup(grovy);
   const list = text(mk("div", {}, sheets[0]));
   ok("the list names this computer and the graft", /This computer/.test(list) && /pc/.test(list), list);
   ok("the list flags the other version", /other version/.test(list), list);
-  sections = [(m, i) => m.local ? null : mk("div", {}, "section for " + m.name)];
+  const infos = [];
+  sections = [(m, i) => { infos.push(i); return m.local ? null : mk("div", {}, "section for " + m.name); }];
   const btn = sheets[0].slice(1)[1];   // the graft's row
   await btn.attrs.onclick();
   const sheet = text(mk("div", {}, sheets[1]));
@@ -32,6 +33,7 @@ setup(grovy);
   ok("it warns with both versions and the fix", /pc runs grovy v1\.0\.0, this trunk runs v2\.0\.0/.test(sheet) && /grovy update/.test(sheet), sheet);
   ok("it lists the plugins", /git/.test(sheet), sheet);
   ok("a registered section is drawn", /section for pc/.test(sheet), sheet);
+  ok("a graft's section never gets this trunk's /api/info as its own", infos.length === 1 && infos[0] === null, JSON.stringify(infos));
   machines[1] = {name: "old", state: "online", local: false, version: null, api: 0, plugins: null, skew: true};
   menu.run();
   await sheets[2].slice(1)[1].attrs.onclick();

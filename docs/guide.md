@@ -86,7 +86,7 @@ plan and tap Quote to put it in the Reject box.
 
 - **Worktrees:** after you pick a project in ＋ → New session, choose where to start: the project itself, one of its
   git worktrees, or a new one (give it a name and a base branch; files listed in the project's `.worktreeinclude`,
-  such as `.env`, are copied in). Sessions of one project are listed together, each marked with its worktree. *Remove
+  such as `.env`, are copied in); this works on other machines too. Sessions of one project are listed together, each marked with its worktree. *Remove
   a worktree…* tells you first what would be lost. New worktrees go where you say in `worktrees.json`
   ([customize](customize.md)).
 - **Issues:** ＋ → New issue (or Alt+N) starts Claude on one small fix in a copy of the project of its own (a git

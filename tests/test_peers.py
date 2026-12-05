@@ -20,6 +20,7 @@ import time
 import types
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from unittest import mock
 
@@ -589,6 +590,84 @@ class TestPluginRouteByMachine(PeerLink):
         code, raw, _ = self.req("/api/x/echo/missing?peer=pc", headers=self.X)   # a missing route is not a missing plugin
         self.assertEqual(code, 404)
         self.assertNotIn("code", json.loads(raw))
+
+
+class TestWorktreesThroughPeer(PeerLink):
+    """The worktrees plugin runs on the machine with the repository; the hub only routes (`peer=`)."""
+
+    def setUp(self):
+        super().setUp()
+        self.X = {"X-Grovy": "1"}
+        self.repo = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        self.cfg = tempfile.mkdtemp(dir=TMP)
+        env = dict(os.environ, GIT_AUTHOR_NAME="Ada", GIT_AUTHOR_EMAIL="a@x", GIT_COMMITTER_NAME="Ada", GIT_COMMITTER_EMAIL="a@x")
+        self.git = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd or self.repo, env=env, check=True,
+                                                        capture_output=True, text=True).stdout.strip()
+        self.git("init", "-q", "-b", "main")
+        with open(os.path.join(self.repo, "a.txt"), "w") as f:
+            f.write("one\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "First")
+        self.life.trusted_projects.return_value = [self.repo]
+        p = mock.patch.object(core, "config_dir", lambda: self.cfg)
+        p.start()
+        self.addCleanup(p.stop)
+        self.peer.plugins = plugins.Plugins(self.peer, "/nonexistent", builtin=plugins.BUILTIN_DIR).load()
+
+    def wt(self, route, body=None):
+        if body is None:
+            code, raw, _ = self.req(f"/api/x/worktrees/{route}&peer=pc", headers=self.X)
+        else:
+            code, raw, _ = self.req(f"/api/x/worktrees/{route}", dict(body, peer="pc"), headers=self.X)
+        return code, json.loads(raw)
+
+    def test_list_create_and_remove_run_on_the_graft(self):
+        code, info = self.wt("list?path=" + urllib.parse.quote(self.repo))
+        self.assertEqual(code, 200, info)
+        self.assertEqual((info["repo"], info["worktrees"]), (self.repo, []))
+        code, made = self.wt("create", {"path": self.repo, "name": "feat"})
+        self.assertEqual(code, 200, made)
+        self.assertTrue(os.path.isdir(made["path"]))   # made on the graft's disk
+        code, info = self.wt("list?path=" + urllib.parse.quote(self.repo))
+        self.assertEqual([w["name"] for w in info["worktrees"]], ["feat"])
+        code, c = self.wt("remove", {"path": made["path"], "check": True})
+        self.assertEqual((code, c["sessions"], c["branch"]), (200, [], "feat"))
+        code, r = self.wt("remove", {"path": made["path"], "confirm": c["risks"], "seen": c["seen"]})
+        self.assertEqual(code, 200, r)
+        self.assertFalse(os.path.exists(made["path"]))
+
+    def test_check_then_confirm_is_enforced_by_the_graft(self):
+        made = self.wt("create", {"path": self.repo, "name": "feat"})[1]
+        with open(os.path.join(made["path"], "new.txt"), "w") as f:
+            f.write("x")
+        c = self.wt("remove", {"path": made["path"], "check": True})[1]
+        self.assertEqual(c["risks"], {"uncommitted": 1})
+        code, err = self.wt("remove", {"path": made["path"], "confirm": {}, "seen": c["seen"]})   # not what was shown
+        self.assertEqual(code, 409)
+        self.assertTrue(os.path.exists(made["path"]))
+        self.assertEqual(self.wt("remove", {"path": made["path"], "confirm": c["risks"], "seen": c["seen"]})[0], 200)
+
+    def test_a_running_session_on_the_graft_refuses_the_removal_and_is_named_as_the_graft_knows_it(self):
+        made = self.wt("create", {"path": self.repo, "name": "feat"})[1]
+        self.peer.ingest("a", ev("SessionStart", source="startup", cwd=made["path"]))
+        c = self.wt("remove", {"path": made["path"], "check": True})[1]
+        self.assertEqual(c["sessions"], ["a"])   # the page prefixes pc: itself
+        code, err = self.wt("remove", {"path": made["path"], "confirm": c["risks"], "seen": c["seen"]})
+        self.assertEqual(code, 409)
+        self.assertIn("a session is running in it", err["error"])   # (the proxy passes the message, not the extras: the page doesn't use them)
+        self.assertTrue(os.path.exists(made["path"]))
+
+    def test_projects_main_hides_a_grafts_linked_worktrees_only_when_asked(self):
+        made = self.wt("create", {"path": self.repo, "name": "feat"})[1]
+        self.life.trusted_projects.return_value = [self.repo, made["path"]]
+        paths = lambda q: [p["path"] for p in self.get("/api/projects" + q)[1]["projects"]]
+        self.assertEqual(paths("?peer=pc&main=1"), [self.repo])
+        self.assertEqual(paths("?peer=pc"), [self.repo, made["path"]])
+
+    def test_a_graft_without_the_plugin_answers_no_plugin(self):
+        self.peer.plugins = plugins.Plugins(self.peer, "/nonexistent", builtin="/nonexistent").load()
+        code, err = self.wt("list?path=" + urllib.parse.quote(self.repo))
+        self.assertEqual((code, err["code"]), (404, "no-plugin"))
 
 
 class TestInfo(PeerLink):

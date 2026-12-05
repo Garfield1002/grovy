@@ -228,6 +228,7 @@ def plugins_on():
 
 
 PLUGIN_PATH = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")   # a plugin's own routes (grovylib/plugins.py)
+PLUGINS_OFF = {"error": "plugins are turned off here (GROVY_PLUGINS=0)", "code": "no-plugin"}
 
 # A trunk-only daemon (grovylib/trunk.py) answers only these (a peer's own routes are proxied before this is asked):
 # the page, the session list and its live stream, the page list, settings, and the push plugin. Anything else is refused.
@@ -683,6 +684,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             if query.get("peer"):   # a machine named, and no peer to proxy to (Peers answers when there is one)
                 return self._err(404, f"no machine named {query['peer']!r}")
             return self._send(*store.plugins.handle("GET", m.group(1), m.group(2), query, None))
+        if m:   # plugins turned off (GROVY_PLUGINS=0): say so in the code extensions back off on
+            return self._send(404, PLUGINS_OFF)
         m = re.fullmatch(r"/api/sessions/([^/]+)/pages", path)
         if m and core.valid_name(m.group(1)):
             return self._send(200, {"pages": store.list_pages(m.group(1))})
@@ -961,6 +964,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             if isinstance(body.get("peer"), str) and body["peer"]:   # as for a GET: never run on the wrong machine
                 return 404, {"error": f"no machine named {body['peer']!r}"}
             return store.plugins.handle("POST", m.group(1), m.group(2), {}, body)
+        if m:
+            return 404, dict(PLUGINS_OFF)
         m = re.fullmatch(r"/api/prompts/([^/]+)/cancel", path)
         if m and core.ID_RE.match(m.group(1)):
             return wrap(*store.cancel_prompt(m.group(1)))

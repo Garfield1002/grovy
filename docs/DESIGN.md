@@ -1310,7 +1310,7 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     admin directory it names exists and its `gitdir` points back at that very folder (a forged `gitdir:` line in any
     folder would otherwise borrow a trusted repo's name, and Claude would still show its dialog there). `.git` is read
     only if it is a regular file (`_first_line`): a FIFO of that name must not block the daemon. `/api/projects?main=1`,
-    which a page asks for when an extension's folder step is registered (and never for a peer's list), leaves out a linked
+    which a page asks for when an extension's folder step is registered (for a peer's list too, `peer=NAME&main=1`, unless that peer is known to lack the plugin: the peer applies it to its own repos), leaves out a linked
     worktree whose main checkout is listed too (`projects.main_of_worktree`), so one trusted on its own stays reachable; without it the list is complete. Starting a session in a worktree
     works either way, because the path is checked against `trusted_projects`.
   * *New session.* After a folder is picked, `grovy.newSessionStep` (index.html `folderStep`) lets the extension show a
@@ -1358,7 +1358,7 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     `grovy.on("remove", sessions)` with the summaries of the sessions that were really forgotten, and the extension
     runs it for the worktree each is in (`cwd`, when `repo.wt`; `remove` accepts any folder inside a worktree and
     resolves its root with `rev-parse --show-toplevel`), one worktree at a time (each sheet waits for its answer; closing
-    one by tapping outside drops the rest), skipping issue, peer and main-checkout sessions and ones whose check fails
+    one by tapping outside drops the rest), skipping issue and main-checkout sessions and ones whose check fails
     (already gone). Stopping a session doesn't offer it.
   * *Session list.* Each session summary carries `repo` (`{root: the main checkout, wt, name}` from `projects.repo_of`,
     cached 5s; peers' copies are validated in `peers.rewrite_summary`). `summary()` runs under the lock and only reads that
@@ -1368,8 +1368,16 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     `orderSessions`) lets the extension put a repository's sessions in one block (the first at top level, the rest
     indented, a pin raising the block): a worktree's session is tagged `⎇ NAME` after the repository's name, a main
     checkout `⎇ main` only when the repo has other sessions. Sessions with no `repo` keep the Issues nesting.
-  * *Limits.* Local sessions only (a peer's sessions are grouped by their own `repo`, but peers' worktrees can't be
-    listed, created or removed). Removing a worktree is by name from a list; creating and removing aren't in the
+  * *Other machines.* The step works for any machine (`ctx.machine`; `grovy.api(..., {machine})` sends the plugin's
+    routes as `peer=NAME`, see the `peer=NAME` paragraph under *Other machines*), so a gateway or trunk can list, create and remove a
+    graft's worktrees. Everything stays on the graft: its `plugins/worktrees.py` checks trust, `seen` and running
+    sessions against its own disk and sessions (the proxy keeps the two stateless calls, check then confirm, apart).
+    The plugin names sessions as the graft knows them (`sessions` in the check): the page shows and stops them as
+    `pc:NAME`. "Running here" hints and the offer after a session is removed match the session's machine. A graft that
+    lacks the plugin (`grovy.machineHas(m, "worktrees") === false`) gets no step and no `main=1`, so its worktrees
+    stay in its project list. The hub's proxy passes an error's message and `code`, not extra fields (`sessions`,
+    `risks` on a 409): the page doesn't use them.
+  * *Limits.* Removing a worktree is by name from a list; creating and removing aren't in the
     session ⋯ menu. A worktree whose folder was deleted by hand (`git worktree prune` pending) is left out of the lists.
 * **Report** (the built-in extension `extensions/report.js`, for bootstrapping grovy on itself) files an issue in
   grovy's *own* repo straight from a picture of the screen. `Alt+R`, or a two-finger press-and-hold anywhere (~0.55s; a

@@ -26,7 +26,8 @@ grovy.extension("machines", grovy => {
     const i = await mine();   // this trunk's version for the warning; for "This computer", all of what it has
     const plugins = m.local ? (i ? i.plugins.map(p => p.name) : null) : m.plugins;
     const version = m.local ? (i && i.version) : m.version;
-    const sections = grovy.machineSettings().map(fn => { try { return fn(m, i); } catch (e) { return null; } }).filter(Boolean);
+    // info is that machine's own /api/info: the trunk's for "This computer"; a graft's isn't read here (null)
+    const sections = grovy.machineSettings().map(fn => { try { return fn(m, m.local ? i : null); } catch (e) { return null; } }).filter(Boolean);
     grovy.sheet(h("h2", {}, "Machines → " + label(m)),
       ...[warning(m, i)].filter(Boolean),
       h("div", {class: "mch-rows"},
