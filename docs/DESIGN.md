@@ -209,6 +209,7 @@ Settings entry disappears); point it at a fork's tags with `GROVY_UPDATE_REPO=ow
 | `GROVY_AUTH` | `on` | `off` = don't require the token (enrollment only) |
 | `GROVY_STATE_DIR` | `$XDG_STATE_HOME/grovy` → `~/.local/state/grovy` | all state, mode 0700 |
 | `GROVY_TERMINAL` | `off` | `on` = another machine (this one's trunk) may open a terminal on this machine's sessions (`grovy attach pc:NAME`, see "Other machines") |
+| `GROVY_GRAFT`, `GROVY_GRAFT_UI` | unset | `GROVY_GRAFT=1` = a graft: no phone page (the file `graft` in `GROVY_HOME`, written by `grovy setup`, does the same; `0` overrides it; see "Headless graft"); `GROVY_GRAFT_UI=1` turns the page back on (debugging) |
 | `GROVY_TRUNK_ONLY` | unset | `1` = a trunk with no sessions of its own, only other machines' (the file `trunk-only` in `GROVY_HOME` does the same; `0` overrides it; see "Trunk-only (gateway)") |
 | `GROVY_HOME` | `$XDG_CONFIG_HOME/grovy` → `~/.config/grovy` | your own files: `custom.css`/`custom.js`, `themes/`, `instructions.md`, `plugins/`, `peers.json` (`GROVY_CONFIG_DIR` is the older name; `GROVY_HOME` wins). Passed on to sessions started from it |
 | `GROVY_PERMISSION_TIMEOUT` | `600` | seconds a permission waits for the phone (fixed per session at `grovy new`) |
@@ -1776,8 +1777,8 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
 ```
 
 * **Every machine runs its own, unchanged grovyd.** Sessions, hooks, permissions, containers stay where they run, and
-  a peer keeps working when the link is down (its own phone link included). Nothing peer-specific runs on the peer
-  except the tunnel and `?notify=1` below.
+  a peer keeps working when the link is down (sessions, hooks and permissions in the terminal; it has no phone page,
+  see "Headless graft"). Nothing peer-specific runs on the peer except the tunnel and `?notify=1` below.
 * **Transport.** `grovy peer tunnel HOST [--name pc] [--remote-socket PATH] [--port 7333]`, run on the peer, loops
   forever: over ssh it first runs `sh -c '…'` on the hub to make the socket's folder (0700), remove a stale socket
   (sshd only binds over one with `StreamLocalBindUnlink yes`, which it usually lacks) and print the socket's absolute
@@ -1844,7 +1845,7 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   tunnel running on pc?)` (a POST to a peer already `offline`: 503 `pc is offline` at once). Answers are capped at
   16 MB. Requests time out after 20s (plugin routes 35s).
 * **Version and capabilities.** Every daemon (normal and trunk-only) answers `GET /api/info` (token and `X-Grovy`; also
-  passes a gateway's gate): `{api: 1, version, role: "trunk"|"trunk-only", host, plugins: [{name, builtin}], plugins_failed,
+  passes a gateway's gate): `{api: 1, version, role: "trunk"|"trunk-only"|"graft", host, plugins: [{name, builtin}], plugins_failed,
   extensions: [{name, on}], terminal}` (`grovylib/info.py`: names and booleans only, no paths or env values). `version` is
   the newest tag reachable from the checkout (`core.version()`, one `git describe` per process, cached: the code on disk
   changes only with a restart); it is null outside a tagged checkout. A `Peer` reads it at connect and on every full
@@ -1938,6 +1939,9 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   worked around. `grovy config MACHINE: [KEY [VALUE]]` (or `MACHINE:KEY`) does the same on a graft from the hub through the hub's link to
   it (`GET/POST /api/config` with that peer's token, as `remote.py` does for sessions); on a graft `grovy config trunk:`
   runs `grovy config` on the trunk over ssh. Only the allowlist is reachable this way, so it is no wider than the phone.
+* **Trust: browser-only routes on a graft.** A graft refuses the page, login, cookie and the page-settings POSTs even
+  with the token ("Headless graft"), and accepts only a Bearer token: a token that leaked through the trunk's page or
+  the tunnel can't open a browser session on the graft, only drive its API as the hub already can.
 * **Trust: what the link gives a peer.** Through grovy, nothing: the hub connects to the peer, never the reverse, and
   no route lets a peer reach the hub's sessions, files or plugins. **The SSH login is another matter.** By default
   `grovy peer tunnel` logs in to the hub with an ordinary key and runs `sh -c` there, so whoever controls the PC (or
@@ -1957,6 +1961,33 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
 
   So treat a PC with a tunnel key as able to act as you on the hub's grovy: give the key to machines you trust as much
   as the hub itself, and prefer the restricted entry above over a plain key.
+
+## Headless graft
+
+A graft is managed from its trunk, so its own grovy serves no phone page (the trunk's page reaches everything through
+the proxy: routes by `peer=`, `/api/info`, `/api/config`, ⚙ → Machines; `grovy config` is the break-glass).
+
+* **On/off.** `core.graft()`, the mirror of `trunk_only()`: `GROVY_GRAFT=1` (`0`: off, whatever the file says), else the
+  file `graft` in the config folder. `grovy setup` with role graft writes it (and the record says `headless`); setup with
+  any other role removes it, so it is never there together with `trunk-only` (`--trunk-only --role graft` is refused,
+  and a gateway ignores it: `GRAFT = core.graft() and not TRUNK_ONLY`). `grovy cleanup` removes it. The daemon reads it
+  once at start, so setup restarts the service when it changes. Without the marker (one machine, a trunk, a graft set up
+  before this existed) nothing changes; such a graft goes headless when setup is run on it again. The graft's setup also
+  no longer writes `custom.css`/`custom.js` templates (nothing would serve them).
+* **Refused** (`grovyd.HEADLESS = GRAFT and GROVY_GRAFT_UI != "1"`): `GET /` (with or without `?token=`: no cookie is
+  ever set), `/assets/`, `manifest.webmanifest`, `/sw.js` answer `403` with "This machine is managed from its trunk; its phone
+  page is off. GROVY_GRAFT_UI=1 turns it back on." (sent before any login, so it names no host); `POST /api/login-link`, `/api/theme` and
+  `/api/extensions` answer the same as JSON, even with the token. The login page is therefore never shown, and custom.css/js,
+  themes and the extension list are only ever inlined in that page.
+* **Bearer only.** `_authed` ignores the cookie in this mode: no browser session can exist, so the token as
+  `Authorization: Bearer` (what a hub's `Peer` sends for every request, including `/s/pc:…`, `/p/pc:…` and the event
+  stream) is the only way in. Kept: the token-protected API, `/api/events`, `/p/<id>`, `/xfile/<id>`, `/s/<token>` (a
+  hub proxies the pre-login `/s/pc:` there), attachments and images, the hook socket, the terminal relay (if consented), plugin routes.
+* **Also.** `GET /api/info` says `role: "graft"` (also with `GROVY_GRAFT_UI=1`). No update-check thread (the trunk shows
+  version skew). `grovy url`, setup's finish screen and "show the login link" print that it is managed from the trunk
+  instead of a link or QR code; `grovy doctor` says so too.
+* **Limitations.** The listener is still a loopback TCP port. Read by the CLI from the marker or its own environment, so
+  `GROVY_GRAFT_UI=1` set only in the unit isn't seen by `grovy url` (which then still says there is no link).
 
 ## Trunk-only (gateway)
 

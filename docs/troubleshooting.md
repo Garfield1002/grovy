@@ -8,6 +8,7 @@
 | the link doesn't open on the phone | grovy listens only on the computer: rerun `grovy setup` and pick another address |
 | "grovy doesn't know the name …" | open it by IP address, or add the name to `GROVY_HOSTS` |
 | the home-screen app says "login needed" | it doesn't share the browser's login (iPhone): paste the login link into the field on that page (⚙ → Login link on a logged-in device copies it) |
+| a graft's own page says "managed from its trunk" | by design: use the trunk's page (⚙ → Machines for its settings), or `grovy config` on the graft; `GROVY_GRAFT_UI=1` in its service turns the page back on |
 | "claude not found" when starting from the phone | rerun `grovy setup` from a terminal where `claude` works |
 | "killed by the out-of-memory killer" | the computer ran out of memory, usually because of a big job; Resume continues. Start heavy jobs with a cap, e.g. `systemd-run --user --scope -p MemoryMax=40G …` |
 | "state unknown" | Claude did something the page couldn't follow (e.g. you answered in the terminal); the next send asks first |

@@ -595,6 +595,50 @@ class TestSetupFlow(unittest.TestCase):
             again = setupflow.plan_trunk("127.0.0.1", 7390, False, True, install.read_record())
         self.assertEqual(again, [])                                  # same answers: nothing to change
 
+    def test_a_graft_gets_the_headless_marker_and_no_page_templates(self):
+        marker = os.path.join(core.config_dir(), "graft")
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {}, role="graft")
+        self.assertIn("managed from the trunk", " | ".join(l for l, _ in steps if l))
+        self.apply(steps)
+        self.assertTrue(os.path.exists(marker))
+        self.assertFalse(os.path.exists(os.path.join(core.config_dir(), "custom.css")))   # no page, no templates
+        self.assertTrue(install.read_record()["headless"])
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT": ""}):
+            self.assertTrue(core.graft())
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT": "0"}):
+            self.assertFalse(core.graft())
+        with mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError)), \
+                mock.patch.object(cleanup, "_unit_path", lambda n: os.path.join(TMP, n + ".service")):
+            csteps, _ = cleanup.plan(install.read_record(), False, state_existed=False)
+        self.assertTrue(any("graft marker" in (l or "") for l, _ in csteps))
+        for l, act in csteps:
+            if l and "graft marker" in l:
+                act()
+        self.assertFalse(os.path.exists(marker))
+
+    def test_setup_as_another_role_removes_the_graft_marker(self):
+        marker = os.path.join(core.config_dir(), "graft")
+        os.makedirs(core.config_dir())
+        open(marker, "w").close()
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {"role": "graft"})
+        self.assertIn("no longer a graft", " | ".join(l for l, _ in steps if l))
+        self.apply(steps)
+        self.assertFalse(os.path.exists(marker))
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {}, trunk_only=True)   # never both markers
+        self.apply(steps)
+        self.assertTrue(os.path.exists(os.path.join(core.config_dir(), "trunk-only")))
+        self.assertFalse(os.path.exists(marker))
+
+    def test_no_phone_link_on_a_headless_graft(self):
+        os.makedirs(core.config_dir())
+        open(os.path.join(core.config_dir(), "graft"), "w").close()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.assertRaises(SystemExit):
+            install.cmd_url(None)
+        self.assertIn("managed from its trunk", err.getvalue())
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):
+            self.assertIsNone(install.headless_note())
+
     real_addresses = staticmethod(setupflow.addresses)   # setUp stubs it; this test checks the real one
 
     def test_addresses_without_a_hostname_command(self):

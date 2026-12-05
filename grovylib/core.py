@@ -30,6 +30,14 @@ def trunk_only():
     return v == "1" if v else os.path.exists(os.path.join(config_dir(), "trunk-only"))
 
 
+def graft():
+    """A graft: this computer's grovy is managed from its trunk and serves no phone page (grovyd.py). GROVY_GRAFT=1 (0:
+    not, whatever the file says), else the file `graft` in the config folder, which `grovy setup` writes. Read once, at
+    daemon start."""
+    v = env("GRAFT")
+    return v == "1" if v else os.path.exists(os.path.join(config_dir(), "graft"))
+
+
 _version = []
 
 

@@ -118,8 +118,10 @@ def _check(s, v):
 
 
 def apply(body, trunk_only, src="the API"):
-    """POST /api/config {key, value} or {values: {key: value}}: all validated before any is applied.
-    Returns (code, body); the body is the new document."""
+    """POST /api/config {key, value} or {values: {key: value}}: all validated before any is applied
+    (a value is never half-checked). A backend can still fail while saving (a disk error) after earlier keys were
+    saved: the error is returned and those stay; the page sends one key at a time. Returns (code, body); the body is
+    the new document."""
     values = body.get("values") if isinstance(body.get("values"), dict) else (
         {body["key"]: body.get("value")} if isinstance(body.get("key"), str) and "value" in body else None)
     if not values:

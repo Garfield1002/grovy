@@ -539,7 +539,8 @@ class Peer:
         if full or was == "stale":
             if was != "online":
                 log(f"{self.name}: online")
-            if before is not None and was != "online":
+            # stale: its stream stayed up and carried the real notifications, so there is nothing to catch up on
+            if before is not None and was not in ("online", "stale"):
                 self._missed(before, sessions)
             self.hub.publish(None)
         else:

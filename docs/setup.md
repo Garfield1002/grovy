@@ -62,6 +62,11 @@ warns when one runs a different version than the trunk (update it on that machin
    on the trunk (your usual ssh login, once; a password is fine), and runs the connection as a service that
    reconnects by itself. It ends by checking that the trunk sees the PC.
 
+A graft has **no phone page of its own**: you use it from the trunk's page (⚙ → Machines for its settings), and
+`grovy url` and setup print no login link there. Setting up again on a PC that was grafted before this change turns
+its page off too. To get the page back for debugging, put `Environment=GROVY_GRAFT_UI=1` in the PC's grovy service and
+restart it; to change its settings without any page, run `grovy config` on it over ssh.
+
 **Mind the key:** the trunk only lets that key keep the connection (no shell, no other commands), but treat the PC as
 trusted all the same: details in [`DESIGN.md`](DESIGN.md) ("Other machines").
 

@@ -145,6 +145,9 @@ def plan(record, systemd, state_existed=True):
     marker = os.path.join(core.home_env() or record.get("home") or core.config_dir(), "trunk-only")   # as _run's home
     if record.get("trunk_only") and os.path.exists(marker):
         steps.append(("remove the gateway marker (trunk-only)", lambda: os.unlink(marker)))
+    gmarker = os.path.join(core.home_env() or record.get("home") or core.config_dir(), "graft")
+    if record.get("headless") and os.path.exists(gmarker):
+        steps.append(("remove the graft marker (no phone page)", lambda: os.unlink(gmarker)))
     # 3. linger: only undone when setup turned it on
     if record.get("linger"):
         steps.append(("turn linger off (setup turned it on)", _linger_off))

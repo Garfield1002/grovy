@@ -3522,6 +3522,8 @@ setInterval(() => {
 document.addEventListener("DOMContentLoaded", () => {
   for (const x of ext.named) if (extRuns(x.name)) runExt("extension " + x.name, x.setup, window.grovy);
   booted = true; route(); connect();
+  // grovy.machines() for a page opened straight on a session (a phone draws no list there to fill it)
+  if (!machineList.length) api("/api/sessions").then(r => { if (!machineList.length) machineList = r.peers || []; }).catch(() => {});
 });
 </script>
 </body>

@@ -787,6 +787,40 @@ class TestInfo(PeerLink):
         self.assertEqual(out.getvalue(), "pc\t/s\tonline, v1.2.3 (differs from this trunk)\n")
 
 
+class TestHeadlessPeer(PeerLink):
+    """The peer runs as a headless graft (both daemons are this process, so the hub is refused its page too: the
+    hub is only asked for API routes here). Everything the hub's phone page needs still works through it."""
+
+    def setUp(self):
+        for name in ("HEADLESS", "GRAFT"):
+            p = mock.patch.object(grovyd, name, True)
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+        install_echo(self.peer, "pc")
+
+    def test_everything_the_hub_needs_still_works(self):
+        names = {s["name"] for s in self.get("/api/sessions")[1]["sessions"]}
+        self.assertIn("pc:a", names)
+        code, raw, _ = self.req("/api/x/echo/hello?peer=pc", headers={"X-Grovy": "1"})
+        self.assertEqual((code, json.loads(raw)["where"]), (200, "pc"))
+        _, p = self.peer.publish_page("a", "r", "Report", "<!doctype html><p>hi")
+        self.assertEqual(self.req(f"/p/pc:{p['id']}")[0], 200)
+        _, sp = self.peer.share_page(p["id"], True)
+        self.assertEqual(self.req(f"/s/pc:{sp['share']}")[0], 200)   # pre-login, proxied with the Bearer token
+        r = urllib.request.Request(f"http://127.0.0.1:{self.phttpd.server_address[1]}/api/info",
+                                   headers={"Authorization": "Bearer " + PEER_TOKEN, "X-Grovy": "1"})
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            self.assertEqual(json.loads(resp.read())["role"], "graft")
+        self.assertEqual(self.get("/api/config?peer=pc", headers={"X-Grovy": "1"})[0], 200)
+
+    def test_the_graft_itself_refuses_its_page(self):
+        r = urllib.request.Request(f"http://127.0.0.1:{self.phttpd.server_address[1]}/")
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(r, timeout=5)
+        self.assertEqual(e.exception.code, 403)
+
+
 class TestConfigThroughPeer(PeerLink):
     """/api/config and /api/model by machine: validated on the peer, which keeps the setting; and a peer= that nothing
     proxied is refused instead of running on the hub."""
@@ -1515,6 +1549,19 @@ class TestPeerRound2(PeerLink):
                  {"name": "c", "state": "idle"}, {"name": "d", "state": "error"}]
         pc._missed(before, after)
         self.assertEqual([x[:2] for x in self.hub.notifier.sent], [("pc:a", "done"), ("pc:b", "error")])
+
+    def test_stale_back_to_online_tells_nothing_twice(self):
+        """Stale: only the lists failed, the stream carried the real "finished": no catch-up copy of it."""
+        pc = self.pc()
+        answers = {"/api/sessions": {"sessions": [{"name": "a", "state": "idle"}]}, "/api/pages": {"pages": []}}
+        with mock.patch.object(pc, "call", side_effect=lambda m, p, *a, **k: (200, answers.get(p, {"api": 0}))):
+            with pc.lock:
+                pc.sessions = [{"name": "a", "state": "working"}]
+                pc.state, pc.full = "stale", True
+            self.hub.notifier.sent.clear()
+            pc.wake.set()
+            self.assertTrue(wait_for(lambda: pc.status()["state"] == "online"))
+        self.assertNotIn(("pc:a", "done"), [x[:2] for x in self.hub.notifier.sent])
 
     def test_full_resync_happens_under_steady_hints(self):
         pc = self.pc()

@@ -14,6 +14,8 @@ Environment=GROVY_PORT=7333
 # Beyond loopback a token is required automatically: run `grovy url` and open the link once per device.
 # Optional notifications: any command; receives the message on stdin.
 #Environment=GROVY_NOTIFY_CMD=%h/dev/grovy/examples/notify-telegram.sh
+# A graft (grovy setup, role graft) has no phone page; to get it back for debugging:
+#Environment=GROVY_GRAFT_UI=1
 #Environment=GROVY_PUBLIC_URL=http://100.x.y.z:7333/
 # Optional HTTPS: `grovy tls init` needs nothing here. To use your own certificate instead:
 #Environment=GROVY_TLS_CERT=/path/to/fullchain.pem

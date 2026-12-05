@@ -215,14 +215,17 @@ def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False, tr
                       ("" if completion.bash_completion_installed() else
                        "; needs the bash-completion package, or add eval \"$(grovy completion bash)\" to ~/.bashrc") +
                       ")", do_completion))
-    missing = [n for n in ("custom.css", "custom.js") if not os.path.exists(os.path.join(core.config_dir(), n))]
+    # a graft serves no page, so it gets no custom.css/js templates
+    missing = [n for n in (() if role == "graft" else ("custom.css", "custom.js"))
+               if not os.path.exists(os.path.join(core.config_dir(), n))]
     if missing or not os.path.exists(core.token_path()):
         def do_files():
             core.load_token(create=True)
             os.makedirs(core.config_dir(), exist_ok=True)
             for n in missing:
                 shutil.copyfile(os.path.join(core.HERE, "examples", n), os.path.join(core.config_dir(), n))
-        steps.append((f"your grovy home {tui.short(core.config_dir())} (custom.css, custom.js) and a login token", do_files))
+        steps.append((f"your grovy home {tui.short(core.config_dir())} "
+                      f"({'a login token)' if role == 'graft' else 'custom.css, custom.js) and a login token'}", do_files))
     marker = os.path.join(core.config_dir(), "trunk-only")   # read by core.trunk_only(): the daemon and the CLI agree
     if trunk_only and not os.path.exists(marker):
         def do_marker():
@@ -231,7 +234,16 @@ def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False, tr
         steps.append(("a gateway: this computer runs no sessions of its own (no tmux, no Claude Code)", do_marker))
     elif not trunk_only and os.path.exists(marker):   # a graft too: its own grovy must run sessions
         steps.append(("no longer a gateway: it runs sessions again", lambda: os.unlink(marker)))
-    mode_changed = bool(rec.get("trunk_only")) != bool(trunk_only)   # the daemon reads the marker once, when it starts
+    gmarker = os.path.join(core.config_dir(), "graft")   # read by core.graft(): a graft serves no phone page
+    mode_changed = bool(rec.get("trunk_only")) != bool(trunk_only) or (role == "graft") != os.path.exists(gmarker)
+    if role == "graft" and not os.path.exists(gmarker):   # (the daemon reads both markers once, when it starts)
+        def do_gmarker():
+            os.makedirs(core.config_dir(), exist_ok=True)
+            open(gmarker, "w").close()
+        steps.append(("managed from the trunk: this computer's own phone page is off (GROVY_GRAFT_UI=1 turns it back on)",
+                      do_gmarker))
+    elif role != "graft" and os.path.exists(gmarker):
+        steps.append(("no longer a graft: its own phone page is back", lambda: os.unlink(gmarker)))
     if https:
         names = cert_names(bind)
         if not names:
@@ -282,11 +294,11 @@ def plan_trunk(bind, port, https, systemd, rec, role="trunk", terminal=False, tr
             graft.leave(g, "now a trunk")
             install.update_record(graft=None)
         steps.append((f"stop the tunnel to {g.get('trunk') or 'the trunk'} and take this computer off it", do_leave))
-    if (old["bind"], old["port"], bool(old["https"]), bool(rec.get("terminal")), bool(rec.get("trunk_only"))) != \
-            (bind, port, https, terminal, trunk_only) or rec.get("role") != role:
+    if (old["bind"], old["port"], bool(old["https"]), bool(rec.get("terminal")), bool(rec.get("trunk_only")),
+            bool(rec.get("headless"))) != (bind, port, https, terminal, trunk_only, role == "graft") or rec.get("role") != role:
         steps.append((None,   # not shown: grovy's own note of the answers, for cleanup and the next setup
                       lambda: install.update_record(role=role, bind=bind, port=port, https=https, terminal=terminal,
-                                                    trunk_only=trunk_only,
+                                                    trunk_only=trunk_only, headless=role == "graft",
                                                     **({"home": core.home_env()} if core.home_env() else {}))))
     return steps
 
@@ -327,6 +339,10 @@ def review_and_apply(title, steps, dry):
 # --- the end ------------------------------------------------------------------------------------------------------
 
 def finish_trunk(bind, port, systemd, trunk_only=False):
+    if install.headless_note():   # a graft: no phone page to link to
+        tui.say()
+        tui.say(install.headless_note())
+        return next_steps(graft=True)
     if not systemd:
         tui.say()
         run = f"GROVY_BIND={bind} GROVY_PORT={port} {os.path.join(core.HERE, 'grovy')} serve"
@@ -380,10 +396,12 @@ def finish_trunk(bind, port, systemd, trunk_only=False):
     next_steps(trunk_only)
 
 
-def next_steps(trunk_only=False):
+def next_steps(trunk_only=False, graft=False):
     tui.say()
     tui.say(tui.paint("Next", "bold"))
-    if trunk_only:   # it can't start a session itself (grovy new is refused here)
+    if graft:   # sessions are started and managed from the trunk's page (or grovy new NAME FOLDER here)
+        tui.say("  • start and watch sessions from the trunk's page; settings: its ⚙ → Machines, or grovy config here")
+    elif trunk_only:   # it can't start a session itself (grovy new is refused here)
         tui.say("  • show your machines' sessions: grovy setup on each of them, and pick Graft")
     else:
         tui.say("  • start a session: ＋ in the browser, or grovy new NAME FOLDER")
@@ -498,7 +516,7 @@ def _setup_graft(a, rec, total):
     else:
         tui.warn(f"{trunk} doesn't see this computer yet. Check the tunnel: journalctl --user -u grovy-tunnel "
                  f"(and on {trunk}: grovy peer ls)")
-    next_steps()
+    next_steps(graft=True)
     return 0
 
 

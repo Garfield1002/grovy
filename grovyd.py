@@ -31,6 +31,10 @@ from urllib.parse import urlsplit, parse_qs, quote, unquote
 from grovylib import appearance, client, core, info, notify, pages, peers, plugins, settings, tls, trunk
 
 TRUNK_ONLY = core.trunk_only()   # a gateway to other machines' sessions: none of its own (grovylib/trunk.py)
+GRAFT = core.graft() and not TRUNK_ONLY   # managed from its trunk (docs/setup.md): a role, read once
+# A graft serves no phone page: no browser session can exist, so only the token as Bearer opens anything. GROVY_GRAFT_UI=1
+# (debugging) turns the page, the login and the cookie back on.
+HEADLESS = GRAFT and core.env("GRAFT_UI") != "1"
 if TRUNK_ONLY:   # nothing that could start or touch a session is imported: there is nothing to reach
     claude = commands = newproject = oom = projects = terminal = tmuxctl = update = Store = None
 else:
@@ -201,6 +205,12 @@ MANIFEST = json.dumps({
     "background_color": "#161615", "theme_color": "#161615",
     "icons": [{"src": "/assets/icon-192.png", "sizes": "192x192", "type": "image/png"},
               {"src": "/assets/icon-512.png", "sizes": "512x512", "type": "image/png"}]}).encode()
+
+
+def headless_answer():
+    """What a headless graft says to a browser: where its page went. Answered before any login, so it names no
+    host (`grovy url` on the machine itself does)."""
+    return "This machine is managed from its trunk; its phone page is off. GROVY_GRAFT_UI=1 turns it back on."
 
 
 def load_index():
@@ -391,7 +401,7 @@ class Http(http.server.BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
             got = auth[7:]
-        for part in self.headers.get("Cookie", "").split(";"):
+        for part in ([] if HEADLESS else self.headers.get("Cookie", "").split(";")):   # a graft has no browser session
             k, _, v = part.strip().partition("=")
             if k in ("__Secure-grovy_token", "grovy_token", "ccs_token"):  # ccs_token: cookie set before the rename
                 got = got or v
@@ -546,6 +556,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._err(403, "unknown Host header (add the name to GROVY_HOSTS)")
         url = urlsplit(self.path)
         path = url.path
+        if HEADLESS and (path == "/" or path.startswith("/assets/") or path in ("/manifest.webmanifest", "/sw.js")):
+            return self._send(403, headless_answer().encode(), "text/plain")   # before any login or ?token=
         wrong = False
         if path == "/" and self.server.token:
             q = parse_qs(url.query).get("token", [""])[0].strip()
@@ -624,7 +636,7 @@ class Http(http.server.BaseHTTPRequestHandler):
                 return self._err(403, "X-Grovy header missing")
             names = [ext_name(p) for p in builtin_extensions()]
             return self._send(200, info.info(store, [n for n in names if n != "prism" and not (TRUNK_ONLY and n in TRUNK_HIDDEN)],
-                                             TRUNK_ONLY))
+                                             TRUNK_ONLY, GRAFT))
         if path == "/api/config":   # what other machines may read and set here (grovylib/settings.py)
             if self.headers.get("X-Grovy") != "1":
                 return self._err(403, "X-Grovy header missing")
@@ -912,6 +924,8 @@ class Http(http.server.BaseHTTPRequestHandler):
     def _route_post(self, path, body):
         """Run one POST action; returns (status, JSON body). Never sends anything itself."""
         store = self.server.store
+        if HEADLESS and path in ("/api/login-link", "/api/theme", "/api/extensions"):   # page settings, even with the token
+            return 403, {"error": headless_answer()}
         if store.peers:   # an action on a peer's session or id (pc:...): proxied to it (grovylib/peers.py)
             rid = self.headers.get("X-Request-Id", "")
             got = store.peers.handle_post(path, body, rid if REQ_ID_RE.fullmatch(rid) else None)
@@ -1337,7 +1351,7 @@ def serve(bind, port):
             except Exception as e:
                 print(f"grovyd: HTTPS certificate reload error: {e}", file=sys.stderr)
             try:
-                if not TRUNK_ONLY:
+                if not TRUNK_ONLY and not GRAFT:   # a graft's version skew is shown by its trunk
                     update.check_for_update()   # ask GitHub for the newest tag, at most once a day (opt-out: GROVY_UPDATE_CHECK=off)
             except Exception as e:
                 print(f"grovyd: update check error: {e}", file=sys.stderr)

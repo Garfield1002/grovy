@@ -68,8 +68,19 @@ def _login_warnings(bases, tok, ours=False):
         tui.caution("(no token: anyone who can reach these addresses can use grovy)")
 
 
+def headless_note():
+    """Why this computer has no phone link (a graft: managed from its trunk), or None when it has one."""
+    if not core.graft() or core.trunk_only() or core.env("GRAFT_UI") == "1":
+        return None
+    g = read_record().get("graft")
+    trunk = g.get("trunk") if isinstance(g, dict) else None
+    return f"This machine is managed from its trunk{f' ({trunk})' if trunk else ''}: it has no phone page, so no login link."
+
+
 def cmd_url(_):
     """Print the phone login link(s): open one once per device; it sets a cookie."""
+    if headless_note():
+        core.die(headless_note())
     try:
         links, bases, tok, ours = login_links()
     except (OSError, ValueError):
@@ -98,6 +109,8 @@ def cmd_doctor(_):
         print(f"  {tui.paint('·', 'dim')} {tui.paint(text, 'dim')}" if fancy else f"[info] {text}")
 
     gateway = core.trunk_only()   # runs no sessions: needs neither tmux nor claude
+    if headless_note():
+        info(headless_note() + " (`grovy config` changes its settings from here)")
     check("python >= 3.11", sys.version_info >= (3, 11), sys.version.split()[0])
     if gateway:
         info("trunk-only: no sessions of its own, so no tmux or claude needed")

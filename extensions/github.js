@@ -472,7 +472,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
           "servers, but CLAUDE.md-style instructions are still read, as your own. Start it anyway?");
         return ok ? askClaude(b, r.risky) : null;   // the yes covers exactly this list
       }
-      const left = r.left && r.left.length ? ` (${r.left.join(", ")} is still working: it closes once it's done.)` : "";
+      const left = r.left && r.left.length ? ` (${r.left.map(here).join(", ")} is still working: it closes once it's done.)` : "";
       await reload({text: `${here(r.started)} is reviewing #${number}: open it from here, or wait for its draft below.` + left, tone: "ok"});
     }
 
