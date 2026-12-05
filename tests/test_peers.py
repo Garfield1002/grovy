@@ -359,7 +359,7 @@ class TestPeerLink(PeerLink):
         self.assertIn("pc is offline", d["error"])
         self.assertIn("is `grovy peer tunnel` running on pc?", d["error"])
         code, d = self.post("/api/sessions/pc:a/prompts", {"text": "x"})
-        self.assertEqual(code, 502)
+        self.assertEqual(code, 503)
         self.assertTrue(any(json.loads(m).get("session") is None for m in q))   # phones re-fetch everything
         # while the link is down a permission request opens: after reconnecting the hub notifies it
         a, b = socket.socketpair()
@@ -441,6 +441,54 @@ class TestPeerLink(PeerLink):
         self.assertEqual(code, 403)   # a navigation can't reach a peer's plugin either
         code, body, _ = self.req("/api/x/git/graph?session=pc%3Aa", headers={"X-Grovy": "1"})
         self.assertIn(b"pc: plugins", body)   # answered by the peer (its plugins aren't loaded in this test)
+
+    def test_side_question_reaches_the_peer(self):
+        asked = []
+        self.peer.ask_side = lambda n, q: (asked.append((n, q)) or (200, {"id": "x"}))
+        code, d = self.post("/api/sessions/pc:a/side", {"question": "why?"})
+        self.assertEqual((code, d), (200, {"id": "x"}))
+        self.assertEqual(asked, [("a", "why?")])
+
+    def test_plugin_routes_get_a_longer_timeout_than_the_core_api(self):
+        class Slow:
+            def handle(self, method, plugin, path, query, body):
+                time.sleep(0.8)
+                return 200, {"ok": True}
+        self.peer.plugins = Slow()
+        self.peer.ask_side = lambda n, q: (time.sleep(0.8) or (200, {"ok": True}))
+        with mock.patch.object(peers, "REQUEST_TIMEOUT", 0.3), mock.patch.object(peers, "PLUGIN_TIMEOUT", 3):
+            code, d = self.post("/api/x/slow/go", {"session": "pc:a"})
+            self.assertEqual((code, d), (200, {"ok": True}))
+            code, d = self.post("/api/sessions/pc:a/side", {"question": "q"})
+            self.assertEqual(code, 502, d)
+
+    def test_a_post_to_an_offline_peer_fails_at_once(self):
+        self.fwd.stop()
+        self.assertTrue(wait_for(lambda: self.pc().status()["state"] == "offline"))
+        t = time.time()
+        code, d = self.post("/api/sessions/pc:a/prompts", {"text": "x"})
+        self.assertEqual((code, d), (503, {"error": "pc is offline"}))
+        self.assertLess(time.time() - t, 2)
+        code, body, _ = self.req("/p/pc:" + "a" * 32)
+        self.assertEqual(code, 503)
+        self.assertIn(b"pc is offline", body)
+
+    def test_problems_with_peers_json_reach_the_page(self):
+        self.hub.peers.problems = ["peers.json is readable by others"]
+        code, d = self.get("/api/sessions")
+        self.assertEqual(d["problems"], ["peers.json is readable by others"])
+        with mock.patch.object(self.hub.peers, "peers", {}):   # a refused file leaves no peer at all
+            code, d = self.get("/api/sessions")
+        self.assertEqual((d["peers"], d["problems"]), ([], ["peers.json is readable by others"]))
+
+    def test_a_stale_peer_is_still_asked(self):
+        pc = self.pc()
+        with pc.lock:
+            pc.state = "stale"   # its stream is up, only the lists fail: an action may still get through
+        with mock.patch.object(pc, "call", return_value=(200, {"status": "interrupted"})) as call:
+            code, d = self.post("/api/sessions/pc:a/interrupt", {})
+        self.assertEqual((code, d), (200, {"status": "interrupted"}))
+        self.assertTrue(call.called)
 
     def test_wrong_token_is_a_readable_error(self):
         conf = {"pc": {"socket": self.sock, "token": "wrong-token-123456", "tls": False}}
@@ -800,6 +848,13 @@ class TestHostilePeer(PeerLink):
              "pages": {self.EVIL: {"version": 1}, self.HX: {"version": 1, "share": self.EVIL}}}
         d.update(over)
         return d
+
+    def test_non_list_side_questions_never_reach_the_page(self):   # the page runs `for (const q of d.side || [])`
+        with mock.patch.object(self.pc(), "call", return_value=(200, self.detail(side={"x": 1}))):
+            code, d = self.get("/api/sessions/pc:a")
+        self.assertEqual((code, d["side"]), (200, []))
+        with mock.patch.object(self.pc(), "call", return_value=(200, self.detail(side=[3, {"id": self.HX}]))):
+            self.assertEqual(self.get("/api/sessions/pc:a")[1]["side"], [{"id": self.HX}])
 
     def test_hostile_ids_are_dropped(self):
         with mock.patch.object(self.pc(), "call", return_value=(200, self.detail())):

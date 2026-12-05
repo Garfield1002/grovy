@@ -47,6 +47,7 @@ PEER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,15}")    # short: it is part of ever
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{8,256}")   # what goes into the Authorization header: no spaces, no CR LF
 SOCK_MAX = 100        # AF_UNIX paths are limited to 108 bytes (less on some systems)
 REQUEST_TIMEOUT = 20  # seconds for one proxied request
+PLUGIN_TIMEOUT = 35   # a plugin route (git push, overleaf, github) may run 25-30 s on its own side
 STREAM_TIMEOUT = 45   # the peer's event stream pings every 15s: this much silence means the link is dead
 ANSWER_MAX = 16 * 1024 * 1024
 BACKOFF_MAX = 30
@@ -240,9 +241,9 @@ class Peer:
             seen = self.last_seen
         return f"{self.name} is offline (last seen {ago(seen)}): {reason(e, self.name)}"
 
-    def open(self, method, path, body=None, headers=None, timeout=REQUEST_TIMEOUT):
+    def open(self, method, path, body=None, headers=None, timeout=None):
         """Send a request; returns (connection, response) for the caller to read and close. Raises PeerError."""
-        c = self.connection(timeout)
+        c = self.connection(timeout or REQUEST_TIMEOUT)
         try:
             c.request(method, path, body=body, headers=self.headers(headers))
             r = c.getresponse()
@@ -252,9 +253,9 @@ class Peer:
         self.seen()
         return c, r
 
-    def request(self, method, path, body=None, headers=None, limit=ANSWER_MAX):
+    def request(self, method, path, body=None, headers=None, limit=ANSWER_MAX, timeout=None):
         """(status, content type, body bytes). Raises PeerError."""
-        c, r = self.open(method, path, body, headers)
+        c, r = self.open(method, path, body, headers, timeout)
         try:
             data = r.read(limit + 1)
         except (OSError, http.client.HTTPException) as e:
@@ -265,7 +266,7 @@ class Peer:
             raise PeerError(f"{self.name} answered with more than {limit // (1024 * 1024)} MB")
         return r.status, (r.getheader("Content-Type") or "").split(";")[0].strip(), data
 
-    def call(self, method, path, body=None, headers=None):
+    def call(self, method, path, body=None, headers=None, timeout=None):
         """A JSON API call: (status, dict). A refused login becomes a 502 the phone can read (never a 401, which
         would look like the phone's own login failing). Raises PeerError."""
         data = None
@@ -273,7 +274,7 @@ class Peer:
         if body is not None:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
-        code, ctype, raw = self.request(method, path, data, h)
+        code, ctype, raw = self.request(method, path, data, h, timeout=timeout)
         try:
             obj = json.loads(raw)
         except ValueError:
@@ -715,6 +716,7 @@ def rewrite_detail(peer, d):
     pg = d.get("pages") if isinstance(d.get("pages"), dict) else {}
     d["pages"] = {join(peer, k): v for k, v in ((k, rewrite_page(peer, v)) for k, v in pg.items() if is_id(k))
                   if v is not None}
+    d["side"] = [q for q in _list(d.get("side")) if isinstance(q, dict) and is_id(q.get("id"))]   # the page iterates it
     d.pop("now", None)   # timestamps are the peer's; the phone keeps the hub's clock (clocks assumed in sync)
     return d
 
@@ -777,7 +779,7 @@ PAGE_GET = re.compile(r"/p/([^/]+)")
 SHARED_GET = re.compile(r"/s/([^/]+)")
 XFILE_GET = re.compile(r"/xfile/([^/]+)")
 PLUGIN = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")
-SESSION_POST = re.compile(r"/api/sessions/([^/]+)/(prompts|rename|restart|resume|kill|forget|interrupt)")
+SESSION_POST = re.compile(r"/api/sessions/([^/]+)/(prompts|rename|restart|resume|kill|forget|interrupt|side)")
 ISSUE_POST = re.compile(r"/api/issues/([^/]+)/(finish|rebase|discard)")
 ID_POST = re.compile(r"/api/(permissions/([^/]+)/(?:decision|choose)|prompts/([^/]+)/cancel|pages/([^/]+)/(?:share|delete))")
 UPLOAD = re.compile(r"/api/sessions/([^/]+)/attachments")
@@ -891,9 +893,13 @@ class Peers:
             q = [(k, session if k == "session" else v) for k, v in q]
         return ("?" + urlencode(q)) if q else ""
 
-    def _json(self, p, method, path, body=None, rewrite=None, headers=None):
+    def _json(self, p, method, path, body=None, rewrite=None, headers=None, timeout=None):
+        # Its event stream is down: fail at once (nothing is queued, waiting 20 s helps nobody). A stale or connecting
+        # peer is still tried: its stream is up, and an Allow or an Interrupt may well get through.
+        if method == "POST" and p.state == "offline":
+            return 503, {"error": f"{p.name} is offline"}
         try:
-            code, obj = p.call(method, path, body, headers)
+            code, obj = p.call(method, path, body, headers, timeout)
         except PeerError as e:
             return 502, {"error": str(e)}
         if code == 200 and rewrite:
@@ -959,6 +965,8 @@ class Peers:
             t = self.target(m.group(1), _is_id)
             if not t:
                 return None
+            if t[0].state == "offline":   # not "deleted": the machine is just unreachable
+                return "raw", 503, "text/plain", f"{t[0].name} is offline.".encode(), []
             code, ctype, data = self._raw(t[0], "GET", f"/p/{t[1]}")
             if code != 200 or ctype != "text/html":
                 return "raw", 404, "text/plain", b"This page was deleted.", []
@@ -985,7 +993,7 @@ class Peers:
             if not xgrovy:   # as for the hub's own plugin routes: a tapped link or a navigation can't add it
                 raise Answer(403, "plugin routes are for grovy.api() (X-Grovy header missing)")
             return ("json",) + self._json(t[0], "GET", f"/api/x/{m.group(1)}/{m.group(2)}"
-                                          + self.query(query, session=t[1]))
+                                          + self.query(query, session=t[1]), timeout=PLUGIN_TIMEOUT)
         return None
 
     def shared(self, path):
@@ -1063,7 +1071,7 @@ class Peers:
             t = self.target(quote(body["session"]), core.valid_name)
             if not t:
                 return None
-            return self._json(t[0], "POST", path, dict(body, session=t[1]), headers=headers)
+            return self._json(t[0], "POST", path, dict(body, session=t[1]), headers=headers, timeout=PLUGIN_TIMEOUT)
         return None
 
     def upload_target(self, path):

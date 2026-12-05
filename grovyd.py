@@ -586,10 +586,12 @@ class Http(http.server.BaseHTTPRequestHandler):
                 extra += self._cookies(self.server.token)
             return self._send(200, index, "text/html", extra)
         if path == "/api/sessions":
-            if store.peers:   # other machines' sessions too, and whether each is reachable
+            if store.peers or (store.peers is not None and store.peers.problems):   # other machines' sessions too,
+                # whether each is reachable, and what is wrong with peers.json (it may leave no peer at all)
+                st = store.peers.status()
                 return self._send(200, {"sessions": store.peers.merge_sessions(store.list_sessions()), "now": time.time(),
                                         "host": socket.gethostname().split(".")[0],
-                                        "peers": store.peers.status()["peers"], **TRUNK_FLAG})
+                                        "peers": st["peers"], "problems": st["problems"], **TRUNK_FLAG})
             return self._send(200, {"sessions": store.list_sessions(), "now": time.time(), **TRUNK_FLAG})
         if path == "/api/permissions":
             return self._send(200, {"permissions": store.permissions()})

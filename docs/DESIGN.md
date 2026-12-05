@@ -1898,7 +1898,8 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   `grovyd.TRUNK_HIDDEN`) aren't sent to a gateway's page, so they're not in ⚙ → Extensions either; settings aren't passed on to
   the machines. The page gets `<meta name="grovy-trunk-only">` and `grovy.trunkOnly`: ⚙ → Model and GitHub's inbox (⚙ →
   GitHub pull requests, Alt+G) are hidden there (the model setting and `gh` are the machine's own); ⋯ → GitHub on a
-  runner's session is proxied as before.
+  runner's session is proxied as before. ⚙ → Help leaves out the topics about hidden features (the issue loop), and
+  ⚙ → Notifications' HTTPS hint says "this gateway's computer".
 * **Plugins.** Only the built-in `push` is loaded (`Plugins(only=("push",))`), never the user's own folder: they act on
   local sessions. Push still gets the notifications peers send up.
 * **Cost.** Measured (Python 3.14, fresh state): about 32 MB RSS and 4 threads, against 34 MB and 6 for a full daemon with
@@ -1985,11 +1986,22 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   "needs input in terminal" at best. The page doesn't pretend to handle them.
 * Events emitted while the daemon is down are not replayed.
 * **Peers** (other machines, see "Other machines"):
+  * `/btw` (`POST .../side`) is proxied like the other session verbs (`SESSION_POST`), on a mixed trunk and a gateway.
   * ＋ → New issue and ＋ → New project work on the hub only (an issue session that already exists on a peer can be
     finished or discarded from the hub). ⚙ Settings (Extensions, Theme, the login link), `custom.css`/`custom.js` are the hub's.
   * The hub's plugins see peers' sessions only through `notify`; `grovy.on("event")`,
     `grovy.on("state")`, `grovy.sessions()`, `grovy.session()` and `grovy.send()` cover local sessions only. The hub's
-    `grovy` command (`ls`, `attach`, `logs`, `kill`, ...) is local too: the terminal of a peer's session is on the peer.
+    `grovy` command reaches a peer's sessions as `grovy attach|logs|kill|resume|forget|rename|new pc:NAME` and `grovy ls`
+    (`grovylib/remote.py`, straight through the peer's socket; `attach` needs the peer's terminal consent); the
+    session-side tools (`x`, `page`, ...) are local.
+  * A POST to an `offline` peer (its event stream is down) is answered at once with `503 "NAME is offline"` instead of
+    waiting `REQUEST_TIMEOUT` (20 s); nothing is queued. A `stale` or `connecting` peer is still tried (its stream is up:
+    an Allow or an Interrupt may get through), as are GETs. A peer's page (`/p/pc:ID`) of an offline peer is a
+    `503 "NAME is offline."`, not "This page was deleted.".
+  * A proxied plugin route (`/api/x/...?session=pc:...`) gets `PLUGIN_TIMEOUT` (35 s), above the 25-30 s the plugins allow
+    themselves (git push, GitHub, Overleaf); the core API keeps 20 s.
+  * `GET /api/sessions` carries `problems` (what is wrong with `peers.json`: unreadable, group/world-readable, bad entries)
+    next to `peers`, whenever the file had any; the page shows them as warning lines in the list and the new-session sheet.
   * Notifications sent while the link is down are lost; on reconnect only "needs you" is made up for (from the peer's
     state). A "finished" or "failed" during the gap shows in the list, not as a notification.
   * Timestamps are the peer's: the clocks are assumed in sync (NTP). The phone keeps the hub's clock offset.

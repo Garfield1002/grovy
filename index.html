@@ -965,7 +965,8 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
 
 let showAllPages = false;
 // The session list: the home screen on a phone, the sidebar on a wide screen (the same cards in both).
-function listNodes(sessions, all, machines) {
+const problemNodes = problems => (problems || []).map(t => h("div", {class: "warnline"}, "peers.json: " + t));
+function listNodes(sessions, all, machines, problems) {
   const down = (machines || []).filter(m => m.state !== "online").map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
     m.state === "offline" ? `${m.name} is offline (last seen ${m.last_seen ? ago(m.last_seen) + (ago(m.last_seen) === "now" ? "" : " ago") : "never"})`
       + (m.error ? `: ${m.error}` : "") : m.state === "stale" ? `${m.name} isn't answering: ${m.error || "?"}`
@@ -976,7 +977,7 @@ function listNodes(sessions, all, machines) {
     all.length > shown.length ? h("button", {class: "earlier", onclick: () => { showAllPages = true; refresh(); refreshSide(true); }},
       `Show all ${all.length} pages`) : null] : [];
   const dead = sessions.filter(s => s.state === "exited").map(s => s.name);
-  return [...down, ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
+  return [...down, ...problemNodes(problems), ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
     : [h("div", {class: "empty"}, "No sessions yet. Tap ＋ to start one.")]),
     ...(dead.length > 1 ? [h("button", {class: "earlier", onclick: () => removeSessions(dead)}, `Remove all ${dead.length} ended sessions`)] : []),
     ...pageSection.flat().filter(Boolean)];
@@ -988,7 +989,7 @@ async function renderList() {
     paint(main, h("div", {class: "empty pick", "data-fk": "pick"}, "Pick a session, or start one with ＋."));
     return;
   }
-  const [{sessions, now: srv, peers: machines}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   if (view !== null) return;
   pages = Object.fromEntries(all.map(p => [p.id, p]));
@@ -996,7 +997,7 @@ async function renderList() {
   else if (viewing && (pages[viewing.id].version !== viewing.version || pages[viewing.id].share !== viewing.share))
     openPage(viewing.id);
   document.title = "grovy" + (sessions.some(s => s.pending_permissions || s.state === "needs_input") ? " (!)" : "");
-  paint(main, ...listNodes(sessions, all, machines));
+  paint(main, ...listNodes(sessions, all, machines, problems));
 }
 
 async function removeSessions(names) {
@@ -2711,14 +2712,15 @@ function palette() {
 }
 
 async function newSession(state = {}) {
-  let folders = [], taken = new Set(), machines = [], host = "", trunkOnly = false;
+  let folders = [], taken = new Set(), machines = [], problems = [], host = "", trunkOnly = false;
   const machine = state.machine || null;   // null: this machine; else a peer's name (its sessions are "pc:NAME")
   const on = machine ? "peer=" + encodeURIComponent(machine) : "";
   try {
     const all = await api("/api/sessions");
-    machines = all.peers || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
+    machines = all.peers || []; problems = all.problems || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
     if (all.trunk_only && !machine) {   // a trunk-only grovy has no sessions of its own: start one on a connected machine
-      if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner).");
+      if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner)."
+        + problems.map(t => " peers.json: " + t).join(""));
       return newSession({...state, machine: (machines.find(m => m.state === "online") || machines[0]).name});
     }
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
@@ -2794,10 +2796,10 @@ async function newSession(state = {}) {
   };
   valid(); if (picked) loadConvs();
   const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m}); };
-  const where = machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
+  const where = [...problemNodes(problems), ...(machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
     trunkOnly ? null : h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
-      m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
+      m.name + (m.state === "online" ? "" : " (offline)"))))] : [])];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
     h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
     startNote, convs,
@@ -2950,7 +2952,7 @@ function refreshSide(now = false) {
   sideTimer = setTimeout(() => { sideTimer = null; renderSide().catch(() => {}); }, now ? 0 : 400);
 }
 async function renderSide() {
-  const [{sessions, now: srv, peers: machines}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   sideList = orderSessions(sessions).map(([s]) => s); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
   if (!wide.matches) return;
@@ -2959,7 +2961,7 @@ async function renderSide() {
     document.title = "grovy" + (sessions.some(s => s.pending_permissions || s.state === "needs_input") ? " (!)" : "");
   }
   syncViewer();
-  paint($("slist"), ...listNodes(sessions, all, machines));
+  paint($("slist"), ...listNodes(sessions, all, machines, problems));
 }
 function markSide() {   // highlight the open session at once, before the next fetch
   for (const r of $("slist").children) {

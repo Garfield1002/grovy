@@ -12,7 +12,8 @@ grovy.extension("push", grovy => {
                   : Promise.resolve(null);
 
   function why() {
-    if (!window.isSecureContext) return "Notifications need grovy over HTTPS. On the computer: grovy tls init, then " +
+    if (!window.isSecureContext) return "Notifications need grovy over HTTPS. On " + (grovy.trunkOnly ? "this gateway's computer" : "the computer") +
+      ": grovy tls init, then " +
       "install its certificate on this device (it says how).";
     const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
     if (ios) return "On iPhone, notifications only work in grovy opened from the home screen: Share → Add to Home " +

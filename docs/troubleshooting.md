@@ -12,5 +12,6 @@
 | "killed by the out-of-memory killer" | the computer ran out of memory, usually because of a big job; Resume continues. Start heavy jobs with a cap, e.g. `systemd-run --user --scope -p MemoryMax=40G …` |
 | "state unknown" | Claude did something the page couldn't follow (e.g. you answered in the terminal); the next send asks first |
 | "pc is offline: no tunnel" | on the PC, check that `grovy peer tunnel HUB` runs and what it prints; `grovy peer ls` on the hub |
+| a "peers.json: …" line in the session list | the hub's `~/.config/grovy/peers.json` is refused or has a bad entry: fix what the line says (often `chmod 600` it) |
 | `grovy peer tunnel` says "remote port forwarding failed" | the hub's sshd forbids it (`AllowStreamLocalForwarding`), or the socket path is wrong: compare with `grovy peer ls` on the hub |
 | anything else | `grovy doctor`, then `journalctl --user -u grovy` |
