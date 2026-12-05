@@ -720,6 +720,16 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
         self.assertEqual(r["fetched"], ["/api/issues/attachments?peer=pc"])
         self.assertEqual(r["thumb"], "/api/attachments/pc%3Aissue-ab12/20240101-0000-aa-a.png")
 
+    def test_a_local_issue_reads_its_thumbnail_here_even_while_a_peers_session_is_open(self):
+        """The thumbnail follows the issue's machine, not the viewed session's (attUrl would prefix the viewed pc:)."""
+        r = self.run_issues(r"""
+(async () => {
+  defMachine = null;
+  await newIssue();
+  console.log(JSON.stringify({thumb: pbOpts.thumb ? pbOpts.thumb("/x/issue-ab12/a.png") : null}));
+})();""")
+        self.assertEqual(r["thumb"], "/api/attachments/issue-ab12/a.png")
+
     def test_new_issue_starts_from_the_prompt_box(self):
         """The form uses grovy.promptBox, Start is gated on it, Ctrl/Cmd+Enter (the box's onSubmit) starts the issue,
         and the issue text is the box's outgoingText — so attachments ride along as "Attached:" lines, exactly as a

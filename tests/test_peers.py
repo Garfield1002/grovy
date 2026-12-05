@@ -1390,7 +1390,15 @@ class TestHostilePeer(PeerLink):
             code, d = self.get("/api/sessions/pc:a")
         self.assertEqual((code, d["side"]), (200, []))
         with mock.patch.object(self.pc(), "call", return_value=(200, self.detail(side=[3, {"id": self.HX}]))):
-            self.assertEqual(self.get("/api/sessions/pc:a")[1]["side"], [{"id": self.HX}])
+            self.assertEqual(self.get("/api/sessions/pc:a")[1]["side"], [
+                {"id": self.HX, "status": "failed", "question": "", "answer": None, "error": None, "created": None}])
+
+    def test_side_question_fields_are_checked_one_by_one(self):   # the page runs md(q.answer) and h(.., q.question)
+        bad = {"id": self.HX, "status": "done", "question": {"x": 1}, "answer": ["a"], "error": 5,
+               "created": "soon", "session": "a", "extra": "<script>"}
+        with mock.patch.object(self.pc(), "call", return_value=(200, self.detail(side=[bad]))):
+            self.assertEqual(self.get("/api/sessions/pc:a")[1]["side"], [
+                {"id": self.HX, "status": "done", "question": "", "answer": None, "error": None, "created": None}])
 
     def test_hostile_ids_are_dropped(self):
         with mock.patch.object(self.pc(), "call", return_value=(200, self.detail())):

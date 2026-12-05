@@ -63,8 +63,8 @@ grovy.extension("issues", grovy => {
         if (!r.ok) throw new Error(j.error || r.statusText);
         return {path: j.path, size: j.size};
       },
-      thumb: machine ? p => { const [d, f] = p.split("/").slice(-2); return `/api/attachments/${encodeURIComponent(machine + ":" + d)}/${encodeURIComponent(f)}`; }
-                     : undefined,   // a graft's staged file is on the graft
+      // the staged file is on the issue's machine (not the viewed session's): a graft's on the graft, this computer's here
+      thumb: p => { const [d, f] = p.split("/").slice(-2); return `/api/attachments/${encodeURIComponent((machine ? machine + ":" : "") + d)}/${encodeURIComponent(f)}`; },
       onInput: () => valid(), onAttachments: () => valid(),
       onSubmit: () => { if (!start.disabled) start.click(); },
     });

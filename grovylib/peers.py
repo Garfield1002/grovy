@@ -656,6 +656,12 @@ def _id(peer, v):
     return join(peer, v) if is_id(v) else None
 
 
+def _side(q):
+    """A /btw side question as the page draws it (sideNode): only these fields, each of its type."""
+    return {"id": q["id"], "status": _str(q.get("status")) or "failed", "question": _str(q.get("question")) or "",
+            "answer": _str(q.get("answer")), "error": _str(q.get("error")), "created": _finite(q.get("created"))}
+
+
 def _list(v):
     return v if isinstance(v, list) else []
 
@@ -767,7 +773,7 @@ def rewrite_detail(peer, d):
     pg = d.get("pages") if isinstance(d.get("pages"), dict) else {}
     d["pages"] = {join(peer, k): v for k, v in ((k, rewrite_page(peer, v)) for k, v in pg.items() if is_id(k))
                   if v is not None}
-    d["side"] = [q for q in _list(d.get("side")) if isinstance(q, dict) and is_id(q.get("id"))]   # the page iterates it
+    d["side"] = [_side(q) for q in _list(d.get("side")) if isinstance(q, dict) and is_id(q.get("id"))]   # the page iterates it
     d.pop("now", None)   # timestamps are the peer's; the phone keeps the hub's clock (clocks assumed in sync)
     return d
 
