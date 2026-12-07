@@ -732,7 +732,8 @@ must not get its command run without Claude's trust dialog. Sessions started bef
 their next start.
 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
-and does one write: pushing the current branch when the user asks (below).
+and does three writes, each only when the user taps it: pushing the current branch, fetching, and fast-forwarding the
+current branch to its upstream (below).
 The built-in extension `extensions/git.js` uses it:
 * ⋯ → Git: a graph of recent commits (all branches, or one), with the current branch, its upstream (ahead/behind) and
   the number of changed files, and a link to the remote's web page when there is one (the remote the branch tracks,
@@ -743,7 +744,8 @@ The built-in extension `extensions/git.js` uses it:
   (list items, code blocks, headings and trailers such as `Co-Authored-By:` keep their own lines), since markdown
   here keeps line breaks and a phone would break each line twice. "Ask Claude about it" puts the commit in the message box.
 * On a wide screen (≥1000px), a chip in the top bar (`slot("header")`) says how HEAD relates to `origin/HEAD`, as of
-  the last fetch (`GET /api/x/git/ahead`): `↑3 ↓1 origin/main`, or `= origin/main`; tap it for the graph. Without
+  the last fetch (`GET /api/x/git/ahead`, which also says when that was: `FETCH_HEAD`'s time, in the tooltip):
+  `↑3 ↓1 origin/main`, or `= origin/main`; tap it for the graph, where Fetch brings it up to date. Without
   `refs/remotes/origin/HEAD` (a repo that was `git init`ed, then given a remote), or when it names a branch that is
   gone (`fetch --prune` after the default branch was renamed), `origin/main`, else `origin/master`, stands in; with
   none of them, or no commit yet, no chip. It is asked when a session opens, at each new Stop (Claude may have
@@ -851,6 +853,24 @@ would. `push.default`, `pushRemote` and refspec configs are not consulted: the e
 branch only, and `push.followTags`/`push.pushOption` are pinned off (`-c`), even the user's own: no tags, and no server
 options (GitLab's `merge_request.merge_when_pipeline_succeeds`) the user didn't confirm. Never `--force` of any kind:
 if the remote moved on, git rejects it and its message is shown (502).
+
+Fetch and Pull (⋯ → Git, `POST /api/x/git/fetch`, `POST /api/x/git/pull`). Nothing fetches by itself, so every count
+above is "as of the last fetch" (a chip showing `= origin/main` while origin had moved on was reported as wrong). The
+header shows **⟳ Fetch · 3d** (with the age of the last fetch) when the repository has a remote; it fetches the current
+branch's remote and `origin` (the chip's), no confirmation (it only writes remote-tracking refs), then redraws. It runs
+with the same command and checks as a push (`SYNC_GIT`: `PUSH_GIT` plus no submodules and no signature checks; the
+repository's own unsafe config refused; a remote that is a folder on this computer refused, since fetching from one
+runs `git-upload-pack` there). The refspec is explicit, `+refs/heads/*:refs/remotes/NAME/*` with `--refmap=` and
+`--prune`: the repository's own `remote.NAME.fetch` (which could map onto a local branch) maps nothing, and only
+`refs/remotes/NAME/` is written. A remote whose name doesn't fit a refspec as it is isn't fetched.
+When the current branch is behind its upstream and has nothing of its own on top (`incoming_n`, the newest 20 as
+`incoming`, `pull_onto`), the header shows **⬇ Pull N commits**: the page lists them (and warns when the working tree has
+changes) and asks first. The request echoes the branch, its commit and the commit it moves to; the plugin refuses (400)
+unless the branch is still checked out there, the upstream still points at that commit, and it is a fast-forward. It
+then runs `merge --ff-only` on that hash: git itself refuses when a changed file would be overwritten. A checkout runs
+smudge filters, so a pull is refused while the repository's own config defines any filter (the user's global ones,
+git-lfs, are theirs); hooks are off. When the branch and its upstream have both moved on, there is no Pull: an
+**Ask Claude to rebase** button puts that request in the message box instead. Push, fetch and pull share one lock.
 
 Unlike the read-only routes, push runs the user's own git config and environment (credential helper, ssh,
 `GIT_SSH_COMMAND`/`GIT_ASKPASS`: that is how it authenticates). The repository's own config is another matter: it may

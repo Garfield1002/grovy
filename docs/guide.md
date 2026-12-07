@@ -96,7 +96,9 @@ normal question in the terminal is still there.
   a link too — tap it to read that file's current contents, or download it. When the current branch has commits that aren't on its
   remote yet, the top says how many, and **⬆ Push N commits** sends them (you see the list first and confirm). A branch
   that was never pushed goes to `origin` under the same name (never onto another branch). It never force-pushes: if
-  someone else pushed meanwhile, it's refused and you pull first. A repository whose own settings could make a push run
+  someone else pushed meanwhile, it's refused and you pull first. **⟳ Fetch** brings the counts up to date (they're
+  as of the last fetch, whose age it shows); when you're behind and have nothing of your own on top, **⬇ Pull N commits**
+  brings them in (you see them first). If both sides moved on, **Ask Claude to rebase** puts that request in the box. A repository whose own settings could make a push run
   a program (or one whose remote is a folder on the same computer) has to be pushed from the terminal; the sheet says why.
 - **Document notes:** ⋯ → Document notes opens a Markdown or LaTeX (`.tex`) file in the session's folder. You highlight
   a passage and leave a comment, reply, or clear it once it's handled. Ask Claude to "review NAME.tex and leave notes"

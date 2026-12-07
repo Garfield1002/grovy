@@ -72,7 +72,7 @@ button.gref { cursor:pointer; background:none; }
 @media (min-width: 1000px) { #sheet.pane .gc-code { border-radius:0; margin:6px -20px 0; } }
 .gg-note { color:var(--mut); font-size:13px; margin:10px 0; } .gg-note.gg-bad { color:var(--bad); white-space:pre-wrap; }
 .gg-note.gg-ok { color:var(--ok); }
-.gg-head .gg-push { font-size:13px; }`);
+.gg-head .gg-push { font-size:13px; } .gg-head .gg-age { color:var(--mut); }`);
 
   // ---- data
   let pluginOff = 0;   // the daemon said the git plugin isn't there: don't ask again before this time (it may be loading)
@@ -219,7 +219,8 @@ button.gref { cursor:pointer; background:none; }
     const what = !d.ahead && !d.behind ? `is at ${d.base}`
       : [d.ahead ? `${plural(d.ahead, "commit")} ahead of` : "", d.behind ? `${plural(d.behind, "commit")} behind` : ""]
         .filter(Boolean).join(" and ") + ` ${d.base}`;
-    topBtn.title = `HEAD (${where}) ${what}, as of the last fetch. Tap for the graph.`;
+    const when = d.fetched ? `the last fetch, ${age(d.fetched)} ago` : "the last fetch";
+    topBtn.title = `HEAD (${where}) ${what}, as of ${when}. Tap for the graph, to fetch, pull or push.`;
     topBtn.setAttribute("aria-label", topBtn.title);
   };
   // grovy.api, not call(): a plugin without this route (an older daemon, a git.py of your own) answers "not found",
@@ -341,6 +342,14 @@ button.gref { cursor:pointer; background:none; }
       count(d) && !d.push_to && d.push_error ? h("span", {title: d.push_error}, `${plural(count(d), "commit")} to push: ${d.push_error}`) : null,
       toPush(d) ? h("button", {class: "chip gg-push", title: `Push to ${d.push_to || "its remote"}`,
         onclick: () => pushNow(session, d, note => showGraph(session, ref, limit, note))}, `⬆ Push ${plural(toPush(d), "commit")}`) : null,
+      d.pull_onto ? h("button", {class: "chip gg-push", title: `Fast-forward ${d.branch} to ${d.pull_from}`,
+        onclick: () => pullNow(session, d, note => showGraph(session, ref, limit, note))}, `⬇ Pull ${plural(d.incoming_n, "commit")}`) : null,
+      d.ahead && d.behind ? h("button", {class: "chip gg-push", title: "Your branch and its upstream both have new commits",
+        onclick: () => { grovy.closeSheet(); grovy.draft(`Rebase ${d.branch} onto ${d.upstream} and check the tests still pass.`); }},
+        "Ask Claude to rebase") : null,
+      d.can_fetch ? h("button", {class: "chip gg-push", title: "Fetch from the remote: the counts here are as of the last fetch",
+        onclick: () => fetchNow(session, note => showGraph(session, ref, limit, note))},
+        "⟳ Fetch", d.fetched ? h("span", {class: "gg-age"}, " · " + age(d.fetched)) : null) : null,
       d.remote && /^https?:\/\//.test(d.remote.url) ? h("a", {class: "gg-remote", href: d.remote.url, target: "_blank",
         rel: "noopener noreferrer", title: d.remote.url}, d.remote.url.replace(/^https?:\/\//, "") + " ↗") : null,
       d.changes ? h("span", {}, `${d.changes} changed file${d.changes > 1 ? "s" : ""}`) : d.changes === 0 ? h("span", {}, "clean") : null,
@@ -355,6 +364,37 @@ button.gref { cursor:pointer; background:none; }
     const more = d.commits.length >= d.limit && limit < 400
       ? h("button", {class: "chip", style: "margin-top:10px", onclick: () => showGraph(session, ref, limit * 2)}, "Show more") : null;
     grovy.sheet(h("h2", {}, "Git"), head, done, h("div", {class: "gg"}, g.node, ...rows), more);
+  }
+
+  // ---- fetch (remote-tracking refs only) and pull (a fast-forward to the upstream, as the user saw it)
+  async function fetchNow(session, back) {
+    const working = h("p", {class: "gg-note"}, "Fetching…");
+    grovy.sheet(h("h2", {}, "Git"), working);
+    let r;
+    try { r = await call("fetch", {session}); }
+    catch (e) {
+      return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, "Fetch failed: " + e.message),
+        h("button", {class: "chip", onclick: () => back()}, "Back to Git"));
+    }
+    if (!r.repo) return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, noRepo(r)));
+    if (working.isConnected) back(`Fetched ${r.remotes.join(" and ")}.`);
+  }
+  async function pullNow(session, d, back) {
+    const n = d.incoming_n, list = d.incoming || [];
+    const msg = `Fast-forward ${d.branch} to ${d.pull_from} (${plural(n, "commit")})?`
+      + (d.changes ? `\nThe working tree has ${plural(d.changes, "changed file")}: git refuses if the pull would overwrite one.` : "")
+      + "\n\n" + list.map(c => `• ${short(c.h)} ${c.s}`).join("\n") + (n > list.length ? `\n…and ${n - list.length} more` : "");
+    if (!await grovy.ask(msg, "Pull")) return back();
+    const working = h("p", {class: "gg-note"}, "Pulling…");
+    grovy.sheet(h("h2", {}, "Git"), working);
+    let r;
+    try { r = await call("pull", {session, branch: d.branch, head: d.head, onto: d.pull_onto}); }
+    catch (e) {
+      return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, "Pull failed: " + e.message),
+        h("button", {class: "chip", onclick: () => back()}, "Back to Git"));
+    }
+    if (!r.repo) return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, noRepo(r)));
+    if (working.isConnected) back(`Pulled ${plural(n, "commit")} from ${d.pull_from}.`);
   }
 
   // ---- push: the current branch's commits that aren't on its remote yet (as of the last fetch)

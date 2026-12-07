@@ -1,6 +1,7 @@
 """grovy's built-in git plugin: read-only answers about the git repository a session works in, for extensions/git.js
 (the ⋯ → Git graph, and branch names and commit hashes in Claude's replies turned into links), and one write: pushing
-the current branch's commits, when the user taps Push and confirms.
+the current branch's commits, when the user taps Push and confirms; fetching, when they tap Fetch; and fast-forwarding
+the current branch to its upstream, when they tap Pull and confirm.
 
 Routes (behind grovy's login, called with grovy.api() from the page):
     POST /api/x/git/resolve  {session, names: [..]}  -> which names are branches, tags, commits or files of that repo
@@ -10,13 +11,15 @@ Routes (behind grovy's login, called with grovy.api() from the page):
     GET  /api/x/git/file?session=S&path=P            -> the current contents of a file in that repo (capped)
     POST /api/x/git/push     {session, branch, head}  -> push that branch (at that commit) to its upstream, or to the
                                                         remote with the same name and set it as upstream; never forced
+    POST /api/x/git/fetch    {session}                -> fetch the branch's remote and origin (remote-tracking refs only)
+    POST /api/x/git/pull     {session, branch, head, onto} -> fast-forward that branch to its upstream, at that commit
 
 Safety (docs/DESIGN.md, "Git", has the reasons): git only runs in the folder Claude last reported working in, never a
 path from the request, with argument arrays. A ref from the request is used only if it is one of the repo's own ref
 names, and a hash only if it is hexadecimal; both come after --end-of-options. That folder may hold a hostile repo:
 nothing its config names is run (pager, fsmonitor, diff and textconv drivers, gpg, lazy fetch, its own clean filters).
 Each command has a deadline that kills its whole process group, and its output is capped.
-Push is the exception: it runs the user's own git config (credential helper, ssh), like plugins/overleaf.py, since
+Push, fetch and pull are the exception: they run the user's own git config (credential helper, ssh), like plugins/overleaf.py, since
 that is how it authenticates, but no repository hooks, and only after the user confirmed exactly that branch and commit.
 A plugin of your own named git.py (~/.config/grovy/plugins/) replaces this one.
 """
@@ -148,6 +151,13 @@ PUSH_GIT = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "color.ui=f
             "-c", "push.followTags=false", "-c", "push.pushOption="]   # one branch, and nothing asked of the server
 
 
+# Fetch and pull: the same, plus no submodules fetched or checked out along (each has a config of its own) and no
+# signature checks (gpg.program).
+SYNC_GIT = PUSH_GIT + ["-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false",
+                       "-c", "merge.verifySignatures=false"]
+REMOTE_RE = re.compile(r"[A-Za-z0-9][\w.-]{0,99}")   # a remote name that can go in a refspec as it is
+
+
 def _push_env():
     """The daemon's environment minus what points git at another repository; GIT_SSH_COMMAND, GIT_ASKPASS and the like
     stay (they may be how the user authenticates)."""
@@ -222,15 +232,15 @@ PUSH_UNSAFE_RE = re.compile(r"(core\.(sshcommand|askpass|gitproxy)|credential\..
                             r"|remote\..*\.(receivepack|uploadpack|vcs|proxy|pushurl|proxyauthmethod))")
 
 
-def push_safety(cwd):
+def push_safety(cwd, what="push"):
     """Raise BadRequest if the repository's own config sets anything in PUSH_UNSAFE_RE. -z: "scope\0key\nvalue\0".
     Read with the push's own command and environment, so it sees the config the push will (GIT_CONFIG_GLOBAL too)."""
     found = git(cwd, "config", "-z", "--show-scope", "--list", prefix=PUSH_GIT, env=_push_env()).split("\0")
     for scope, entry in zip(found[0:-1:2], found[1::2]):
         key = entry.split("\n", 1)[0].lower()
         if scope not in ("global", "system", "command") and PUSH_UNSAFE_RE.fullmatch(key):
-            raise BadRequest(f"the repository's own config sets {scrub_urls(key)[:80]}, which a push could run or "
-                             "redirect: push from the terminal")
+            raise BadRequest(f"the repository's own config sets {scrub_urls(key)[:80]}, which a {what} could run or "
+                             f"redirect: {what} from the terminal")
 
 
 def local_url(url):
@@ -418,6 +428,56 @@ def push_state(cwd, branch, local):
     return st
 
 
+def repo_filters(cwd):
+    """Whether the repository's own config (local or worktree scope) defines a filter, whose clean or smudge command
+    `git status` or a checkout would run. -z: "scope\0key\nvalue\0" per entry; only the scopes are looked at."""
+    found = git(cwd, "config", "-z", "--show-scope", "--get-regexp", r"^filter\.", ok=(0, 1)).split("\0")
+    return any(scope not in ("global", "system") for scope in found[0:-1:2])
+
+
+def fetched_at(cwd):
+    """When this repository last fetched (FETCH_HEAD's time, epoch seconds), or None."""
+    try:
+        path = git(cwd, "rev-parse", "--git-path", "FETCH_HEAD").strip()
+        return int(os.stat(os.path.join(cwd, path)).st_mtime) if path else None
+    except (GitError, OSError):
+        return None
+
+
+def fetch_remotes(cwd, branch):
+    """The remotes Fetch updates: the current branch's (its upstream), and origin (the top bar's chip compares with
+    origin's default branch). Only names that fit a refspec as they are."""
+    names = [n for n in git(cwd, "remote").split("\n") if n]
+    tracked = git(cwd, "config", "--get", f"branch.{branch}.remote", ok=(0, 1)).strip() if branch else ""
+    return [n for n in dict.fromkeys((tracked, "origin")) if n in names and REMOTE_RE.fullmatch(n)]
+
+
+def can_fetch(cwd, branch):
+    try:
+        return bool(fetch_remotes(cwd, branch))
+    except GitError:
+        return False
+
+
+def pull_state(cwd, branch, local):
+    """What the page needs for its Pull button: when the current branch is behind its upstream (as of the last fetch)
+    and has nothing of its own on top, the commits a fast-forward would bring (`incoming`, newest OUTGOING_MAX),
+    how many (`incoming_n`) and the commit it would move to (`pull_onto`). {} otherwise, or when git fails."""
+    if not local or not local.get("upstream"):
+        return {}
+    try:
+        up = upstream_ref(cwd, branch)
+        ahead, behind = ahead_behind(cwd, branch)
+        if not up or ahead != 0 or not behind:
+            return {}
+        onto = git(cwd, "rev-parse", "--verify", "--end-of-options", up + "^{commit}").strip()
+        return {"incoming_n": behind, "pull_onto": onto, "pull_from": local["upstream"],
+                "incoming": parse_log(git(cwd, "log", "-z", f"--max-count={OUTGOING_MAX}", LOG_FORMAT,
+                                          f"refs/heads/{branch}..{up}", "--"))}
+    except GitError:
+        return {}
+
+
 def changes(cwd):
     """Files changed in the working tree (untracked included), or None: when git status fails or is too slow, or when
     the repository's own config defines a filter. git status runs the clean filter of files whose attributes name one,
@@ -428,9 +488,7 @@ def changes(cwd):
     if OLD_GIT:
         return None
     try:
-        # -z: "scope\0key\nvalue\0" per entry; only the scopes are looked at, so no name can confuse the parsing
-        found = git(cwd, "config", "-z", "--show-scope", "--get-regexp", r"^filter\.", ok=(0, 1)).split("\0")
-        if any(scope not in ("global", "system") for scope in found[0:-1:2]):
+        if repo_filters(cwd):
             return None
         out = git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=all")
     except GitError:
@@ -640,6 +698,8 @@ def setup(grovy):
                 "track": track(cwd, f"refs/heads/{branch}") if local and local.get("upstream") else None,
                 # skipped, like the changed-file count, when the rest already took long (the route has 30s)
                 **(push_state(cwd, branch, local) if time.monotonic() - started < TIMEOUT else {}),
+                **(pull_state(cwd, branch, local) if time.monotonic() - started < TIMEOUT else {}),
+                "can_fetch": can_fetch(cwd, branch), "fetched": fetched_at(cwd),
                 # status is the slowest part on a big tree: skipped when the rest took long (the route has 30s)
                 "changes": changes(cwd) if time.monotonic() - started < TIMEOUT else None,
                 "remote": remote(cwd, branch)}
@@ -648,9 +708,9 @@ def setup(grovy):
     @lambda fn: answer(fn, heavy=True)   # the count walks both sides: seconds on a big repo far behind origin
     def ahead(cwd, args):
         h, branch = head(cwd)
-        return dict(against_default(cwd), head=h, branch=branch)
+        return dict(against_default(cwd), head=h, branch=branch, fetched=fetched_at(cwd))
 
-    # Two taps, or two pages, must not push at once.
+    # Two taps, or two pages, must not push, fetch or pull at once.
     push_lock = threading.Lock()
 
     @grovy.route("POST", "push")
@@ -684,6 +744,64 @@ def setup(grovy):
         finally:
             push_lock.release()
         return {"ok": True, "remote": remote_name, "dest": dest[len("refs/heads/"):]}
+
+    @grovy.route("POST", "fetch")
+    @lambda fn: answer(fn, heavy=True)
+    def fetch(cwd, args):
+        started = time.monotonic()
+        if not push_lock.acquire(blocking=False):
+            raise GitError("a push, fetch or pull is already running")
+        try:
+            names = fetch_remotes(cwd, head(cwd)[1])
+            if not names:
+                raise BadRequest("this repository has no remote to fetch from")
+            push_safety(cwd, "fetch")
+            for name in names:   # each checked first: a fetch from a folder runs git-upload-pack in that repository
+                url = git(cwd, "remote", "get-url", "--", name, prefix=SYNC_GIT, env=_push_env()).strip()
+                if not url or local_url(url):
+                    raise BadRequest(f"{name} is a folder on this computer: fetch from the terminal")
+            for name in names:
+                # An explicit refspec, and --refmap= so the repository's own remote.NAME.fetch maps nothing: only
+                # refs/remotes/NAME/ is written, never a local branch. --prune within that refspec only.
+                git(cwd, "fetch", "--quiet", "--prune", "--no-recurse-submodules", "--refmap=", "--end-of-options",
+                    name, f"+refs/heads/*:refs/remotes/{name}/*",
+                    timeout=max(1, PUSH_TIMEOUT - (time.monotonic() - started)), prefix=SYNC_GIT, env=_push_env(),
+                    limit=64 * 1024)
+        finally:
+            push_lock.release()
+        return {"ok": True, "remotes": names}
+
+    @grovy.route("POST", "pull")
+    @lambda fn: answer(fn, heavy=True)
+    def pull(cwd, args):
+        branch, want, onto = (args.get(k) for k in ("branch", "head", "onto"))
+        if not (all(isinstance(x, str) for x in (branch, want, onto)) and HEX_RE.fullmatch(want)
+                and HEX_RE.fullmatch(onto)):
+            raise BadRequest("branch, head and onto are required")
+        if not push_lock.acquire(blocking=False):
+            raise GitError("a push, fetch or pull is already running")
+        try:
+            # What the user confirmed: this branch, checked out at this commit, moving to exactly this one, which is
+            # still its upstream's tip, with nothing of the branch's own on top (a fast-forward: nothing is lost).
+            h, current = head(cwd)
+            if current != branch or h != want:
+                raise BadRequest("the branch has changed since you looked: reopen Git and check again")
+            up = upstream_ref(cwd, branch)
+            tip = git(cwd, "rev-parse", "-q", "--verify", "--end-of-options", up + "^{commit}", ok=(0, 1)).strip() if up else ""
+            if not tip or tip != onto:
+                raise BadRequest("the upstream has changed since you looked: reopen Git and check again")
+            if count(cwd, onto, "--not", h) is None or count(cwd, h, "--not", onto) != 0:
+                raise BadRequest("this branch has commits of its own, so it can't be fast-forwarded: ask Claude to rebase")
+            # A checkout runs the smudge filters that attributes name: none from the repository's own config.
+            if repo_filters(cwd):
+                raise BadRequest("the repository's own config defines a filter, which a checkout would run: "
+                                 "pull from the terminal")
+            # Refuses, with git's reason, if it would overwrite a file changed in the working tree. No hooks.
+            git(cwd, "merge", "--ff-only", "--quiet", "--end-of-options", onto, timeout=PUSH_TIMEOUT, prefix=SYNC_GIT,
+                env=_push_env(), limit=64 * 1024)
+        finally:
+            push_lock.release()
+        return {"ok": True, "head": onto}
 
     @grovy.route("GET", "commit")
     @lambda fn: answer(fn, heavy=True)

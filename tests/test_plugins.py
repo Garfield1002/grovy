@@ -647,7 +647,9 @@ class TestGitPlugin(StoreCase):
         if local_ok:
             mod = sys.modules["grovy_plugin_git"]
             i = mod.PUSH_GIT.index("protocol.file.allow=never")
+            j = mod.SYNC_GIT.index("protocol.file.allow=never")
             for p in (mock.patch.object(mod, "PUSH_GIT", mod.PUSH_GIT[:i - 1] + mod.PUSH_GIT[i + 1:]),   # with its -c
+                      mock.patch.object(mod, "SYNC_GIT", mod.SYNC_GIT[:j - 1] + mod.SYNC_GIT[j + 1:]),
                       mock.patch.object(mod, "local_url", lambda url: False)):
                 p.start()
                 self.addCleanup(p.stop)
@@ -663,7 +665,7 @@ class TestGitPlugin(StoreCase):
     def test_ahead_of_origin_head(self):
         # no remote: nothing to compare with
         self.assertEqual(self.call("GET", "ahead", {"session": "a"})[1],
-                         {"repo": True, "base": None, "head": self.merge, "branch": "main"})
+                         {"repo": True, "base": None, "head": self.merge, "branch": "main", "fetched": None})
         # git init + remote add, fetched: no origin/HEAD, origin/main stands in
         self.git("update-ref", "refs/remotes/origin/main", self.first)
         d = self.call("GET", "ahead", {"session": "a"})[1]
@@ -692,7 +694,7 @@ class TestGitPlugin(StoreCase):
         with self.store.lock:
             self.store.sessions["a"]["cwd"] = empty
         self.assertEqual(self.call("GET", "ahead", {"session": "a"})[1],
-                         {"repo": True, "base": None, "head": None, "branch": "master"})
+                         {"repo": True, "base": None, "head": None, "branch": "master", "fetched": None})
         self.git("fetch", "-q", self.repo, "main:refs/remotes/origin/main", cwd=empty)
         d = self.call("GET", "ahead", {"session": "a"})[1]
         self.assertEqual((d["base"], d["head"]), (None, None))   # HEAD has no commit: nothing to count
@@ -850,6 +852,71 @@ class TestGitPlugin(StoreCase):
             self.assertEqual(mod.git(self.repo, "config", "--show-scope", "--get", "core.sshCommand",
                                      prefix=mod.PUSH_GIT, env=mod._push_env()).strip(), "global\tssh")
             self.assertEqual(self.call("GET", "graph", {"session": "a"})[1]["push_to"], "origin/main")
+
+    def test_fetch_and_pull(self):
+        """Issue: the top bar's chip said "= origin/main" while origin had moved on (it never fetched), and there was no
+        way to fetch or pull from the page."""
+        bare = self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        other = tempfile.mkdtemp(dir=TMP)
+        self.git("clone", "-q", bare, other, cwd=TMP)
+        self.git("commit", "-q", "--allow-empty", "-m", "Theirs", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        theirs = self.git("rev-parse", "HEAD", cwd=other)
+        mine = self.git("rev-parse", "HEAD")
+        # before a fetch, nothing knows
+        self.assertEqual(self.call("GET", "ahead", {"session": "a"})[1]["behind"], 0)
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertTrue(d["can_fetch"])
+        self.assertNotIn("pull_onto", d)
+        # a hostile remote.origin.fetch maps nothing onto a local branch
+        self.git("config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/feature/x")
+        code, r = self.call("POST", "fetch", {"session": "a"})
+        self.assertEqual((code, r["remotes"]), (200, ["origin"]), r)
+        self.assertNotEqual(self.git("rev-parse", "feature/x"), theirs)
+        self.assertEqual(self.git("rev-parse", "origin/main"), theirs)
+        self.assertEqual(self.call("GET", "ahead", {"session": "a"})[1]["behind"], 1)
+        self.assertIsInstance(self.call("GET", "ahead", {"session": "a"})[1]["fetched"], int)
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual((d["incoming_n"], d["pull_onto"], d["pull_from"]), (1, theirs, "origin/main"))
+        self.assertEqual([c["s"] for c in d["incoming"]], ["Theirs"])
+        pull = {"session": "a", "branch": "main", "head": mine, "onto": theirs}
+        # only what the user saw: another head, branch or target, or a non-hash, is refused and nothing moves
+        for bad in ({"head": self.first}, {"branch": "feature/x"}, {"onto": self.first}, {"onto": "origin/main"},
+                    {"head": None}):
+            self.assertEqual(self.call("POST", "pull", {k: v for k, v in dict(pull, **bad).items() if v})[0], 400, bad)
+        self.assertEqual(self.git("rev-parse", "HEAD"), mine)
+        # a filter of the repository's own would run on checkout: refused
+        self.git("config", "filter.x.smudge", "touch " + os.path.join(TMP, "smudged"))
+        self.assertEqual(self.call("POST", "pull", pull)[0], 400)
+        self.git("config", "--remove-section", "filter.x")
+        self.assertEqual(self.call("POST", "pull", pull), (200, {"ok": True, "head": theirs, "repo": True}))
+        self.assertEqual(self.git("rev-parse", "HEAD"), theirs)
+        self.assertNotIn("pull_onto", self.call("GET", "graph", {"session": "a"})[1])
+        # diverged: no Pull offered, and a pull is refused
+        self.git("commit", "-q", "--allow-empty", "-m", "Theirs 2", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        self.git("commit", "-q", "--allow-empty", "-m", "Mine")
+        self.assertEqual(self.call("POST", "fetch", {"session": "a"})[0], 200)
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual((d["ahead"], d["behind"]), (1, 1))
+        self.assertNotIn("pull_onto", d)
+        code, r = self.call("POST", "pull", dict(pull, head=d["head"], onto=self.git("rev-parse", "origin/main")))
+        self.assertEqual(code, 400)
+        self.assertIn("rebase", r["error"])
+
+    def test_fetch_refuses_what_push_refuses(self):
+        self.assertEqual(self.call("POST", "fetch", {"session": "a"})[0], 400)      # no remote
+        self.assertFalse(self.call("GET", "graph", {"session": "a"})[1]["can_fetch"])
+        self.add_remote(local_ok=False)
+        code, r = self.call("POST", "fetch", {"session": "a"})
+        self.assertEqual(code, 400)
+        self.assertIn("folder on this computer", r["error"])
+        self.git("remote", "set-url", "origin", "https://example.invalid/x.git")
+        self.git("config", "remote.origin.uploadpack", "touch /tmp/x; git-upload-pack")
+        code, r = self.call("POST", "fetch", {"session": "a"})
+        self.assertEqual(code, 400)
+        self.assertIn("remote.origin.uploadpack", r["error"])
 
     def test_push_refuses_local_remotes(self):
         """Review: a remote that is a local path runs git-receive-pack there, with that repository's hooks; and the
