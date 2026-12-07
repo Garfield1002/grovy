@@ -691,5 +691,65 @@ class TestPromptQueue(StoreCase):
         self.assertEqual(self.store.cancel_prompt(p["id"])[0], 409)
 
 
+class TestDroppedEnter(StoreCase):
+    """Regression: Claude Code 2.1.337 ignores Enter for several seconds after its SessionStart hook while it finishes
+    starting up, leaving the text in its input box. New issues (typed right after SessionStart) sat unsent until
+    the user pressed Enter in the terminal."""
+
+    BOX = ("╭ Claude Code\n\n❯ Fix the cursor\n  ---\n  second line\n" + "─" * 40 + "\n  ⏵⏵ auto mode on\n")
+
+    def test_input_holds(self):
+        holds = tmuxctl.input_holds
+        self.assertTrue(holds(self.BOX, "Fix the cursor\n---\nsecond line"))
+        self.assertTrue(holds("❯ [Pasted text #1 +900 lines]\n", "x" * 30000))
+        # taken: the prompt is in the transcript, the box below it is empty (or shows a suggestion)
+        self.assertFalse(holds("❯ Fix the cursor\n\n● On it\n" + "─" * 40 + "\n❯ \n", "Fix the cursor"))
+        self.assertFalse(holds("❯ Fix the cursor\n❯ Try \"write a test\"\n", "Fix the cursor"))
+        # a dialog draws its own ❯ line: never press Enter into it
+        self.assertFalse(holds("❯ Fix the cursor\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n", "Fix the cursor"))
+        self.assertFalse(holds("no box at all", "Fix the cursor"))
+        self.assertFalse(holds("❯ something the user typed\n", "Fix the cursor"))
+
+    def deliver(self, resubmit):
+        self.store.resubmit = resubmit
+        self.store.ingest("a", ev("SessionStart"))
+        with mock.patch.object(prompts, "RESUBMIT_EVERY", 0.02):
+            self.assertEqual(self.store.enqueue("a", "Fix the cursor")[0], 200)
+            self.wait_pasted(1)
+            time.sleep(0.2)
+
+    def test_enter_pressed_again_until_confirmed(self):
+        calls = []
+
+        def resubmit(n, t):
+            calls.append((n, t))
+            if len(calls) == 2:   # the second Enter is taken: Claude's hook confirms it
+                self.store.ingest("a", ev("UserPromptSubmit", prompt=t))
+            return True
+        self.deliver(resubmit)
+        self.assertEqual(calls, [("a", "Fix the cursor")] * 2)   # stopped once confirmed
+        self.assertEqual(self.store.prompts[0]["status"], "submitted")
+
+    def test_stops_when_box_is_empty(self):
+        calls = []
+        self.deliver(lambda n, t: calls.append(n) and False)
+        self.assertEqual(calls, ["a"])   # the box no longer held our text: Claude took it, never press again
+
+    def test_never_presses_once_something_else_started(self):
+        calls = []
+
+        def resubmit(n, t):
+            calls.append(n)
+            return True
+        self.store.resubmit = resubmit
+        self.store.ingest("a", ev("SessionStart"))
+        with mock.patch.object(prompts, "RESUBMIT_EVERY", 0.05):
+            self.store.enqueue("a", "Fix the cursor")
+            self.wait_pasted(1)
+            self.store.ingest("a", ev("UserPromptSubmit", prompt="something typed in the terminal"))   # a new turn
+            time.sleep(0.3)
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -69,8 +69,10 @@ class StoreCase(unittest.TestCase):
         self.dir = tempfile.mkdtemp(dir=TMP)
         self.live = {"a": "%1", "b": "%2"}
         self.pasted = []
+        self.resubmits = []   # Enter pressed again on a dropped prompt (Prompts._watch_submit); never real tmux
         self.store = store.Store(self.dir, tmux_live=lambda: dict(self.live),
-                                paste=lambda n, t, *a, **k: self.pasted.append((n, t)))
+                                paste=lambda n, t, *a, **k: self.pasted.append((n, t)),
+                                resubmit=lambda n, t: self.resubmits.append((n, t)) and False)
         self.reg = mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a"}, "b": {"cwd": "/b"}})
         self.reg.start()
         self.store.reconcile()

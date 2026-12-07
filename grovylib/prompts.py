@@ -1,5 +1,6 @@
 """The prompt queue: typing into idle sessions, steering busy ones, interrupting."""
 import threading
+import time
 import uuid
 
 from . import commands, core, states, tmuxctl
@@ -17,6 +18,9 @@ def goal_arg(text):
     m = commands.CMD_RE.match(text.lstrip())
     return text.lstrip()[m.end():].strip() if m else ""
 
+
+RESUBMIT_EVERY = 2.0   # seconds between checks that a typed prompt was taken (see Prompts._watch_submit)
+RESUBMIT_FOR = 24      # ...for this long: under manage.CONFIRM_TIMEOUT, after which the prompt is "unconfirmed"
 
 STEER_MAX = 8000          # chars handed to Claude in one PostToolUse (longer messages wait for the turn's end)
 STEER_INTRO = ("The user sent {what} from their phone (grovy) while you were working. {it} the user's own "
@@ -209,6 +213,24 @@ class Prompts:
         self.publish(p["session"])
         if no_turn:
             self.try_deliver(p["session"])   # no confirming hook will drive it: deliver anything queued behind it
+        elif not err and not p.get("command"):
+            self._watch_submit(p)
+
+    def _watch_submit(self, p):
+        """Claude Code drops an Enter pressed while it is still starting up (2.1.337: for several seconds after its
+        SessionStart hook), leaving the text in its input box. Until UserPromptSubmit confirms the prompt, check
+        every few seconds and, if our text is still sitting in the input box, press Enter again. The same safety
+        gate as typing applies (`_still_safe`), and a box that no longer holds our text means Claude took it."""
+        deadline = time.monotonic() + RESUBMIT_FOR
+        while time.monotonic() < deadline:
+            time.sleep(RESUBMIT_EVERY)
+            if self._still_safe(p):   # confirmed (no longer "injected"), cancelled, a dialog, a new turn...
+                return
+            try:
+                if not self.resubmit(p["session"], p["text"]):
+                    return
+            except Exception:   # tmux failure, session gone: the confirmation watchdog reports it
+                return
 
     def _apply_goal(self, name, p):
         """Track the goal the phone shows: delivering /goal <condition> sets it; /goal clear (and the other

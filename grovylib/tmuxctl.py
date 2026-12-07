@@ -89,6 +89,29 @@ def _own_pane(name):
     return pane
 
 
+def input_holds(screen_text, text):
+    """Whether Claude Code's input box (the last `❯` line on screen) still starts with `text`, i.e. an Enter we
+    pressed was dropped. Claude Code clears the box the moment it takes a prompt, and a dialog draws its own
+    `❯ 1. Yes` lines, so this is only true while our own unsent text is sitting there. A paste shows as a
+    `[Pasted text` placeholder instead of the text."""
+    lines = [ln.strip() for ln in screen_text.splitlines() if ln.strip().startswith("❯")]
+    if not lines:
+        return False
+    shown = " ".join(lines[-1][1:].split())
+    want = " ".join(text.strip().split("\n")[0].split())[:40]
+    return bool(shown) and (shown.startswith("[Pasted text") or (bool(want) and shown.startswith(want)))
+
+
+def resubmit(name, text):
+    """Press Enter again if our typed prompt is still in the input box (Claude Code ignores Enter while it is still
+    starting up, for several seconds after SessionStart). True if Enter was pressed."""
+    pane = _own_pane(name)
+    if not input_holds(tmux("capture-pane", "-p", "-J", "-t", pane).stdout, text):
+        return False
+    tmux("send-keys", "-t", pane, "Enter")
+    return True
+
+
 def typed_mode(text):
     """Typed keystrokes reach Claude as the user's own words; a big paste arrives wrapped as
     <pasted_content>. Leading / or ! would switch the input into command/bash mode when typed,

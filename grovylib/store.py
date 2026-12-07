@@ -62,11 +62,13 @@ def _owner(r):
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
             Steps, SideQueries):
     def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=tmuxctl.paste_prompt, notifier=None,
-                 key=tmuxctl.send_key, lifecycle=None, oom=None, side_run=sidequery.run):
+                 key=tmuxctl.send_key, lifecycle=None, oom=None, side_run=sidequery.run,
+                 resubmit=tmuxctl.resubmit):
         self.dir = sdir
         self.lock = threading.RLock()
         self.tmux_live = tmux_live
         self.paste = paste
+        self.resubmit = resubmit   # presses Enter again on a prompt Claude Code dropped (Prompts._watch_submit)
         self.key = key
         self.lifecycle = lifecycle or manage.Lifecycle()
         self.notifier = notifier
