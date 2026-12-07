@@ -7,7 +7,23 @@
 
      grovy.h(tag, attrs, ...children)   build DOM safely (text is never parsed as HTML)
      grovy.md(text)                     markdown -> DOM, the way replies are drawn
-     grovy.api(path, body?)             call grovy's API (GET, or POST with a JSON body), plugins' routes included
+     grovy.api(path, body?, {machine}?) call grovy's API (GET, or POST with a JSON body), plugins' routes included.
+                                        {machine: "pc"} runs it on that machine (plugin routes: an X-Grovy-Machine header; others peer= /
+                                        body.peer; a plugin's own `peer` param is untouched), for a route with no session; a "pc:NAME" session already goes to its machine. A failed call's
+                                        Error has .code when the daemon sent one (e.g. "no-plugin")
+     grovy.machines()                   [{name, state, local, version, api, plugins, skew}]: the machines this page can
+                                        address. The hub itself is {name: null, local: true} (pass no machine for it),
+                                        absent on a gateway. version/api/plugins are null until read; api 0 is an older
+                                        grovy; skew: it runs another release than this trunk
+     grovy.isNoPlugin(err, machine?)    does this error from grovy.api mean the plugin isn't on that machine? true for code "no-plugin",
+                                        and for "not found" from a graft too old to send that code (api 0)
+     grovy.machineHas(machine, plugin)  true/false: does that graft have the plugin? null when unknown (always for this machine): try the route
+     grovy.machineSettings(fn)          add a section to ⚙ → Machines → NAME: fn(machine, info) returns a node or null
+     grovy.openMachine(name?)           open ⚙ → Machines → NAME (null: this computer; no argument: the only machine's sheet, or the list)
+     grovy.canOpenMachine() (whether a Machines sheet can open), grovy.onOpenMachine(fn)            what openMachine runs (the Machines extension sets it; a later call replaces it)
+     grovy.machineOf(session)           "pc:NAME" -> "pc"; a session of this machine -> null
+     grovy.defaultMachine()             where a one-machine flow starts: null (this computer), on a gateway the first online graft
+     grovy.machineBar(cur, pick)        a "Machine" chooser for a sheet (pick(name), null: this computer), or null with one machine
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the

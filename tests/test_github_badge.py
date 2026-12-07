@@ -244,11 +244,17 @@ globalThis.setTimeout = (f, ms, ...a) => ms === 5000 ? later.push(f) : realSetTi
 globalThis.setInterval = (f, ms) => { timers.set(++timerId, [f, ms]); return timerId; };
 globalThis.clearInterval = id => timers.delete(id);
 let answer = () => ({pr: null}), session = "a";
+let machineList = [{name: null, state: "online", local: true}];   // one machine: this computer
+const hasPlugin = {}, sent = [], menus = {};   // menus: label -> run
+const openInbox = () => menus["GitHub pull requests"]();   // sent: {path, body, opts} of every grovy.api call
 const noop = () => {};
 const grovy = new Proxy({h, css: noop, md: t => ({childNodes: [String(t)], firstChild: null}), slot(n) { return slots[n]; }, on(n, f) { (on[n] ||= []).push(f); },
   get session() { return session; },
-  api(path, body) { calls.push(path); return Promise.resolve().then(() => answer(path)); },
+  machineOf: n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; },
+  machines: () => machineList, machineHas: (m, plugin) => m == null || !(m in hasPlugin) ? null : hasPlugin[m],
+  api(path, body, opts) { calls.push(path); sent.push({path, body, opts}); return Promise.resolve().then(() => answer(path, body, opts)); },
   sheet(...kids) { opened.push(kids.flat().filter(k => k != null && k !== "")); },
+  menu(label, fn) { menus[label] = fn; },
   extension(name, setup) { setup(grovy); }}, {get: (t, k) => k in t ? t[k] : noop});
 const update = st => on.update.forEach(f => f(st));
 const route = () => on.route.forEach(f => f());   // the extension has other route handlers too
@@ -550,6 +556,23 @@ route(); await flush();                                        // a plugin marke
 console.log(JSON.stringify({asked: calls.filter(c => c.startsWith("/api/x/github/current")).length}));""")
         self.assertEqual(r, {"asked": 2})
 
+    def test_no_plugin_switches_off_only_that_machine_and_a_plain_not_found_not_at_all(self):
+        r = self.run_js(r"""
+const none = () => Object.assign(new Error("pc: no plugin 'github' is loaded here"), {code: "no-plugin"});
+const asked = () => calls.filter(c => c.startsWith("/api/x/github/current")).length;
+session = "pc:a"; answer = () => { throw none(); };
+route(); await flush(); route(); await flush();                // pc has no plugin: asked once, then left alone
+const onPc = asked();
+session = "b"; answer = () => ({pr: null}); route(); await flush();   // this machine has it: not held back by pc
+const local = asked();
+session = "pc:a"; route(); await flush();                      // still off
+console.log(JSON.stringify({onPc, local, still: asked()}));""")
+        self.assertEqual(r, {"onPc": 1, "local": 2, "still": 2})
+
+    def test_a_github_link_in_a_reply_is_opened_on_the_machine_of_the_session_viewed(self):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"openPR\(Object\.assign\(\{repo: `github\.com/[^`]*`\}, grovy\.session \? \{session: grovy\.session\} : \{\}\)")
+
     def test_a_late_answer_for_a_session_left_is_dropped_and_the_slot_is_shared(self):
         r = self.run_js(r"""
 slots.header.append("someone else's badge");   // appended before: the extension keeps to its own element
@@ -561,6 +584,112 @@ session = "b"; route(); await flush();
 release(); await flush();
 console.log(JSON.stringify({late: !!badge(), others: slots.header.kids.includes("someone else's badge")}));""")
         self.assertEqual(r, {"late": False, "others": True})
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestInboxAcrossMachines(unittest.TestCase):
+    """The PR inbox on a gateway / mixed trunk: asked of every machine, merged, each row acted on where it was found."""
+    run_js = TestBadgePage.run_js
+    INBOX = TestBadgePage.PANE + r"""
+const row = (n, repo, updated, extra) => Object.assign({number: n, title: "T" + n, repo, slug: repo.split("/").pop(), updated, sessions: []}, extra);
+const inboxOf = rows => ({review_requested: rows, projects: [], repos: ["github.com/acme/widget"], skipped: []});
+const rowsOf = root => { const out = []; const walk = n => { if (!(n instanceof El)) return; if (n.attrs.class === "gh-row") out.push(n); n.kids.forEach(walk); }; walk(root); return out; };
+const lastSheet = () => opened[opened.length - 1];
+const warns = () => lastSheet().filter(n => n instanceof El && n.attrs.class === "gh-warn").map(text);
+const rowTexts = () => rowsOf(Object.assign(new El("x"), {kids: lastSheet()})).map(text);
+"""
+
+    def test_the_inbox_menu_is_not_gated_on_trunk_only(self):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("grovy.trunkOnly", src)
+
+    def test_two_machines_are_merged_and_a_failing_one_is_a_line_not_a_failure(self):
+        r = self.run_js(self.INBOX + r"""
+machineList = [{name: null, state: "online", local: true}, {name: "pc", state: "online"}, {name: "nas", state: "online"}, {name: "off", state: "offline"}];
+answer = (p, body, opts) => {
+  if (!p.startsWith("/api/x/github/inbox")) return {};
+  if (opts && opts.machine === "pc") return inboxOf([row(1, "github.com/acme/widget", "2026-12-01T00:00:00Z")]);
+  if (opts && opts.machine === "nas") throw Object.assign(new Error("nas: gh isn't logged in to github.com: run `gh auth login` here"), {});
+  return inboxOf([row(2, "github.com/acme/widget", "2026-12-02T00:00:00Z")]);   // this computer
+};
+await openInbox(); await flush(); await flush();
+console.log(JSON.stringify({rows: rowTexts(), warns: warns(), asked: sent.filter(s => s.path.includes("inbox")).map(s => (s.opts || {}).machine || null)}));""")
+        self.assertEqual(sorted(r["asked"], key=str), [None, "nas", "pc"])   # the offline one is not asked
+        self.assertEqual(len(r["rows"]), 2)
+        self.assertIn("this computer", r["rows"][0])   # newest first, labelled: two machines answered
+        self.assertIn("pc", r["rows"][1])
+        self.assertEqual(len(r["warns"]), 2)
+        self.assertTrue(any(w.startswith("nas: gh isn't logged in") and w.count("nas:") == 1 for w in r["warns"]), r["warns"])
+        self.assertTrue(any(w == "off: offline" for w in r["warns"]), r["warns"])
+
+    def test_one_machine_looks_as_before_and_a_known_pluginless_graft_is_skipped(self):
+        r = self.run_js(self.INBOX + r"""
+answer = p => inboxOf([row(2, "github.com/acme/widget", "2026-12-02T00:00:00Z")]);
+await openInbox(); await flush(); await flush();
+const one = {rows: rowTexts(), asked: sent.map(s => s.opts)};
+machineList = [{name: "pc", state: "online"}, {name: "nas", state: "online"}]; hasPlugin.nas = false; sent.length = 0;
+await openInbox(); await flush(); await flush();
+console.log(JSON.stringify({one, gw: {rows: rowTexts(), asked: sent.map(s => (s.opts || {}).machine)}}));""")
+        self.assertEqual(r["one"]["asked"], [None])   # no machine option: the plain request
+        self.assertNotIn("this computer", r["one"]["rows"][0])
+        self.assertEqual(r["gw"]["asked"], ["pc"])   # nas has no plugin: not asked
+        self.assertNotIn("pc", r["gw"]["rows"][0].replace("pcz", ""))   # only one answered: no label
+
+    def test_actions_go_to_the_rows_machine_and_names_are_prefixed(self):
+        r = self.run_js(self.INBOX + r"""
+machineList = [{name: "pc", state: "online"}];
+const pr = payload({sessions: ["review-x-7"], closed_sessions: [], draft: false});
+answer = (p, body, opts) => p.startsWith("/api/x/github/inbox") ? inboxOf([row(7, "github.com/acme/widget", "2026-12-02T00:00:00Z")])
+  : p.startsWith("/api/x/github/pr?") ? pr : p.startsWith("/api/x/github/diff") ? {diff: ""} : {};
+await openInbox(); await flush(); await flush();
+rowsOf(Object.assign(new El("x"), {kids: lastSheet()}))[0].attrs.onclick(); await flush(); await flush();
+const root = lastSheet()[lastSheet().length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+sent.length = 0;
+find(root, n => n.tag === "button" && text(n) === "Open").attrs.onclick();   // the review session of the row
+const hash = location.hash;
+const crow = find(root, n => n.tag === "div" && n.kids.some(k => k.tag === "code" && text(k) === "review-x-7"));
+find(crow, n => n.tag === "button" && text(n) === "Close").attrs.onclick(); await flush();
+crow.after_.kids.find(k => k.attrs && k.attrs.class === "gh-btns").kids[0].attrs.onclick(); await flush(); await flush();
+console.log(JSON.stringify({hash, sent: sent.map(s => ({path: s.path.split("?")[0], body: s.body, opts: s.opts})),
+  prAsked: calls.filter(c => c.startsWith("/api/x/github/pr?"))}));""")
+        self.assertEqual(r["hash"], "#/s/pc:review-x-7")
+        close = [s for s in r["sent"] if s["path"].endswith("/close")]
+        self.assertEqual(len(close), 1)
+        self.assertEqual(close[0]["body"]["session"], "pc:review-x-7")   # never the bare name: it could be a local session's
+        self.assertNotIn("machine", close[0]["body"])   # the plugin is never sent the page's own routing hint
+        for s in r["sent"]:   # every call is addressed to pc: by its machine option, or by the prefixed session
+            self.assertTrue((s.get("opts") or {}).get("machine") == "pc" or (s["body"] or {}).get("session", "").startswith("pc:"), s)
+        self.assertTrue(all("machine=" not in c for c in r["prAsked"]), r["prAsked"])
+
+    def test_a_row_of_this_computer_sends_no_machine(self):
+        r = self.run_js(self.INBOX + r"""
+machineList = [{name: null, state: "online", local: true}, {name: "pc", state: "online"}];
+answer = (p, body, opts) => p.startsWith("/api/x/github/inbox") ? ((opts || {}).machine ? inboxOf([]) : inboxOf([row(7, "github.com/acme/widget", "2026-12-02T00:00:00Z")]))
+  : p.startsWith("/api/x/github/pr?") ? payload({sessions: ["review-x-7"]}) : p.startsWith("/api/x/github/diff") ? {diff: ""} : {};
+await openInbox(); await flush(); await flush();
+rowsOf(Object.assign(new El("x"), {kids: lastSheet()}))[0].attrs.onclick(); await flush(); await flush();
+const root = lastSheet()[lastSheet().length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+find(root, n => n.tag === "button" && text(n) === "Open").attrs.onclick();
+console.log(JSON.stringify({hash: location.hash, opts: sent.filter(s => s.path.includes("/pr?")).map(s => s.opts || null)}));""")
+        self.assertEqual(r["hash"], "#/s/review-x-7")
+        self.assertEqual(r["opts"], [None])
+
+    def test_the_wait_only_cuts_when_several_machines_are_asked_and_stale_ones_are_tried(self):
+        r = self.run_js(self.INBOX + r"""
+const rt = globalThis.setTimeout;   // the 15 s wait runs out at once
+globalThis.setTimeout = (f, ms, ...a) => ms === 15000 ? (f(), 0) : rt(f, ms, ...a);
+answer = p => inboxOf([row(2, "github.com/acme/widget", "2026-12-02T00:00:00Z")]);
+await openInbox(); await flush(); await flush();
+const one = {rows: rowTexts().length, warns: warns()};
+machineList = [{name: "pc", state: "stale"}, {name: "nas", state: "connecting"}]; sent.length = 0;
+await openInbox(); await flush(); await flush();
+console.log(JSON.stringify({one, two: {warns: warns(), asked: sent.map(s => (s.opts || {}).machine)}}));""")
+        self.assertEqual(r["one"], {"rows": 1, "warns": []})   # one machine: no page-side cut (the route has 30 s)
+        self.assertEqual(sorted(r["two"]["asked"]), ["nas", "pc"])   # not "offline": asked
+        self.assertEqual(sorted(r["two"]["warns"]), ["nas: no answer", "pc: no answer"])
 
 
 if __name__ == "__main__":

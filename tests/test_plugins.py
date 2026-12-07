@@ -71,6 +71,15 @@ class TestPlugins(StoreCase):
         self.store._notify("a", "done", "finished")
         self.assertTrue(self.wait_for(lambda: ("notify", "a", "done") in seen))
 
+    def test_emit_can_skip_a_plugin_by_name(self):
+        code = "def setup(grovy):\n    grovy.on('notify', lambda *a: SEEN.append(a))\nSEEN = []\n"
+        host, _ = self.load({"push.py": code, "mine.py": code})
+        host.emit("notify", "a", "done", "x", skip=("push",))
+        mine = sys.modules["grovy_plugin_mine"].SEEN
+        self.assertTrue(self.wait_for(lambda: mine))
+        time.sleep(0.1)
+        self.assertEqual(sys.modules["grovy_plugin_push"].SEEN, [])
+
     def test_slow_or_failing_plugin_never_blocks_the_store(self):
         gate = threading.Event()
         slow = "import threading\nGATE = None\ndef setup(grovy):\n    grovy.on('event', lambda s, r: GATE.wait(5))\n"
@@ -1140,8 +1149,9 @@ class TestPluginRoutes(unittest.TestCase):
         cls.httpd.shutdown()
         cls.reg.stop()
 
-    def req(self, path, body=None, token=True, header=True):
+    def req(self, path, body=None, token=True, header=True, headers=None):
         h = {"Cookie": "grovy_token=" + "t" * 32} if token else {}
+        h.update(headers or {})
         if header:
             h["X-Grovy"] = "1"
         data = None
@@ -1163,6 +1173,9 @@ class TestPluginRoutes(unittest.TestCase):
             self.assertEqual(self.req("/api/x/good/echo/body", {"a": 1})[0], 503)
             with mock.patch.dict(os.environ, {"GROVY_PLUGINS": "0"}):
                 self.assertEqual(self.req("/api/x/good/hello")[0], 404)   # plugins off: there will be none
+                # with the code the extensions back off on (they no longer read "not found" in the message)
+                self.assertEqual(self.req("/api/x/good/hello")[1].get("code"), "no-plugin")
+                self.assertEqual(self.req("/api/x/good/echo/body", {"a": 1})[1].get("code"), "no-plugin")
         finally:
             self.store.plugins = was
 
@@ -1180,6 +1193,15 @@ class TestPluginRoutes(unittest.TestCase):
         self.assertIn("ZeroDivisionError", res["error"])
         self.assertEqual(self.req("/api/x/good/notjson")[0], 500)
         self.assertEqual(self.req("/api/sessions")[0], 200)                          # the daemon is still fine
+
+    def test_a_machine_named_with_no_peers_is_refused_not_run_here(self):
+        """Review: with no peer configured, `peer=pc` (grovy.api's {machine}) skipped the proxy and ran on this machine."""
+        code, res = self.req("/api/x/good/hello?who=me", headers={"X-Grovy-Machine": "pc"})
+        self.assertEqual((code, res["error"]), (404, "no machine named 'pc'"))
+        code, res = self.req("/api/x/good/echo/body", {"a": 1}, headers={"X-Grovy-Machine": "pc"})
+        self.assertEqual((code, res["error"]), (404, "no machine named 'pc'"))
+        # a plugin's own `peer` is its business: it runs here, untouched
+        self.assertEqual(self.req("/api/x/good/hello?who=me&peer=pc")[0], 200)
 
 
 

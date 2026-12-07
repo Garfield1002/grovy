@@ -60,6 +60,12 @@ def extensions_off_path():
 DEFAULT_OFF = frozenset({"idle"})
 
 
+def default_off():
+    """DEFAULT_OFF, except on a gateway: there Idle's page entry is only a shortcut to ⚙ → Machines (the stopping runs
+    on each machine, switched there), so it is not hidden until someone finds the toggle."""
+    return frozenset() if core.trunk_only() else DEFAULT_OFF
+
+
 def extensions_on_path():
     return os.path.join(core.state_dir(), "extensions-on.json")
 
@@ -77,7 +83,7 @@ def _names(path):
 
 def extensions_off():
     """The page extensions that are off in ⚙ → Extensions: one list for every device, kept in the state dir."""
-    return sorted((_names(extensions_off_path()) | DEFAULT_OFF) - _names(extensions_on_path()))[:200]
+    return sorted((_names(extensions_off_path()) | default_off()) - _names(extensions_on_path()))[:200]
 
 
 def set_extension(name, on):
@@ -91,7 +97,8 @@ def set_extension(name, on):
         was = off.copy(), onn.copy()
         if on:
             off.discard(name)
-            if name in DEFAULT_OFF:   # only these need remembering as switched on
+            if name in default_off():   # only these need remembering as switched on (a gateway's on-by-default idle
+                # isn't: it would switch the sweep on if this computer later runs sessions)
                 onn.add(name)
         elif len(off) >= 200:
             return 400, {"error": "too many extensions turned off"}

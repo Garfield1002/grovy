@@ -16,7 +16,7 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
   (marked with a small pin), renames or stops it; an ended session can be resumed later.
   The small ⟲ after the time on a message you sent (or **Rewind to here** when you right-click it) starts a new session from the conversation as it was before that
   message and gives you the message back to edit. The old session stays as it is, and files are not restored.
-  To stop idle sessions automatically, switch on Idle in ⚙ → Extensions (see [customize](customize.md)).
+  To stop idle sessions automatically, switch on Idle in ⚙ → Extensions (see [customize](customize.md)). With other machines, ⚙ → Machines → NAME sets Idle and the default model of each one.
 - **Command palette:** ⚡ on the session list (⋯ → Search commands in a session), or `Ctrl`/`⌘`+`K` on a keyboard,
   opens one searchable list of everything you can do here plus a jump to any session or page — start typing and press Enter.
   *Restart grovy* there reloads grovy's daemon (after you change grovy itself); your sessions keep running.
@@ -86,7 +86,7 @@ plan and tap Quote to put it in the Reject box.
 
 - **Worktrees:** after you pick a project in ＋ → New session, choose where to start: the project itself, one of its
   git worktrees, or a new one (give it a name and a base branch; files listed in the project's `.worktreeinclude`,
-  such as `.env`, are copied in). Sessions of one project are listed together, each marked with its worktree. *Remove
+  such as `.env`, are copied in); this works on other machines too. Sessions of one project are listed together, each marked with its worktree. *Remove
   a worktree…* tells you first what would be lost. New worktrees go where you say in `worktrees.json`
   ([customize](customize.md)).
 - **Issues:** ＋ → New issue (or Alt+N) starts Claude on one small fix in a copy of the project of its own (a git
@@ -95,11 +95,13 @@ plan and tap Quote to put it in the Reject box.
   ⋯ → Finish issue shows the commits; one tap merges them into your main branch and cleans everything up. When Claude's
   answer sounds finished, a **Review · Finish issue** bar appears above the message box as a shortcut: Finish issue
   opens that same merge sheet, and Review fills the box with a prompt asking Claude to double-check its work first.
+  With several machines connected the sheet asks which one to start it on.
 - **Report (for grovy itself):** press **Alt+R**, or hold two fingers on the screen for a moment, to paint over
   anything in grovy's own UI you don't like, add a line about what's wrong, and file it as an issue in your grovy
-  repo; the agent gets a screenshot with your paint on it. It paints on top of what you were doing and leaves it untouched, so cancelling puts you right back.
+  repo; the agent gets a screenshot with your paint on it. It paints on top of what you were doing and leaves it untouched, so cancelling puts you right back. With several machines, you pick the one whose grovy repo it is filed in.
 - **New projects:** ＋ → New project (or Alt+P) makes a blank repository or clones one into `~/dev` and starts Claude in it.
   For a clone, you see first which of its files Claude would load (some can run commands) and say whether to trust it.
+  With several machines connected you choose which one makes it.
 - **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
   and diff. On a computer, a chip at the top says how your branch compares with the remote's main branch
   (`↑3 ↓1 origin/main`: 3 commits ahead, 1 behind, as of the last fetch); tap it for the graph. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
@@ -121,7 +123,8 @@ plan and tap Quote to put it in the Reject box.
   in the browser and Push to send yours up. The sheet lists the project's `.tex` files — tap one to edit, comment on or
   review it in the document pane — then Push. grovy never sees your Overleaf token; it uses the login you already set up.
 - **GitHub pull requests:** ⚙ → GitHub pull requests (or Alt+G) lists the PRs waiting on your review and the open PRs
-  of your projects' GitHub repos; ⋯ → GitHub lists the session's repo's. Open one for its checks, description,
+  of your projects' GitHub repos; ⋯ → GitHub lists the session's repo's. With several
+  computers (a gateway, or a trunk with runners) the list gathers every computer's, named by computer. Open one for its checks, description,
   reviews and diff; tap a line of the diff to comment on it. Your review is a draft until you post it — Approve,
   Comment or Request changes. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own and in auto mode, and
   its Claude writes into that same draft (summary and line comments): you read it, change it and post it — Claude never
@@ -177,3 +180,7 @@ with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.
 bash-completion package, add `eval "$(grovy completion bash)"` to `~/.bashrc`.
 
 With [another computer](setup.md#another-computer) joined, these commands work on its sessions too.
+
+`grovy config` lists this computer's settings (idle timeout, default model); `grovy config idle.minutes 45` changes
+one, and `grovy config pc:` does the same on a joined computer, with no phone needed. It is the way to look at a
+computer you only reach over ssh.

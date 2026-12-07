@@ -15,6 +15,8 @@ grovy.extension("help", grovy => {
 
   // One entry per topic. `body` is markdown (bold, lists, `code`, --- rules), drawn like a reply by grovy.md; `blurb`
   // is the one dimmed line under its title on the topic list (shown once there's more than one topic).
+  // `needsSessions`: about a feature a gateway hides (TRUNK_HIDDEN in grovyd.py), so it isn't offered there.
+  // (none today: issues, projects and report work on a gateway by naming a machine)
   const TOPICS = [
     {
       title: "The issue loop",
@@ -31,6 +33,8 @@ grovy.extension("help", grovy => {
     },
   ];
 
+  const shown = TOPICS.filter(t => !(grovy.trunkOnly && t.needsSessions));
+
   function openTopic(t, withBack) {
     grovy.sheet({pane: true},
       h("div", {class: "help-head"},
@@ -40,11 +44,11 @@ grovy.extension("help", grovy => {
   }
 
   function openHelp() {
-    if (TOPICS.length === 1) return openTopic(TOPICS[0], false);   // nothing to pick yet: straight to the one topic
+    if (shown.length === 1) return openTopic(shown[0], false);   // nothing to pick yet: straight to the one topic
     grovy.sheet({pane: true}, h("h2", {}, "Help"),
-      ...TOPICS.map(t => h("button", {class: "item", onclick: () => openTopic(t, true)},
+      ...shown.map(t => h("button", {class: "item", onclick: () => openTopic(t, true)},
         h("div", {}, h("div", {}, t.title), h("div", {class: "help-blurb", style: "margin:2px 0 0"}, t.blurb)))));
   }
 
-  grovy.menu("Help", openHelp, {where: "home", section: "grovy", sub: "Short guides to grovy's features"});
+  if (shown.length) grovy.menu("Help", openHelp, {where: "home", section: "grovy", sub: "Short guides to grovy's features"});
 }, {about: "⚙ → Help: short guides to grovy's features, starting with the issue loop"});

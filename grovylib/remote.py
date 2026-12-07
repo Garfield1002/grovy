@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 
-from . import core, install, peers, terminal, tui
+from . import client, core, install, peers, terminal, tui
 
 COMMANDS = ("attach", "logs", "kill", "resume", "forget", "rename", "new")
 FIND_GROVY = 'g="$HOME/.local/bin/grovy"; [ -x "$g" ] || g=grovy; exec "$g" '
@@ -256,3 +256,118 @@ def peer_lines(only=None):
         rows += r
         notes += nn
     return rows, notes
+
+
+# ------------------------------------------------------------ grovy config: the break-glass way to a daemon's settings
+TRUE, FALSE = ("on", "true", "yes", "1"), ("off", "false", "no", "0")
+
+
+def parse_value(entry, text):
+    """TEXT as the setting's type; dies with what is allowed. The daemon validates again."""
+    t = entry["type"]
+    if t == "bool":
+        if text.lower() in TRUE + FALSE:
+            return text.lower() in TRUE
+        core.die(f"{entry['key']} is on or off")
+    if t == "int":
+        try:   # digits only: int() would also take "4_5" or " 45"
+            v = int(text) if text.lstrip("-").isdigit() else None
+        except ValueError:
+            v = None
+        if v is None or not entry["min"] <= v <= entry["max"]:
+            core.die(f"{entry['key']} is a whole number from {entry['min']} to {entry['max']}")
+        return v
+    return text
+
+
+def show_value(entry):
+    v = entry.get("value")
+    if v is None:
+        return "(unusable)"
+    if entry["type"] == "bool":
+        return "on" if v else "off"
+    return str(v) or "(default)"
+
+
+def allowed(entry):
+    t = entry["type"]
+    if t == "bool":
+        return "on|off"
+    if t == "int":
+        return f"{entry['min']}-{entry['max']}"
+    ch = entry.get("choices")   # another machine's word: only the dict items of a list count, anything else is no choices
+    names = [c.get("value") for c in ch if isinstance(c, dict) and c.get("value")] if isinstance(ch, list) else []
+    return "any model name" if entry.get("free") else "|".join(map(str, names)) or "text"
+
+
+def print_document(doc, where):
+    c = lambda x: terminal.clean(x, line=True)   # noqa: E731  (another machine's words)
+    rows = [(c(e["key"]), c(show_value(e)), c(allowed(e)), c(str(e.get("label", "")))) for e in doc["settings"]]
+    w = [max(len(r[i]) for r in rows) for i in range(3)] if rows else [0, 0, 0]
+    for r in rows:
+        print(f"{r[0]:<{w[0]}}  {r[1]:<{w[1]}}  {r[2]:<{w[2]}}  {r[3]}")
+    if not rows:
+        print(f"{where} has no settings that can be changed here")
+    ro = doc.get("readonly") or []
+    if ro:
+        print(f"\nread-only (`grovy setup` on {where} changes what it can):")
+        for e in ro:
+            if isinstance(e, dict):
+                print(f"  {c(str(e.get('key')))}: {'yes' if e.get('value') else 'no'}  {c(str(e.get('label', '')))}")
+
+
+def cmd_config(a):
+    """`grovy config [MACHINE:] [KEY [VALUE]]`: this daemon's settings through its socket, a graft's through its link
+    (a graft's `trunk:` over ssh). The daemon validates and logs the change, the same as the phone's."""
+    args, machine = list(a.args), None
+    if args and ":" in args[0]:   # `pc: KEY` or `pc:KEY`, as MACHINE:NAME elsewhere (keys have no colon)
+        machine, _, key = args.pop(0).partition(":")
+        args[:0] = [key] if key else []
+    if len(args) > 2:
+        core.die("usage: grovy config [MACHINE:] [KEY [VALUE]]")
+    if machine is None:
+        where = "this computer"
+
+        def ask(body=None):
+            try:
+                r = client.sock_request({"type": "config", **({"body": body} if body else {})}, timeout=10)
+            except (OSError, ValueError):
+                core.die("the grovy daemon isn't running here (systemctl --user status grovy, or grovy serve)")
+            if not isinstance(r, dict) or not isinstance(r.get("body"), dict):
+                core.die("the grovy daemon didn't understand it (is it older than this grovy? restart it)")
+            return r["code"], r["body"]
+    else:
+        kind, target = resolve(machine)
+        if kind == "trunk":
+            return on_trunk(target, ["config", *args])
+        where = machine
+
+        def ask(body=None):
+            try:
+                code, obj = target.call("POST" if body else "GET", "/api/config", body, {"X-Grovy": "1"})
+            except peers.PeerError as e:
+                core.die(terminal.clean(e, line=True))
+            return code, obj
+    code, doc = ask()
+    if code != 200 or not isinstance(doc.get("settings"), list):
+        core.die(f"{where}: " + terminal.clean(doc.get("error") or f"HTTP {code}", line=True))
+    doc["settings"] = [e for e in doc["settings"] if isinstance(e, dict) and isinstance(e.get("key"), str)   # another
+                       and isinstance(e.get("type"), str) and (e["type"] != "int" or   # machine's words: what is printed
+                                                               (type(e.get("min")) is int and type(e.get("max")) is int))]
+    if not args:
+        print_document(doc, where)
+        return 0
+    entry = next((e for e in doc["settings"] if e["key"] == args[0]), None)
+    if entry is None:
+        ro = [e.get("key") for e in doc.get("readonly") or [] if isinstance(e, dict)]
+        core.die(f"{args[0]!r} is " + ("read-only here" if args[0] in ro else "not a setting") +
+                 f" on {where}; settings: {', '.join(terminal.clean(e['key'], line=True) for e in doc['settings']) or 'none'}")
+    if len(args) == 1:
+        print(terminal.clean(show_value(entry), line=True))
+        return 0
+    code, res = ask({"key": entry["key"], "value": parse_value(entry, args[1])})
+    if code != 200:
+        core.die(f"{where}: " + terminal.clean(res.get("error") or f"HTTP {code}", line=True))
+    new = next((e for e in res.get("settings", []) if isinstance(e, dict) and e.get("key") == entry["key"]), entry)
+    tui.done(f"{where}: {entry['key']} = {terminal.clean(show_value(new), line=True)}")
+    return 0

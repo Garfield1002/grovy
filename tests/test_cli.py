@@ -595,6 +595,71 @@ class TestSetupFlow(unittest.TestCase):
             again = setupflow.plan_trunk("127.0.0.1", 7390, False, True, install.read_record())
         self.assertEqual(again, [])                                  # same answers: nothing to change
 
+    def test_a_graft_gets_the_headless_marker_and_no_page_templates(self):
+        marker = os.path.join(core.config_dir(), "graft")
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {}, role="graft")
+        self.assertIn("managed from the trunk", " | ".join(l for l, _ in steps if l))
+        self.apply(steps)
+        self.assertTrue(os.path.exists(marker))
+        self.assertFalse(os.path.exists(os.path.join(core.config_dir(), "custom.css")))   # no page, no templates
+        self.assertTrue(install.read_record()["headless"])
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT": ""}):
+            self.assertTrue(core.graft())
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT": "0"}):
+            self.assertFalse(core.graft())
+        with mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError)), \
+                mock.patch.object(cleanup, "_unit_path", lambda n: os.path.join(TMP, n + ".service")):
+            csteps, _ = cleanup.plan(install.read_record(), False, state_existed=False)
+        self.assertTrue(any("graft marker" in (l or "") for l, _ in csteps))
+        for l, act in csteps:
+            if l and "graft marker" in l:
+                act()
+        self.assertFalse(os.path.exists(marker))
+
+    def test_setup_as_another_role_removes_the_graft_marker(self):
+        marker = os.path.join(core.config_dir(), "graft")
+        os.makedirs(core.config_dir())
+        open(marker, "w").close()
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {"role": "graft"})
+        self.assertIn("no longer a graft", " | ".join(l for l, _ in steps if l))
+        self.apply(steps)
+        self.assertFalse(os.path.exists(marker))
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {}, trunk_only=True)   # never both markers
+        self.apply(steps)
+        self.assertTrue(os.path.exists(os.path.join(core.config_dir(), "trunk-only")))
+        self.assertFalse(os.path.exists(marker))
+
+    def test_no_phone_link_on_a_headless_graft(self):
+        os.makedirs(core.config_dir())
+        open(os.path.join(core.config_dir(), "graft"), "w").close()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.assertRaises(SystemExit):
+            install.cmd_url(None)
+        self.assertIn("managed from its trunk", err.getvalue())
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):
+            self.assertIsNone(install.headless_note())
+
+    def test_a_machines_malformed_choices_never_crash_grovy_config(self):
+        entry = {"key": "model.default", "type": "text", "label": "m"}
+        for bad in (None, "opus", 5, {"value": "x"}, [None, "x", 3], [[1]]):
+            self.assertEqual(remote.allowed(dict(entry, choices=bad)), "text")
+        self.assertEqual(remote.allowed(dict(entry, choices=["junk", {"value": "a"}, {"value": "b"}])), "a|b")
+
+    def test_headless_is_what_the_running_daemon_says_not_this_shells_env(self):
+        """The daemon read its unit's GROVY_GRAFT_UI, this shell may not have it: the status reply decides, and only with
+        no daemon is it the markers and this environment."""
+        os.makedirs(core.config_dir())
+        open(os.path.join(core.config_dir(), "graft"), "w").close()
+        with mock.patch.object(client, "sock_request", return_value={"headless": False}):   # the unit has GROVY_GRAFT_UI=1
+            self.assertIsNone(install.headless_note())
+        with mock.patch.object(client, "sock_request", return_value={"headless": True}), \
+                mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):   # this shell has it, the unit doesn't
+            self.assertIn("managed from its trunk", install.headless_note())
+        with mock.patch.object(client, "sock_request", side_effect=OSError):   # no daemon: the env and the marker
+            self.assertIn("managed from its trunk", install.headless_note())
+            with mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):
+                self.assertIsNone(install.headless_note())
+
     real_addresses = staticmethod(setupflow.addresses)   # setUp stubs it; this test checks the real one
 
     def test_addresses_without_a_hostname_command(self):
@@ -1580,3 +1645,86 @@ class TestModel(unittest.TestCase):
         self.assertEqual(sessions.registry()["m1"]["args"], ["--permission-mode", "default"])
         for own in (["--model", "sonnet"], ["--model=sonnet"]):
             self.assertEqual(self.argv(own), [sys.executable, "--settings", settings, *own])
+
+
+class TestConfigCommand(unittest.TestCase):
+    """`grovy config [MACHINE:] [KEY [VALUE]]`: parsing, printing, errors; the daemon end is the real SockHandler."""
+
+    def setUp(self):
+        self.sdir = tempfile.mkdtemp(dir=TMP)
+        p = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir, "GROVY_TRUNK_ONLY": "0",
+                                         "XDG_CONFIG_HOME": os.path.join(self.sdir, "cfg")})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def serve(self, trunk=False):
+        self.sock = grovyd.SockServer(core.sock_path(), grovyd.SockHandler)
+        self.sock.store = mock.Mock()
+        threading.Thread(target=self.sock.serve_forever, daemon=True).start()
+        self.addCleanup(self.sock.server_close)
+        self.addCleanup(self.sock.shutdown)
+        m = mock.patch.object(grovyd, "TRUNK_ONLY", trunk)
+        m.start()
+        self.addCleanup(m.stop)
+
+    def run_cmd(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            try:
+                code = cli.main(["config", *args])
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_list_get_and_set(self):
+        self.serve()
+        code, out, _ = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"idle\.on +off +on\|off")
+        self.assertRegex(out, r"idle\.minutes +30 +1-1440")
+        self.assertIn("model.default", out)
+        self.assertIn("read-only", out)
+        self.assertIn("terminal: no", out)
+        self.assertEqual(self.run_cmd("idle.minutes")[:2], (0, "30\n"))
+        code, out, _ = self.run_cmd("idle.minutes", "45")
+        self.assertEqual(code, 0)
+        self.assertIn("idle.minutes = 45", out)
+        self.assertEqual(self.run_cmd("idle.minutes")[1], "45\n")
+        self.assertEqual(self.run_cmd("idle.on", "On")[0], 0)   # the type decides how it is read
+        self.assertEqual(self.run_cmd("idle.on")[1], "on\n")
+        self.assertEqual(self.run_cmd("idle.on", "off")[0], 0)
+
+    def test_errors(self):
+        self.serve()
+        for args, text in ((("nope",), "not a setting"), (("terminal",), "read-only"), (("idle.minutes", "0"), "1 to 1440"),
+                           (("idle.minutes", "x"), "whole number"), (("idle.minutes", "4_5"), "whole number"),
+                           (("idle.on", "maybe"), "on or off"),
+                           (("a", "b", "c"), "usage")):
+            code, out, err = self.run_cmd(*args)
+            self.assertEqual((code, out), (1, ""), args)
+            self.assertIn(text, err, args)
+        self.assertEqual(self.run_cmd("idle.minutes")[1], "30\n")   # nothing was changed
+
+    def test_a_gateway_answers_too_with_nothing_of_its_own(self):
+        self.serve(trunk=True)
+        code, out, _ = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertIn("no settings", out)
+        self.assertEqual(self.run_cmd("idle.on", "on")[0], 1)
+
+    def test_no_daemon(self):
+        code, out, err = self.run_cmd()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("daemon isn't running", err)
+
+    def test_an_unknown_machine(self):
+        for args in (("nope:",), ("nope:idle.minutes",), ("nope:idle.minutes", "45")):   # MACHINE:KEY as MACHINE:NAME
+            code, _, err = self.run_cmd(*args)
+            self.assertEqual(code, 1, args)
+            self.assertIn("no machine named 'nope'", err, args)
+
+    def test_it_is_in_the_completion(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch.dict(os.environ, {"GROVY_WORDBREAKS": ":"}):
+            cli.main(["__complete", "grovy conf"])
+        self.assertEqual(out.getvalue().split(), ["config"])

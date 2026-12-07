@@ -17,11 +17,22 @@ const runExt = (what, fn, ...a) => { try { return fn(...a); } catch (e) { return
 const pinnedSessions = () => pins;
 const order = new Function("ext", "runExt", "FAILED", "pinnedSessions", html.slice(from, to) + "; return orderSessions;")(ext, runExt, FAILED, pinnedSessions);
 
+// ---- the real machineHas: null (try the route) unless that graft's plugin list is known
+const mh = html.match(/const machineHas = [\s\S]*?\};/);
+if (!mh) { console.log("FAIL could not find machineHas in index.html"); process.exit(1); }
+const realHas = list => new Function("machineList", mh[0] + "; return machineHas;")(list);
+ok("machineHas: a graft whose plugins are still loading is unknown, not lacking",
+  realHas([{name: "pc", api: 1, plugins: null}])("pc", "worktrees") === null);
+ok("machineHas: a known list answers", realHas([{name: "pc", api: 1, plugins: ["git"]}])("pc", "worktrees") === false
+  && realHas([{name: "pc", api: 1, plugins: ["worktrees"]}])("pc", "worktrees") === true);
+
 // ---- the real extension, against a fake grovy that records what it registers
 const reg = {groups: [], steps: [], on: {}}, fakeApi = {};
 const h = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat()});
 const calls = [];
-const grovy = {h, api: async (p, body) => { calls.push(p); if (!(p in fakeApi)) throw new Error("no route " + p); return fakeApi[p]; },
+const has = {pc: true};   // grovy.machineHas
+const grovy = {h, machineHas: m => m == null ? null : (m in has ? has[m] : null),
+  api: async (p, body, o) => { calls.push(p + (o && o.machine ? "@" + o.machine : "")); if (!(p in fakeApi)) throw new Error("no route " + p); return fakeApi[p]; },
   on: (n, fn) => { reg.on[n] = fn; }, sessionGroup: fn => reg.groups.push(fn), newSessionStep: fn => reg.steps.push(fn),
   picker: o => ({picker: o}), sheet: (...n) => { grovy.sheeted = n; }, closeSheet() {}, say: m => { grovy.said = m; }};
 let setup;
@@ -72,7 +83,33 @@ ext.groups.shift();
                 {path: "/w/app/gone", name: "gone", branch: "gone", dirty: null, mtime: 1, missing: true}]};
   fakeApi["/api/x/worktrees/list?path=%2Fr%2Fapp"] = info;
   fakeApi["/api/sessions"] = {sessions: [S("s1", "/w/app/feat/src", wt("feat")), S("s2", "/w/app/old", wt("old"), {state: "exited"})]};
-  ok("peers skipped", await step({path: "/r/app"}, {machine: "pc"}) === null);
+  // a peer's repository: the step is shown, every call carries the machine, session names carry it too
+  fakeApi["/api/sessions"] = {sessions: [S("s1", "/w/app/feat/src", wt("feat")), S("pc:s9", "/w/app/feat/src", wt("feat"), {machine: "pc"})]};
+  calls.length = 0;
+  const pcPicked = [];
+  const pcNodes = await step({path: "/r/app"}, {machine: "pc", done: p => pcPicked.push(p), back() {}});
+  const pcPk = pcNodes.find(n => n && n.picker).picker;
+  ok("peer: the step renders and the list call carries the machine", calls.includes("/api/x/worktrees/list?path=%2Fr%2Fapp@pc"), calls.join());
+  ok("peer: only that machine's sessions count as running there", pcPk.sub(pcPk.items[1]).includes("session pc:s9") && !pcPk.sub(pcPk.items[1]).includes("s1,"), pcPk.sub(pcPk.items[1]));
+  fakeApi["/api/x/worktrees/remove"] = {risks: {}, seen: "x", sessions: ["s9"], branch: "feat", default: "main"};
+  grovy.sheeted = null; calls.length = 0;
+  const offered = reg.on.remove([S("pc:q", "/w/app/feat", wt("feat"), {machine: "pc"})]);   // offered, check goes to pc
+  await new Promise(r => setTimeout(r, 20));
+  ok("peer: removing its session offers the worktree through that machine", calls.join() === "/api/x/worktrees/remove@pc" && JSON.stringify(grovy.sheeted).includes("session pc:s9 is running here"), calls.join() + JSON.stringify(grovy.sheeted));
+  fakeApi["/api/sessions/pc%3As9/kill"] = {};
+  const rm = (node, label) => { if (!node || typeof node !== "object") return null;
+    if (node.onclick && node.kids.includes(label)) return node.onclick;   // set as a property, not an attribute
+    for (const k of node.kids || []) { const r = rm(k, label); if (r) return r; } return null; };
+  calls.length = 0;
+  await rm({kids: grovy.sheeted}, "Remove")();
+  await offered;
+  ok("peer: the session is stopped by its prefixed name, the removal goes to the machine", calls.join() === "/api/x/worktrees/remove@pc,/api/sessions/pc%3As9/kill,/api/x/worktrees/remove@pc", calls.join());
+  has.pc = false; grovy.sheeted = null; calls.length = 0;
+  ok("peer without the plugin: no step, no offer", await step({path: "/r/app"}, {machine: "pc"}) === null && !calls.length);
+  await reg.on.remove([S("pc:q", "/w/app/feat", wt("feat"), {machine: "pc"})]);
+  ok("peer without the plugin: no removal offer", !grovy.sheeted && !calls.length, calls.join());
+  has.pc = true;
+  fakeApi["/api/sessions"] = {sessions: [S("s1", "/w/app/feat/src", wt("feat")), S("s2", "/w/app/old", wt("old"), {state: "exited"})]};
   const picked = [];
   const nodes = await step({path: "/r/app"}, {machine: null, done: p => picked.push(p), back() {}});
   const pk = nodes.find(n => n && n.picker).picker;
@@ -83,12 +120,12 @@ ext.groups.shift();
   pk.onPick(pk.items[1]);
   ok("a place with a session asks (open / start another)", picked.length === 1 && JSON.stringify(grovy.sheeted).includes("Start another here")
     && JSON.stringify(grovy.sheeted).includes("Open s1"));
-  // removing a worktree's session offers to delete the worktree (not for an issue's, a peer's, or a main checkout's)
+  // removing a worktree's session offers to delete the worktree (not for an issue's or a main checkout's)
   fakeApi["/api/x/worktrees/remove"] = {risks: {uncommitted: 2}, seen: "x", sessions: [], branch: "feat", default: "main"};
   const wts = (n, extra) => S(n, "/w/app/feat/pkg/web", wt("feat"), {...extra});
   grovy.sheeted = null; calls.length = 0;
-  await reg.on.remove([wts("i", {issue: {root: "/r/app"}}), wts("p", {machine: "pc"}), S("m", "/r/app", main, {start_cwd: "/r/app"})]);
-  ok("no offer for issue, peer or main sessions", !grovy.sheeted && !calls.length, calls.join());
+  await reg.on.remove([wts("i", {issue: {root: "/r/app"}}), S("m", "/r/app", main, {start_cwd: "/r/app"})]);
+  ok("no offer for issue or main sessions", !grovy.sheeted && !calls.length, calls.join());
   const press = (node, label) => { if (!node || typeof node !== "object") return null;
     if (node.attrs && node.attrs.onclick && node.kids.includes(label)) return node.attrs.onclick;
     for (const k of node.kids || []) { const r = press(k, label); if (r) return r; } return null; };

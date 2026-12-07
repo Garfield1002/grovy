@@ -183,6 +183,43 @@ class TestTaskNotification(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestMachineAddressing(unittest.TestCase):
+    """index.html api() names a machine for a plugin route in an X-Grovy-Machine header (a plugin's own `peer` stays
+    theirs) and for grovy's own routes with peer=; isNoPlugin() also reads a bare "not found" from an api-0 graft."""
+
+    def run_js(self, body):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        fns = (re.search(r"^async function api\(.*?^\}", src, re.S | re.M).group(0) + "\n"
+               + re.search(r"^const isNoPlugin = .*?;\n", src, re.S | re.M).group(0))
+        js = ("const reqId=()=>'r';let machineList=[{name:'old',api:0},{name:'new',api:2}],seen=[];"
+              "const fetch=async(p,o)=>{seen.push([p,o.headers['X-Grovy-Machine']||null,o.body||null]);return {ok:true,json:async()=>({})};};"
+              + fns + "(async()=>{" + body + "console.log(JSON.stringify(seen));})();")
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_plugin_routes_use_the_header_and_leave_peer_alone(self):
+        seen = self.run_js("""
+await api('/api/x/git/log?peer=alice', undefined, {machine: 'pc'});
+await api('/api/x/git/do', {peer: 'alice'}, {machine: 'pc'});
+await api('/api/projects', undefined, {machine: 'pc'});
+await api('/api/model', {a: 1}, {machine: 'pc'});
+await api('/api/x/git/log');""")
+        self.assertEqual(seen, [["/api/x/git/log?peer=alice", "pc", None],
+                                ["/api/x/git/do", "pc", '{"peer":"alice"}'],
+                                ["/api/projects?peer=pc", None, None],
+                                ["/api/model", None, '{"a":1,"peer":"pc"}'],
+                                ["/api/x/git/log", None, None]])
+
+    def test_not_found_means_no_plugin_only_from_an_api_0_graft(self):
+        r = self.run_js("""
+const nf = new Error('old: not found'), code = Object.assign(new Error('x'), {code: 'no-plugin'});
+seen = [isNoPlugin(nf, 'old'), isNoPlugin(nf, 'new'), isNoPlugin(nf, null), isNoPlugin(nf), isNoPlugin(code, 'new'), isNoPlugin(code, null)];""")
+        self.assertEqual(r, [True, False, False, False, True, True])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestCrossSessionMessage(unittest.TestCase):
     """index.html machineNode(): another session's <cross-session-message> is a card headed by who sent it, not raw XML."""
 
@@ -626,8 +663,9 @@ const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.appen
 globalThis.location = {hash: ""};
 globalThis.addEventListener = () => {};
 globalThis.matchMedia = q => ({matches: wideScreen});   // a test flips wideScreen to put New issue on one sheet
-let wideScreen = false;
-globalThis.fetch = () => Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})});
+let wideScreen = false, defMachine = null;
+const fetched = [];
+globalThis.fetch = url => { fetched.push(url); return Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})}); };
 let newIssue = null, pbOpts = null, pb = null, pickOpts = null;
 const keys = [];   // every grovy.key(combo, fn, opts) the extension registers
 const slotEl = new El("div");   // grovy.slot("composer"): where the finish/review bar is appended
@@ -642,9 +680,10 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
   // grovy.menu's key: index.html binds it to the item (browser-tested in palette_check.js); grovy.key for any other
   menu(label, fn, opts = {}) { if (label === "New issue") newIssue = fn; if (opts.key) keys.push({combo: opts.key, fn, opts: {label}}); },
   key(combo, fn, opts) { keys.push({combo, fn, opts}); },
+  trunkOnly: false, machines: () => [{name: null, local: true}], defaultMachine: () => defMachine, machineBar: () => null,
   picker(opts) { pickOpts = opts; return new El("div"); },   // main's searchable project list
   sheet(...kids) { sheets.push(kids.flat().filter(k => k != null)); },
-  api(path, body) { apiCalls.push([path, body]);
+  api(path, body, opts) { apiCalls.push([path, body, opts]);
     return Promise.resolve(path === "/api/issues/projects"
       ? {projects: [{path: "/repo", base: "main"}]} : {queued: true, name: "issue-x"}); },
   promptBox(opts) {   // the real component (index.html) is browser-tested; this stub honours the same contract
@@ -662,6 +701,34 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
         out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
+
+    def test_new_issue_runs_on_the_chosen_machine(self):
+        """On a gateway (or a trunk with a machine picked) the project list, the attachment upload and the issue itself
+        all name that machine, and the staged file's thumbnail is read from it."""
+        r = self.run_issues(r"""
+(async () => {
+  defMachine = "pc";
+  await newIssue();
+  pb.input.value = "fix it"; pbOpts.onInput();
+  await pbOpts.upload({name: "a b.png"});
+  const thumb = pbOpts.thumb("/x/issue-ab12/20240101-0000-aa-a.png");
+  pbOpts.onSubmit();
+  await new Promise(r => setTimeout(r, 0));
+  console.log(JSON.stringify({calls: apiCalls.map(c => [c[0], c[2]]), fetched, thumb}));
+})();""")
+        self.assertEqual(r["calls"], [["/api/issues/projects", {"machine": "pc"}], ["/api/issues", {"machine": "pc"}]])
+        self.assertEqual(r["fetched"], ["/api/issues/attachments?peer=pc"])
+        self.assertEqual(r["thumb"], "/api/attachments/pc%3Aissue-ab12/20240101-0000-aa-a.png")
+
+    def test_a_local_issue_reads_its_thumbnail_here_even_while_a_peers_session_is_open(self):
+        """The thumbnail follows the issue's machine, not the viewed session's (attUrl would prefix the viewed pc:)."""
+        r = self.run_issues(r"""
+(async () => {
+  defMachine = null;
+  await newIssue();
+  console.log(JSON.stringify({thumb: pbOpts.thumb ? pbOpts.thumb("/x/issue-ab12/a.png") : null}));
+})();""")
+        self.assertEqual(r["thumb"], "/api/attachments/issue-ab12/a.png")
 
     def test_new_issue_starts_from_the_prompt_box(self):
         """The form uses grovy.promptBox, Start is gated on it, Ctrl/Cmd+Enter (the box's onSubmit) starts the issue,
@@ -1276,7 +1343,8 @@ const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.appen
 const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [];
 let session = null, cur = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
 let gate = null;   // a promise the next review_of answer waits on, so a test can change things mid-lookup
-const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); },
+const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); }, machineOf: () => null,
+  isNoPlugin: e => !!e && e.code === "no-plugin",
   get session() { return session; }, get state() { return cur; }, slot: n => slots[n], on(n, fn) { (on[n] ||= []).push(fn); },
   api(path) {
     if (path.startsWith("/api/x/github/current")) return Promise.reject(new Error("no"));   // the badge: not under test here
@@ -1406,3 +1474,41 @@ class TestGithubNumbers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMachineMenus(unittest.TestCase):
+    """With other machines, ⚙ shows one Machines entry, not Idle timeout and Model opening the same sheet; and a
+    machine offline for long (or never seen) is no longer a warning on the home screen for good."""
+
+    def node(self, js):
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_idle_entry_only_where_it_has_a_sheet_of_its_own(self):
+        src = open(os.path.join(ROOT, "extensions", "idle.js"), encoding="utf-8").read()
+        r = self.node("""
+let opts, machines, trunkOnly, canOpen;
+const grovy = {h: () => null, machines: () => machines, canOpenMachine: () => canOpen,
+  menu: (l, fn, o) => { opts = o; }, extension: (n, fn) => fn(grovy)};
+Object.defineProperty(grovy, "trunkOnly", {get: () => trunkOnly});
+""" + src + """
+const at = (ms, t, c) => { machines = ms; trunkOnly = t; canOpen = c; return opts.when(); };
+const pc = {name: "pc", local: false}, me = {name: null, local: true};
+console.log(JSON.stringify([at([me], false, true), at([me, pc], false, true), at([pc], true, true),
+                            at([me, pc], false, false)]));""")
+        self.assertEqual(r, [True, False, False, True])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_long_offline_machines_leave_the_home_screen(self):
+        html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        m = re.search(r"const OFFLINE_WARN = \d+;", html)
+        w = re.search(r"const warnMachines = [\s\S]*?\)\);", html)
+        self.assertTrue(m and w)
+        r = self.node(m.group(0) + w.group(0) + """
+const now = 100000, ms = [{name: "a", state: "online"}, {name: "b", state: "offline", last_seen: now - 60},
+  {name: "c", state: "offline", last_seen: now - 7200}, {name: "d", state: "offline", last_seen: null},
+  {name: "e", state: "stale"}, {name: "f", state: "connecting"}];
+console.log(JSON.stringify(warnMachines(ms, now).map(m => m.name)));""")
+        self.assertEqual(r, ["b", "e", "f"])

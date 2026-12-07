@@ -20,13 +20,14 @@ import time
 import types
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from unittest import mock
 
 import _base as base   # shared bootstrap (private state, config, tmux) + slow
 
 import grovyd  # noqa: E402
-from grovylib import core, graft, pages, peers, plugins, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
+from grovylib import appearance, core, graft, pages, peers, plugins, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
 
 TMP = base.TMP
 PEER_TOKEN = "peer-token-0123456789"
@@ -339,12 +340,55 @@ class TestPeerLink(PeerLink):
     def test_notifications_are_passed_on(self):
         seen = []
         self.hub.plugins = mock.Mock()
-        self.hub.plugins.emit.side_effect = lambda *a: seen.append(a)
+        self.hub.plugins.emit.side_effect = lambda *a, **k: seen.append(a)
         self.peer.ingest("a", ev("UserPromptSubmit", prompt="go"))
         self.peer.ingest("a", ev("Stop", last_assistant_message="all done"))
         self.assertTrue(wait_for(lambda: self.hub.notifier.sent))
         self.assertEqual(self.hub.notifier.sent[0][:2], ("pc:a", "done"))
         self.assertIn(("notify", "pc:a", "done", self.hub.notifier.sent[0][2]), seen)   # plugins' notify callbacks see it
+
+    def test_a_followed_graft_runs_its_own_notifier_but_leaves_push_to_the_hub(self):
+        """With the hub's ?notify=1 stream attached the hub pushes (the graft skips the built-in push) and tells the
+        event itself, once; the graft's own notifier (explicit per-machine config) still runs, so the same command on
+        both machines notifies twice."""
+        self.peer.notifier = Recorder()
+        self.peer.plugins = mock.Mock(loaded=[])
+        self.assertTrue(wait_for(lambda: any(getattr(q, "notify", False) for q in list(self.peer.subscribers))))
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.peer.ingest("a", ev("Stop", last_assistant_message="all done"))
+        self.assertTrue(wait_for(lambda: self.hub.notifier.sent))
+        time.sleep(0.3)
+        self.assertEqual(len(self.hub.notifier.sent), 1)
+        self.assertEqual(self.peer.notifier.sent, [("a", "done", "finished: all done")])
+        emits = [c for c in self.peer.plugins.emit.call_args_list if c.args[0] == "notify"]
+        self.assertTrue(emits)
+        self.assertTrue(all(c.kwargs.get("skip") == ("push",) for c in emits))   # others still get it, push doesn't
+
+    def test_a_followed_hub_still_tells_its_peers_events(self):
+        """A hub that is itself followed (a gateway in front of it) streams only its own sessions' events: the follower
+        drops a peer's pc:NAME, so the hub must notify it itself or it is lost."""
+        follower = grovyd.Subscriber(maxlen=10)
+        follower.notify = True
+        self.hub.subscribers.add(follower)
+        self.addCleanup(self.hub.subscribers.discard, follower)
+        n = len(self.hub.notifier.sent)
+        self.hub._notify("pc:a", "done", "finished")
+        self.assertEqual(self.hub.notifier.sent[n:], [("pc:a", "done", "finished")])
+        self.assertFalse(any('"notify"' in m for m in follower))
+
+    def test_the_graft_notifies_itself_when_no_hub_follows(self):
+        """G-17: the link is down (no ?notify=1 subscriber): the event isn't lost, it is told locally; a browser's
+        stream doesn't count as a hub."""
+        self.peer.notifier = Recorder()
+        self.peer.plugins = mock.Mock(loaded=[])
+        for q in list(self.peer.subscribers):
+            if getattr(q, "notify", False):
+                self.peer.subscribers.discard(q)
+        browser = grovyd.Subscriber(maxlen=10)
+        self.peer.subscribers.add(browser)
+        self.peer._notify("a", "done", "finished")
+        self.assertEqual(self.peer.notifier.sent, [("a", "done", "finished")])
+        self.peer.plugins.emit.assert_called_with("notify", "a", "done", "finished", skip=())
 
     def test_offline_then_recovery(self):
         q = self.subscribe()
@@ -359,7 +403,7 @@ class TestPeerLink(PeerLink):
         self.assertIn("pc is offline", d["error"])
         self.assertIn("is `grovy peer tunnel` running on pc?", d["error"])
         code, d = self.post("/api/sessions/pc:a/prompts", {"text": "x"})
-        self.assertEqual(code, 502)
+        self.assertEqual(code, 503)
         self.assertTrue(any(json.loads(m).get("session") is None for m in q))   # phones re-fetch everything
         # while the link is down a permission request opens: after reconnecting the hub notifies it
         a, b = socket.socketpair()
@@ -442,6 +486,54 @@ class TestPeerLink(PeerLink):
         code, body, _ = self.req("/api/x/git/graph?session=pc%3Aa", headers={"X-Grovy": "1"})
         self.assertIn(b"pc: plugins", body)   # answered by the peer (its plugins aren't loaded in this test)
 
+    def test_side_question_reaches_the_peer(self):
+        asked = []
+        self.peer.ask_side = lambda n, q: (asked.append((n, q)) or (200, {"id": "x"}))
+        code, d = self.post("/api/sessions/pc:a/side", {"question": "why?"})
+        self.assertEqual((code, d), (200, {"id": "x"}))
+        self.assertEqual(asked, [("a", "why?")])
+
+    def test_plugin_routes_get_a_longer_timeout_than_the_core_api(self):
+        class Slow:
+            def handle(self, method, plugin, path, query, body):
+                time.sleep(0.8)
+                return 200, {"ok": True}
+        self.peer.plugins = Slow()
+        self.peer.ask_side = lambda n, q: (time.sleep(0.8) or (200, {"ok": True}))
+        with mock.patch.object(peers, "REQUEST_TIMEOUT", 0.3), mock.patch.object(peers, "PLUGIN_TIMEOUT", 3):
+            code, d = self.post("/api/x/slow/go", {"session": "pc:a"})
+            self.assertEqual((code, d), (200, {"ok": True}))
+            code, d = self.post("/api/sessions/pc:a/side", {"question": "q"})
+            self.assertEqual(code, 502, d)
+
+    def test_a_post_to_an_offline_peer_fails_at_once(self):
+        self.fwd.stop()
+        self.assertTrue(wait_for(lambda: self.pc().status()["state"] == "offline"))
+        t = time.time()
+        code, d = self.post("/api/sessions/pc:a/prompts", {"text": "x"})
+        self.assertEqual((code, d), (503, {"error": "pc is offline"}))
+        self.assertLess(time.time() - t, 2)
+        code, body, _ = self.req("/p/pc:" + "a" * 32)
+        self.assertEqual(code, 503)
+        self.assertIn(b"pc is offline", body)
+
+    def test_problems_with_peers_json_reach_the_page(self):
+        self.hub.peers.problems = ["peers.json is readable by others"]
+        code, d = self.get("/api/sessions")
+        self.assertEqual(d["problems"], ["peers.json is readable by others"])
+        with mock.patch.object(self.hub.peers, "peers", {}):   # a refused file leaves no peer at all
+            code, d = self.get("/api/sessions")
+        self.assertEqual((d["peers"], d["problems"]), ([], ["peers.json is readable by others"]))
+
+    def test_a_stale_peer_is_still_asked(self):
+        pc = self.pc()
+        with pc.lock:
+            pc.state = "stale"   # its stream is up, only the lists fail: an action may still get through
+        with mock.patch.object(pc, "call", return_value=(200, {"status": "interrupted"})) as call:
+            code, d = self.post("/api/sessions/pc:a/interrupt", {})
+        self.assertEqual((code, d), (200, {"status": "interrupted"}))
+        self.assertTrue(call.called)
+
     def test_wrong_token_is_a_readable_error(self):
         conf = {"pc": {"socket": self.sock, "token": "wrong-token-123456", "tls": False}}
         peers.write_config(conf, self.conf)
@@ -457,7 +549,8 @@ class TestPeerLink(PeerLink):
         pc = self.pc()
         with mock.patch.object(pc, "call", side_effect=[(200, {"sessions": [
                 {"name": "../x", "state": "idle"}, {"name": "ok", "state": "weird", "pending_permissions": "9",
-                                                    "last_event": 1}]}), (200, {"pages": [{"id": "nope"}]})]):
+                                                    "last_event": 1}]}), (200, {"pages": [{"id": "nope"}]}),
+                (404, {})]):   # and no /api/info
             with pc.lock:
                 pc.full = True
             pc.wake.set()
@@ -474,6 +567,497 @@ class TestPeerLink(PeerLink):
         code, d = self.get("/api/sessions")
         self.assertNotIn("peers", d)
         self.assertEqual([s["name"] for s in d["sessions"]], ["a"])
+
+
+ECHO = ("def setup(grovy):\n"
+        "    grovy.route('GET', 'hello', lambda r: {'where': WHERE, 'query': r.query})\n"
+        "    grovy.route('POST', 'echo', lambda r: {'where': WHERE, 'body': r.body})\n")
+
+
+def install_echo(st, where):
+    """A user plugin `echo` on a store that says where it ran (WHERE), to tell the machines apart."""
+    folder = tempfile.mkdtemp(dir=TMP)
+    with open(os.path.join(folder, "echo.py"), "w") as f:
+        f.write(f"WHERE = {where!r}\n" + ECHO)
+    st.plugins = plugins.Plugins(st, folder).load()
+
+
+class TestPluginRouteByMachine(PeerLink):
+    """An `X-Grovy-Machine: NAME` header sends a plugin route that names no session to that machine."""
+
+    def setUp(self):
+        super().setUp()
+        install_echo(self.peer, "pc")
+        install_echo(self.hub, "hub")
+        self.X = {"X-Grovy": "1", "X-Grovy-Machine": "pc"}
+
+    def hdr(self, name):
+        return {"X-Grovy": "1", "X-Grovy-Machine": name}
+
+    def test_get_goes_to_the_machine_asked_for(self):
+        code, raw, _ = self.req("/api/x/echo/hello?a=1", headers=self.X)
+        self.assertEqual((code, json.loads(raw)), (200, {"where": "pc", "query": {"a": "1"}}))
+        code, raw, _ = self.req("/api/x/echo/hello?a=1", headers={"X-Grovy": "1"})   # no machine: the hub's own
+        self.assertEqual(json.loads(raw)["where"], "hub")
+
+    def test_post_goes_to_the_machine_asked_for(self):
+        code, raw, _ = self.req("/api/x/echo/echo", {"n": 2}, headers=self.X)
+        self.assertEqual((code, json.loads(raw)), (200, {"where": "pc", "body": {"n": 2}}))
+        code, raw, _ = self.req("/api/x/echo/echo", {"n": 2}, headers={"X-Grovy": "1"})
+        self.assertEqual(json.loads(raw)["where"], "hub")
+
+    def test_a_plugins_own_peer_param_passes_through_untouched_locally_and_on_a_peer(self):
+        for hdrs, where in (({"X-Grovy": "1"}, "hub"), (self.X, "pc")):
+            code, raw, _ = self.req("/api/x/echo/hello?peer=alice", headers=hdrs)
+            self.assertEqual((code, json.loads(raw)), (200, {"where": where, "query": {"peer": "alice"}}))
+            code, raw, _ = self.req("/api/x/echo/echo", {"peer": "alice"}, headers=hdrs)
+            self.assertEqual((code, json.loads(raw)), (200, {"where": where, "body": {"peer": "alice"}}))
+
+    def test_a_session_of_that_machine_may_come_with_or_without_the_prefix(self):
+        code, raw, _ = self.req("/api/x/echo/hello?session=pc:a", headers=self.X)
+        self.assertEqual(json.loads(raw)["query"], {"session": "a"})
+        code, raw, _ = self.req("/api/x/echo/hello?session=a", headers=self.X)
+        self.assertEqual(json.loads(raw)["query"], {"session": "a"})
+        code, raw, _ = self.req("/api/x/echo/echo", {"session": "pc:a"}, headers=self.X)
+        self.assertEqual(json.loads(raw)["body"], {"session": "a"})
+
+    def test_get_needs_the_x_grovy_header(self):
+        self.assertEqual(self.req("/api/x/echo/hello", headers={"X-Grovy-Machine": "pc"})[0], 403)
+
+    def test_an_unknown_machine_is_a_404_and_a_conflict_a_400(self):
+        for code, raw, _ in (self.req("/api/x/echo/hello", headers=self.hdr("nope")),
+                             self.req("/api/x/echo/echo", {}, headers=self.hdr("nope"))):
+            self.assertEqual(code, 404)
+            self.assertIn("no machine named 'nope'", json.loads(raw)["error"])
+        self.assertEqual(self.req("/api/x/echo/hello?session=pc:a", headers=self.hdr("pd"))[0], 404)   # unknown first
+        p = peers.Peer("pd", {"socket": self.sock, "token": PEER_TOKEN, "tls": False}, None)
+        self.hub.peers.peers["pd"] = p
+        self.addCleanup(self.hub.peers.peers.pop, "pd", None)
+        self.assertEqual(self.req("/api/x/echo/hello?session=pc:a", headers=self.hdr("pd"))[0], 400)
+        self.assertEqual(self.req("/api/x/echo/echo", {"session": "pc:a"}, headers=self.hdr("pd"))[0], 400)
+
+    def test_a_machine_header_a_hub_cannot_proxy_is_refused_not_run_here(self):
+        with mock.patch.object(self.hub, "peers", None):
+            code, raw, _ = self.req("/api/x/echo/hello", headers=self.X)
+            self.assertEqual(code, 404)
+            code, raw, _ = self.req("/api/x/echo/echo", {}, headers=self.X)
+            self.assertEqual(code, 404)
+
+    def test_a_machine_without_the_plugin_says_so_with_a_code_that_survives_the_proxy(self):
+        code, raw, _ = self.req("/api/x/nope/hello", headers=self.X)
+        self.assertEqual((code, json.loads(raw)["code"]), (404, "no-plugin"))
+        self.assertTrue(json.loads(raw)["error"].startswith("pc: "))
+        code, raw, _ = self.req("/api/x/echo/missing", headers=self.X)   # a missing route is not a missing plugin
+        self.assertEqual(code, 404)
+        self.assertNotIn("code", json.loads(raw))
+
+
+class TestWorktreesThroughPeer(PeerLink):
+    """The worktrees plugin runs on the machine with the repository; the hub only routes (`X-Grovy-Machine`)."""
+
+    def setUp(self):
+        super().setUp()
+        self.X = {"X-Grovy": "1"}
+        self.repo = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        self.cfg = tempfile.mkdtemp(dir=TMP)
+        env = dict(os.environ, GIT_AUTHOR_NAME="Ada", GIT_AUTHOR_EMAIL="a@x", GIT_COMMITTER_NAME="Ada", GIT_COMMITTER_EMAIL="a@x")
+        self.git = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd or self.repo, env=env, check=True,
+                                                        capture_output=True, text=True).stdout.strip()
+        self.git("init", "-q", "-b", "main")
+        with open(os.path.join(self.repo, "a.txt"), "w") as f:
+            f.write("one\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "First")
+        self.life.trusted_projects.return_value = [self.repo]
+        p = mock.patch.object(core, "config_dir", lambda: self.cfg)
+        p.start()
+        self.addCleanup(p.stop)
+        self.peer.plugins = plugins.Plugins(self.peer, "/nonexistent", builtin=plugins.BUILTIN_DIR).load()
+
+    def wt(self, route, body=None):
+        if body is None:
+            code, raw, _ = self.req(f"/api/x/worktrees/{route}", headers=dict(self.X, **{"X-Grovy-Machine": "pc"}))
+        else:
+            code, raw, _ = self.req(f"/api/x/worktrees/{route}", body, headers=dict(self.X, **{"X-Grovy-Machine": "pc"}))
+        return code, json.loads(raw)
+
+    def test_list_create_and_remove_run_on_the_graft(self):
+        code, info = self.wt("list?path=" + urllib.parse.quote(self.repo))
+        self.assertEqual(code, 200, info)
+        self.assertEqual((info["repo"], info["worktrees"]), (self.repo, []))
+        code, made = self.wt("create", {"path": self.repo, "name": "feat"})
+        self.assertEqual(code, 200, made)
+        self.assertTrue(os.path.isdir(made["path"]))   # made on the graft's disk
+        code, info = self.wt("list?path=" + urllib.parse.quote(self.repo))
+        self.assertEqual([w["name"] for w in info["worktrees"]], ["feat"])
+        code, c = self.wt("remove", {"path": made["path"], "check": True})
+        self.assertEqual((code, c["sessions"], c["branch"]), (200, [], "feat"))
+        code, r = self.wt("remove", {"path": made["path"], "confirm": c["risks"], "seen": c["seen"]})
+        self.assertEqual(code, 200, r)
+        self.assertFalse(os.path.exists(made["path"]))
+
+    def test_check_then_confirm_is_enforced_by_the_graft(self):
+        made = self.wt("create", {"path": self.repo, "name": "feat"})[1]
+        with open(os.path.join(made["path"], "new.txt"), "w") as f:
+            f.write("x")
+        c = self.wt("remove", {"path": made["path"], "check": True})[1]
+        self.assertEqual(c["risks"], {"uncommitted": 1})
+        code, err = self.wt("remove", {"path": made["path"], "confirm": {}, "seen": c["seen"]})   # not what was shown
+        self.assertEqual(code, 409)
+        self.assertTrue(os.path.exists(made["path"]))
+        self.assertEqual(self.wt("remove", {"path": made["path"], "confirm": c["risks"], "seen": c["seen"]})[0], 200)
+
+    def test_a_running_session_on_the_graft_refuses_the_removal_and_is_named_as_the_graft_knows_it(self):
+        made = self.wt("create", {"path": self.repo, "name": "feat"})[1]
+        self.peer.ingest("a", ev("SessionStart", source="startup", cwd=made["path"]))
+        c = self.wt("remove", {"path": made["path"], "check": True})[1]
+        self.assertEqual(c["sessions"], ["a"])   # the page prefixes pc: itself
+        code, err = self.wt("remove", {"path": made["path"], "confirm": c["risks"], "seen": c["seen"]})
+        self.assertEqual(code, 409)
+        self.assertIn("a session is running in it", err["error"])   # (the proxy passes the message, not the extras: the page doesn't use them)
+        self.assertTrue(os.path.exists(made["path"]))
+
+    def test_projects_main_hides_a_grafts_linked_worktrees_only_when_asked(self):
+        made = self.wt("create", {"path": self.repo, "name": "feat"})[1]
+        self.life.trusted_projects.return_value = [self.repo, made["path"]]
+        paths = lambda q: [p["path"] for p in self.get("/api/projects" + q)[1]["projects"]]
+        self.assertEqual(paths("?peer=pc&main=1"), [self.repo])
+        self.assertEqual(paths("?peer=pc"), [self.repo, made["path"]])
+
+    def test_a_graft_without_the_plugin_answers_no_plugin(self):
+        self.peer.plugins = plugins.Plugins(self.peer, "/nonexistent", builtin="/nonexistent").load()
+        code, err = self.wt("list?path=" + urllib.parse.quote(self.repo))
+        self.assertEqual((code, err["code"]), (404, "no-plugin"))
+
+
+class TestInfo(PeerLink):
+    """/api/info and the hub's copy of a peer's (version, api, plugins, skew)."""
+    X = {"X-Grovy": "1"}
+
+    def resync(self):
+        self.pc().full = True
+        self.pc()._refresh()
+
+    def test_a_normal_daemon_answers_with_names_and_booleans(self):
+        install_echo(self.hub, "hub")
+        code, res = self.get("/api/info", headers=self.X)
+        self.assertEqual(code, 200)
+        self.assertEqual((res["api"], res["role"]), (1, "trunk"))
+        self.assertEqual(res["version"], core.version())
+        self.assertEqual(res["plugins"], [{"name": "echo", "builtin": False}])
+        self.assertIn({"name": "machines", "on": True}, res["extensions"])
+        self.assertIsInstance(res["terminal"], bool)
+        self.assertEqual(self.req("/api/info")[0], 403)   # like the other API reads: X-Grovy
+
+    def test_the_hub_learns_the_peers_info(self):
+        install_echo(self.peer, "pc")
+        self.resync()
+        st = self.pc().status()
+        self.assertEqual((st["api"], st["version"], st["skew"]), (1, core.version(), False))
+        peers_ = self.get("/api/sessions")[1]["peers"]
+        self.assertEqual(peers_[0]["plugins"], ["echo"])
+
+    def test_an_older_peer_without_info_is_api_0_and_still_works(self):
+        real = peers.Peer.call
+
+        def call(p, method, path, *a, **k):
+            return (404, {"error": "not found"}) if path == "/api/info" else real(p, method, path, *a, **k)
+        with mock.patch.object(peers.Peer, "call", call):
+            self.pc().info = None
+            self.resync()
+            st = self.pc().status()
+        self.assertEqual((st["api"], st["version"], st["state"], st["skew"]), (0, None, "online", True))
+
+    def test_info_read_while_the_peers_plugins_load_is_asked_again(self):
+        install_echo(self.peer, "pc")
+        self.pc().info = {"api": 1, "version": core.version(), "plugins": [], "plugins_loading": True}
+        self.pc().dirty = {"a"}   # a hint for one session, not a full resync: asked again since they were loading
+        self.pc()._refresh()
+        self.assertEqual(self.pc().status()["plugins"], ["echo"])
+
+    def test_a_different_version_is_skew(self):
+        self.pc().info = {"api": 1, "version": "v0.0.1", "plugins": []}
+        st = self.pc().status()
+        self.assertEqual((st["version"], st["skew"]), ("v0.0.1", True))
+        self.pc().info = {"api": 1, "version": core.version(), "plugins": []}
+        self.assertFalse(self.pc().status()["skew"])
+
+    def test_a_hostile_info_never_breaks_the_list(self):
+        for bad in ({"api": 1, "plugins": 5, "version": 7}, {"api": 1, "plugins": "x", "version": "a" * 9999},
+                    {"api": True, "plugins": [{"name": "../x"}]}):
+            with mock.patch.object(self.pc(), "call", return_value=(200, bad)):
+                self.pc().info = self.pc()._learn()
+            st = self.pc().status()
+            self.assertIsNone(st["version"])
+            self.assertIn(st["plugins"], ([], None))
+            self.assertEqual(self.get("/api/sessions")[0], 200)
+
+    def test_plugins_are_unknown_until_read(self):
+        for i in (None, {"api": 0}, {"api": 1, "plugins": ["git"], "plugins_loading": True}):
+            self.pc().info = i
+            self.assertIsNone(self.pc().status()["plugins"])
+
+    def test_peer_ls_shows_the_version(self):
+        live = {"peers": [{"name": "pc", "state": "online", "version": "v1.2.3", "api": 1, "skew": True}]}
+        out = io.StringIO()
+        with mock.patch.object(peers, "read_config", lambda: ({"pc": {"socket": "/s"}}, [])), \
+                mock.patch.object(tunnel, "_sock_request", lambda msg: live), mock.patch("sys.stdout", out):
+            tunnel.cmd_ls(None)
+        self.assertEqual(out.getvalue(), "pc\t/s\tonline, v1.2.3 (differs from this trunk)\n")
+
+
+class TestHeadlessPeer(PeerLink):
+    """The peer runs as a headless graft (both daemons are this process, so the hub is refused its page too: the
+    hub is only asked for API routes here). Everything the hub's phone page needs still works through it."""
+
+    def setUp(self):
+        for name in ("HEADLESS", "GRAFT"):
+            p = mock.patch.object(grovyd, name, True)
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+        install_echo(self.peer, "pc")
+
+    def test_everything_the_hub_needs_still_works(self):
+        names = {s["name"] for s in self.get("/api/sessions")[1]["sessions"]}
+        self.assertIn("pc:a", names)
+        code, raw, _ = self.req("/api/x/echo/hello", headers={"X-Grovy": "1", "X-Grovy-Machine": "pc"})
+        self.assertEqual((code, json.loads(raw)["where"]), (200, "pc"))
+        _, p = self.peer.publish_page("a", "r", "Report", "<!doctype html><p>hi")
+        self.assertEqual(self.req(f"/p/pc:{p['id']}")[0], 200)
+        _, sp = self.peer.share_page(p["id"], True)
+        self.assertEqual(self.req(f"/s/pc:{sp['share']}")[0], 200)   # pre-login, proxied with the Bearer token
+        r = urllib.request.Request(f"http://127.0.0.1:{self.phttpd.server_address[1]}/api/info",
+                                   headers={"Authorization": "Bearer " + PEER_TOKEN, "X-Grovy": "1"})
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            self.assertEqual(json.loads(resp.read())["role"], "graft")
+        self.assertEqual(self.get("/api/config?peer=pc", headers={"X-Grovy": "1"})[0], 200)
+
+    def test_the_graft_itself_refuses_its_page(self):
+        r = urllib.request.Request(f"http://127.0.0.1:{self.phttpd.server_address[1]}/")
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(r, timeout=5)
+        self.assertEqual(e.exception.code, 403)
+
+
+class TestConfigThroughPeer(PeerLink):
+    """/api/config and /api/model by machine: validated on the peer, which keeps the setting; and a peer= that nothing
+    proxied is refused instead of running on the hub."""
+    X = {"X-Grovy": "1"}
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        real = peers.Peer.call
+
+        def call(p, method, path, body=None, *a, **k):
+            self.calls.append((method, path, body))
+            return real(p, method, path, body, *a, **k)
+        m = mock.patch.object(peers.Peer, "call", call)
+        m.start()
+        self.addCleanup(m.stop)
+        self.state = tempfile.mkdtemp(dir=TMP)
+        e = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.state})   # both daemons are this process: one state dir
+        e.start()
+        self.addCleanup(e.stop)
+
+    def test_the_document_comes_from_the_peer_and_a_change_lands_there(self):
+        code, doc = self.get("/api/config?peer=pc", headers=self.X)
+        self.assertEqual(code, 200)
+        self.assertEqual({s["key"] for s in doc["settings"]}, {"idle.on", "idle.minutes", "model.default"})
+        self.assertIn(("GET", "/api/config", None), self.calls)   # peer= is not passed on
+        code, raw, _ = self.req("/api/config", {"peer": "pc", "values": {"idle.on": True, "idle.minutes": 7}}, headers=self.X)
+        self.assertEqual(code, 200)
+        self.assertEqual({s["key"]: s["value"] for s in json.loads(raw)["settings"]}["idle.minutes"], 7)
+        self.assertIn(("POST", "/api/config", {"values": {"idle.on": True, "idle.minutes": 7}}), self.calls)
+        self.assertNotIn("idle", appearance.extensions_off())
+        with open(os.path.join(self.state, "plugins", "idle", "config.json")) as f:
+            self.assertEqual(json.load(f), {"minutes": 7})
+
+    def test_the_peers_validation_answers_with_its_name(self):
+        for body in ({"key": "idle.minutes", "value": 0}, {"key": "terminal", "value": True}):
+            code, raw, _ = self.req("/api/config", dict(body, peer="pc"), headers=self.X)
+            self.assertEqual(code, 400)
+            self.assertTrue(json.loads(raw)["error"].startswith("pc: "))
+
+    def test_without_a_machine_it_is_the_hubs_own(self):
+        self.get("/api/config", headers=self.X)
+        self.assertNotIn("/api/config", [c[1] for c in self.calls])
+        self.assertEqual(self.req("/api/config")[0], 403)   # X-Grovy, like /api/info
+
+    def test_a_machines_settings_need_x_grovy_too(self):   # the peer gets it from the hub: the hub must check it
+        self.assertEqual(self.req("/api/config?peer=pc")[0], 403)
+        self.assertNotIn("/api/config", [c[1] for c in self.calls])
+
+    def test_an_unknown_machine_is_a_404_and_an_older_peer_is_too(self):
+        self.assertEqual(self.req("/api/config?peer=nope", headers=self.X)[0], 404)
+        self.assertEqual(self.req("/api/config", {"peer": "nope", "key": "idle.on", "value": True}, headers=self.X)[0], 404)
+        real = peers.Peer.call
+        with mock.patch.object(peers.Peer, "call", lambda p, m, path, *a, **k: (404, {"error": "not found"})
+                               if path == "/api/config" else real(p, m, path, *a, **k)):
+            code, raw, _ = self.req("/api/config?peer=pc", headers=self.X)
+        self.assertEqual((code, json.loads(raw)["error"]), (404, "pc: not found"))
+
+    def test_the_model_choices_and_default_are_the_peers(self):
+        code, res = self.get("/api/model?peer=pc")
+        self.assertEqual((code, res["model"]), (200, None))
+        self.assertTrue(res["choices"])
+        code, res = self.post("/api/model", {"peer": "pc", "model": "claude-haiku-5-5"})
+        self.assertEqual((code, res["model"]), (200, "claude-haiku-5-5"))
+        self.assertIn(("POST", "/api/model", {"model": "claude-haiku-5-5"}), self.calls)
+        self.assertEqual(self.get("/api/model?peer=nope")[0], 404)
+        self.assertEqual(self.post("/api/model", {"peer": "pc", "model": "-x"})[0], 400)
+
+    def test_a_peer_nothing_proxied_is_never_run_on_the_hub(self):
+        """Any route, not a list of them: the generic check in the dispatch."""
+        for path in ("/api/sessions?peer=pc", "/api/pages?peer=pc", "/api/update?peer=pc", "/api/permissions?peer=nope"):
+            code, raw, _ = self.req(path, headers=self.X)
+            self.assertEqual(code, 404, path)
+            self.assertIn("no machine named" if "nope" in path else "can't be sent to another machine (pc)",
+                          json.loads(raw)["error"])
+        for path, body in (("/api/extensions", {"name": "git", "on": False}), ("/api/theme", {"theme": None}),
+                           ("/api/restart", {}), ("/api/sessions/a/interrupt", {})):
+            code, raw, _ = self.req(path, dict(body, peer="pc"), headers=self.X)
+            self.assertEqual(code, 404, path)
+            self.assertIn("can't be sent to another machine (pc)", json.loads(raw)["error"])
+        self.assertNotIn("git", appearance.extensions_off())
+        kept, self.hub.peers = self.hub.peers, None   # no peers at all: the same refusal
+        try:
+            self.assertEqual(self.req("/api/projects?peer=pc", headers=self.X)[0], 404)
+            self.assertEqual(self.req("/api/extensions", {"name": "git", "on": False, "peer": "pc"})[0], 404)
+        finally:
+            self.hub.peers = kept
+
+
+class TestIssuesThroughPeer(PeerLink):
+    """New issue, New project and Report by machine (peer=): the peer makes the session, the hub shows it as pc:NAME;
+    uploads without a session yet go to the machine they name; nothing named a machine is ever run on the hub."""
+    X = {"X-Grovy": "1"}
+
+    def setUp(self):
+        super().setUp()
+        self.dev = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        e = mock.patch.dict(os.environ, {"GROVY_PROJECTS_DIR": self.dev})
+        e.start()
+        self.addCleanup(e.stop)
+        self.calls = []
+        real = peers.Peer.call
+
+        def call(p, method, path, body=None, *a, **k):
+            self.calls.append((method, path, body, k.get("timeout") or (a[1] if len(a) > 1 else None)))
+            return real(p, method, path, body, *a, **k)
+        m = mock.patch.object(peers.Peer, "call", call)
+        m.start()
+        self.addCleanup(m.stop)
+
+    def test_the_peers_projects_and_projects_folder_are_listed(self):
+        with mock.patch.object(store.Store, "issue_projects", lambda s: (200, [{"path": "/x", "base": "main", "recent": 0}])):
+            code, d = self.get("/api/issues/projects?peer=pc", headers=self.X)
+        self.assertEqual((code, d["projects"][0]["path"]), (200, "/x"))
+        self.assertIn(("GET", "/api/issues/projects", None, None), self.calls)   # peer= is not passed on
+        code, d = self.get("/api/projects/new?peer=pc", headers=self.X)
+        self.assertEqual((code, d), (200, {"dir": self.dev}))
+        self.assertEqual(self.get("/api/issues/projects?peer=nope", headers=self.X)[0], 404)
+
+    def test_a_new_issue_is_made_on_the_peer_and_named_there(self):
+        made = []
+        self.peer.create_issue = lambda folder, text, ask=False, **k: made.append((folder, text, ask)) or (200, {"name": "issue-fix", "queued": True})
+        code, r = self.post("/api/issues", {"peer": "pc", "path": "/x", "text": "fix it", "ask": True})
+        self.assertEqual((code, r), (200, {"name": "pc:issue-fix", "queued": True}))
+        self.assertEqual(made, [("/x", "fix it", True)])
+        self.assertNotIn("peer", self.calls[-1][2])
+        self.assertEqual(self.post("/api/issues", {"peer": "nope", "path": "/x", "text": "x"})[0], 404)
+        self.peer.create_issue = lambda *a, **k: (409, "too many issues with this name")
+        code, r = self.post("/api/issues", {"peer": "pc", "path": "/x", "text": "fix it"})
+        self.assertEqual((code, r["error"]), (409, "pc: too many issues with this name"))
+        self.peer.create_issue = lambda *a, **k: (200, {"name": "../x"})   # a hostile answer
+        self.assertEqual(self.post("/api/issues", {"peer": "pc", "path": "/x", "text": "fix it"})[0], 502)
+
+    def test_without_a_machine_an_issue_is_the_hubs_own(self):
+        with mock.patch.object(store.Store, "create_issue", lambda *a, **k: (200, {"name": "issue-here", "queued": False})):
+            self.assertEqual(self.post("/api/issues", {"path": "/x", "text": "fix it"})[1]["name"], "issue-here")
+        self.assertEqual(self.calls, [])
+
+    def test_issue_and_report_uploads_go_to_the_named_machine(self):
+        for path, body in (("/api/issues/attachments", b"hello"), ("/api/report/screenshot", b"\x89PNG\r\n\x1a\n....")):
+            code, raw, _ = self.req(path + "?peer=pc", raw=body, ctype="application/octet-stream",
+                                    headers={"X-Filename": "a%20b.png"})
+            r = json.loads(raw)
+            self.assertEqual((code, r["size"]), (200, len(body)), r)
+            with open(r["path"], "rb") as f:
+                self.assertEqual(f.read(), body)
+            self.addCleanup(os.unlink, r["path"])
+        code, raw, _ = self.req("/api/issues/attachments?peer=nope", raw=b"x", ctype="application/octet-stream")
+        self.assertEqual(code, 404)
+        code, raw, _ = self.req("/api/issues/attachments?peer=pc", raw=b"x", ctype="text/plain")
+        self.assertEqual(code, 415)
+        with mock.patch.object(peers.Peer, "upload", side_effect=AssertionError("proxied")):
+            self.assertEqual(self.req("/api/issues/attachments", raw=b"x", ctype="application/octet-stream")[0], 200)   # the hub's own
+        kept, self.hub.peers = self.hub.peers, None   # no peers: never staged here instead
+        try:
+            self.assertEqual(self.req("/api/issues/attachments?peer=pc", raw=b"x", ctype="application/octet-stream")[0], 404)
+            self.assertEqual(self.req("/api/report/screenshot?peer=pc", raw=b"x", ctype="application/octet-stream")[0], 404)
+        finally:
+            self.hub.peers = kept
+
+    def test_the_report_screenshot_shows_through_the_hub(self):
+        code, raw, _ = self.req("/api/report/screenshot?peer=pc", raw=b"\x89PNG\r\n\x1a\n" + b"0" * 8,
+                                ctype="application/octet-stream")
+        r = json.loads(raw)
+        self.addCleanup(os.unlink, r["path"])
+        fname = r["path"].split("/")[-1]
+        self.assertEqual(r["path"].split("/")[-2], ".report")
+        code, body, h = self.req(f"/api/attachments/pc%3A.report/{fname}")
+        self.assertEqual((code, h["Content-Type"]), (200, "image/png"))
+
+    def test_a_new_project_is_made_started_and_discarded_on_the_peer(self):
+        code, made = self.post("/api/projects/new", {"peer": "pc", "kind": "blank", "name": "fresh"})
+        self.assertEqual((code, made["path"]), (200, os.path.join(self.dev, "fresh")))
+        self.assertEqual(self.calls[-1][3], peers.CLONE_TIMEOUT)   # a clone may take minutes there
+        self.assertTrue(os.path.isdir(os.path.join(made["path"], ".git")))
+        self.peer.start_project = lambda path, token, text="", ask=False, trust=False: (200, {"name": "fresh", "queued": True})
+        code, r = self.post("/api/projects/start", {"peer": "pc", "path": made["path"], "token": made["token"]})
+        self.assertEqual((code, r["name"]), (200, "pc:fresh"))
+        code, again = self.post("/api/projects/new", {"peer": "pc", "kind": "blank", "name": "second"})
+        code, r = self.post("/api/projects/discard", {"peer": "pc", "path": again["path"], "token": "wrong"})
+        self.assertEqual(code, 404)
+        code, r = self.post("/api/projects/discard", {"peer": "pc", "path": again["path"], "token": again["token"]})
+        self.assertEqual((code, r), (200, {"message": "deleted"}))
+        self.assertFalse(os.path.lexists(again["path"]))
+        self.assertEqual(self.post("/api/projects/new", {"peer": "nope", "kind": "blank", "name": "x"})[0], 404)
+
+    def test_a_report_runs_on_the_chosen_machine_even_when_that_one_is_grafted(self):
+        """The graft refuses a report from its own page (its repo isn't the trunk's); sent by the trunk's page, the
+        user chose it, so only the repo checks remain (here the grovy repo isn't trusted there: a clear error)."""
+        with mock.patch.object(remote, "trunk_host", lambda: "the-trunk"):
+            code, r = self.post("/api/report", {"note": "x"})   # the hub's own run (no peer): graft refusal
+            self.assertEqual(code, 409)
+            self.assertIn("pick this machine", r["error"])
+            code, r = self.post("/api/report", {"peer": "pc", "note": "the button is off"})
+        self.assertEqual(code, 409)
+        self.assertNotIn("grafted", r["error"])
+        self.assertTrue(r["error"].startswith("pc: "), r)
+        self.assertIn(self.calls[-1][2].get("routed"), (True,))
+        made = []
+        self.peer.report_grovy_issue = lambda note, ctx="", ask=False, routed=False: made.append((note, routed)) or (200, {"name": "issue-r", "queued": True})
+        code, r = self.post("/api/report", {"peer": "pc", "note": "n", "context": "c"})
+        self.assertEqual((code, r["name"], made), (200, "pc:issue-r", [("n", True)]))
+        made.clear()   # a page on the graft itself can't claim it came through a hub: only the hub's Bearer request can
+        base = f"http://127.0.0.1:{self.phttpd.server_address[1]}"
+        for auth, want in (({"Cookie": f"grovy_token={PEER_TOKEN}"}, False), ({"Authorization": f"Bearer {PEER_TOKEN}"}, True)):
+            r = urllib.request.Request(base + "/api/report", data=json.dumps({"note": "m", "routed": True}).encode(),
+                                       headers={"Content-Type": "application/json", **auth}, method="POST")
+            urllib.request.urlopen(r, timeout=10).close()
+            self.assertEqual(made[-1], ("m", want), auth)
+
+
+class TestMachinesPage(unittest.TestCase):
+    def test_machines_list_and_sheet(self):
+        """tests/machines_check.js: extensions/machines.js in plain node with a fake grovy."""
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        r = subprocess.run(["node", os.path.join(base.ROOT, "tests", "machines_check.js")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 class TestRewindThroughPeer(PeerLink):
@@ -801,6 +1385,21 @@ class TestHostilePeer(PeerLink):
         d.update(over)
         return d
 
+    def test_non_list_side_questions_never_reach_the_page(self):   # the page runs `for (const q of d.side || [])`
+        with mock.patch.object(self.pc(), "call", return_value=(200, self.detail(side={"x": 1}))):
+            code, d = self.get("/api/sessions/pc:a")
+        self.assertEqual((code, d["side"]), (200, []))
+        with mock.patch.object(self.pc(), "call", return_value=(200, self.detail(side=[3, {"id": self.HX}]))):
+            self.assertEqual(self.get("/api/sessions/pc:a")[1]["side"], [
+                {"id": self.HX, "status": "failed", "question": "", "answer": None, "error": None, "created": None}])
+
+    def test_side_question_fields_are_checked_one_by_one(self):   # the page runs md(q.answer) and h(.., q.question)
+        bad = {"id": self.HX, "status": "done", "question": {"x": 1}, "answer": ["a"], "error": 5,
+               "created": "soon", "session": "a", "extra": "<script>"}
+        with mock.patch.object(self.pc(), "call", return_value=(200, self.detail(side=[bad]))):
+            self.assertEqual(self.get("/api/sessions/pc:a")[1]["side"], [
+                {"id": self.HX, "status": "done", "question": "", "answer": None, "error": None, "created": None}])
+
     def test_hostile_ids_are_dropped(self):
         with mock.patch.object(self.pc(), "call", return_value=(200, self.detail())):
             code, d = self.get("/api/sessions/pc:a")
@@ -821,7 +1420,8 @@ class TestHostilePeer(PeerLink):
         with mock.patch.object(self.pc(), "call", return_value=(200, {"page": {"id": self.EVIL, "share": "x"}})):
             self.assertEqual(self.post(f"/api/pages/pc:{self.HX}/share", {"shared": True})[0], 502)
         with mock.patch.object(self.pc(), "call", side_effect=[(200, {"sessions": []}),
-                                                               (200, {"pages": [{"id": self.EVIL}, {"id": self.HX}]})]):
+                                                               (200, {"pages": [{"id": self.EVIL}, {"id": self.HX}]}),
+                                                               (404, {})]):   # and no /api/info
             with self.pc().lock:
                 self.pc().full = True
             self.pc().wake.set()
@@ -974,6 +1574,64 @@ class TestPeerRound2(PeerLink):
             pc.sessions = [{"name": "b", "state": "idle"}]
         pc._missed(pc.sessions, [{"name": "b", "state": "needs_input"}])
         self.assertEqual([x[:2] for x in self.hub.notifier.sent][-1], ("pc:b", "input"))
+
+    def test_finished_or_failed_while_the_link_was_down_is_told_after(self):
+        pc = self.pc()
+        before = [{"name": "a", "state": "working"}, {"name": "b", "state": "working"},
+                  {"name": "c", "state": "idle"}, {"name": "d", "state": "error"}]
+        after = [{"name": "a", "state": "idle"}, {"name": "b", "state": "error"},
+                 {"name": "c", "state": "idle"}, {"name": "d", "state": "error"}]
+        pc._missed(before, after)
+        self.assertEqual([x[:2] for x in self.hub.notifier.sent], [("pc:a", "done"), ("pc:b", "error")])
+
+    def test_a_finished_that_arrived_just_before_the_link_dropped_is_not_told_again(self):
+        pc = self.pc()
+        before = [{"name": "a", "state": "working"}, {"name": "b", "state": "working"}]
+        after = [{"name": "a", "state": "idle"}, {"name": "b", "state": "idle"}]
+        with pc.lock:
+            pc.sessions_at = time.monotonic() - 5   # the snapshot, then:
+        pc._message({"notify": {"session": "a", "kind": "done", "text": "finished"}})   # the real one, before the drop
+        self.hub.notifier.sent.clear()
+        pc._missed(before, after, pc.sessions_at)
+        self.assertEqual([x[:2] for x in self.hub.notifier.sent], [("pc:b", "done")])   # only b's was lost
+
+    def test_a_post_to_an_offline_peer_wakes_its_stream_loop_and_still_answers_503_at_once(self):
+        pc = self.pc()
+        tries = []
+        pc.close()   # the real link threads stop; this one is driven by hand
+        pc.stop.clear()
+        pc.retry.clear()
+
+        def refuse():
+            tries.append(time.monotonic())
+            raise peers.PeerError("down")
+        with mock.patch.object(pc, "_stream", refuse), mock.patch.object(pc, "_offline"):
+            t = threading.Thread(target=pc._stream_loop, daemon=True)
+            t.start()
+            self.assertTrue(wait_for(lambda: len(tries) == 2, 5))   # now waiting out 2 s
+            time.sleep(0.2)
+            pc.state = "offline"
+            t0 = time.monotonic()
+            code, _ = self.hub.peers._json(pc, "POST", "/api/sessions/a/interrupt", {})
+            self.assertEqual(code, 503)
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertTrue(wait_for(lambda: len(tries) == 3, 1))   # reconnected now, not after the backoff
+            pc.stop.set()
+            pc.retry.set()
+            t.join(2)
+
+    def test_stale_back_to_online_tells_nothing_twice(self):
+        """Stale: only the lists failed, the stream carried the real "finished": no catch-up copy of it."""
+        pc = self.pc()
+        answers = {"/api/sessions": {"sessions": [{"name": "a", "state": "idle"}]}, "/api/pages": {"pages": []}}
+        with mock.patch.object(pc, "call", side_effect=lambda m, p, *a, **k: (200, answers.get(p, {"api": 0}))):
+            with pc.lock:
+                pc.sessions = [{"name": "a", "state": "working"}]
+                pc.state, pc.full = "stale", True
+            self.hub.notifier.sent.clear()
+            pc.wake.set()
+            self.assertTrue(wait_for(lambda: pc.status()["state"] == "online"))
+        self.assertNotIn(("pc:a", "done"), [x[:2] for x in self.hub.notifier.sent])
 
     def test_full_resync_happens_under_steady_hints(self):
         pc = self.pc()

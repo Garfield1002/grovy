@@ -15,10 +15,12 @@ grovy.extension("worktrees", grovy => {
     const s = Math.max(0, Date.now() / 1000 - t);
     return s < 90 ? "now" : s < 5400 ? Math.round(s / 60) + "m" : s < 129600 ? Math.round(s / 3600) + "h" : Math.round(s / 86400) + "d";
   };
-  const api = (route, body) => grovy.api("/api/x/worktrees/" + route, body);
+  // m: the machine the repository is on (a graft's name; null: this one). Its plugin checks and does everything.
+  const api = (route, body, m) => grovy.api("/api/x/worktrees/" + route, body, m ? {machine: m} : undefined);
+  const has = m => grovy.machineHas(m || null, "worktrees") !== false;
   // sessions running in a place: for the main checkout by the session's repo (a worktree nested in it isn't "in main"),
   // for a worktree by folder
-  const live = (all, path, main) => all.filter(s => s.state !== "exited" && s.cwd && !s.machine &&
+  const live = (all, path, main, m) => all.filter(s => s.state !== "exited" && s.cwd && (s.machine || null) === (m || null) &&
     (main ? s.repo && !s.repo.wt && s.repo.root === path : s.cwd === path || s.cwd.startsWith(path.replace(/\/+$/, "") + "/")));
   const names = ss => ss.map(s => s.name).join(", ");
 
@@ -32,19 +34,19 @@ grovy.extension("worktrees", grovy => {
   });
 
   // ---- ＋ New session: where in the repository?
-  async function load(folder) {
-    const [info, sessions] = await Promise.all([api("list?path=" + encodeURIComponent(folder.path)), grovy.api("/api/sessions")]);
+  async function load(folder, m) {
+    const [info, sessions] = await Promise.all([api("list?path=" + encodeURIComponent(folder.path), undefined, m), grovy.api("/api/sessions")]);
     return {info, all: sessions.sessions};
   }
   grovy.newSessionStep(async (folder, ctx) => {
-    if (ctx.machine) return null;   // worktrees are managed on this computer only
+    if (!has(ctx.machine)) return null;   // that machine has no worktrees plugin
     let got;
-    try { got = await load(folder); } catch (e) { return null; }   // not a git repository, or git failed: start in the folder as before
+    try { got = await load(folder, ctx.machine); } catch (e) { return null; }   // not a git repository, or git failed: start in the folder as before
     return where(folder, got.info, got.all, ctx);
   });
   async function reshow(folder, ctx) {   // the step again, freshly read (after a worktree was removed, say)
     try {
-      const {info, all} = await load(folder);
+      const {info, all} = await load(folder, ctx.machine);
       grovy.sheet(h("button", {class: "more", onclick: ctx.back}, "‹ Back"), ...where(folder, info, all, ctx));
     } catch (e) { grovy.say(e.message); }
   }
@@ -55,9 +57,9 @@ grovy.extension("worktrees", grovy => {
         mtime: w.mtime, detached: w.detached, issue: w.issue}))];
     const sub = x => [x.kind === "main" ? "main checkout" : null, x.branch ? "⎇ " + x.branch : x.detached ? "detached HEAD" : null,
       x.kind === "wt" ? ago(x.mtime) : null, x.dirty ? x.dirty + " uncommitted" : null, x.issue ? "issue" : null,
-      live(all, x.path, x.kind === "main").length ? "session " + names(live(all, x.path, x.kind === "main")) : null].filter(Boolean).join(" · ");
+      live(all, x.path, x.kind === "main", ctx.machine).length ? "session " + names(live(all, x.path, x.kind === "main", ctx.machine)) : null].filter(Boolean).join(" · ");
     const start = x => {
-      const running = live(all, x.path, x.kind === "main");
+      const running = live(all, x.path, x.kind === "main", ctx.machine);
       if (!running.length) return ctx.done(x.path);
       grovy.sheet(h("h2", {}, x.title), h("p", {class: "note"}, `A session is already running here: ${names(running)}.`),
         h("div", {class: "row"}, h("button", {class: "btn", onclick: () => ctx.done(x.path)}, "Start another here"),
@@ -92,7 +94,7 @@ grovy.extension("worktrees", grovy => {
     go.onclick = async () => {
       go.disabled = true; note.className = "note"; note.textContent = "Making the worktree…";
       try {
-        const r = await api("create", {path: info.repo, name: name.value, base: exists() ? undefined : baseSel.value});
+        const r = await api("create", {path: info.repo, name: name.value, base: exists() ? undefined : baseSel.value}, ctx.machine);
         if (r.problems.length) grovy.say(`${r.copied} file${r.copied === 1 ? "" : "s"} copied from .worktreeinclude; not copied: ${r.problems.join("; ")}`);
         ctx.done(r.path);
       } catch (e) { note.className = "errline"; note.textContent = e.message; check(); }
@@ -109,16 +111,17 @@ grovy.extension("worktrees", grovy => {
     grovy.sheet(h("button", {class: "more", onclick: () => reshow(folder, ctx)}, "‹ Back"), h("h2", {}, "Remove a worktree"),
       grovy.picker({items: info.worktrees.filter(w => !w.missing && !w.issue), title: w => w.name,
         sub: w => [w.branch ? "⎇ " + w.branch : "detached HEAD", w.dirty ? w.dirty + " uncommitted" : null,
-          live(all, w.path).length ? "session " + names(live(all, w.path)) : null].filter(Boolean).join(" · "),
+          live(all, w.path, false, ctx.machine).length ? "session " + names(live(all, w.path, false, ctx.machine)) : null].filter(Boolean).join(" · "),
         recent: w => w.mtime, placeholder: "Filter worktrees…", onPick: w => confirmRemoval(folder, w, ctx)}));
   }
 
   // ctx: back to the step's list afterwards; without it (after a session was removed) the sheet just closes
   // Returns once the sheet is closed by its buttons (dismissing it by tapping outside leaves the promise pending).
-  async function confirmRemoval(folder, w, ctx, quiet) {
+  async function confirmRemoval(folder, w, ctx, quiet, machine) {
+    const m = ctx ? ctx.machine : machine;
     let c, closed;
     const waited = new Promise(r => { closed = r; });
-    try { c = await api("remove", {path: w.path, check: true}); } catch (e) { return quiet ? null : grovy.say(e.message); }
+    try { c = await api("remove", {path: w.path, check: true}, m); } catch (e) { return quiet ? null : grovy.say(e.message); }
     const finish = () => { if (ctx) reshow(folder, ctx); else grovy.closeSheet(); closed(); };
     const lost = [];
     const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
@@ -131,7 +134,7 @@ grovy.extension("worktrees", grovy => {
     else if (k.submodules) lost.push(`${n(k.submodules, "submodule is", "submodules are")} checked out here: whatever is uncommitted inside them is deleted too`);
     if (k.detached) lost.push(`${n(k.detached, "commit exists", "commits exist")} only here, on a detached HEAD: no branch keeps them, they are lost`);
     if (k.unmerged) lost.push(`${n(k.unmerged, "commit exists", "commits exist")} only here (kept on the branch ${c.branch}, which stays)`);
-    for (const s of c.sessions) lost.push(`session ${s} is running here and will be stopped`);
+    for (const s of c.sessions) lost.push(`session ${m ? m + ":" + s : s} is running here and will be stopped`);
     const canDelete = !!c.branch && c.branch !== c.default;
     const tick = h("input", {type: "checkbox"}); tick.checked = !k.unmerged;
     const note = h("div", {class: "note"});
@@ -140,14 +143,15 @@ grovy.extension("worktrees", grovy => {
       go.disabled = true; note.className = "note"; note.textContent = "Removing…";
       try {
         if (c.sessions.length) {   // look again before stopping anything: a refused removal must not cost the sessions
-          const again = await api("remove", {path: w.path, check: true});
+          const again = await api("remove", {path: w.path, check: true}, m);
           if (again.seen !== c.seen || JSON.stringify(again.risks) !== JSON.stringify(c.risks)) {
             go.disabled = false; note.className = "errline"; note.textContent = "What would be lost has changed: look again.";
             return;
           }
         }
-        for (const s of c.sessions) await grovy.api(`/api/sessions/${encodeURIComponent(s)}/kill`, {});
-        const r = await api("remove", {path: w.path, confirm: c.risks, seen: c.seen, delete_branch: canDelete && tick.checked});
+        // the plugin names sessions as that machine knows them; the page's names carry the machine
+        for (const s of c.sessions) await grovy.api(`/api/sessions/${encodeURIComponent(m ? m + ":" + s : s)}/kill`, {});
+        const r = await api("remove", {path: w.path, confirm: c.risks, seen: c.seen, delete_branch: canDelete && tick.checked}, m);
         grovy.say(`Removed ${w.name}.` + (canDelete && tick.checked && r.branch_kept ? ` The branch ${r.branch} was kept: ${r.branch_kept}` : ""));
         finish();
       } catch (e) { go.disabled = false; note.className = "errline"; note.textContent = e.message; }
@@ -166,9 +170,10 @@ grovy.extension("worktrees", grovy => {
     const seen = new Set();
     for (const s of ss) {   // one worktree at a time: each sheet waits for its answer
       const p = s.cwd;   // where the session is (the same folder s.repo was worked out from); the plugin finds the worktree's root
-      if (s.machine || s.issue || !s.repo || !s.repo.wt || !p || seen.has(s.repo.name + s.repo.root)) continue;
-      seen.add(s.repo.name + s.repo.root);
-      try { await confirmRemoval(s.repo.root, {path: p, name: s.repo.name || base(p)}, null, true); }
+      const m = s.machine || null;
+      if (s.issue || !s.repo || !s.repo.wt || !p || !has(m) || seen.has(m + s.repo.name + s.repo.root)) continue;
+      seen.add(m + s.repo.name + s.repo.root);
+      try { await confirmRemoval(s.repo.root, {path: p, name: s.repo.name || base(p)}, null, true, m); }
       catch (e) { grovy.say(e.message); }
     }
   });

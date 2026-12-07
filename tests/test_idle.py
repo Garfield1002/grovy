@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from _base import ROOT, StoreCase, ev
-from grovylib import appearance, core, plugins
+from grovylib import appearance, core, plugins, settings
 
 spec = importlib.util.spec_from_file_location("idle_plugin", os.path.join(ROOT, "plugins", "idle.py"))
 idle = importlib.util.module_from_spec(spec)
@@ -75,14 +75,14 @@ class TestIdle(StoreCase):
 
     def test_minutes_setting(self):
         p = os.path.join(tempfile.mkdtemp(dir=self.dir), "c.json")
-        self.assertEqual(idle.load_minutes(p), 30)
+        self.assertEqual(settings.load_idle_minutes(p), 30)
         for bad in ('{"minutes": 0}', '{"minutes": 1441}', '{"minutes": "9"}', '{"minutes": true}', "junk", ""):
             with open(p, "w") as f:
                 f.write(bad)
-            self.assertIsNone(idle.load_minutes(p), bad)   # unusable: the sweep waits, it never guesses 30
+            self.assertIsNone(settings.load_idle_minutes(p), bad)   # unusable: the sweep waits, it never guesses 30
         with open(p, "w") as f:
             f.write('{"minutes": 45}')
-        self.assertEqual(idle.load_minutes(p), 45)
+        self.assertEqual(settings.load_idle_minutes(p), 45)
 
     def test_nothing_is_stopped_until_it_has_been_on_for_the_whole_timeout(self):
         self.assertFalse(idle.due(None, 30, 1e9))

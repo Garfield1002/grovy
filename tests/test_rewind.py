@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from _base import ROOT
-from grovylib import core, plugins
+from grovylib import core, plugins, sessions
 
 spec = importlib.util.spec_from_file_location("rewind_plugin", os.path.join(ROOT, "plugins", "rewind.py"))
 rewind = importlib.util.module_from_spec(spec)
@@ -286,7 +286,7 @@ class TestApi(unittest.TestCase):
         api = plugins.Api(types.SimpleNamespace(store=store), "rewind")
         reg = {"a": {"args": ["--permission-mode", "default", "--model", "opus"]},
                "b": {"args": ["--permission-mode", "plan"]}, "c": {"args": ["--dangerously-skip-permissions"]}, "d": {}}
-        with mock.patch.object(plugins.sessions, "registry", lambda: reg):
+        with mock.patch.object(sessions, "registry", lambda: reg):
             for like, want in (("a", (True, "opus")), ("b", (False, None)), ("c", (False, None)), ("d", (False, None)),
                                ("nope", (False, None)), (None, (False, None))):
                 store.create.reset_mock()

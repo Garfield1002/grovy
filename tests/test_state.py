@@ -35,6 +35,36 @@ class TestValidation(unittest.TestCase):
 
 
 
+class TestVersion(unittest.TestCase):
+    """core.version(): git is spawned lazily, and a failure is retried on a later call, not remembered as "no tag"."""
+
+    def setUp(self):
+        for name, v in (("_version", []), ("_version_failed", [0.0])):
+            p = mock.patch.object(core, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_failed_git_call_is_not_cached_but_a_real_answer_is(self):
+        ok = mock.Mock(returncode=0, stdout="v1.2\n")
+        with mock.patch("subprocess.run", side_effect=[subprocess.TimeoutExpired("git", 10), ok]) as run:
+            self.assertIsNone(core.version())
+            self.assertIsNone(core.version())   # not again within the minute: a hung git stalls no caller
+            self.assertEqual(run.call_count, 1)
+            core._version_failed[0] -= core.VERSION_RETRY
+            self.assertEqual(core.version(), "v1.2")   # retried
+            self.assertEqual(core.version(), "v1.2")   # cached
+            self.assertEqual(run.call_count, 2)
+        with mock.patch.object(core, "_version", []), mock.patch("subprocess.run", return_value=mock.Mock(returncode=128, stdout="")) as run:
+            self.assertIsNone(core.version())   # git said there is no tag: that is an answer
+            self.assertIsNone(core.version())
+            self.assertEqual(run.call_count, 1)
+
+    def test_core_does_not_import_subprocess_at_load(self):
+        out = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import grovylib.core; "
+                              "print('subprocess' in sys.modules)" % ROOT], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "False", out.stderr)
+
+
 class TestAttachmentsDir(unittest.TestCase):
     def test_sessions_may_read_attachments(self):
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": os.path.join(TMP, "sd1"), "TMPDIR": "/tmp"}):

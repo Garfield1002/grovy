@@ -75,19 +75,30 @@ grovy.extension("github", grovy => {
 a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }`);
 
   // ---- talking to the plugin
-  let pluginOff = 0;   // the plugin said it isn't there: wait a minute before asking again (it may be loading)
-  async function call(path, body) {
+  // the plugin said it isn't there (code no-plugin): wait a minute before asking that machine again (it may be loading)
+  const off = {};   // machine -> until when its plugin counts as missing: per machine (a graft can lack what the gateway has)
+  const sessOf = (path, body) => (body && body.session) || decodeURIComponent((String(path).match(/[?&]session=([^&]*)/) || [])[1] || "");
+  const offM = m => Date.now() < (off[m || ""] || 0);   // m: a machine's name, or none for this one
+  const isOff = s => offM(grovy.machineOf(s));   // s: a session name, or none for this machine
+  // machine: where a route with no session runs (a graft's name; none: this one). In a body it is taken out (the plugin
+  // never sees it); a "pc:NAME" session goes to pc on its own.
+  async function call(path, body, machine) {
+    if (body && body.machine !== undefined) { machine = body.machine; body = Object.assign({}, body); delete body.machine; }
+    const m = machine || grovy.machineOf(sessOf(path, body)) || "";
     try {
-      const r = await grovy.api("/api/x/github/" + path, body);
-      pluginOff = 0;
+      const r = await grovy.api("/api/x/github/" + path, body, machine ? {machine} : undefined);
+      off[m] = 0;
       if (path === "merge" || path === "ready") loadBadge(true);   // the session's badge shows it now, not in two minutes
       return r;
     }
-    catch (e) { if (/not found/i.test(e.message) && !/no such|github:/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
+    catch (e) { if (grovy.isNoPlugin(e, m || null)) off[m] = Date.now() + 60000; throw e; }
   }
-  const get = (path, args) => call(path + "?" + new URLSearchParams(Object.assign({_: Date.now()}, args)));
+  const get = (path, args) => {
+    const {machine, ...rest} = args || {};   // (machine: null for this computer)
+    return call(path + "?" + new URLSearchParams(Object.assign({_: Date.now()}, rest)), undefined, machine);
+  };
   const note = (msg, cls = "gh-dim") => h("p", {class: cls}, msg);
-  const offMsg = e => /not found/i.test(e.message) && !/github:/i.test(e.message)
+  const offMsg = (e, m) => grovy.isNoPlugin(e, m || null)   // m: the machine asked (none: this one)
     ? "The GitHub plugin isn't loaded (restart grovy after updating)." : e.message;
   const ago = t => {
     const s = (Date.now() - Date.parse(t)) / 1000;
@@ -133,32 +144,53 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   }
   const show = (marker, ...nodes) => { if (marker.isConnected) grovy.sheet({pane: true}, ...nodes); };
 
-  function prRow(p, ctx) {
+  function prRow(p, ctx, label) {
     return h("button", {class: "gh-row", onclick: () => openPR(ctx(p), p.number, {url: p.url})},
       h("div", {class: "t"}, prGlyph(p), "#" + p.number + " " + p.title),
       h("div", {class: "s"}, p.draft ? chip("draft") : null, checkChip(p.checks), reviewChip(p.review),
         (p.sessions || []).length ? chip("Claude reviewing", "busy") : null,
-        [p.slug, p.author, p.updated && ago(p.updated)].filter(Boolean).join(" · ")));
+        [label, p.slug, p.author, p.updated && ago(p.updated)].filter(Boolean).join(" · ")));
   }
 
   // ---- the inbox (⚙ → GitHub pull requests, Alt+G)
+  const INBOX_WAIT = 15000;   // one machine that doesn't answer must not hold the others back
   async function openInbox() {
     const title = h("h2", {}, "Pull requests");
-    if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."));
+    // every machine that may have the plugin (a graft known to lack it is skipped); this computer too on a mixed trunk
+    const asked = grovy.machines().filter(m => grovy.machineHas(m.name, "github") !== false);
+    if (!asked.length) return grovy.sheet({pane: true}, title, note("No machine has the GitHub plugin."));
     const marker = loading(title);
-    let r;
-    try { r = await get("inbox", {}); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
-    const byRepo = p => ({repo: p.repo});
-    const sec = (name, list, empty) => {
-      list = (list || []).filter(p => p.repo);
-      return [h("div", {class: "gh-sec"}, name + (list.length ? " · " + list.length : "")),
-        list.length ? h("div", {class: "gh-list"}, ...list.map(p => prRow(p, byRepo))) : note(empty)];
+    const ask = async m => {
+      if (m.state === "offline") throw new Error("offline");   // connecting/stale: its link may still carry the request
+      if (offM(m.name)) throw new Error("The GitHub plugin isn't available.");
+      if (asked.length === 1) return get("inbox", {machine: m.name});   // nobody to hold back: the route's own deadline
+      let t;
+      try { return await Promise.race([get("inbox", {machine: m.name}), new Promise((_, no) => { t = setTimeout(() => no(new Error("no answer")), INBOX_WAIT); })]); }
+      finally { clearTimeout(t); }
     };
-    show(marker, title, ...sec("Review requested", r.review_requested, "Nothing waits on your review."),
-      ...sec("On your projects' repos", r.projects,
-        r.repos.length ? "No open pull requests on " + r.repos.length + (r.repos.length > 1 ? " repositories." : " repository.")
-          : "None of your projects has a github.com remote."),
-      r.skipped && r.skipped.length ? note("Not searched (not github.com): " + r.skipped.join(", ")) : null,
+    const got = await Promise.all(asked.map(m => ask(m).then(r => ({m, r}), e => ({m, e}))));
+    const ok = got.filter(g => g.r), many = ok.length > 1;   // a machine's name on rows only when several answered
+    const nameOf = m => m.name || "this computer";
+    // rows carry their machine: a PR on two machines is two rows, and each is opened and acted on where it was found
+    const rows = key => ok.flatMap(g => (g.r[key] || []).filter(p => p && p.repo).map(p => ({p, m: g.m})))
+      .sort((a, b) => String(b.p.updated || "").localeCompare(String(a.p.updated || "")));
+    const row = ({p, m}) => prRow(p, () => ({repo: p.repo, machine: m.name}), many ? nameOf(m) : null);
+    const sec = (name, list, empty) => [h("div", {class: "gh-sec"}, name + (list.length ? " · " + list.length : "")),
+      list.length ? h("div", {class: "gh-list"}, ...list.map(row)) : note(empty)];
+    const nRepos = new Set(ok.flatMap(g => g.r.repos || [])).size;   // two machines with the same project: one repo
+    const skipped = [...new Set(ok.flatMap(g => g.r.skipped || []))];
+    const errs = got.filter(g => g.e).map(g => {
+      const msg = offMsg(g.e, g.m.name);
+      // the hub's own words may already name it ("pc: ...", "pc is offline ...")
+      const named = g.m.name && (msg.startsWith(g.m.name + ":") || msg.startsWith(g.m.name + " "));
+      return note(asked.length === 1 && !g.m.name || named ? msg : nameOf(g.m) + ": " + msg, "gh-warn");
+    });
+    show(marker, title, ...errs,
+      ...(ok.length ? [...sec("Review requested", rows("review_requested"), "Nothing waits on your review."),
+        ...sec("On your projects' repos", rows("projects"),
+          nRepos ? "No open pull requests on " + nRepos + (nRepos > 1 ? " repositories." : " repository.")
+            : "None of your projects has a github.com remote."),
+        skipped.length ? note("Not searched (not github.com): " + skipped.join(", ")) : null] : []),
       h("div", {class: "gh-btns"}, h("button", {class: "gh-btn", onclick: openInbox}, "Refresh")));
   }
 
@@ -169,10 +201,10 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const s = grovy.session;
     if (!s) return;
     const title = h("h2", {}, "GitHub");
-    if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."));
+    if (isOff(s)) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."));
     const marker = loading(title);
     let r;
-    try { r = await get("prs", {session: s}); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
+    try { r = await get("prs", {session: s}); } catch (e) { return show(marker, title, note(offMsg(e, grovy.machineOf(s)), "gh-warn")); }
     if (!marker.isConnected) return;
     if (r.repo === null) return show(marker, title, note(NO_FOLDER));
     if (r.repo === false) return show(marker, title, note(NO_REPO));
@@ -324,21 +356,25 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   // ---- one pull request
   async function openPR(ctx, number, opts = {}) {
     const title = h("h2", {}, "#" + number);
-    if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."),
+    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."),
       ext(opts.url, "Open on GitHub") || "");
     const marker = loading(title);
     let p;
     try { p = await get("pr", Object.assign({number}, ctx)); }
-    catch (e) { return show(marker, title, note(offMsg(e), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
+    catch (e) { return show(marker, title, note(offMsg(e, grovy.machineOf(ctx.session) || ctx.machine), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
     if (p.repo === null) return show(marker, title, note(NO_FOLDER));
     if (!p.repo || !p.repo.full) return show(marker, title, note(NO_REPO));
     if (!marker.isConnected) return;
-    drawPR({repo: p.repo.full}, number, p, opts.flash, opts.focus);
+    drawPR(Object.assign({repo: p.repo.full}, ctx.session ? {session: ctx.session} : {}, ctx.machine ? {machine: ctx.machine} : {}), number, p, opts.flash, opts.focus);
   }
 
   // focus: "review" or "merge" scrolls the pane to that box as it opens (the quick actions of a review session)
   function drawPR(ctx, number, p, flash, focus) {
-    // ctx names the repository outright from here on (a review session can end while the pane is open)
+    // ctx names the repository outright from here on (a review session can end while the pane is open); its session
+    // or machine says which machine runs the plugin, so its answers' session names are that machine's own: here()
+    // makes them "pc:NAME" before they are opened or sent back (a bare name would reach a same-named local session)
+    const mach = grovy.machineOf(ctx.session) || ctx.machine;
+    const here = n => mach ? mach + ":" + n : n;
     let draft = Object.assign({body: "", comments: [], version: 0}, p.draft_review || {});
     const open = p.state === "OPEN";
     const canWrite = ["WRITE", "MAINTAIN", "ADMIN"].includes(p.permission);
@@ -408,10 +444,10 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const claudeKids = [h("div", {class: "gh-label"}, "Claude")];
     for (const name of p.sessions || []) {
       const row = h("div", {class: "gh-btns"}, h("code", {}, name),
-        h("button", {class: "gh-btn", onclick: () => openSession(name)}, "Open"),
+        h("button", {class: "gh-btn", onclick: () => openSession(here(name))}, "Open"),
         act("Close", "bad", async () => {
           if (!(await confirmIn(row, `Close ${name}? Its session and worktree go; the draft review stays.`))) return;
-          try { await call("close", {session: name}); } catch (e) { return say(e.message, "bad"); }
+          try { await call("close", {session: here(name)}); } catch (e) { return say(e.message, "bad"); }
           await reload({text: name + " closed.", tone: "ok"});
         }));
       claudeKids.push(row);
@@ -436,8 +472,8 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
           "servers, but CLAUDE.md-style instructions are still read, as your own. Start it anyway?");
         return ok ? askClaude(b, r.risky) : null;   // the yes covers exactly this list
       }
-      const left = r.left && r.left.length ? ` (${r.left.join(", ")} is still working: it closes once it's done.)` : "";
-      await reload({text: `${r.started} is reviewing #${number}: open it from here, or wait for its draft below.` + left, tone: "ok"});
+      const left = r.left && r.left.length ? ` (${r.left.map(here).join(", ")} is still working: it closes once it's done.)` : "";
+      await reload({text: `${here(r.started)} is reviewing #${number}: open it from here, or wait for its draft below.` + left, tone: "ok"});
     }
 
     // the draft review: edited one change at a time (the plugin keeps it; Claude may be adding to it meanwhile)
@@ -703,7 +739,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (st.queue.size) st.timer = setTimeout(() => flush(s), 50);
   }
   grovy.on("render", node => {
-    if (Date.now() < pluginOff) return;
+    if (isOff(grovy.session)) return;
     for (const a of node.querySelectorAll("a[href]")) {
       const m = (a.getAttribute("href") || "").match(PR_URL);
       if (!m || a.dataset.ghpr) continue;
@@ -712,7 +748,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       a.addEventListener("click", e => {
         if (e.ctrlKey || e.metaKey || e.shiftKey) return;   // still opens on GitHub when asked to
         e.preventDefault();
-        openPR({repo: `github.com/${m[1]}/${m[2]}`}, m[3], {url: a.href});   // its pane links to GitHub if it fails
+        openPR(Object.assign({repo: `github.com/${m[1]}/${m[2]}`}, grovy.session ? {session: grovy.session} : {}), m[3], {url: a.href});   // its pane links to GitHub if it fails
       });
     }
     const s = grovy.session;
@@ -801,14 +837,15 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   }
   async function loadBadge(fresh, retry = true) {
     const s = grovy.session;
-    if (!s || Date.now() < pluginOff) return;
+    if (!s || isOff(s)) return;
     const me = ++badgeSeq;
     try {
       // grovy.api, not get()/call(): a daemon still running an older plugin (not restarted yet, or a peer's) answers
-      // "not found" for this route, which must not mark the whole plugin missing (call() would, for a minute)
+      // "not found" for this route, which must not mark the whole plugin missing (only the code no-plugin does)
       const r = await grovy.api("/api/x/github/current?" + new URLSearchParams(Object.assign({_: Date.now(), session: s}, fresh ? {fresh: 1} : {})));
       if (me === badgeSeq) showBadge(r && r.pr);
     } catch (e) {   // silent: the badge stays as it was. Turned away as busy: once more in a few seconds
+      if (e && e.code === "no-plugin") off[grovy.machineOf(s) || ""] = Date.now() + 60000;   // that machine has no plugin at all
       if (retry && /still running/.test(e && e.message)) setTimeout(() => { if (me === badgeSeq) loadBadge(fresh, false); }, 5000);
     }
   }
@@ -827,7 +864,6 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   grovy.menu("GitHub", openRepo, {section: "Conversation", sub: "This repository's pull requests"});
   // where "both" with a key: Alt+G works on the home screen and in a session, but not over an open dialog
-  if (!grovy.trunkOnly)   // the inbox is this machine's own (gh here): a gateway has none, its runners' sessions keep ⋯ → GitHub
-    grovy.menu("GitHub pull requests", openInbox, {where: "both", section: "Conversation", key: "Alt+G",
+  grovy.menu("GitHub pull requests", openInbox, {where: "both", section: "Conversation", key: "Alt+G",
       sub: "Waiting on your review, and on your projects"});
 }, {about: "Review and merge GitHub pull requests: ⚙ → GitHub pull requests (Alt+G), ⋯ → GitHub; Claude can draft the review."});

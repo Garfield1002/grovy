@@ -677,6 +677,15 @@ const serverNow = () => Date.now() / 1000 + skew;
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
+const machineSections = [];   // grovy.machineSettings()
+let machineOpener = null;   // grovy.openMachine: set by extensions/machines.js
+let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
+const machineHas = (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
+  return machine == null || !m || !m.api || !Array.isArray(m.plugins) ? null : m.plugins.includes(plugin); };   // plugins null: still loading
+// an error that says the plugin isn't on that machine: code "no-plugin", or "not found" from a graft whose api is 0 (older
+// than the code: it answers a missing plugin with a plain 404 and never says no-plugin)
+const isNoPlugin = (err, machine) => !!err && (err.code === "no-plugin" || (machine != null && /not found/i.test(err.message || "")
+  && (machineList.find(x => x.name === machine) || {}).api === 0));
 const machineOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; };
 const localOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(i + 1) : n; };
 const nameNode = n => machineOf(n) ? [h("span", {class: "mach"}, machineOf(n)), localOf(n)] : [n];
@@ -702,12 +711,17 @@ function paint(box, ...kids) {
   if (t) t.focus({preventScroll: true});
 }
 const reqId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
-async function api(path, body) {
+async function api(path, body, opts) {
+  // opts.machine: run the route on that machine (a graft's name), not the one the page came from: plugin routes
+  // (/api/x/...) name it in an X-Grovy-Machine header (their own `peer` param stays theirs), grovy's own with peer=.
+  const mach = opts && opts.machine, plug = path.startsWith("/api/x/");
+  if (mach && !plug) { if (body === undefined) path += (path.includes("?") ? "&" : "?") + "peer=" + encodeURIComponent(mach); else body = Object.assign({}, body, {peer: mach}); }
   // Actions carry a request id; the daemon runs each id once and replays its outcome, so a network
   // retry can never start two sessions or send a prompt twice. (crypto.randomUUID needs HTTPS.)
   // X-Grovy: a link or a navigation can't send it, so plugin GET routes answer only the page itself.
   const opt = body === undefined ? {headers: {"X-Grovy": "1"}} :
     {method: "POST", headers: {"Content-Type": "application/json", "X-Request-Id": reqId(), "X-Grovy": "1"}, body: JSON.stringify(body)};
+  if (mach && plug) opt.headers["X-Grovy-Machine"] = mach;
   let r;
   try { r = await fetch(path, opt); }
   catch (e) {   // a dropped connection (e.g. one the server had just closed): retry once, same id
@@ -716,7 +730,7 @@ async function api(path, body) {
     catch (e2) { throw new Error("Network error: couldn't reach grovy (" + e2.message + ")"); }
   }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), {status: r.status}, j.code ? {code: j.code} : {});   // code: machine-readable ("no-plugin")
   return j;
 }
 
@@ -965,8 +979,16 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
 
 let showAllPages = false;
 // The session list: the home screen on a phone, the sidebar on a wide screen (the same cards in both).
-function listNodes(sessions, all, machines) {
-  const down = (machines || []).filter(m => m.state !== "online").map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
+// a problem may already name the file (its whole path): "peers.json: " only in front of one that doesn't
+const problemText = t => /peers\.json/.test(t) ? t : "peers.json: " + t;
+const OFFLINE_WARN = 3600;   // seconds an offline machine stays a warning line on the home screen
+// A machine just lost is worth a line; one offline for over an hour (or never seen) isn't: its state stays in
+// ⚙ → Machines and the new-session machine list, not as a warning on the home screen for good.
+const warnMachines = (machines, now) => (machines || []).filter(m => m.state !== "online"
+  && (m.state !== "offline" || (m.last_seen && now - m.last_seen < OFFLINE_WARN)));
+const problemNodes = problems => (problems || []).map(t => h("div", {class: "warnline"}, problemText(t)));
+function listNodes(sessions, all, machines, problems) {
+  const down = warnMachines(machines, serverNow()).map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
     m.state === "offline" ? `${m.name} is offline (last seen ${m.last_seen ? ago(m.last_seen) + (ago(m.last_seen) === "now" ? "" : " ago") : "never"})`
       + (m.error ? `: ${m.error}` : "") : m.state === "stale" ? `${m.name} isn't answering: ${m.error || "?"}`
       : `Connecting to ${m.name}…` + (m.error ? ` (${m.error})` : "")));
@@ -976,7 +998,7 @@ function listNodes(sessions, all, machines) {
     all.length > shown.length ? h("button", {class: "earlier", onclick: () => { showAllPages = true; refresh(); refreshSide(true); }},
       `Show all ${all.length} pages`) : null] : [];
   const dead = sessions.filter(s => s.state === "exited").map(s => s.name);
-  return [...down, ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
+  return [...down, ...problemNodes(problems), ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
     : [h("div", {class: "empty"}, "No sessions yet. Tap ＋ to start one.")]),
     ...(dead.length > 1 ? [h("button", {class: "earlier", onclick: () => removeSessions(dead)}, `Remove all ${dead.length} ended sessions`)] : []),
     ...pageSection.flat().filter(Boolean)];
@@ -988,7 +1010,8 @@ async function renderList() {
     paint(main, h("div", {class: "empty pick", "data-fk": "pick"}, "Pick a session, or start one with ＋."));
     return;
   }
-  const [{sessions, now: srv, peers: machines}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  machineList = machines || [];
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   if (view !== null) return;
   pages = Object.fromEntries(all.map(p => [p.id, p]));
@@ -996,7 +1019,7 @@ async function renderList() {
   else if (viewing && (pages[viewing.id].version !== viewing.version || pages[viewing.id].share !== viewing.share))
     openPage(viewing.id);
   document.title = "grovy" + (sessions.some(s => s.pending_permissions || s.state === "needs_input") ? " (!)" : "");
-  paint(main, ...listNodes(sessions, all, machines));
+  paint(main, ...listNodes(sessions, all, machines, problems));
 }
 
 async function removeSessions(names) {
@@ -2467,7 +2490,10 @@ function themeSheet() {
 }
 // ⋯ → Model: the model grovy starts sessions with on this machine (`claude --model`), or Claude Code's own choice.
 // New session can pick another for one session. Kept for every device; running sessions get it on ⋯ → Update session.
-const modelCmd = () => trunkOnly ? null : ({label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet});
+// With other machines (a gateway, or a trunk with grafts) it is each machine's setting, in ⚙ → Machines instead.
+// With other machines and the Machines sheet on, the model is set there (⚙ → Machines): no second entry for it.
+const modelCmd = () => machineList.some(m => !m.local) && (trunkOnly || machineOpener) ? null
+  : trunkOnly ? null : {label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet};
 const modelName = (m, choices) => { const c = (choices || []).find(c => c.id === m); return c ? c.label : m; };
 async function modelSheet() {
   let info;
@@ -2711,21 +2737,24 @@ function palette() {
 }
 
 async function newSession(state = {}) {
-  let folders = [], taken = new Set(), machines = [], host = "", trunkOnly = false;
+  let folders = [], taken = new Set(), machines = [], problems = [], host = "", trunkOnly = false;
   const machine = state.machine || null;   // null: this machine; else a peer's name (its sessions are "pc:NAME")
   const on = machine ? "peer=" + encodeURIComponent(machine) : "";
   try {
     const all = await api("/api/sessions");
-    machines = all.peers || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
+    machines = all.peers || []; problems = all.problems || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
+    machineList = machines;   // machineHas below reads it: the list may not have been drawn yet (a session opened by link)
     if (all.trunk_only && !machine) {   // a trunk-only grovy has no sessions of its own: start one on a connected machine
-      if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner).");
+      if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner)."
+        + problems.map(t => " " + problemText(t)).join(""));
       return newSession({...state, machine: (machines.find(m => m.state === "online") || machines[0]).name});
     }
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
     // an extension's folder step (worktrees) offers a repository's linked worktrees itself: hide them from this list,
-    // but only for this machine's, whose step runs (a peer's are listed as before)
-    const main = !machine && ext.steps.length ? "main=1" : "";
-    folders = (await api("/api/projects" + (on || main ? "?" + (on || main) : ""))).projects
+    // (the graft's own list applies it: its linked worktrees are reached through the step, which runs for any machine)
+    const main = ext.steps.length && (!machine || machineHas(machine, "worktrees") === true) ? "main=1" : "";   // a graft not known to have the plugin has no step to reach them (an older one would refuse the parameter)
+    const qs = [on, main].filter(Boolean).join("&");
+    folders = (await api("/api/projects" + (qs ? "?" + qs : ""))).projects
       .map(f => typeof f === "string" ? {path: f, recent: 0} : f);   // an older peer sends bare paths
   } catch (e) {
     if (!machine) return say(e.message);
@@ -2740,11 +2769,11 @@ async function newSession(state = {}) {
   if (picked && !name.value) name.value = unique(base(picked));   // back from an extension's step with a folder chosen
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
-  // Model: ⋯ → Model's default (this machine's; a peer's own isn't known here), or one for this session only.
+  // Model: ⋯ → Model's default (that machine's own), or one for this session only.
   let minfo = {model: null, choices: []};
-  if (!machine) try { minfo = await api("/api/model"); } catch (e) { /* the picker still offers the default */ }
+  try { minfo = await api("/api/model", undefined, {machine}); } catch (e) { if (machine) minfo.model = undefined; /* the picker still offers the default (an older graft has no /api/model?peer=) */ }
   const model = h("select", {class: "field", "aria-label": "Model"},
-    h("option", {value: ""}, "Default" + (machine ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
+    h("option", {value: ""}, "Default" + (machine && minfo.model === undefined ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
     ...minfo.choices.map(c => h("option", {value: c.id}, c.label)));
   model.value = state.model && [...model.options].some(o => o.value === state.model) ? state.model : "";
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
@@ -2768,8 +2797,8 @@ async function newSession(state = {}) {
   const folderPick = pickList({
     items: folders, title: f => base(f.path), sub: f => f.path, recent: f => f.recent,
     selected: folders.find(f => f.path === picked) || null, placeholder: "Filter folders…",
-    empty: "No trusted folders yet. On the computer, run claude once in a project folder and accept its trust "
-      + "prompt; the folder then appears here.",
+    empty: "No trusted folders yet. On " + (machine ? machine : trunkOnly ? "the machine" : "the computer") + ", run claude once in a project "
+      + "folder and accept its trust prompt; the folder then appears here.",
     ctx: (f, el) => [press(el, "Start a session here"), {label: "Copy path", sub: f.path, run: () => copyQuiet(f.path)}],
     onPick: async f => {
       // an extension (grovy.newSessionStep) may ask something about the folder first, e.g. which worktree
@@ -2794,10 +2823,10 @@ async function newSession(state = {}) {
   };
   valid(); if (picked) loadConvs();
   const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m}); };
-  const where = machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
+  const where = [...problemNodes(problems), ...(machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
     trunkOnly ? null : h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
-      m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
+      m.name + (m.state === "online" ? "" : " (offline)"))))] : [])];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
     h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
     startNote, convs,
@@ -2950,7 +2979,8 @@ function refreshSide(now = false) {
   sideTimer = setTimeout(() => { sideTimer = null; renderSide().catch(() => {}); }, now ? 0 : 400);
 }
 async function renderSide() {
-  const [{sessions, now: srv, peers: machines}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  machineList = machines || [];
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   sideList = orderSessions(sessions).map(([s]) => s); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
   if (!wide.matches) return;
@@ -2959,7 +2989,7 @@ async function renderSide() {
     document.title = "grovy" + (sessions.some(s => s.pending_permissions || s.state === "needs_input") ? " (!)" : "");
   }
   syncViewer();
-  paint($("slist"), ...listNodes(sessions, all, machines));
+  paint($("slist"), ...listNodes(sessions, all, machines, problems));
 }
 function markSide() {   // highlight the open session at once, before the next fetch
   for (const r of $("slist").children) {
@@ -3317,6 +3347,40 @@ window.grovy = Object.freeze({
   version: 1,
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
   h, md, api,
+  machineOf,   // "pc:NAME" -> "pc"; a session of this machine -> null (what grovy.api's {machine} takes)
+  // the machines this page can address: [{name, state, local, version, api, plugins, skew}]. The hub itself (name null,
+  // local: true; its /api/info is its own) is listed unless this is a gateway with no sessions of its own. Filled by
+  // the session list: [] until it first arrives. A graft's version/api/plugins are null until the hub has read its
+  // /api/info; api 0 is a grovy too old to have one; skew: it runs another release than this trunk.
+  machines: () => [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]),
+                   ...machineList.map(m => ({name: m.name, state: m.state, local: false, version: m.version ?? null,
+                                             api: m.api ?? null, plugins: m.plugins ?? null, skew: !!m.skew}))],
+  // For a flow that runs on ONE machine (New issue, New project, Report): defaultMachine() is where it starts (null: this
+  // computer; on a gateway the first graft that is online), machineBar(current, pick) the "Machine" choice to put in its
+  // sheet, or null when there is nothing to choose (one machine). pick(name) is called with null for this computer.
+  defaultMachine: () => trunkOnly ? ((machineList.find(m => m.state === "online") || machineList[0] || {}).name ?? null) : null,
+  machineBar: (cur, pick) => {
+    const ms = [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]), ...machineList];
+    if (ms.length < 2) return null;
+    return h("div", {}, h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"}, ms.map(m =>
+      h("button", {class: "btn" + (m.name === cur ? " sel" : ""), onclick: () => { if (m.name !== cur) pick(m.name); }},
+        m.local ? "This computer" : m.name + (m.state === "online" ? "" : " (offline)")))));
+  },
+  // does that graft have the plugin? true/false, or null when not known (this machine: always null, never asked, or an
+  // older grovy): treat null as "try it" (the route answers code "no-plugin" when it is missing)
+  machineHas,
+  // does this error (from grovy.api on `machine`: null/none for this computer) mean the plugin isn't there? true for code
+  // "no-plugin", and for "not found" from a graft too old to send that code (api 0)
+  isNoPlugin,
+  // Sections of the ⚙ → Machines → NAME sheet: machineSettings(fn) adds one; fn(machine, info) returns a node (or null
+  // to skip this machine). `machine` is a grovy.machines() entry, `info` that machine's /api/info (null if unavailable).
+  // With no argument it returns the registered functions (what the sheet draws).
+  machineSettings: fn => fn === undefined ? machineSections.slice() : (machineSections.push(fnArg(fn, "grovy.machineSettings")), undefined),
+  // open ⚙ → Machines → NAME (null: this computer; no argument: the only machine's, or the list): the home of per-machine settings (idle, model). The
+  // machines extension supplies it with onOpenMachine(fn), fn(name | undefined)
+  openMachine: (...a) => machineOpener ? machineOpener(...a) : say("Machines is turned off (⚙ → Extensions)."),
+  canOpenMachine: () => !!machineOpener,   // false while the machines extension is turned off
+  onOpenMachine: fn => { machineOpener = fnArg(fn, "grovy.onOpenMachine"); },
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
   sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead
@@ -3473,6 +3537,8 @@ setInterval(() => {
 document.addEventListener("DOMContentLoaded", () => {
   for (const x of ext.named) if (extRuns(x.name)) runExt("extension " + x.name, x.setup, window.grovy);
   booted = true; route(); connect();
+  // grovy.machines() for a page opened straight on a session (a phone draws no list there to fill it)
+  if (!machineList.length) api("/api/sessions").then(r => { if (!machineList.length) machineList = r.peers || []; }).catch(() => {});
 });
 </script>
 </body>

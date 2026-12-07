@@ -44,9 +44,12 @@ from . import core, states
 
 SEP = ":"
 PEER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,15}")    # short: it is part of every name and of the socket path
+PLUGIN_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")   # as plugins.NAME_RE
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{8,256}")   # what goes into the Authorization header: no spaces, no CR LF
 SOCK_MAX = 100        # AF_UNIX paths are limited to 108 bytes (less on some systems)
 REQUEST_TIMEOUT = 20  # seconds for one proxied request
+CLONE_TIMEOUT = 330   # a New project clone may run 300 s on its own side (newproject.CLONE_TIMEOUT)
+PLUGIN_TIMEOUT = 35   # a plugin route (git push, overleaf, github) may run 25-30 s on its own side
 STREAM_TIMEOUT = 45   # the peer's event stream pings every 15s: this much silence means the link is dead
 ANSWER_MAX = 16 * 1024 * 1024
 BACKOFF_MAX = 30
@@ -225,6 +228,10 @@ class Peer:
         self.failures = 0           # list refreshes failed in a row on a live stream
         self.notified, self.throttled = {}, set()   # notification class -> recent times; classes over budget
         self.full_at = None         # monotonic time of the last full refresh that worked
+        self.sessions_at = None     # monotonic time `sessions` was taken
+        self.told = {}              # (session, kind) -> monotonic time its notification last arrived on the stream
+        self.retry = threading.Event()   # set: the stream loop stops waiting out its backoff and reconnects now
+        self.info = None            # its /api/info (a 404 -> {"api": 0}: an older grovy); None until first learned
 
     # -- requests
     def connection(self, timeout=REQUEST_TIMEOUT):
@@ -240,9 +247,9 @@ class Peer:
             seen = self.last_seen
         return f"{self.name} is offline (last seen {ago(seen)}): {reason(e, self.name)}"
 
-    def open(self, method, path, body=None, headers=None, timeout=REQUEST_TIMEOUT):
+    def open(self, method, path, body=None, headers=None, timeout=None):
         """Send a request; returns (connection, response) for the caller to read and close. Raises PeerError."""
-        c = self.connection(timeout)
+        c = self.connection(timeout or REQUEST_TIMEOUT)
         try:
             c.request(method, path, body=body, headers=self.headers(headers))
             r = c.getresponse()
@@ -252,9 +259,9 @@ class Peer:
         self.seen()
         return c, r
 
-    def request(self, method, path, body=None, headers=None, limit=ANSWER_MAX):
+    def request(self, method, path, body=None, headers=None, limit=ANSWER_MAX, timeout=None):
         """(status, content type, body bytes). Raises PeerError."""
-        c, r = self.open(method, path, body, headers)
+        c, r = self.open(method, path, body, headers, timeout)
         try:
             data = r.read(limit + 1)
         except (OSError, http.client.HTTPException) as e:
@@ -265,7 +272,7 @@ class Peer:
             raise PeerError(f"{self.name} answered with more than {limit // (1024 * 1024)} MB")
         return r.status, (r.getheader("Content-Type") or "").split(";")[0].strip(), data
 
-    def call(self, method, path, body=None, headers=None):
+    def call(self, method, path, body=None, headers=None, timeout=None):
         """A JSON API call: (status, dict). A refused login becomes a 502 the phone can read (never a 401, which
         would look like the phone's own login failing). Raises PeerError."""
         data = None
@@ -273,7 +280,7 @@ class Peer:
         if body is not None:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
-        code, ctype, raw = self.request(method, path, data, h)
+        code, ctype, raw = self.request(method, path, data, h, timeout=timeout)
         try:
             obj = json.loads(raw)
         except ValueError:
@@ -348,6 +355,7 @@ class Peer:
         """Stop for good (removed or replaced in peers.json): nothing it still receives is acted on."""
         self.stop.set()
         self.wake.set()
+        self.retry.set()
         c = self.conn
         if c is not None and c.sock is not None:
             try:
@@ -372,7 +380,8 @@ class Peer:
             self._offline(why)
             if time.monotonic() - started > 60:
                 delay = 1
-            self.stop.wait(delay)
+            self.retry.wait(delay)   # (or until close(), or a request that found it offline)
+            self.retry.clear()
             delay = min(delay * 2, BACKOFF_MAX)
 
     def _stream(self):
@@ -418,6 +427,8 @@ class Peer:
         if isinstance(n, dict):
             s, kind, text = n.get("session"), n.get("kind"), n.get("text")
             if core.valid_name(s) and kind in KINDS and isinstance(text, str) and self._may_notify(kind):
+                with self.lock:
+                    self.told[(s, kind)] = time.monotonic()   # _missed: its real one arrived, no catch-up for it
                 self.hub.notify(join(self.name, s), kind, core.norm(text)[:300])
             return
         if "session" in msg:
@@ -517,14 +528,19 @@ class Peer:
         except (PeerError, Malformed) as e:
             self._failed(gen, names, full, str(e))
             return
+        learned = self._learn() if full or self.info is None or self.info.get("plugins_loading") else None
         sessions = [s for s in got["sessions"] if summary_ok(s)]
         page_list = [p for p in pg["pages"] if isinstance(p, dict) and is_id(p.get("id"))]
         with self.lock:
             if gen != self.gen or self.stop.is_set():   # the link dropped (or reconnected) meanwhile: maybe stale
                 return
-            before, was = self.sessions, self.state
-            self.sessions, self.pages = sessions, page_list
+            before, before_at, was = self.sessions, self.sessions_at, self.state
+            self.sessions, self.pages, self.sessions_at = sessions, page_list, time.monotonic()
+            if before_at is not None:   # older than the list before this one: no _missed can ask for it (keeps it small)
+                self.told = {k: t for k, t in self.told.items() if t > before_at}
             self.failures = 0
+            if learned is not None:
+                self.info = learned
             if full:
                 self.full_at = time.monotonic()
             if full or was == "stale":
@@ -532,28 +548,64 @@ class Peer:
         if full or was == "stale":
             if was != "online":
                 log(f"{self.name}: online")
-            if before is not None and was != "online":
-                self._missed(before, sessions)
+            # stale: its stream stayed up and carried the real notifications, so there is nothing to catch up on
+            if before is not None and was not in ("online", "stale"):
+                self._missed(before, sessions, before_at)
             self.hub.publish(None)
         else:
             for n in names:
                 self.hub.publish(join(self.name, n))
 
-    def _missed(self, before, after):
-        """After the link was down: a session that needs you now and didn't before gets the notification it would
-        have had (its real one may have been lost with the link). Read from the peer's state, not guessed."""
+    def _learn(self):
+        """Its /api/info: a dict, {"api": 0} when it has none (an older grovy), None when it couldn't be read now (the
+        last answer stays). A hiccup here never fails the refresh."""
+        try:
+            code, got = self.call("GET", "/api/info", timeout=5)   # never holds the fresh list back long
+        except PeerError:
+            return None
+        api, v, pl = got.get("api"), got.get("version"), got.get("plugins")
+        if code == 200 and isinstance(api, int) and not isinstance(api, bool) and api > 0:   # the peer's word: checked
+            return {"api": api, "version": v if isinstance(v, str) and re.fullmatch(r"[\w.+-]{1,64}", v) else None,
+                    "plugins": [p["name"] for p in pl[:100] if isinstance(p, dict) and isinstance(p.get("name"), str)
+                                and PLUGIN_NAME.fullmatch(p["name"])] if isinstance(pl, list) else [],
+                    "plugins_loading": got.get("plugins_loading") is True}
+        return {"api": 0} if code in (403, 404) else None
+
+    def _missed(self, before, after, before_at=None):
+        """After the link was down: a session that needs you now and didn't before, or that was working and has
+        finished or failed since, gets the notification it would have had (its real one may have been lost with the
+        link). Read from the peer's states then and now, not guessed. Not for a session and kind whose real notification
+        arrived on the stream after `before` was taken (just before the link dropped): that one was told already."""
         def waiting(s):
             n = s.get("pending_permissions")
             return (isinstance(n, int) and n > 0) or s.get("state") == "needs_input"
+        with self.lock:
+            told = {k: t for k, t in self.told.items() if before_at is not None and t > before_at}
+            self.told.clear()   # a later link starts afresh
         old = {s["name"]: waiting(s) for s in before}
+        was = {s["name"]: s.get("state") for s in before}
         for s in after:
-            if waiting(s) and not old.get(s["name"]) and self._may_notify("input"):
-                self.hub.notify(join(self.name, s["name"]), "input", "needs you (while the link was down)")
+            n, st = s["name"], s.get("state")
+            if waiting(s) and not old.get(n) and (n, "input") not in told and self._may_notify("input"):
+                self.hub.notify(join(self.name, n), "input", "needs you (while the link was down)")
+            # its own "finished"/"failed" may have gone into the dead link (a followed peer stays quiet): the state
+            # it is in now says what happened, from what it was in when the link dropped
+            elif was.get(n) == "working" and st == "idle" and (n, "done") not in told and self._may_notify("done"):
+                self.hub.notify(join(self.name, n), "done", "finished (while the link was down)")
+            elif was.get(n) in ("working", "idle", "starting") and st == "error" and (n, "error") not in told \
+                    and self._may_notify("error"):
+                self.hub.notify(join(self.name, n), "error", "failed (while the link was down)")
 
     # -- what the hub shows
     def status(self):
+        mine = core.version()   # outside the lock: its first call runs git. skew: another release, or too old to say
         with self.lock:
-            return {"name": self.name, "state": self.state, "last_seen": self.last_seen, "error": self.error}
+            i = self.info or {}   # as _learn checked it
+            st = {"name": self.name, "state": self.state, "last_seen": self.last_seen, "error": self.error,
+                  "version": i.get("version"), "api": i.get("api"),   # plugins: None while not known (unread, api 0, loading)
+                  "plugins": list(i.get("plugins") or []) if i.get("api") and not i.get("plugins_loading") else None}
+            st["skew"] = bool(self.info is not None and (i.get("api") == 0 or (mine and i.get("version") and i["version"] != mine)))
+        return st
 
     def listed(self):
         """This peer's sessions for the hub's list: named pc:NAME; `unknown` unless the link is up and fresh."""
@@ -602,6 +654,12 @@ def _name(peer, v):
 
 def _id(peer, v):
     return join(peer, v) if is_id(v) else None
+
+
+def _side(q):
+    """A /btw side question as the page draws it (sideNode): only these fields, each of its type."""
+    return {"id": q["id"], "status": _str(q.get("status")) or "failed", "question": _str(q.get("question")) or "",
+            "answer": _str(q.get("answer")), "error": _str(q.get("error")), "created": _finite(q.get("created"))}
 
 
 def _list(v):
@@ -715,6 +773,7 @@ def rewrite_detail(peer, d):
     pg = d.get("pages") if isinstance(d.get("pages"), dict) else {}
     d["pages"] = {join(peer, k): v for k, v in ((k, rewrite_page(peer, v)) for k, v in pg.items() if is_id(k))
                   if v is not None}
+    d["side"] = [_side(q) for q in _list(d.get("side")) if isinstance(q, dict) and is_id(q.get("id"))]   # the page iterates it
     d.pop("now", None)   # timestamps are the peer's; the phone keeps the hub's clock (clocks assumed in sync)
     return d
 
@@ -755,6 +814,13 @@ def _prompt(peer, d):
     return p
 
 
+def _created(peer, d):
+    """The answer to a new issue, project session or report: its session's name there is `pc:NAME` here."""
+    if not core.valid_name(d.get("name")):
+        raise Malformed("no session name in the answer")
+    return dict(d, name=join(peer, d["name"]))
+
+
 def _renamed(peer, d):
     if not core.valid_name(d.get("status")):
         raise Malformed("no new name in the answer")
@@ -777,10 +843,17 @@ PAGE_GET = re.compile(r"/p/([^/]+)")
 SHARED_GET = re.compile(r"/s/([^/]+)")
 XFILE_GET = re.compile(r"/xfile/([^/]+)")
 PLUGIN = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")
-SESSION_POST = re.compile(r"/api/sessions/([^/]+)/(prompts|rename|restart|resume|kill|forget|interrupt)")
+SESSION_POST = re.compile(r"/api/sessions/([^/]+)/(prompts|rename|restart|resume|kill|forget|interrupt|side)")
 ISSUE_POST = re.compile(r"/api/issues/([^/]+)/(finish|rebase|discard)")
 ID_POST = re.compile(r"/api/(permissions/([^/]+)/(?:decision|choose)|prompts/([^/]+)/cancel|pages/([^/]+)/(?:share|delete))")
 UPLOAD = re.compile(r"/api/sessions/([^/]+)/attachments")
+# Session-less POSTs a machine can be named for (body key `peer`): path -> (rewrite of the answer, timeout)
+MACHINE_POST = {"/api/config": (None, None), "/api/model": (None, None),
+                "/api/issues": (_created, None), "/api/report": (_created, None),
+                "/api/projects/new": (None, CLONE_TIMEOUT), "/api/projects/start": (_created, None),
+                "/api/projects/discard": (None, None)}
+# Uploads with no session yet, addressed by `?peer=NAME`: a New issue's file and Report's screenshot
+UPLOAD_ANON = ("/api/issues/attachments", "/api/report/screenshot")
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
 
 
@@ -884,16 +957,37 @@ class Peers:
             raise Answer(404, "not found")
         return p, local
 
+    def _plugin_target(self, session, peer):
+        """(Peer, the session's name there or None) for a plugin route: a `pc:NAME` session says which machine, and so
+        does an explicit `X-Grovy-Machine: NAME` header (a route with no session: a machine-wide call, or a session
+        named on that machine without the prefix). Both must agree. None: neither, the hub's own plugin answers.
+        (A plugin's own `peer` param or field is its business: it passes through untouched.)"""
+        t = self.target(quote(session), core.valid_name) if session else None
+        if not peer:
+            return (t[0], t[1]) if t else None
+        p = self.peers.get(peer)
+        if p is None:
+            raise Answer(404, f"no machine named {peer!r}")
+        if t and t[0] is not p:
+            raise Answer(400, f"session {session!r} is on {t[0].name}, not {peer}")
+        return p, (t[1] if t else None)
+
     @staticmethod
-    def query(query, session=None):
-        q = [(k, v) for k, v in parse_qsl(query or "", keep_blank_values=True) if k != "peer"]
+    def query(query, session=None, plugin=False):
+        """The query as the peer gets it: without `peer=` (ours), except for a plugin route, whose own `peer` is its."""
+        q = [(k, v) for k, v in parse_qsl(query or "", keep_blank_values=True) if plugin or k != "peer"]
         if session is not None:
             q = [(k, session if k == "session" else v) for k, v in q]
         return ("?" + urlencode(q)) if q else ""
 
-    def _json(self, p, method, path, body=None, rewrite=None, headers=None):
+    def _json(self, p, method, path, body=None, rewrite=None, headers=None, timeout=None):
+        # Its event stream is down: fail at once (nothing is queued, waiting 20 s helps nobody). A stale or connecting
+        # peer is still tried: its stream is up, and an Allow or an Interrupt may well get through.
+        if method == "POST" and p.state == "offline":
+            p.retry.set()   # the link may be back while its loop sits in a backoff: reconnect now (this answer stays fast)
+            return 503, {"error": f"{p.name} is offline"}
         try:
-            code, obj = p.call(method, path, body, headers)
+            code, obj = p.call(method, path, body, headers, timeout)
         except PeerError as e:
             return 502, {"error": str(e)}
         if code == 200 and rewrite:
@@ -903,23 +997,28 @@ class Peers:
                 log(f"{p.name}: unexpected answer to {method} {path.split('?')[0]}: {e!r}")
                 return 502, {"error": f"{p.name} answered something unexpected"}
         elif code != 200:
-            err = obj.get("error")
+            err, why = obj.get("error"), obj.get("code")
             obj = {"error": f"{p.name}: {err}" if isinstance(err, str) else f"{p.name} answered HTTP {code}"}
+            if isinstance(why, str) and re.fullmatch(r"[a-z0-9-]{1,32}", why):   # e.g. "no-plugin": a word, never prose
+                obj["code"] = why
         return code, obj
 
-    def handle_get(self, path, query, xgrovy=False):
+    def handle_get(self, path, query, xgrovy=False, machine=None):
         """A GET the phone sent that belongs to a peer: ("json", code, obj), ("raw", code, ctype, bytes, headers),
         ("stream", conn, response), or None (not a peer's: the hub answers itself)."""
         try:
-            return self._get(path, query, xgrovy)
+            return self._get(path, query, xgrovy, machine)
         except Answer as a:
             return "json", a.code, a.body
 
-    def _get(self, path, query, xgrovy):
-        if path in ("/api/projects", "/api/conversations"):
+    def _get(self, path, query, xgrovy, machine=None):
+        if path in ("/api/projects", "/api/conversations", "/api/config", "/api/model", "/api/issues/projects",
+                    "/api/projects/new"):
             peer = dict(parse_qsl(query or "")).get("peer")
             if not peer:
                 return None
+            if path == "/api/config" and not xgrovy:   # as the hub's own /api/config: a link can't read it
+                raise Answer(403, "X-Grovy header missing")
             p = self.peers.get(peer)
             if p is None:
                 raise Answer(404, f"no machine named {peer!r}")
@@ -942,7 +1041,7 @@ class Peers:
             return ("json",) + self._json(t[0], "GET", f"/api/issues/{quote(t[1])}")
         m = FILE_GET.fullmatch(path)
         if m:
-            t = self.target(m.group(2), core.valid_name)
+            t = self.target(m.group(2), lambda n: core.valid_name(n) or n == ".report")   # .report: Report's screenshots
             if not t:
                 return None
             f = unquote(m.group(3))
@@ -959,6 +1058,8 @@ class Peers:
             t = self.target(m.group(1), _is_id)
             if not t:
                 return None
+            if t[0].state == "offline":   # not "deleted": the machine is just unreachable
+                return "raw", 503, "text/plain", f"{t[0].name} is offline.".encode(), []
             code, ctype, data = self._raw(t[0], "GET", f"/p/{t[1]}")
             if code != 200 or ctype != "text/html":
                 return "raw", 404, "text/plain", b"This page was deleted.", []
@@ -979,13 +1080,13 @@ class Peers:
         m = PLUGIN.fullmatch(path)
         if m:
             q = dict(parse_qsl(query or ""))
-            t = self.target(quote(q.get("session", "")), core.valid_name) if q.get("session") else None
+            t = self._plugin_target(q.get("session"), machine)
             if not t:
                 return None
             if not xgrovy:   # as for the hub's own plugin routes: a tapped link or a navigation can't add it
                 raise Answer(403, "plugin routes are for grovy.api() (X-Grovy header missing)")
             return ("json",) + self._json(t[0], "GET", f"/api/x/{m.group(1)}/{m.group(2)}"
-                                          + self.query(query, session=t[1]))
+                                          + self.query(query, session=t[1], plugin=True), timeout=PLUGIN_TIMEOUT)
         return None
 
     def shared(self, path):
@@ -1010,14 +1111,14 @@ class Peers:
         except PeerError as e:
             raise Answer(502, str(e)) from None
 
-    def handle_post(self, path, body, rid=None):
+    def handle_post(self, path, body, rid=None, machine=None):
         """A JSON POST the phone sent that belongs to a peer: (code, obj), or None (the hub's own)."""
         try:
-            return self._post(path, body, {"X-Request-Id": rid} if rid else None)
+            return self._post(path, body, {"X-Request-Id": rid} if rid else None, machine)
         except Answer as a:
             return a.code, a.body
 
-    def _post(self, path, body, headers):
+    def _post(self, path, body, headers, machine=None):
         if path == "/api/sessions":   # a new session: its name says which machine (pc:NAME)
             got = split(body.get("name"))
             if got is None:
@@ -1026,6 +1127,15 @@ class Peers:
             if p is None:
                 raise Answer(404, f"no machine named {got[0]!r}")
             return self._json(p, "POST", path, dict(body, name=got[1]), headers=headers)
+        if path in MACHINE_POST and isinstance(body.get("peer"), str) and body["peer"]:
+            p = self.peers.get(body["peer"])   # run on that machine (its daemon validates; a new session's name is `pc:NAME` here)
+            if p is None:
+                raise Answer(404, f"no machine named {body['peer']!r}")
+            rw, timeout = MACHINE_POST[path]
+            body = {k: v for k, v in body.items() if k != "peer"}
+            if path == "/api/report":
+                body["routed"] = True   # the user chose this machine: its "grafted onto a trunk" refusal doesn't apply
+            return self._json(p, "POST", path, body, rw, headers, timeout)
         m = SESSION_POST.fullmatch(path)
         if m:
             t = self.target(m.group(1), core.valid_name)
@@ -1059,15 +1169,27 @@ class Peers:
             rest = path.replace("/" + seg + "/", "/" + local + "/", 1)
             return self._json(p, "POST", rest, body, _shared if rest.endswith("/share") else None, headers)
         m = PLUGIN.fullmatch(path)
-        if m and isinstance(body.get("session"), str):
-            t = self.target(quote(body["session"]), core.valid_name)
+        if m:
+            sess = body.get("session") if isinstance(body.get("session"), str) else None
+            t = self._plugin_target(sess, machine)
             if not t:
                 return None
-            return self._json(t[0], "POST", path, dict(body, session=t[1]), headers=headers)
+            if t[1] is not None:
+                body["session"] = t[1]
+            return self._json(t[0], "POST", path, body, headers=headers, timeout=PLUGIN_TIMEOUT)
         return None
 
-    def upload_target(self, path):
-        """(Peer, peer path) for a file sent to a peer's session, or None."""
+    def upload_target(self, path, query=""):
+        """(Peer, peer path) for a file sent to a peer's session, or addressed to a machine (?peer=NAME, for the
+        uploads that have no session yet), or None."""
+        if path in UPLOAD_ANON:
+            peer = dict(parse_qsl(query or "")).get("peer")
+            if not peer:
+                return None
+            p = self.peers.get(peer)
+            if p is None:
+                raise Answer(404, f"no machine named {peer!r}")
+            return p, path
         m = UPLOAD.fullmatch(path)
         if not m:
             return None

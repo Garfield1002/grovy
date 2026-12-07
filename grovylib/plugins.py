@@ -19,7 +19,7 @@ import sys
 import threading
 import traceback
 
-from . import appearance, core, sessions
+from . import appearance, core
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROUTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,3}")
@@ -165,6 +165,7 @@ class Api:
         whose model and "ask before running tools" it keeps (other permission modes are not carried over: the new
         session asks nothing it wasn't asked to, never less). (status, message)"""
         self._alive("start_session")
+        from . import sessions   # here, not at the top: a trunk-only daemon loads plugins but no session module
         args = (sessions.registry().get(like) or {}).get("args") if like else None
         args = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
 
@@ -172,6 +173,19 @@ class Api:
             return args[args.index(f) + 1] if f in args[:-1] else None
         return self._host.store.create(name, folder, flag("--permission-mode") == "default", resume=resume,
                                        model=flag("--model"))
+
+    def setting(self, key):
+        """The value of one of this machine's settings (grovylib/settings.py: e.g. "idle.minutes"), the same one
+        ⚙ → Machines shows and other machines may change. KeyError for an unknown key."""
+        self._alive("setting")
+        from . import settings
+        return settings.get(key)
+
+    def set_setting(self, key, value):
+        """Change one of this machine's settings, validated as from ⚙ → Machines. (status, body)."""
+        self._alive("set_setting")
+        from . import settings
+        return settings.apply({"key": key, "value": value}, core.trunk_only())
 
     def extension_on(self, name):
         """Whether the page extension NAME is switched on in ⚙ → Extensions (some start off). For a plugin that
@@ -344,12 +358,12 @@ class Plugins:
                 sys.modules.pop(modname, None)
         return err
 
-    def emit(self, event, *args):
-        """Called by Store, often under its lock: only queues, never waits."""
+    def emit(self, event, *args, skip=()):
+        """Called by Store, often under its lock: only queues, never waits. `skip`: plugin names that don't get it."""
         if not self.handlers[event]:
             return
         try:
-            self.q.put_nowait((event, copy.deepcopy(args)))
+            self.q.put_nowait((event, copy.deepcopy(args), skip))
         except queue.Full:
             self.dropped += 1
             if self.dropped in (1, 100) or self.dropped % 1000 == 0:
@@ -359,8 +373,10 @@ class Plugins:
 
     def _run(self):
         while True:
-            event, args = self.q.get()
+            event, args, skip = self.q.get()
             for name, fn in list(self.handlers[event]):
+                if name in skip:
+                    continue
                 try:
                     fn(*args)
                 except BaseException as e:   # SystemExit included: the worker must outlive any plugin
@@ -371,6 +387,8 @@ class Plugins:
         a deadline, so one that never returns costs a thread, not one of the server's connection slots."""
         fn = self.routes.get((plugin, method, path))
         if fn is None:
+            if plugin not in self.loaded:   # not this route: the plugin itself isn't loaded on this machine
+                return 404, {"error": f"no plugin {plugin!r} is loaded here", "code": "no-plugin"}
             return 404, {"error": "not found"}
         if not self.running.acquire(blocking=False):
             return 503, {"error": f"too many plugin requests are still running (at most {ROUTES_RUNNING})"}

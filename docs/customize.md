@@ -11,6 +11,9 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
   or waiting for your answer is never stopped, and a stopped one can be resumed. After you switch it on, nothing is
   stopped until it has been on for the whole timeout. grovy can't see work Claude scheduled for later (a loop, a
   cron job) or a terminal you are reading, so those don't count as activity.
+  With a gateway or other machines connected, Idle's entry opens ⚙ → Machines → the machine: its switch and timeout are
+  set there for each machine, from wherever you are (a machine's own page isn't needed). A machine on an older grovy is
+  updated first (`grovy update` on it).
 - **Where new worktrees go:** `~/.config/grovy/worktrees.json`, for example
   `{"path": "~/Documents/worktrees/{repo}/{name}"}`. `{repo}` is the project's folder name, `{repo_path}` its full
   path, `{name}` what you called the worktree. Add `"repos": {"/path/to/project": "/elsewhere/{name}"}` to differ for
@@ -29,7 +32,8 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
   `~/.config/grovy/instructions.md`.
 - **Behind the scenes:** a Python file in `~/.config/grovy/plugins/` can react to what your sessions do (log it,
   send it somewhere, answer in your place) and give your `custom.js` its own data. See
-  [`examples/plugin.py`](../examples/plugin.py).
+  [`examples/plugin.py`](../examples/plugin.py). With several machines connected, a plugin runs on the machine its
+  sessions are on, and what it keeps (settings, files) is per machine: install it on each.
 - **Anything else:** grovy is plain Python and one HTML file, with no dependencies and nothing to build. The easiest
   way to change it is to ask Claude, in a grovy session opened on the grovy folder: it knows how to change grovy
   safely while you use it.

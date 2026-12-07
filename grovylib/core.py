@@ -29,6 +29,38 @@ def trunk_only():
     return v == "1" if v else os.path.exists(os.path.join(config_dir(), "trunk-only"))
 
 
+def graft():
+    """A graft: this computer's grovy is managed from its trunk and serves no phone page (grovyd.py). GROVY_GRAFT=1 (0:
+    not, whatever the file says), else the file `graft` in the config folder, which `grovy setup` writes. Read once, at
+    daemon start."""
+    v = env("GRAFT")
+    return v == "1" if v else os.path.exists(os.path.join(config_dir(), "graft"))
+
+
+_version = []
+_version_failed = [0.0]   # monotonic time of the last failed git call
+VERSION_RETRY = 60
+
+
+def version():
+    """The newest tag reachable from this folder's HEAD (e.g. "v1.9.2"), or None outside a tagged git checkout.
+    Read once per process (the code on disk changes only with a restart; the daemon asks at start, off the request
+    path); a failure (git missing, a timeout) is not remembered, but retried at most once a minute (a hung git must
+    not stall every caller)."""
+    if not _version:
+        if _version_failed[0] and time.monotonic() - _version_failed[0] < VERSION_RETRY:
+            return None
+        import subprocess   # here, not at the top: scriptlib imports core and must stay import-cheap
+        try:
+            r = subprocess.run(["git", "-C", HERE, "describe", "--tags", "--abbrev=0"], capture_output=True, text=True,
+                               timeout=10, stdin=subprocess.DEVNULL)
+            _version.append((r.stdout.strip() or None) if r.returncode == 0 else None)
+        except (OSError, subprocess.SubprocessError):
+            _version_failed[0] = time.monotonic()
+            return None
+    return _version[0]
+
+
 def env_int(name, default):
     try:
         return int(env(name, default))
