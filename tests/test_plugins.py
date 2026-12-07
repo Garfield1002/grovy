@@ -905,6 +905,23 @@ class TestGitPlugin(StoreCase):
         self.assertEqual(code, 400)
         self.assertIn("rebase", r["error"])
 
+    def test_fetched_counts_every_worktree(self):
+        """Review: FETCH_HEAD is per worktree, so a fetch from the main checkout left an issue worktree's "fetched"
+        age unchanged, though the remote-tracking refs it compares with had moved."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        wt = os.path.join(tempfile.mkdtemp(dir=TMP), "wt")
+        self.git("worktree", "add", "-q", "-b", "issue", wt)
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = wt
+        self.assertIsNone(self.call("GET", "ahead", {"session": "a"})[1]["fetched"])
+        self.git("fetch", "-q", "origin")                               # from the main checkout
+        self.assertIsInstance(self.call("GET", "ahead", {"session": "a"})[1]["fetched"], int)
+        os.mkdir(os.path.join(wt, "sub"))
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = os.path.join(wt, "sub")  # and from a subfolder of it
+        self.assertIsInstance(self.call("GET", "ahead", {"session": "a"})[1]["fetched"], int)
+
     def test_fetch_refuses_what_push_refuses(self):
         self.assertEqual(self.call("POST", "fetch", {"session": "a"})[0], 400)      # no remote
         self.assertFalse(self.call("GET", "graph", {"session": "a"})[1]["can_fetch"])

@@ -436,12 +436,28 @@ def repo_filters(cwd):
 
 
 def fetched_at(cwd):
-    """When this repository last fetched (FETCH_HEAD's time, epoch seconds), or None."""
+    """When this repository last fetched (FETCH_HEAD's time, epoch seconds), or None. Each linked worktree has a
+    FETCH_HEAD of its own, while the remote-tracking refs a fetch updates are shared: the newest of them all counts."""
     try:
-        path = git(cwd, "rev-parse", "--git-path", "FETCH_HEAD").strip()
-        return int(os.stat(os.path.join(cwd, path)).st_mtime) if path else None
-    except (GitError, OSError):
+        common = git(cwd, "rev-parse", "--git-common-dir").strip()
+    except GitError:
         return None
+    if not common:
+        return None
+    common = os.path.join(cwd, common)
+    paths = [os.path.join(common, "FETCH_HEAD")]
+    try:
+        wt = os.path.join(common, "worktrees")
+        paths += [os.path.join(wt, n, "FETCH_HEAD") for n in os.listdir(wt)[:200]]
+    except OSError:
+        pass
+    times = []
+    for p in paths:
+        try:
+            times.append(int(os.stat(p).st_mtime))
+        except OSError:
+            pass
+    return max(times, default=None)
 
 
 def fetch_remotes(cwd, branch):
