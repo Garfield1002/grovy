@@ -93,7 +93,7 @@ normal question in the terminal is still there.
 - **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
   and diff. On a computer, a chip at the top says how your branch compares with the remote's main branch
   (`↑3 ↓1 origin/main`: 3 commits ahead, 1 behind, as of the last fetch); tap it for the graph. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
-  a link too — tap it to read that file's current contents. When the current branch has commits that aren't on its
+  a link too — tap it to read that file's current contents, or download it. When the current branch has commits that aren't on its
   remote yet, the top says how many, and **⬆ Push N commits** sends them (you see the list first and confirm). A branch
   that was never pushed goes to `origin` under the same name (never onto another branch). It never force-pushes: if
   someone else pushed meanwhile, it's refused and you pull first. A repository whose own settings could make a push run

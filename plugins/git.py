@@ -594,12 +594,15 @@ def setup(grovy):
             os.close(fd)
         cut = len(data) > FILE_MAX
         data = data[:FILE_MAX]
+        # The whole file, as a download (a binary one isn't shown, a long one is cut): offered only for a file that
+        # passed the gates above, and served from disk by grovyd (grovy.download), streamed, whatever its size.
+        dl = grovy.download(full, name=os.path.basename(path), session=args.get("session"))
         if b"\0" in data:   # binary: don't dump it into the page
-            return {"path": path, "binary": True, "size": size}
+            return {"path": path, "binary": True, "size": size, "download": dl}
         text = data.decode("utf-8", "replace")
         if cut:
             text = text.rstrip("�")   # don't end on half a character
-        return {"path": path, "text": text, "truncated": cut, "size": size}
+        return {"path": path, "text": text, "truncated": cut, "size": size, "download": dl}
 
     @grovy.route("GET", "graph")
     @lambda fn: answer(fn, heavy=True)

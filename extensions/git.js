@@ -48,6 +48,7 @@ button.gref { cursor:pointer; background:none; }
 .gc-diff .a { color:var(--ok); } .gc-diff .d { color:var(--bad); } .gc-diff .h { color:var(--busy); }
 .gc-diff .f { color:var(--fg); font-weight:700; }
 .gc-fmeta { font-size:13px; color:var(--mut); margin:4px 0 10px; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:baseline; }
+.gc-facts { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; } .gc-facts a.chip { text-decoration:none; color:inherit; display:inline-flex; align-items:center; }
 .gc-fmeta .gc-fpath { font-family:ui-monospace,monospace; overflow-wrap:anywhere; min-width:0; }
 /* file text with a line-number gutter: a flex row that scrolls sideways as one; the gutter sticks to the left
    (position:sticky) so the numbers stay put while the code scrolls under them. Both panes share the font and
@@ -547,8 +548,14 @@ button.gref { cursor:pointer; background:none; }
     const body = d.binary ? h("p", {class: "gg-note"}, "A binary file — not shown.")
       : d.text === "" ? h("p", {class: "gg-note"}, "Empty file.")
       : fileBody(d.text, n, langFor(path));
+    // the whole file from disk, served by the session's own machine (a pc:NAME session's file is on that machine)
+    const peer = session.includes(":") ? session.slice(0, session.indexOf(":") + 1) : "";
+    const dl = typeof d.download === "string" && /^\/xfile\/[0-9a-f]{32}$/.test(d.download)
+      ? h("a", {class: "chip", href: "/xfile/" + enc(peer) + d.download.slice(7), download: name, rel: "noopener"}, "↓ Download")
+      : null;
     grovy.sheet({pane: true}, title(), meta, body,
-      h("button", {class: "chip", style: "margin-top:12px", onclick: () => { grovy.closeSheet(); grovy.draft(`In \`${path}\`: `); }},
-        "Ask Claude about it"));
+      h("div", {class: "gc-facts"}, ...(dl ? [dl] : []),
+        h("button", {class: "chip", onclick: () => { grovy.closeSheet(); grovy.draft(`In \`${path}\`: `); }},
+          "Ask Claude about it")));
   }
 }, {about: "⋯ → Git, and links to branches, commits and files in replies"});

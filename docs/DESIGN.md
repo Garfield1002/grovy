@@ -755,8 +755,11 @@ The built-in extension `extensions/git.js` uses it:
   digits) of that repository becomes a link, with a small icon for its type (commit, branch, tag): a commit opens it, a ref opens the graph on it. `code` whose
   text is a path (relative to the folder Claude works in) to a file in that repository becomes a link too (a document
   icon): tapping it opens the file's current contents on disk (`GET /api/x/git/file`). The pane's title is the file
-  *name*; the full path sits in the meta line below it, beside the size and line count, and there is an "Ask Claude
-  about it" button; a binary file is named but not shown, and a file over 256 KB is cut short. It opens in a *reading
+  *name*; the full path sits in the meta line below it, beside the size and line count, and there are "Download" and
+  "Ask Claude about it" buttons; a binary file is named but not shown, and a file over 256 KB is cut short. Download
+  gets the whole file, whatever its size or kind: the route offers it with `grovy.download` (the same `/xfile/TOKEN`
+  the file widget uses, served from disk by grovyd, through the hub for a `pc:` session) only once the path has passed
+  the file gates. The bytes are read when the link is followed, so a file changed since is downloaded as it is then. It opens in a *reading
   pane* rather than the centred dialog — a tall column on the right (`grovy.sheet({pane:true}, …)`, a sheet option in
   `index.html`), with room for long files. On a wide screen that pane is a *side panel*, not a modal: the conversation
   reflows into the space to its left (`body.paneopen` padding) and stays lit and usable — you can scroll, select and

@@ -581,8 +581,9 @@ class TestGitPlugin(StoreCase):
         self.assertEqual(code, 200)
         self.assertEqual((d["repo"], d["text"], d["truncated"], d["size"]), (True, "one\ntwo\n", False, 8))
         self.assertNotIn("binary", d)
-        self.assertEqual(self.call("GET", "file", {"session": "a", "path": "bin.dat"})[1],
-                         {"repo": True, "path": "bin.dat", "binary": True, "size": 3})
+        b = self.call("GET", "file", {"session": "a", "path": "bin.dat"})[1]
+        self.assertRegex(b.pop("download"), r"^/xfile/[0-9a-f]{32}$")
+        self.assertEqual(b, {"repo": True, "path": "bin.dat", "binary": True, "size": 3})
         with mock.patch.dict(sys.modules["grovy_plugin_git"].__dict__, FILE_MAX=3):
             d = self.call("GET", "file", {"session": "a", "path": "b.txt"})[1]
         self.assertEqual((d["text"], d["truncated"]), ("one", True))
@@ -599,6 +600,17 @@ class TestGitPlugin(StoreCase):
         for bad in ("/etc/passwd", "b.txt/../bin.dat", "../x", "", "a\x00b", "a\nb"):
             self.assertEqual(self.call("GET", "file", {"session": "a", "path": bad})[0], 400, repr(bad))
         self.assertEqual(self.call("GET", "file", {"session": "b", "path": "x"}), (200, {"repo": False}))
+
+    def test_file_download(self):
+        """The file pane offers the whole file as a download (a binary or long one isn't shown in full): /xfile/TOKEN
+        names that very file, under its own name, for the session; a refused path offers nothing."""
+        for path in ("bin.dat", "b.txt"):
+            url = self.call("GET", "file", {"session": "a", "path": path})[1]["download"]
+            e = self.host.download_entry(url.rsplit("/", 1)[1])
+            self.assertEqual(e, {"path": os.path.join(os.path.realpath(self.repo), path), "name": path, "session": "a"})
+        n = len(self.host.downloads)
+        self.assertEqual(self.call("GET", "file", {"session": "a", "path": "gone.txt"})[0], 404)
+        self.assertEqual(len(self.host.downloads), n)
 
     def test_file_symlink_out_of_tree_refused(self):
         """Security: a tracked symlink pointing outside the work tree must not read the target."""
