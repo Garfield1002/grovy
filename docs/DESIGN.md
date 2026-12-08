@@ -315,8 +315,12 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     home) shows it only when it returns true (a throwing or non-true `when` hides it). `section` groups it under a header
     in the session menu ("Conversation", "Session", or a name of its own, in that order then first-seen). Every item also
     appears in the command palette (Ctrl/⌘+K).
+  * `call(name, args)`: a command (grovyd's), as you. `define(name, run, {doc, label, args})`: a page command (in the
+    palette; from an extension named after it). `interactive(name, fn)`: replaces the palette's generated form for a
+    command. See "Commands" → "The page layer".
   * `key(combo, run, {label})`: a shortcut; `label` names it in *Settings → Keyboard shortcuts* (else it's listed as
-    *Added by an extension*).
+    *Added by an extension*). `run` may be a command's name instead of a function: the palette runs it (its form, if
+    it needs one).
     * It needs Ctrl or Alt (F-keys excepted), so it can't take typing.
     * Grovy's own Ctrl+Enter and Alt+↑/↓ are refused, and so are the browser's F5 and F12. Ctrl+K (the command palette)
       is *not* refused: a `grovy.key("Ctrl+K")` is matched before the palette and overrides it.
@@ -1136,9 +1140,23 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   has no session of its own falls to the end, still indented.
 * **Pinning a session** (⋯ → *Pin session*, *Unpin session* once pinned) floats it to the top of the list, marked
   with a small pin glyph (a muted stroked icon, in keeping with the other header icons rather than a colour emoji). A project and its indented issues move as one block keeping their order, so pinning any session in a block
-  raises the whole block (pin a nested issue and its project comes up with it). Pins are a per-device view preference,
-  kept by name in `localStorage` (`grovy-pins:sessions`); a name no longer in the list is ignored, *Remove from list*
-  drops it, and *Rename* carries it to the new name. Nothing server-side changes, so pins differ between devices.
+  raises the whole block (pin a nested issue and its project comes up with it). Pins are grovyd's, the same on every
+  device and for the CLI: the menu item is a binding to `session.set {session, pinned}`, each listed session carries
+  `pinned`, and grovyd keeps them in `$STATE/pins.json` (a list of names). At 200 a new pin is refused (`conflict`),
+  never made by dropping another. A rename moves a pin and *Remove from list* (`session.remove`) drops it, both inside
+  the daemon; so does reconcile when a session is forgotten behind its back (`grovy forget`), and at start-up and each
+  reconcile pins follow renames made while grovyd was down (old name → its alias's session) and go with sessions that
+  no longer exist (`_tidy_pins`). Another machine's session (`pc:NAME`) is pinned on this daemon, where it is listed
+  (the hub sets `pinned` on its peers' sessions in `/api/sessions`), and only one that machine lists; a name already
+  pinned is always accepted, so a pin whose machine has gone can still be unpinned. Its pins go when that machine is
+  no longer in peers.json (only when the file was read without problems). When the hub forwards a rename of such a
+  session it moves the pin itself (`peers.py` → `Store.move_pin`: the peer's list, refreshed later, doesn't know the
+  new name yet); removing one goes through the peer, and the page then unpins it. The page knows those pins
+  from the last list it fetched and from each `session.set` answer; opening such a session on its own fetches the list
+  (`loadPins`), so its ⋯ menu says Pin or Unpin rightly. Before, pins were kept per browser in
+  `localStorage` (`grovy-pins:sessions`): at start-up the page hands those to grovyd once (`session.set` for each; a
+  name that no longer exists is dropped) and removes the key, but only when grovyd has `session.set` (a page newer
+  than its daemon keeps them for the next load).
 * ＋ → New issue (home screen), or the `Alt+N` shortcut (`grovy.menu`'s `key`, so it's listed under *Settings → Keyboard
   shortcuts → From extensions*), lists the trusted projects that are git repositories (a main checkout, not a linked
   worktree), each with its default branch: origin's HEAD if it has one locally, else `main`, else `master`. Always that
@@ -1539,7 +1557,7 @@ apart while both exist.
 * **Registry** (`grovylib/registry.py`, built by `corecmds.build` into `Store.registry`). A command is `noun.verb`
   (lowercase, 2–4 dotted parts), defined once with a doc line and a JSON Schema for its arguments, plus `read`,
   `destructive`, `user_only`, CLI `positional` arguments and table `columns`. Core verbs come from a fixed list
-  (`registry.VERBS`; a test checks every core command). Commands so far: `session.list/get/stop/resume/rename`,
+  (`registry.VERBS`; a test checks every core command). Commands so far: `session.list/get/stop/resume/rename/set/remove`,
   `page.list/get/new/remove`, `command.list/get`, `ask.list/answer` (user-only).
 * **Arguments** are one JSON object, checked by a small validator of a JSON Schema subset (`grovylib/schema.py`:
   types, enum/const, properties/required/additionalProperties, items/prefixItems, lengths, bounds, default, and only
@@ -1548,7 +1566,9 @@ apart while both exist.
 * **Domain types** (`{"$ref": "grovy:session"}`) resolve references once for every command: `grovy:session` accepts a
   name, an old name a renamed session still reports, or `self` (the calling session; invalid from the phone), and
   refuses `pc:` names (`unavailable`: other machines come in a later phase); `grovy:page` accepts an id, `SESSION/NAME`,
-  or a bare name inside a session. Each can list candidates (`/api/cmd-complete`, socket `complete`).
+  or a bare name inside a session (and completes as `SESSION/NAME`). Each can list candidates (`/api/cmd-complete`,
+  socket `complete`). `session.set` alone accepts another machine's `pc:NAME` (`corecmds.PEER_OK`: a pin is kept on
+  the daemon that lists it), for a machine in peers.json.
 * **Results and errors.** A result is JSON; the frontends format it. Errors are
   `{"error": {"code", "message", "data"?}}` with `invalid` (400, exit 2), `not_found` (404, 3), `denied` (403, 4),
   `conflict` (409, 5), `unavailable` (503, 6), `failed` (500, 1). A Store method's `(status, result)` maps onto them
@@ -1660,9 +1680,66 @@ apart while both exist.
   grovyd down, only grovy's own nouns (`cmdcli.CORE_NOUNS`) say grovyd isn't reachable; any other word (a typo, an
   older subcommand's operation, a plugin's noun) gets argparse's usage error.
 
+### The page layer (phase 4)
+
+The page is a frontend of the registry like the CLI (`index.html` "commands", between the sheets and New session).
+
+* **Bindings.** A menu item that a daemon command does is a descriptor `{label, section, sub, danger, cmd, args,
+  confirm, ok, done}` instead of `{…, run}`: `runEntry` (used by `ctxEntry`, so by every ⋯, right-click and settings
+  menu, and by the palette) runs either kind. `runBinding` closes the sheet, asks first when the binding has `confirm`
+  (the same `ask()` dialog and text as before, `ok` its button, danger-styled unless `danger: false`), calls the
+  command, says an error, then `done(result)` and a refresh. Bound so far: *Pin/Unpin session* (`session.set`), *Stop
+  session* (`session.stop`), *Resume session* and the Resume button (`session.resume`), *Remove from list* and the ✕ on
+  an ended card (`session.remove`), *Rename* (`session.rename`, through its own form, below), a page's *Delete*
+  (`page.remove`). *Update session* (restart, with its "update anyway" step) and the rest stay hand-written until they
+  are commands. Labels, sections and confirmations are as before.
+* **Other machines.** Commands don't reach a peer yet, so for a `pc:` session or page `callCmd` uses the older route
+  that does the same (`PEER_ROUTES`: kill, resume, rename, forget, page delete), which the hub forwards. `session.set`
+  needs none (see Domain types).
+* **Every command in the palette.** The palette fetches `GET /api/cmd` (once per page, refreshed each time it opens).
+  Rule, so the list doesn't flood: grovy's own items, page commands (`grovy.define`) and jumps are listed as before;
+  **grovyd's commands appear only once something is typed**, matched by substring of name or doc (never the loose
+  subsequence menu items get), ranked after every other match, under the section *Command*; *All commands…* lists them
+  all by noun (a command's section name isn't searched, or "co" would list them all). None is hidden: every command is
+  the user's to run (they run as you). Picking one calls
+  `runCommand(name, args)`: a `grovy.interactive` replacement (or grovy's own, `BUILTIN_FORMS`: `session.rename` is the
+  rename sheet) if there is one; else a command with no arguments runs at once; else `cmdForm` builds a form from the
+  schema. `runCommand` always has `GET /api/cmd` first (if it can't be fetched, nothing runs). Fields: a choice for
+  `enum`, yes/no for booleans (both start on an empty entry, "—" for an optional one, which leaves it out, and
+  "choose…" for a required one, which the form refuses until chosen: a Run never picks a value nobody chose, so
+  `ask.answer` can't allow a call by default), a number box for numbers
+  (integers checked), a text box (a textarea when `maxLength` is over 300 or absent) for strings, a text box with
+  suggestion chips from `/api/cmd-complete` for domain types (narrowed as you type; a required `grovy:session` starts
+  as the open session), and a JSON box for anything nested. Empty optional fields are left out (the command's
+  defaults apply). Asked first (`mustConfirm`): a destructive command, and one only you may run that isn't a read
+  (`ask.answer`). The question lists the arguments it will run with, one per line, domain-typed ones first
+  (`session: alpha`: a picked suggestion can't swap the target unseen), and, for `ask.answer`, who asks to run what
+  (from `ask.list`): the resources it names first, then each argument on its own line, each value cut on its own (the
+  asker chooses the key order, so a long first value can't push the target out of view), in a block that scrolls; if
+  `ask.list` can't be read it says it couldn't look the call up. No returns to the form as filled in. An error stays in the form, its message and `(code)`. A result that is a scalar (or null) is a toast; a list of
+  objects is a table (the command's `columns`, else the first row's keys; three or fewer columns as a table, more as
+  cards); a flat object is key/value rows; anything else indented JSON.
+* **Page commands** (`grovy.define(name, run, {doc, label, args})`) are the page's own: in the palette, bindable with
+  `grovy.key(combo, "name")`, never seen by the CLI or agents. From an extension the name is made to start with the
+  extension's (`setup` gets a `grovy` whose `define` prefixes it, unless the name already starts with it); from
+  custom.js (or `window.grovy`) it is free. That naming is tidiness, not protection: page code is trusted, and could
+  call anything anyway. Names are `noun.verb`; none may use one of grovy's own nouns (`CORE_NOUNS`), and where a
+  plugin's daemon command has the same name the daemon command is the one run. `args` is a schema in the same subset,
+  for a form; a page command runs at once only with no arguments, or when it has required ones and all are bound.
+* **`grovy.interactive(name, fn)`** replaces the generated form for a command (grovyd's or a page one): `fn(args,
+  {form})` gets the bound arguments and does its own asking (then `grovy.call`); `form()` opens the generated form
+  instead. It takes over everything the form did, confirming a destructive command included. A failure it throws (or
+  rejects with) is said like a command's error. The last one registered wins.
+* **Live cards stay as they are** (Live events in a session's history, drawn by `liveNode`), not moved onto
+  watches: following each card would take one `/api/watch` stream per card, and a client keeps at most 16
+  (`WATCH_PER_CLIENT`), while a session can show more cards than that; and a card is part of the conversation's
+  history (logged, replayed after a restart, scrolled back to), which a watch's value isn't. That needs a page-side
+  watch multiplexer first.
+
 **Limitations (phases 1–3).** No twig yet; commands only on this machine; the older routes and CLI verbs are not yet
 aliases of the commands (they call the same Store methods); `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the
-socket takes up to the page limit. Plugin routes (`grovy x`) and live cards aren't commands yet, so grants can't name
+socket takes up to the page limit. Commands in the page don't reach other machines (bindings use the older routes
+for `pc:` names; the palette's forms can't). Plugin routes (`grovy x`) and live cards aren't commands yet, so grants can't name
 them. An ask's consent isn't yet bound to the versions shown (the versions exist now, see "Objects": wiring them into
 asks is the next step). No UI for grants yet (the file, or `grovy new` flags); the New session sheet gives none.
 

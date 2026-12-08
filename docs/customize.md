@@ -17,8 +17,8 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
 - **Looks:** edit `~/.config/grovy/custom.css`. It starts with the colour names you can change (your message
   bubbles, accents, backgrounds, in light and dark mode). Reload the page to see it.
 - **Your own buttons, shortcuts and widgets:** `~/.config/grovy/custom.js` can add items to the menus (⋯, ⚙, ＋) or the
-  right-click menu, keyboard shortcuts, buttons under Claude's replies, or new kinds of widgets, and switch off or
-  replace built-in parts such as the context bar. It starts with examples to uncomment (if you installed grovy
+  right-click menu, keyboard shortcuts, commands of your own for the command palette, buttons under Claude's
+  replies, or new kinds of widgets, and switch off or replace built-in parts such as the context bar. It starts with examples to uncomment (if you installed grovy
   before it existed, copy [`examples/custom.js`](../examples/custom.js) there). Reload the page to see it.
 - **Telling Claude something in every session** (for example how to use your new widget): write it in
   `~/.config/grovy/instructions.md`.

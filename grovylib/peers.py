@@ -1021,7 +1021,10 @@ class Peers:
                     new = got[1]
                 body = dict(body, name=new)
             rw = _renamed if verb == "rename" else _prompt if verb == "prompts" else None
-            return self._json(p, "POST", f"/api/sessions/{quote(local)}/{verb}", body, rw, headers)
+            code, obj = self._json(p, "POST", f"/api/sessions/{quote(local)}/{verb}", body, rw, headers)
+            if verb == "rename" and code == 200 and hasattr(self.store, "move_pin"):   # a pin here follows it
+                self.store.move_pin(join(p.name, local), obj["status"])
+            return code, obj
         m = ISSUE_POST.fullmatch(path)
         if m:
             t = self.target(m.group(1), core.valid_name)

@@ -1,8 +1,9 @@
 # Everything is a command: design
 
-Status: **design agreed** (grill of 2026-12-08); **phases 1, 2, 3 and 6a implemented** (see `DESIGN.md` →
-"Commands", "Objects" and "twig"; phase 2 without the tups part, which lives on its own branch; consent bound to versions
-and the live-card and download migrations still to do; twig is not yet wired into rules, watches or grants: phase 6b).
+Status: **design agreed** (grill of 2026-12-08); **phases 1, 2, 3, 4 and 6a implemented** (see `DESIGN.md` →
+"Commands", "Objects", "The page layer" and "twig"; phase 2 without the tups part, which lives on its own branch;
+consent bound to versions and the live-card and download migrations still to do; twig is not yet wired into rules,
+watches or grants: phase 6b).
 Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
@@ -489,6 +490,9 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    follow a watch, and `grovy.download` is plugin API; both go with phases 4 and 5, on their old paths meanwhile.
    Watching is a transport (`/api/watch`, socket `watch`, `grovy watch`), not a command.)*
 4. **Page**: palette and menus as bindings from the registry, `grovy.define`/`interactive`, pins to the daemon.
+   *(Done: pins are `session.set {session, pinned}`; grovyd's commands show in the palette once searched for. Live
+   cards stay on their old path: one watch stream per card is over the per-client cap, and a card is conversation
+   history, which a watch isn't; see `DESIGN.md` → "The page layer".)*
 5. **Plugins**: `define`/`type`/`cell`/`stream`/`invalidate` in `Api`; migrate git, github, worktrees, doc, overleaf;
    extensions switch to `grovy.call`.
 6. **twig and rules**: parser, core, both evaluators, conformance suite, derived watches, rules.

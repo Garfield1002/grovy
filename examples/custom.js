@@ -12,6 +12,18 @@
                                         lists them, with their arguments) as you: -> Promise of its result; a
                                         failure rejects with an Error whose .code is invalid, not_found, denied,
                                         conflict, unavailable or failed
+     grovy.define(name, run, {doc, label, args})   a command of the page's own: in the command palette (Ctrl/⌘+K)
+                                        by name, and bindable to a key with grovy.key(combo, name); the CLI and
+                                        agents don't see it. name is noun.verb ("notes.open"; not one of grovy's
+                                        own nouns such as session or page); inside
+                                        grovy.extension("notes", …) a name is made to start with "notes.". run(args)
+                                        may be async; args, a schema like grovyd's ({type: "object", properties:
+                                        {...}, required: [...]}), makes the palette ask for them with a form
+     grovy.interactive(name, fn)        replace the form the palette builds for a command ("session.rename" ...):
+                                        fn(args, {form}) gets the arguments already known (e.g. {session}), asks in
+                                        its own way, then calls grovy.call; form() opens the usual form instead
+                                        (it then does the confirming too: a destructive command isn't asked
+                                        about unless fn asks)
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the
@@ -60,7 +72,8 @@
                                         Ctrl). It needs Ctrl or Alt (F-keys excepted) and can't be one of grovy's own
                                         (Ctrl+Enter sends, Alt+↑/↓ switch session). Binding Ctrl+K overrides the
                                         command palette it otherwise opens. label names it in Settings → Keyboard
-                                        shortcuts (optional).
+                                        shortcuts (optional). run may be a command's name instead ("session.list",
+                                        or one made with grovy.define): it runs as from the palette
      grovy.on("render", (node, event))  a message was drawn: add to it
      grovy.on("update", (state, detail)) the open session changed (a copy of its state); detail.lastEventId
                                         is its newest event's id, detail.events its
@@ -104,6 +117,24 @@ grovy.menu("Continue", () => grovy.send("continue"), {sub: "Send “continue”"
 /* Alt+R: put a standard request in the message box (you still review and send it):
 
 grovy.key("Alt+R", () => grovy.draft("Review your last change for bugs before we go on."), {label: "Draft a review request"});
+*/
+
+
+/* A command of your own in the palette (Ctrl/⌘+K, type "todo"), and Alt+T for it:
+
+grovy.define("todo.add", async ({text}) => grovy.draft("Add to the TODO list: " + text),
+  {doc: "Draft a TODO for Claude", args: {type: "object", required: ["text"], properties: {text: {type: "string", maxLength: 200}}}});
+grovy.key("Alt+T", "todo.add");
+*/
+
+
+/* The palette's session.resume as a list of the ended sessions, one tap each:
+
+grovy.interactive("session.resume", async () => {
+  const ended = (await grovy.call("session.list")).filter(s => s.state === "exited");
+  grovy.sheet(grovy.h("h2", {}, "Resume"), grovy.picker({items: ended, title: s => s.name, sub: s => s.cwd,
+    onPick: s => { grovy.closeSheet(); grovy.call("session.resume", {session: s.name}).catch(e => grovy.say(e.message)); }}));
+});
 */
 
 

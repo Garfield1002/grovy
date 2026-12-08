@@ -7,10 +7,13 @@ asks (`ask.list`, `ask.answer`): user_only, so only you answer them.
 import difflib
 import os
 
-from . import core, objects, registry
+from . import core, manage, objects, registry
 from .registry import CmdError, unwrap
 
 SESSION = {"$ref": "grovy:session"}
+# Commands whose session may be another machine's (MACHINE:NAME): what they do happens here, on this daemon (a pin is
+# kept where the list is shown). Every other session command refuses one until calls are forwarded to peers.
+PEER_OK = {"session.set"}
 PAGE = {"$ref": "grovy:page"}
 STREAM = {"$ref": "grovy:stream"}
 VERSION = {"type": "string", "maxLength": 40,
@@ -23,6 +26,16 @@ def _resolve_session(value, call, path):
         if not call.caller.self_name:
             raise CmdError("invalid", f"{path or 'session'}: 'self' only means something inside a grovy session")
         value = call.caller.self_name
+    if ":" in value and call.name in PEER_OK:
+        machine = value.partition(":")[0]
+        with call.store.lock:
+            if value in call.store.pins:   # pinned already: always reachable (to unpin one whose machine has gone)
+                return value
+        if not manage.pin_name_ok(value):
+            raise CmdError("invalid", f"{path or 'session'}: {value!r} isn't a session name")
+        if machine not in ((call.store.peers.peers if call.store.peers else None) or {}):
+            raise CmdError("not_found", f"no machine named {machine!r} (see `grovy peer ls`)")
+        return value
     if ":" in value:
         raise CmdError("unavailable", f"{value}: commands on other machines aren't supported yet (use the older "
                                       "command, e.g. grovy ls / grovy kill)")
@@ -44,6 +57,13 @@ def _complete_session(prefix, call):
     with call.store.lock:
         names = sorted(call.store.sessions)
     return ["self"] * bool(call.caller.self_name and "self".startswith(prefix)) + [n for n in names if n.startswith(prefix)]
+
+
+def _complete_page(prefix, call):
+    """SESSION/NAME for each page (what a person recognises; the resolver takes it as well as the id)."""
+    with call.store.lock:
+        names = sorted({f"{p['session']}/{p['name']}" for p in call.store.pages.values()})
+    return [n for n in names if n.startswith(prefix)]
 
 
 def _resolve_page(value, call, path):
@@ -129,6 +149,28 @@ def session_resume(call):
 def session_rename(call):
     unwrap(*call.store.rename(call.args["session"], call.args["name"]))
     return {"session": call.args["name"], "was": call.args["session"]}
+
+
+def session_set(call):
+    a = call.args
+    with call.store.lock:
+        already = a["session"] in call.store.pins
+    if a.get("pinned") and ":" in a["session"] and not already:   # another machine's: one it lists (unpinning: any)
+        machine = a["session"].partition(":")[0]
+        listed = {x.get("name") for x in call.store.peers.peers[machine].listed()}
+        if a["session"] not in listed:
+            raise CmdError("not_found", f"{machine} lists no session {a['session'].partition(':')[2]!r}")
+    if "pinned" in a:
+        try:
+            call.store.set_pinned(a["session"], a["pinned"])
+        except manage.PinsFull as e:
+            raise CmdError("conflict", str(e))
+    with call.store.lock:
+        return {"session": a["session"], "pinned": a["session"] in call.store.pins}
+
+
+def session_remove(call):
+    return {"session": call.args["session"], "status": unwrap(*call.store.forget(call.args["session"]))}
 
 
 def page_list(call):
@@ -234,7 +276,7 @@ def build(reg):
     """Define grovy's own domain types and commands on `reg`."""
     reg.type("grovy:session", {"type": "string", "maxLength": 64}, _resolve_session, _complete_session,
              doc="a session's name, or self (the session you are in)")
-    reg.type("grovy:page", {"type": "string", "maxLength": 200}, _resolve_page,
+    reg.type("grovy:page", {"type": "string", "maxLength": 200}, _resolve_page, _complete_page,
              doc="a page's id, SESSION/NAME, or (inside a session) the name it was published under",
              grant_names=_page_grant_names)
     reg.type("grovy:stream", {"type": "string", "maxLength": 32}, _resolve_stream,
@@ -258,6 +300,13 @@ def build(reg):
     reg.define("session.rename", session_rename,
                one({"name": {"type": "string", "maxLength": 64, "description": "the new name"}}, ("session", "name")),
                doc="Rename a session (live or stopped); everything grovy keeps for it follows.")
+    reg.define("session.set", session_set,
+               one({"pinned": {"type": "boolean", "description": "kept at the top of the session list"}}),
+               doc="Change how grovy shows a session: pinned keeps it at the top of the list (every device). Only "
+                   "the fields given change. Another machine's session (MACHINE:NAME) can be pinned here too.")
+    reg.define("session.remove", session_remove, one(), destructive=True,
+               doc="Remove an ended session from the list; its conversation stays resumable (grovy new --resume). "
+                   "A running one must be stopped first (session.stop).")
     reg.define("page.list", page_list, {"type": "object", "properties": {
                    "session": dict(SESSION, description="only this session's pages")}},
                read=True, columns=["id", "session", "name", "title", "version"], depends=["page"],
