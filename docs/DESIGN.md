@@ -790,7 +790,9 @@ and reloads.
   (`--permission-mode default`); resume remembers it. The *Model* select defaults to ⚙ → Model's choice (see "Session
   settings and context"); another pick is for this session only and is remembered too.
 * **Continue a conversation.** Picking a folder also lists Claude's saved conversations for it (from
-  `~/.claude/projects/`), newest first, by AI title, size and age. Tapping one shows a preview (first message,
+  `~/.claude/projects/`), newest first, by AI title, size and age, in a folded `<details>` below the Start button
+  (a long list never pushes Start off screen, and its async arrival moves nothing above it; an answer for a folder
+  picked earlier is dropped, and "‹ Back" from a preview returns with the fold as it was). Tapping one shows a preview (first message,
   Claude's last reply), then:
   * **Continue here** starts a grovy session with `claude --resume <id>`.
   * **Fork a copy** adds `--fork-session`, giving a new id and leaving the original untouched.
@@ -821,6 +823,13 @@ and reloads.
 *alias*. The running Claude keeps reporting its hook events under the old name until its next start (Claude reads its
 settings file only at start), so the daemon routes alias → current name. Old history records are shown under the new name. An
 alias can't be taken by another session until the renamed one is removed.
+
+**Forgetting.** A session removed (⋯ → Forget, `grovy forget` noticed by `reconcile`, or a failed start) logs a `Forgot`
+record listing the names its records were logged under (its own and its aliases, `SessionLifecycle._tombstone`), so a
+later session of one of those names starts with no history: `Store._load` and `history()` drop the records before it that
+were logged under a listed name, and only those (a session renamed *to* a forgotten name keeps what it logged under its
+own). A session whose registry entry is gone only because it was renamed with no daemon running is not tombstoned
+(its alias still leads to it). `reconcile` drops nothing while `sessions.json` is unreadable (`sessions.registry_readable()`: `registry()` then answers `{}`, which is "can't tell", not "all forgotten"). Not cleared, so they show under the name's next session: the prompts and side questions of a removed session, and the pages of one dropped by `grovy forget` (`Store.forget` deletes pages, `reconcile` does not).
 
 **Status info.** Each session's status line runs `grovy statusline NAME`. It forwards model, effort, fast mode and
 context use to the daemon (shown by the built-in extension `extensions/context-bar.js` as a full-width bar just above the message box, below

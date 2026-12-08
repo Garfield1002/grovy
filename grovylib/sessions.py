@@ -37,6 +37,18 @@ def registry():
     return reg if isinstance(reg, dict) else {}
 
 
+def registry_readable():
+    """False if sessions.json exists but can't be read as a registry: `registry()` then answers {}, which must not be
+    taken for "every session was forgotten"."""
+    try:
+        with open(registry_path()) as f:
+            return isinstance(json.load(f), dict)
+    except FileNotFoundError:
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 def start_session(name, cwd, extra_args=()):
     """Create the tmux session running claude. Returns pane id. Never touches other sessions."""
     if not core.valid_name(name):

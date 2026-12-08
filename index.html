@@ -2778,17 +2778,24 @@ async function newSession(state = {}) {
   model.value = state.model && [...model.options].some(o => o.value === state.model) ? state.model : "";
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
-  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine});
+  let convsOpen = !!state.convsOpen;   // the conversations' fold: "‹ Back" from a preview brings it back as it was
+  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen});
   const valid = () => { go_.disabled = !(picked && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name.value) && !taken.has(name.value)); };
+  let convsSeq = 0;   // only the latest folder's answer is drawn (a slower one for the folder picked before must not replace it)
   const loadConvs = async () => {
-    convs.replaceChildren(h("div", {class: "sub", style: "color:var(--mut);font-size:13px;margin:0 0 10px"}, "Loading conversations…"));
+    const mine = ++convsSeq;
+    convs.replaceChildren();
     let cs = [];
     try { cs = (await api("/api/conversations?path=" + encodeURIComponent(picked) + (on ? "&" + on : ""))).conversations; } catch (e) { cs = []; }
-    convs.replaceChildren(...(cs.length ? [h("div", {class: "lbl"}, "Continue a conversation"),
+    if (mine !== convsSeq) return;
+    // folded, and below the Start button: a long list never pushes it off screen, and its late arrival moves nothing above it
+    const fold = h("details", convsOpen ? {open: ""} : {}, h("summary", {class: "lbl", style: "cursor:pointer"}, `Continue a conversation (${cs.length})`),
       h("div", {class: "folders"}, cs.map(c => h("button", {class: "item", onclick: () => preview(c, keep())},
         h("div", {style: "min-width:0;flex:1"}, c.title || (c.first || "").slice(0, 80),
           h("div", {class: "sub"}, `${c.messages} message${c.messages === 1 ? "" : "s"} · ${ago(c.mtime) || "now"}`,
-            c.open_in ? " · open " + (c.open_in === "terminal" ? "in a terminal" : "in " + c.open_in.slice("grovy:".length)) : "")))))] : []));
+            c.open_in ? " · open " + (c.open_in === "terminal" ? "in a terminal" : "in " + c.open_in.slice("grovy:".length)) : ""))))));
+    fold.addEventListener("toggle", () => { convsOpen = fold.open; });
+    if (cs.length) convs.replaceChildren(fold);
   };
   const startNote = h("div", {class: "note", style: "margin-top:8px"});   // names a worktree chosen outside the list
   let shut = !!state.shut;   // a place was chosen already: the folder list stays folded away
@@ -2829,9 +2836,9 @@ async function newSession(state = {}) {
       m.name + (m.state === "online" ? "" : " (offline)"))))] : [])];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
     h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
-    startNote, convs,
+    startNote,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
-    h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_));
+    h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_), convs);
 
   // ---- preview of one past conversation, then continue / fork / jump
   function preview(c, st) {

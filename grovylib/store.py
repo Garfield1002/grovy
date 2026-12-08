@@ -58,6 +58,32 @@ def _owner(r):
     return r.get("session", r.get("ccs"))
 
 
+def _forgotten(r):
+    """The names a `Forgot` record covers: what the removed session's records were logged under (manage._tombstone)."""
+    names = r["data"].get("names") if isinstance(r.get("data"), dict) else None
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else {_owner(r)}
+
+
+def _forgot_marks(path):
+    """name -> id of the last `Forgot` record covering it in the event log: whatever was logged under that name
+    before it belonged to a session that has since been removed."""
+    marks = {}
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if b'"Forgot"' in line:   # (cheap test first: the log can be large)
+                    try:
+                        r = json.loads(line)
+                        if r.get("type") == "Forgot":
+                            for n in _forgotten(r):
+                                marks[n] = max(marks.get(n, 0), int(r["id"]))
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+    except OSError:
+        pass
+    return marks
+
+
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
             Steps, SideQueries):
     def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=tmuxctl.paste_prompt, notifier=None,
@@ -124,6 +150,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             p["force"] = False  # a confirmation never outlives the moment it was given
             if p.get("status") == "injected":  # crashed between typing and confirmation: never re-send
                 p["status"], p["error"] = "unconfirmed", "daemon restarted before confirmation"
+        forgot = _forgot_marks(self.log_path)
         try:
             with open(self.log_path, "rb") as f:
                 for line in f:
@@ -131,8 +158,11 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                         rec = json.loads(line)
                         if "session" not in rec and "ccs" in rec:  # pre-rename record
                             rec["session"] = rec.pop("ccs")
-                        rec["session"] = self._canon(rec["session"])  # recorded under a name since renamed
+                        raw = rec["session"]
+                        rec["session"] = self._canon(raw)  # recorded under a name since renamed
                         self.seq = max(self.seq, int(rec["id"]))
+                        if rec.get("type") == "Forgot" or forgot.get(raw, 0) > int(rec["id"]):
+                            continue   # a removed session's: a later one with this name (or one renamed to it) starts blank
                         q = self.events.setdefault(rec["session"], deque(maxlen=HISTORY))
                         if rec.get("type") == "Live":   # a live widget is re-logged under its id on each update
                             key = (rec.get("data") or {}).get("key")
@@ -424,7 +454,13 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if not isinstance(r, dict) or self._canon(_owner(r)) != name:
+                    if not isinstance(r, dict):
+                        continue
+                    if r.get("type") == "Forgot":   # what came before, under the removed session's names, was its own
+                        gone = _forgotten(r)
+                        out = [x for x in out if _owner(x) not in gone]
+                        continue
+                    if self._canon(_owner(r)) != name:
                         continue
                     if q:
                         d = r.get("data") or {}

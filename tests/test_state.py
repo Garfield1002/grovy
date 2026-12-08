@@ -418,6 +418,117 @@ class TestForget(StoreCase):
             self.assertNotIn("b", self.store.sessions)
             self.assertEqual(self.store.forget("zz")[0], 404)
 
+    def test_forgotten_history_is_not_inherited_by_the_next_session_of_that_name(self):
+        import contextlib
+        regs = {"b": {"cwd": "/b"}}
+        @contextlib.contextmanager
+        def locked():
+            yield regs
+        with mock.patch.object(sessions, "registry_locked", locked):
+            self.store._record("b", "UserPromptSubmit", {"prompt": "old"})
+            del self.live["b"]
+            self.store.reconcile()
+            self.store.forget("b")
+            self.assertEqual(list(self.store.events.get("b", ())), [])
+            self.assertEqual(self.store.history("b", before=10**9), [])
+            self.store._record("b", "UserPromptSubmit", {"prompt": "new"})
+            self.assertEqual([r["data"]["prompt"] for r in self.store.history("b", before=10**9)], ["new"])
+
+    def test_unreadable_registry_forgets_nothing(self):
+        regs = {"b": {"cwd": "/b"}}
+        ok = [True]
+        with mock.patch.object(sessions, "registry", lambda: regs), \
+                mock.patch.object(sessions, "registry_readable", lambda: ok[0]):
+            self.store._record("b", "UserPromptSubmit", {"prompt": "old"})
+            del self.live["b"]
+            self.store.reconcile()
+            regs.clear(); ok[0] = False   # sessions.json corrupt: registry() answers {}
+            self.store.reconcile()
+            self.assertIn("b", self.store.sessions)
+            self.assertIn("old", [r["data"].get("prompt") for r in self.store.history("b", before=10**9)])
+
+    def test_dropped_from_the_registry_by_the_cli_also_starts_blank(self):
+        regs = {"b": {"cwd": "/b"}}   # `grovy forget` only deletes the registry entry; reconcile notices
+        with mock.patch.object(sessions, "registry", lambda: regs):
+            self.store._record("b", "UserPromptSubmit", {"prompt": "old"})
+            del self.live["b"]
+            self.store.reconcile()
+            regs.clear()
+            self.store.reconcile()
+            self.assertNotIn("b", self.store.sessions)
+            self.assertEqual(self.store.history("b", before=10**9), [])
+            self.assertEqual(list(self.store.events.get("b", ())), [])
+
+    def prompts(self, name, store=None):
+        return [r["data"]["prompt"] for r in (store or self.store).history(name, before=10**9)
+                if r["type"] == "UserPromptSubmit"]
+
+    @staticmethod
+    def mem(store, name):   # the prompts a (re)loaded Store holds in memory
+        return [r["data"]["prompt"] for r in store.events.get(name, ()) if r["type"] == "UserPromptSubmit"]
+
+    def locked(self, regs):
+        import contextlib
+        @contextlib.contextmanager
+        def locked():
+            yield regs
+        return mock.patch.object(sessions, "registry_locked", locked)
+
+    def test_forgetting_a_renamed_session_also_clears_the_name_it_had(self):
+        regs = {"b": {"cwd": "/b", "aliases": ["was"]}}
+        with mock.patch.object(sessions, "registry", lambda: regs), self.locked(regs):
+            self.store.reconcile()   # learns the alias
+            self.store._record("was", "UserPromptSubmit", {"prompt": "before the rename"})
+            self.assertEqual(self.prompts("b"), ["before the rename"])
+            del self.live["b"]
+            self.store.reconcile()
+            self.assertEqual(self.store.forget("b"), (200, "removed"))
+            regs["was"] = {"cwd": "/w"}   # a new session takes the old name
+            self.store.reconcile()
+            self.assertEqual(self.prompts("was"), [])
+            self.assertEqual(self.prompts("b"), [])
+            again = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
+            self.assertEqual(self.mem(again, "was"), [])
+
+    def test_a_session_renamed_to_a_forgotten_name_keeps_its_own_history(self):
+        regs = {"b": {"cwd": "/b"}, "a": {"cwd": "/a"}}
+        with mock.patch.object(sessions, "registry", lambda: regs), self.locked(regs):
+            self.store._record("b", "UserPromptSubmit", {"prompt": "the forgotten one's"})
+            self.store._record("a", "UserPromptSubmit", {"prompt": "mine"})
+            del self.live["b"]
+            self.store.reconcile()
+            self.assertEqual(self.store.forget("b"), (200, "removed"))
+            regs["b"] = {**regs.pop("a"), "aliases": ["a"]}   # a is renamed to the name that was just freed
+            self.store.reconcile()
+            self.assertEqual(self.prompts("b"), ["mine"])
+            again = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
+            self.assertEqual(self.mem(again, "b"), ["mine"])
+
+    def test_restart_drops_what_a_forgot_record_covers(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        recs = [{"id": 1, "ts": 1, "session": "b", "claude_session_id": None, "type": "UserPromptSubmit", "data": {"prompt": "old"}},
+                {"id": 2, "ts": 1, "session": "b", "claude_session_id": None, "type": "Forgot", "data": {"names": ["b"]}},
+                {"id": 3, "ts": 1, "session": "b", "claude_session_id": None, "type": "UserPromptSubmit", "data": {"prompt": "new"}}]
+        with open(os.path.join(d, "events.jsonl"), "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in recs))
+        with mock.patch.object(sessions, "registry", lambda: {}):
+            s = store.Store(d, tmux_live=lambda: {}, paste=lambda *a, **k: None)
+        self.assertEqual([r["id"] for r in s.events["b"]], [3])
+        self.assertEqual(s.seq, 3)
+
+    def test_a_session_renamed_while_the_daemon_was_down_keeps_its_history(self):
+        """`grovy rename` with no daemon only edits the registry and tmux: the old name's state is then dropped by
+        reconcile, which must not tombstone it (its records are the renamed session's)."""
+        regs = {"b": {"cwd": "/b", "aliases": ["was"]}}
+        with mock.patch.object(sessions, "registry", lambda: regs):
+            self.store.reconcile()
+            self.store._record("was", "UserPromptSubmit", {"prompt": "kept"})
+            self.store.sessions["was"] = {"name": "was", "state": "exited", "cwd": "/b", "claude_session_id": None,
+                                          "last_event": 1, "activity": "", "last_error": None, "background": 0, "injecting": None}
+            self.store.reconcile()
+            self.assertNotIn("was", self.store.sessions)
+            self.assertEqual(self.prompts("b"), ["kept"])
+
 
 
 class TestStatusLine(StoreCase):
