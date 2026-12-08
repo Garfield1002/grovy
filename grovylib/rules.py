@@ -17,8 +17,9 @@ A rule is a source and a twig function. The function can't do anything: it retur
   re-run**: it is logged `uncertain` and you are notified.
 * **Loops are bounded**: a causation chain (the rules whose actions caused this change, carried through the
   invalidations those actions make inside grovy: objects.caused_by) longer than CHAIN_MAX pauses the rule; so does
-  going over its rate (a burst of `burst` runs, then one per `every` seconds) or the global budget of all rules
-  (GLOBAL_MAX runs a minute). Each pause tells you. The function has FUEL_RULE fuel per run. An effect that leaves
+  going over its rate (a burst of `burst` runs, then one per `every` seconds) or its creator's budget
+  (CREATOR_MAX runs a minute; yours apart). All non-user creators together have NONUSER_MAX: past it the busiest
+  creator's rule is paused and the others' runs deferred. Each pause tells its creator (rate-limited notices). The function has FUEL_RULE fuel per run. An effect that leaves
   grovy (a file changing) loses the chain: the rates are the backstop.
 * **One evaluation at a time per rule** (a thread each), actions in order, each checked against the grants as it
   runs.
