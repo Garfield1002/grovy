@@ -38,6 +38,8 @@ def setup(grovy):
             return 2, "usage: grovy x share FILE [--caption TEXT]"
         base = cmd.cwd if cmd.cwd and os.path.isabs(cmd.cwd) else os.getcwd()
         path = os.path.abspath(file if os.path.isabs(file) else os.path.join(base, file))
+        # what share.new does: its grants decide (a session they deny it can't offer a file this way either)
+        cmd.check("new", dict({"path": path}, **({"caption": caption} if caption is not None else {})))
         try:
             spec = offer(path, caption, cmd.session)
         except OSError as e:

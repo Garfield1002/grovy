@@ -445,10 +445,19 @@ def _answer(plugin, name, res, returns):
 
 
 class Cmd:
-    def __init__(self, args, session, cwd):
+    def __init__(self, args, session, cwd, check=None):
         self.args = [str(a) for a in args] if isinstance(args, list) else []
         self.session = session if isinstance(session, str) else None
         self.cwd = cwd if isinstance(cwd, str) else None
+        self._check = check
+
+    def check(self, name, args=None):
+        """Raises grovy.Error (denied, invalid, ...) unless whoever ran `grovy x PLUGIN` may run this plugin's command
+        NAME: with `args`, exactly as the command checks them (resources, conditions); without, by its name only. A
+        verb that does what one of the plugin's commands does calls this first, so `grovy x` is never a way around
+        the grants (an ask refuses: `grovy x` can't wait for the phone; the command form can)."""
+        if self._check is not None:
+            self._check(name, args)
 
 
 class Plugins:
@@ -697,8 +706,21 @@ class Plugins:
         if fn is None:
             have = ", ".join(sorted(self.commands)) or "none"
             return 404, {"error": f"no plugin command {plugin!r} (plugins offering one: {have})"}
-        kind, res = self._bounded(plugin, "cmd", fn, Cmd(args, session, cwd),
-                                  caller=registry.Caller("session", session) if session else registry.Caller("local"))
+        caller = registry.Caller("session", session) if session else registry.Caller("local")
+        caller.cwd = cwd if isinstance(cwd, str) else None
+
+        def check(name, cargs):
+            full = name if isinstance(name, str) and name.startswith(plugin + ".") else f"{plugin}.{name}"
+            reg = self.store.registry
+            if cargs is not None:
+                return reg.gate(self.store, caller, full, cargs, ask=False)
+            d, why = reg.decide(self.store, caller, full, [])
+            if d != "allow":
+                raise CmdError("denied", f"{full}: not allowed for {caller.describe()} ({why})" + (
+                    ", and `grovy x` can't wait for your OK: use the command" if d == "ask" else ""))
+        kind, res = self._bounded(plugin, "cmd", fn, Cmd(args, session, cwd, check), caller=caller)
+        if kind == "exc" and isinstance(res, CmdError):   # cmd.check refused it
+            return res.http_status, {"error": res.message}
         if kind == 504:
             log(f"plugin {plugin} (command): no answer after {ROUTE_TIMEOUT}s")
         if kind in (503, 504):

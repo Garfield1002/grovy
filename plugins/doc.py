@@ -572,6 +572,9 @@ def setup(grovy):
         if not base or not os.path.isdir(base):
             return 2, "couldn't tell which folder this ran in"
         want = os.path.relpath(positional[0], base) if os.path.isabs(positional[0]) else positional[0]
+        # what doc.comment.new does: its grants decide (on the calling session; by name outside one)
+        cmd.check("comment.new", {"session": cmd.session, "path": want, "body": opts["body"], "quote": opts["quote"],
+                                  "prefix": opts["prefix"]} if cmd.session else None)
         try:
             rel = doc_rel(want)
             fresh = not sidecar_exists(base, rel)

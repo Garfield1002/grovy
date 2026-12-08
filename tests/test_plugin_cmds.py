@@ -535,6 +535,43 @@ class TestGitFetchYields(BuiltinCase):
         return None
 
 
+class TestXFollowsGrants(BuiltinCase):
+    """Review: `grovy x share FILE` and `grovy x doc note` do what share.new and doc.comment.new do, so the grants for
+    those decide (a session they deny, or a --strict one, can't do it this way either)."""
+
+    def grants(self, obj):
+        from grovylib import grants
+        p = grants.path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            json.dump(obj, f)
+        self.addCleanup(lambda: os.path.exists(p) and os.unlink(p))
+
+    def test_share_and_doc_note(self):
+        with open(os.path.join(self.repo, "plan.md"), "w") as f:
+            f.write("# Plan\n")
+        share = lambda who: self.host.command("share", ["a.txt"], who, self.repo)   # noqa: E731
+        note = lambda who: self.host.command("doc", ["note", "plan.md", "--body", "x"], who, self.repo)  # noqa: E731
+        self.assertEqual(share("a")[0], 200)
+        self.assertEqual(note("a")[0], 200)
+        self.grants({"sessions": {"a": {"deny": ["share.new", "doc.comment.new"]}}})
+        for fn in (share, note):
+            code, res = fn("a")
+            self.assertEqual(code, 403, res)
+            self.assertIn("not allowed", res["error"])
+        self.assertEqual(share("b")[0], 200)   # only a's are denied
+        self.grants({"deny": [f"share.new({os.path.realpath(self.repo)}/**)"]})   # by the file's path
+        self.assertEqual(share("b")[0], 403)
+        self.grants({"defaults": False, "allow": ["session.*"]})   # strict: neither, from a session or outside one
+        for fn in (share, note):
+            for who in ("a", None):
+                self.assertEqual(fn(who)[0], 403, (fn, who))
+        self.grants({"ask": ["share.new"]})   # `grovy x` can't wait for an OK: refused, saying so
+        code, res = share("a")
+        self.assertEqual(code, 403)
+        self.assertIn("phone", res["error"])
+
+
 class TestDocCommands(BuiltinCase):
     def test_a_watch_follows_every_writer(self):
         """Review: doc reads depended on a key only the new commands invalidated: a note added through the route

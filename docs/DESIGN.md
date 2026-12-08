@@ -379,7 +379,11 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   * `command(fn)` (one per plugin): answers `grovy x PLUGIN ...` run inside a session, so a plugin can give the
     session's Claude a verb. `fn(cmd)` gets `cmd.args`, `cmd.session` and `cmd.cwd` (for a relative path) and returns
     the text to print, or `(status, text)`. The CLI forwards it over the daemon's socket; the file-sharing plugin
-    (see "File sharing") uses it.
+    (see "File sharing") uses it. A verb that does what one of the plugin's commands does calls
+    `cmd.check(NAME, args)` first (`registry.gate` as the session, or `local`: by name only without args; an ask
+    refuses, `grovy x` can't wait), so it is never a way around the grants: `grovy x share` is checked as `share.new`
+    (with its path), `grovy x doc note` as `doc.comment.new`. `grovy x github` isn't (it only edits the calling review
+    session's own draft, which `github.draft.set` leaves to you).
   * `download(path, name=None, session=None)`: offer a file on disk to the phone, returning a `/xfile/TOKEN` URL. The
     file is **not** copied; grovyd serves it straight from `path` (absolute) as a download (see "File sharing"). The
     offers live in a bounded in-memory registry on the plugins host, so they are lost on a restart.
@@ -1866,7 +1870,8 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
 **Limitations (phases 1–7).** The older routes stay beside the commands, calling the
 same Store methods (and helpers: `routecmds.projects_listing`, `grovyd.restart_daemon`), not the dispatcher; `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the socket takes up
 to the page limit. Plugins' older routes and `grovy x` aren't commands (their commands are, below), so grants can't
-name those; live cards aren't commands yet. No UI for grants yet (the file, or `grovy new` flags); the New session
+name those (`grovy x share` and `grovy x doc note` are checked as the commands they do, `cmd.check`; a user plugin's
+verb is gated only if it calls that); live cards aren't commands yet. No UI for grants yet (the file, or `grovy new` flags); the New session
 sheet gives none.
 
 ### Plugin commands (phase 5)
