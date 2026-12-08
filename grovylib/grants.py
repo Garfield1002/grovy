@@ -9,6 +9,12 @@ Rules use Claude Code's permission syntax: `command` or `command(resource)`, in 
     session.stop(t*)          ... a session whose name starts with t
     page.remove(self/*)       removing a page the calling session published (a page is matched by its id and SESSION/NAME)
 
+A rule may carry a condition, a twig over the call (grovylib/fns.py, CONDITION_INPUT): it then applies only when the
+condition gives exactly true. It fails closed: Unknown, Err, anything but a bool means an allow rule doesn't apply
+and an ask or deny rule does.
+
+    {"rule": "session.send(self)", "when": "_.now % 86400 < 64800"}
+
 In a resource, `*` matches anything but `/`, `**` anything, `?` one character but `/`; a leading `self` is the caller's
 own session (never matches for a caller outside one). Paths will match the same way once there is a path type
 (`files.remove(~/dev/**)`, after canonicalisation).
@@ -57,8 +63,36 @@ def _glob(pattern):
     return "".join(out)
 
 
+# What a rule's `when` gets: the call being decided. `args` is Unknown where the arguments aren't known (a handle's
+# origin, checked again on every use), so a condition on them fails closed there.
+CONDITION_INPUT = {"type": "object", "additionalProperties": False, "required": ["caller", "command", "now"],
+                   "properties": {
+                       "caller": {"type": "object", "additionalProperties": False, "properties": {
+                           "principal": {"type": "string"}, "session": {"type": ["string", "null"]},
+                           "rule": {"type": ["string", "null"]}}},
+                       "command": {"type": "string"},
+                       "args": {"type": "object"},
+                       "resource": {"type": ["string", "null"]},
+                       "resources": {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                                                                 "properties": {"type": {"type": "string"},
+                                                                                "value": {"type": "string"}}}},
+                       "now": {"type": "number"}}}
+
+
 class Rule:
     def __init__(self, text):
+        self.when = self.when_text = None
+        if isinstance(text, dict):   # {"rule": "...", "when": "twig"}: a rule with a condition
+            extra = set(text) - {"rule", "when"}
+            if extra or not isinstance(text.get("when"), (str, list)):
+                raise GrantsError(f"rule {text!r}: {{\"rule\": \"command(resource)\", \"when\": \"twig condition\"}}")
+            from . import fns, schema
+            try:
+                self.when = fns.compile_fn(text["when"], CONDITION_INPUT, path="when")
+            except schema.SchemaError as e:
+                raise GrantsError(f"rule {text.get('rule')!r}: its condition: {e}")
+            self.when_text = text["when"] if isinstance(text["when"], str) else fns.text(self.when)
+            text = text.get("rule")
         if not isinstance(text, str):
             raise GrantsError(f"rule {text!r}: a string such as session.stop(self)")
         m = RULE_RE.fullmatch(text.strip())
@@ -70,6 +104,19 @@ class Rule:
         if self.resource is not None and not self.resource.strip():
             raise GrantsError(f"rule {text!r}: empty resource")
         self._rx = re.compile(_glob(self.resource) + r"\Z") if self.resource is not None else None
+        if self.when is not None:
+            self.text += " when " + self.when_text[:200]
+
+    def applies(self, kind, ctx):
+        """A rule's condition, fail-closed: an allow rule applies only on exactly true; an ask or deny rule unless
+        exactly false (Unknown, Err, or not a bool: it applies)."""
+        if self.when is None:
+            return True
+        from . import fns
+        got = fns.run(self.when, ctx, fuel=fns.FUEL_CONDITION)
+        if kind == "allow":
+            return got is True
+        return got is not False
 
     def matches(self, name, value_names, caller):
         """Whether this rule covers command `name` on a resource known by `value_names` (None: no resource)."""
@@ -204,25 +251,43 @@ def sources(caller, own=None, names=()):
     return sets
 
 
-def decide_one(sets, name, value_names, caller):
-    """One resource (or none: value_names None): "deny" | "ask" | "allow", and the rule that decided it."""
+def condition_input(caller, name, resources, args=None, value_names=None, now=None):
+    """What a rule's `when` sees (CONDITION_INPUT). args None: not known here (an Unknown)."""
+    import time
+    return {"caller": {"principal": caller.principal, "session": caller.session,
+                       "rule": getattr(caller, "via_rule", None)},   # a rule acting on its creator's authority: which
+            "command": name,
+            "args": args if isinstance(args, dict) else {"$unknown": {"reason": "the arguments aren't known here"}},
+            "resource": value_names[0] if value_names else None,
+            "resources": [{"type": t, "value": names[0] if names else ""} for t, names in resources],
+            "now": time.time() if now is None else now}
+
+
+def decide_one(sets, name, value_names, caller, ctx=None):
+    """One resource (or none: value_names None): "deny" | "ask" | "allow", and the rule that decided it. `ctx`:
+    the condition input without its `resource` (condition_input), for rules that carry a `when`."""
     for kind in ("deny", "ask", "allow"):
         for rules in sets:
             for r in rules[kind]:
-                if r.matches(name, value_names, caller):
+                if r.matches(name, value_names, caller) and (
+                        r.when is None or r.applies(kind, dict(ctx or {}, resource=value_names[0] if value_names
+                                                               else None))):
                     return kind, r.text
     return "deny", None
 
 
-def decide(sets, name, resources, caller):
-    """resources: [(type, [names it may be matched by])]. Returns (decision, why)."""
+def decide(sets, name, resources, caller, args=None):
+    """resources: [(type, [names it may be matched by])]. Returns (decision, why). `args`: the call's arguments, for
+    conditions (None: not known)."""
+    ctx = condition_input(caller, name, resources, args) if any(
+        r.when is not None for rules in sets for k in KINDS for r in rules[k]) else None
     if not resources:
-        d, rule = decide_one(sets, name, None, caller)
+        d, rule = decide_one(sets, name, None, caller, ctx)
         return d, (f"rule {rule}" if rule else "no rule allows it")
     worst, why = "allow", []
     rank = {"allow": 0, "ask": 1, "deny": 2}
     for _, names in resources:
-        d, rule = decide_one(sets, name, names, caller)
+        d, rule = decide_one(sets, name, names, caller, ctx)
         label = names[0] if names else "?"
         if rank[d] > rank[worst]:
             worst, why = d, []

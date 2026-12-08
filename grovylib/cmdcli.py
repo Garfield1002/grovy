@@ -58,6 +58,14 @@ def coerce(sch, raw, field, files=()):
     """A command-line word as the value its schema wants. `@FILE` is read for JSON-typed fields, and for text only
     where the command says so (`files`): a title of "@notes" must not quietly become the file notes."""
     sch = sch if isinstance(sch, dict) else {}
+    if "fn" in sch:   # a twig function: source text, or its core as JSON (an array); @FILE reads either
+        text, _ = _read_at(raw, allowed=True)
+        if text.lstrip().startswith("["):
+            try:
+                return json.loads(text)
+            except ValueError:
+                pass   # source that starts with a list: `[_.a, _.b]`
+        return text
     t = sch.get("type")
     if "$ref" in sch:
         t = "string"

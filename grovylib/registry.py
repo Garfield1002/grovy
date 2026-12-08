@@ -76,9 +76,17 @@ class Caller:
     with no session of its own, never who it is (grants never read it). `cwd` where a CLI call ran; `via` the
     transport; `wait` how long (s) the caller can wait for an ask, `conn` its socket (to notice it leaving)."""
 
-    def __init__(self, principal, session=None, cwd=None, claimed=None, via=None, note=None, wait=None, conn=None):
+    def __init__(self, principal, session=None, cwd=None, claimed=None, via=None, note=None, wait=None, conn=None,
+                 rule=None, creator=None, cause=None):
         self.principal, self.session, self.cwd = principal, session, cwd
         self.claimed, self.via, self.note, self.wait, self.conn = claimed, via, note, wait, conn
+        # A rule's actions (grovylib/rules.py) run as principal "rule:ID" (`rule` = ID) on its `creator`'s current
+        # authority, never more; `cause` is the causation chain they carry (loop bounds).
+        self.rule, self.creator, self.cause = rule, creator, cause
+
+    @classmethod
+    def for_rule(cls, rid, creator, cause=None):
+        return cls("rule:" + rid, rule=rid, creator=creator, cause=cause, via="rule")
 
     @classmethod
     def user(cls):
@@ -91,12 +99,16 @@ class Caller:
     @property
     def self_name(self):
         """What `self` names: the caller's session, else (an unidentified caller) the session it says it is in."""
+        if self.rule is not None:
+            return self.creator.self_name if self.creator is not None else None
         return self.session or (self.claimed if self.principal == "local" else None)
 
     def describe(self):
         """For the phone: who is asking."""
         if self.principal == "session":
             return f"session {self.session}"
+        if self.rule is not None:
+            return f"rule {self.rule}" + (f" (made by {self.creator.describe()})" if self.creator is not None else "")
         if self.principal == "local":
             return "a program on this computer" + (f" (it says it is in session {self.claimed})" if self.claimed else "")
         return self.principal
@@ -232,6 +244,16 @@ class Registry:
         cmd = self.get(name)
         if (cmd is not None and cmd.user_only) or name in grants.NEVER:
             return "deny", f"{name} is yours alone: it can only be run from the phone"
+        if caller.rule is not None:   # a rule: its creator's current authority, never more (and never user-only)
+            c = caller.creator
+            if c is None or c.rule is not None:
+                return "deny", "a rule without a creator can't do anything"
+            if c.is_user:
+                return "allow", f"rule {caller.rule}, made by you"
+            as_creator = Caller(c.principal, c.session, c.cwd, c.claimed)
+            as_creator.via_rule = caller.rule   # what a grant condition sees as caller.rule
+            d, why = self.decide(store, as_creator, name, resources, call)
+            return d, f"rule {caller.rule}, on the authority of {c.describe()}: {why}"
         own, names = None, [caller.session] if caller.principal == "session" and caller.session else []
         if names and store is not None:
             own, names = _own_grants(caller.session)
@@ -249,7 +271,7 @@ class Registry:
                 except Exception:
                     names = [value]
             named.append((ref, names))
-        return grants.decide(sets, name, named, caller)
+        return grants.decide(sets, name, named, caller, args=call.args if call is not None else None)
 
     def authorize(self, store, caller, name, resources, call=None):
         """"allow", "ask" or "deny" (see decide). The one place grants are decided, for calls and (phase 3) for a
