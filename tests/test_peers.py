@@ -716,7 +716,8 @@ class TestRemoteCli(PeerLink):
             remote.run(types.SimpleNamespace(cmd="new", name="pc:x", path=".", claude_args=[]))
 
     def test_trunk_commands_go_over_ssh(self):
-        with mock.patch.object(remote, "trunk_host", lambda: "me@hub"), mock.patch.object(os, "execvp") as ex:
+        with mock.patch.object(remote, "trunk_host", lambda: "me@hub"), mock.patch.object(os, "execvp") as ex, \
+                mock.patch.dict(os.environ, {"GROVY_SESSION": "", "CCS_SESSION": ""}):   # (a terminal, not a session)
             remote.run(types.SimpleNamespace(cmd="attach", name="trunk:Grovy"))
         argv = ex.call_args[0][1]
         self.assertEqual(argv[:2], ["ssh", "-t"])
@@ -1378,6 +1379,67 @@ class TestPeerCommands(PeerLink):
         self.assertEqual(grovyd.complete(self.hub, "grovy:session", "", USER, "pc"), ["pc:a"])
         code, d = self.get("/api/cmd-complete?type=grovy:session&prefix=&machine=pc")
         self.assertEqual(d["result"], ["pc:a"])
+
+
+class TestCliThroughHub(PeerLink):
+    """Review: `grovy kill/new/resume/rename/forget pc:NAME` went straight to the peer with its token, so they ran
+    there as you, past the hub's grants (`grovy session stop pc:x` refused, `grovy kill pc:x` did it). While grovyd
+    answers they are its commands; only with grovyd down does the CLI go there itself."""
+
+    def setUp(self):
+        super().setUp()
+        drop_grants()
+        self.addCleanup(drop_grants)
+        from grovylib import cli, identity
+        self.cli = cli
+        self.hub.panes = identity.Panes(self.hub.dir, lambda: {})   # this process: "local" on the shared socket
+        self.env = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.hub.dir})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        os.environ.pop("GROVY_SESSION", None)
+        os.environ.pop("CCS_SESSION", None)
+        self.main = grovyd.SockServer(core.sock_path(), grovyd.SockHandler)
+        self.main.store, self.main.url = self.hub, "http://grovy.test/"
+        threading.Thread(target=self.main.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (self.main.shutdown(), self.main.server_close()))
+        p = mock.patch.object(peers, "config_path", lambda: self.conf)
+        p.start()
+        self.addCleanup(p.stop)
+        self.peer.kill = mock.Mock(return_value=(200, "killed"))
+
+    def run_cli(self, argv):
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch("sys.stdout", out):
+            try:
+                code = self.cli.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, err.getvalue()
+
+    def test_kill_on_another_machine_goes_through_the_hubs_grants(self):
+        write_grants({"deny": ["*(pc)", "*(pc:*)"]})
+        code, err = self.run_cli(["kill", "pc:a"])
+        self.assertNotEqual(code, 0, err)
+        self.assertIn("pc", err)
+        self.peer.kill.assert_not_called()
+        drop_grants()
+        code, err = self.run_cli(["kill", "pc:a"])
+        self.assertEqual(code, 0, err)
+        self.peer.kill.assert_called_once()
+
+    def test_resume_rename_new_on_another_machine_are_yours_alone(self):
+        for argv in (["resume", "pc:a"], ["rename", "pc:a", "b"], ["new", "pc:x", "/pc/x"]):
+            code, err = self.run_cli(argv)
+            self.assertNotEqual(code, 0, argv)
+            self.assertIn("grovy shell pc", err, argv)
+        self.life.resume.assert_not_called()
+
+    def test_attach_and_logs_refused_inside_a_session(self):
+        with mock.patch.dict(os.environ, {"GROVY_SESSION": "me"}):
+            for argv in (["attach", "pc:a"], ["logs", "pc:a"]):
+                code, err = self.run_cli(argv)
+                self.assertNotEqual(code, 0)
+                self.assertIn("not from inside a grovy session", err)
 
 
 class TestMachineCli(unittest.TestCase):

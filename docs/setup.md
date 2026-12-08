@@ -63,7 +63,8 @@ with a small "pc" label, and ＋ asks which machine to start on.
 trusted all the same: details in [`DESIGN.md`](DESIGN.md) ("Other machines").
 
 On the trunk, grovy's commands work on the PC's sessions too: `grovy ls` lists them, and `grovy attach pc:NAME`
-(also `logs`, `kill`, `resume`, `rename`, `new`) reaches one. On the PC, `grovy ls` lists the trunk's sessions too, as
+(also `logs`, `kill`, `resume`, `rename`, `new`) reaches one; while grovyd runs, `kill` and the rest follow your
+`grants.json` like any command, and `resume`, `rename` and `new` there are the phone's (or `grovy shell pc`). On the PC, `grovy ls` lists the trunk's sessions too, as
 `trunk:NAME`, and `grovy attach trunk:NAME` reaches one. A name alone works when only one machine has it
 (`grovy attach Tups`); when several do, grovy asks which. The `grovy NOUN VERB` commands go there by themselves
 for a `pc:` name (`grovy session stop pc:t1`); `--machine pc` runs any of them there, and `grovy help --machine pc`

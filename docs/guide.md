@@ -213,7 +213,10 @@ They cover `grovy new/kill/resume/rename/forget` too (they run `session.new`, `s
 grovyd isn't running: then those act on tmux directly. By default a session asks you before typing into, asking,
 interrupting or updating another session (allowed on itself); messages a session sends show "from session …". A
 session's own rules only ever narrow, and a session it starts gets no more than it has (claude's `--model` and
-`--effort` only; other claude flags from the phone, or with grovyd stopped). A rule may carry a condition
+`--effort` only; other claude flags from the phone, or with grovyd stopped). Your terminal counts as "not you" here
+too: `grovy new` there starts Claude only in a folder Claude trusts or the one you run it in (`cd` there first), and
+says how when it refuses; a new session gets grovyd's environment (`PYTHONPATH` included), not your shell's. A typo
+in grants.json refuses everything but the phone until you fix it (the error says where). A rule may carry a condition
 (twig over the call): `{"rule": "page.remove", "when": "_.args.page.starts_with(\"api/\")"}`; when it can't be
 decided, an allow rule doesn't apply and an ask or deny rule does. What you allow on the phone is for what it
 showed: if that changed in between, you're asked again.
@@ -221,7 +224,7 @@ showed: if that changed in between, you're asked again.
 In a terminal, `grovy ls` is a coloured table (sessions waiting on you stand out). Piped into another command, or
 with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.
 
-`grovy setup` also sets up tab completion in bash (commands, options, session names); for a shell without the
+`grovy setup` also sets up tab completion in bash (commands, options, session names, `grovy session <TAB>`); for a shell without the
 bash-completion package, add `eval "$(grovy completion bash)"` to `~/.bashrc`.
 
 With [another computer](setup.md#another-computer) joined, these commands work on its sessions too (`pc:NAME`, or

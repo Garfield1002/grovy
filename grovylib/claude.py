@@ -200,7 +200,8 @@ def save_hint_nouns(command_names):
     """The daemon, once its commands are known (and plugins loaded): the nouns the hint names."""
     nouns = sorted({n.split(".", 1)[0] for n in command_names if isinstance(n, str)})
     try:
-        core.atomic_write_json(hint_path(), {"nouns": nouns})
+        core.atomic_write_json(hint_path(), {"nouns": nouns, "commands": sorted(  # (and tab completion's)
+            {n for n in command_names if isinstance(n, str)})})
     except OSError as e:
         print(f"grovyd: couldn't save {hint_path()}: {e}", file=sys.stderr)
 

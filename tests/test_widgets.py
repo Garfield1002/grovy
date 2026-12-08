@@ -512,7 +512,7 @@ class TestHelp(WidgetFiles):
             self.assertTrue(out.strip(), t)
         text = "\n".join(helptopics.text(t) for t in helptopics.TOPICS)
         # What WIDGET_GUIDE said, now on demand: math, images, files, pages, live cards, document notes
-        for needle in ("$$..$$", "grovy image FILE", "grovy share new FILE", "grovy page publish FILE",
+        for needle in ("$$..$$", "grovy image FILE", "grovy x share FILE", "grovy page publish FILE",
                        "as a command of its own", "grovy.send(text)", "grovy.track", "grovy tail --title",
                        "grovy doc comment new self PATH", "NAME.notes.json", "leave the file as it",
                        "only fill the user's message box"):

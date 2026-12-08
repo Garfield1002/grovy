@@ -1,6 +1,7 @@
 """Tab completion for bash: `grovy completion bash` prints a small function that asks `grovy __complete LINE` what
 fits at the cursor, so it follows the CLI as it changes. Commands and options come from cli.build_parser() itself;
-session names from this computer (registry and daemon), other machines' ones as last seen (a cache that
+grovy's commands (`grovy session <TAB>`, `grovy call ses<TAB>`, `grovy help <TAB>`) from the list grovyd writes to
+$STATE/hint.json (never asked of the daemon); session names from this computer (registry and daemon), other machines' ones as last seen (a cache that
 `grovy ls` and a background refresh keep up to date: a tab never waits for the network) and, after `pc:` or
 `trunk:`, from that machine itself (bounded);
 a path argument gets nothing back, and bash then completes file names."""
@@ -152,8 +153,41 @@ def session_names(cur):
     return here + plain + [m + ":" for m in sorted(where)]
 
 
+HINT_MAX = 256 * 1024
+
+
+def command_names():
+    """grovy's commands (noun.verb), as grovyd last wrote them to $STATE/hint.json once its plugins loaded: a tab
+    never asks the daemon. [] when it hasn't (or is older)."""
+    try:
+        with open(os.path.join(core.state_dir(), "hint.json"), "rb") as f:
+            data = json.loads(f.read(HINT_MAX).decode("utf-8"))
+        names = data.get("commands") if isinstance(data, dict) else None
+    except (OSError, ValueError, RecursionError):
+        return []
+    return sorted(n for n in names if isinstance(n, str) and "." in n) if isinstance(names, list) else []
+
+
+def next_words(path):
+    """The words that can follow `grovy PATH...` as a command (`grovy session` -> stop, list, ...), from
+    command_names(): [] when PATH is a whole command already, or none."""
+    n = len(path)
+    return sorted({parts[n] for parts in (c.split(".") for c in command_names())
+                   if len(parts) > n and parts[:n] == path})
+
+
 def candidates(parser, words):
     cur, done = words[-1], words[:-1]
+    top_choices = next(a.choices for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    if done and done[0] not in top_choices and not done[0].startswith("-"):   # `grovy NOUN VERB ...`: a command
+        path = [w for w in done if not w.startswith("-")]
+        after = next_words(path)
+        if after:
+            return after
+        name = ".".join(path)
+        if path[0] == "session" and name not in ("session.new", "session.list") and name in command_names():
+            return session_names(cur)   # grovy session stop <TAB>: its session comes first
+        return []
     p, cmds, pos, i = parser, [], 0, 0
     while i < len(done):
         w = done[i]
@@ -186,11 +220,17 @@ def candidates(parser, words):
     if pos >= len(pos_actions):
         return []
     a = pos_actions[pos]
-    if isinstance(a, argparse._SubParsersAction):
-        return [c for c in a.choices if c not in HIDDEN]
+    if isinstance(a, argparse._SubParsersAction):   # (and a command's next word: `grovy page get`, `grovy session`)
+        return [c for c in a.choices if c not in HIDDEN] + [w for w in next_words(cmds) if w not in a.choices]
     if a.choices:
         return [str(c) for c in a.choices]
     top = cmds[0] if cmds else None
+    if top == "call" and a.dest == "name":
+        return command_names()
+    if top == "help" and a.dest == "what":
+        from . import helptopics
+        return sorted(set(helptopics.TOPICS) | set(next_words([]))) + ([c for c in command_names()]
+                                                                       if "." in cur else [])
     if (top, a.dest) in SESSION_ARGS:
         return session_names(cur)
     if top in ("ls", "shell") and a.dest == "machine":

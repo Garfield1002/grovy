@@ -1,6 +1,6 @@
 """grovy's built-in file-sharing plugin: a session's Claude can hand the user a file to download on the phone.
 
-    grovy x share FILE [--caption TEXT]      (or the command: grovy share new FILE [--caption TEXT])
+    grovy x share FILE [--caption TEXT]
 
 prints a ```widget block (a "file" card) for Claude to put in its reply; tapping it downloads the file. The file is
 NOT copied: grovy serves it straight from its path on disk (grovy.download), behind grovy's login, always as an
@@ -59,7 +59,8 @@ def setup(grovy):
         return spec
 
     # The same as a command (docs/commands.md): `grovy share new report.csv --caption ...`, grovy.call("share.new").
-    # Its answer is the widget itself (put it in a ```widget block of a reply); the path is relative to where it runs.
+    # Its answer is the widget's JSON itself, not a block (the help points Claude at `grovy x share`, which prints the
+    # block to paste); the path is relative to where it runs.
     def new(call):
         try:
             # the identified calling session, never one a caller only claims to be in

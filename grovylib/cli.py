@@ -80,8 +80,12 @@ def cmd_ls(a):
             tui.caution(n)
         return 0
     reg, live = sessions.registry(), tmuxctl.tmux_managed()
+    refused = None
     try:
-        status = (client.sock_request({"type": "status"}) or {}).get("sessions", {})
+        reply = client.sock_request({"type": "status"}) or {}
+        status = reply.get("sessions", {})
+        if "sessions" not in reply and isinstance(reply.get("error"), str):   # the grants don't let you list them
+            status, refused = None, reply["error"]
     except (OSError, ValueError):
         status = None
     names = sorted(set(reg) | set(live))
@@ -129,6 +133,9 @@ def cmd_ls(a):
         print(tui.paint("no sessions", "dim") if fancy else "no sessions")
     for n in notes:
         tui.caution(n)
+    if refused:
+        tui.caution(f"grovyd refused to list the sessions ({refused}): state shown from tmux only")
+        return 1
     if status is None:
         tui.caution("(grovyd not reachable: state shown from tmux only)")
     return 0
@@ -222,6 +229,17 @@ def check_start_env():
         core.die("grovyd starts sessions with its own environment, and its " + ", ".join(
             f"{what[k]} is {theirs.get(k)!r}, not {mine[k]!r}" for k in diff)
                  + ": make them the same (or restart grovyd with yours)")
+    # Never passed on from here (a PYTHONPATH picks the code the session's hooks run, and grovyd decides the
+    # permission timeout): only said, so a difference isn't a surprise later.
+    paths = lambda v: [p for p in (v or "").split(os.pathsep) if p and p != core.HERE]   # noqa: E731
+    notes = []
+    if "pythonpath" in theirs and paths(theirs.get("pythonpath")) != paths(os.environ.get("PYTHONPATH")):
+        notes.append(f"PYTHONPATH {theirs.get('pythonpath') or '(none)'!s}")
+    if "permission_timeout" in theirs and theirs.get("permission_timeout") != core.PERMISSION_TIMEOUT:
+        notes.append(f"GROVY_PERMISSION_TIMEOUT {theirs.get('permission_timeout')}")
+    if notes:
+        tui.caution("note: the session gets grovyd's environment, not this shell's: " + ", ".join(notes)
+                    + " (set them where grovyd starts, or stop grovyd first: grovy new then starts it itself)")
 
 
 def _answers(timeout=3.0):
@@ -232,13 +250,24 @@ def _answers(timeout=3.0):
         return False
 
 
-def _command(name, args, timeout=60.0, direct_on_timeout=False):
+def _pre_command_daemon():
+    """Whether the grovyd answering is one from before commands (still running an older grovy after an update, not
+    restarted yet): it closes on a {"type": "cmd"} without a word, having done nothing. Its status lacks start_env."""
+    try:
+        st = client.sock_request({"type": "status"}, timeout=3.0)
+    except (OSError, ValueError):
+        return False
+    return isinstance(st, dict) and "start_env" not in st
+
+
+def _command(name, args, timeout=60.0, direct_on_timeout=False, machine=None, hint=""):
     """Run one of grovyd's commands for an older verb (`grovy kill` is session.stop), so grants and who is calling
     apply as for `grovy session stop`. Returns its result; dies with its error; DOWN only when grovyd isn't running
     (nothing listens on its socket and no grovyd.pid names a live one) or is older than the command: then the verb
     does it directly, as it always did. A refusal is never a reason to do it anyway. direct_on_timeout (`grovy kill`
     only): a grovyd that doesn't answer in time is passed by, with a note (a way out of a wedged daemon)."""
-    msg = {"type": "cmd", "name": name, "args": args, "session": core.env("SESSION"), "timeout": timeout}
+    msg = {"type": "cmd", "name": name, "args": args, "session": core.env("SESSION"), "timeout": timeout,
+           **({"machine": machine} if machine else {})}
     try:
         msg["cwd"] = os.getcwd()
     except OSError:
@@ -261,6 +290,8 @@ def _command(name, args, timeout=60.0, direct_on_timeout=False):
     except ValueError:
         core.die("grovyd sent an answer that isn't JSON")
     err = reply.get("error") if isinstance(reply, dict) else None
+    if reply is None and _pre_command_daemon():   # an older grovyd ignores the message: nothing was done
+        return DOWN
     if reply is None:   # it may have run: never do it a second time
         core.die("grovyd closed the connection without answering (it may have done it: see grovy ls)")
     if isinstance(err, str):   # a grovyd from before commands
@@ -268,7 +299,7 @@ def _command(name, args, timeout=60.0, direct_on_timeout=False):
     if isinstance(err, dict):
         if err.get("code") == "not_found" and str(err.get("message", "")).startswith("no command"):
             return DOWN   # a grovyd from before this command (not restarted since an update)
-        core.die(str(err.get("message") or err.get("code") or "failed"))
+        core.die(str(err.get("message") or err.get("code") or "failed") + (hint if err.get("code") == "denied" else ""))
     return reply.get("result")
 
 
