@@ -539,5 +539,46 @@ class TestConsentVersions(Case):
             self.assertIsNone(self.store.objects.check_version(at2, "session:a"))
 
 
+class TestRulesPage(unittest.TestCase):
+    def test_the_page_loads_it(self):
+        import grovyd
+        self.assertIn(b'grovy.extension("rules"', grovyd.load_index()[0])   # (no token the loader refuses)
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_list_pause_and_remove(self):
+        with open(os.path.join(ROOT, "extensions", "rules.js")) as f:
+            src = f.read()
+        harness = """
+const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(), onclick: null});
+const text = n => typeof n === "string" ? n : (n.kids || []).map(text).join(" ");
+const find = (n, t) => typeof n === "string" ? null : (n.tag === "button" && text(n) === t) ? n :
+  (n.kids || []).map(k => find(k, t)).find(Boolean) || null;
+let menu = null, sheets = [], calls = [];
+const rule = {id: "ab12cd34", name: "idle-a", state: "on", why: null, source: {watch: {cmd: "session.get"}},
+  fn: "s => []", creator: {principal: "session", session: "a"}, runs: 2, errors: 0, last_run: 1, last_error: null};
+const grovy = {h: el, css() {}, say(m) { calls.push(["say", m]); }, ask: async () => true,
+  menu(label, run, opts) { menu = {label, run, opts}; }, sheet(...n) { sheets.push(n); },
+  call: async (name, args) => { calls.push([name, args || null]); return name === "rule.list" ? [rule] : {}; },
+  extension: (n, setup) => setup(grovy)};
+""" + src + """
+(async () => {
+  await menu.run();
+  const page = {kids: sheets[sheets.length - 1]};
+  const shown = text(page);
+  find(page, "Pause").onclick();
+  await new Promise(r => setImmediate(r));
+  await find(page, "Remove").onclick();
+  await new Promise(r => setImmediate(r));
+  console.log(JSON.stringify({where: menu.opts.where, label: menu.label, shown: shown.includes("idle-a") && shown.includes("session a"),
+    calls: calls.filter(c => c[0] !== "rule.list")}));
+})();
+"""
+        out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=20)
+        got = json.loads(out.stdout or "null")
+        self.assertEqual(got, {"where": "home", "label": "Rules", "shown": True,
+                               "calls": [["rule.set", {"rule": "ab12cd34", "on": False}],
+                                         ["rule.remove", {"rule": "ab12cd34"}]]}, out.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
