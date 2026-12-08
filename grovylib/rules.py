@@ -32,6 +32,7 @@ import collections
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -41,7 +42,10 @@ from .registry import Caller, CmdError
 
 CHAIN_MAX = 8            # rules in one causation chain: past it, the rule that would extend it is paused
 BURST, EVERY = 5, 12.0   # default rate: 5 runs at once, then one per 12 s (runs that act; evaluations are free)
-GLOBAL_MAX = 60          # runs that act, all rules together, per minute
+CREATOR_MAX = 60         # runs that act, all the rules of one creator together, per minute (yours apart)
+NONUSER_MAX = 120        # ... and all rules but yours together: over it, the busiest creator's are paused
+MADE_PER_HOUR = 20       # rules one creator other than you may make in an hour
+NOTICE_GAP = 60.0        # seconds between notices about one creator's rules (the ones between are counted)
 ACTIONS_MAX = 10         # actions one run may return
 RULES_MAX, PER_CREATOR = 256, 32
 RETRY = 30.0             # seconds before following a source that failed again
@@ -93,19 +97,53 @@ def _callables(out):
     return got
 
 
+_VERSION_RE = re.compile(r"[0-9a-f]{8}:\d+\Z")
+
+
+def _stable(v, volatile=()):
+    """A value without what changes on its own: versions (`at`: their epoch is new at every start) and a command's
+    volatile top-level fields (session.get's `now`). What a watch rule's fingerprint is taken of."""
+    def strip(x):
+        if isinstance(x, dict):
+            return {k: strip(y) for k, y in x.items()
+                    if not (k == "at" and isinstance(y, str) and _VERSION_RE.match(y))}
+        if isinstance(x, list):
+            return [strip(y) for y in x]
+        return x
+    if volatile and isinstance(v, dict):
+        v = {k: y for k, y in v.items() if k not in volatile}
+    return strip(v)
+
+
+def _session_ident(name):
+    """(canonical name, its stable id) of a session in sessions.json, None if it has none, or raise OSError/ValueError
+    when that can't be told. The id is its entry's `created` (kept across restarts and renames; a new session of the
+    same name gets a new one)."""
+    from . import sessions
+    reg = sessions.registry()
+    canon = sessions.canonical_name(reg, name)
+    e = reg.get(canon)
+    if not isinstance(e, dict):
+        return None
+    return canon, e.get("created")
+
+
 class Rule:
-    FIELDS = ("id", "name", "watch", "stream", "fn", "fn_text", "creator", "created", "state", "why", "fp",
-              "offset", "intent", "runs", "evals", "errors", "last_run", "last_error", "burst", "every")
+    FIELDS = ("id", "name", "stream", "creator", "created", "state", "why", "fp", "offset", "intent", "runs",
+              "evals", "errors", "last_run", "last_error", "burst", "every")
+    CODE = ("watch", "fn", "fn_text")   # beside rules.json, in rules/ID.json: written once, at creation
 
     def __init__(self, d):
-        for k in self.FIELDS:
+        for k in self.FIELDS + self.CODE:
             setattr(self, k, d.get(k))
         self.runs, self.evals, self.errors = self.runs or 0, self.evals or 0, self.errors or 0
         self.burst = self.burst or BURST
         self.every = self.every or EVERY
         self.tokens, self.refilled = float(self.burst), time.monotonic()
         self.wake = threading.Event()
-        self.thread, self.removed = None, False
+        self.thread, self.removed, self.broken = None, False, None
+        self.raw = {k: d.get(k) for k in self.CODE}   # as stored: checked again on resume after a failed load
+        self.volatile = ()
         self.log = None
 
     def to_json(self):
@@ -118,6 +156,13 @@ class Rule:
     def caller(self, cause=None):
         return Caller.for_rule(self.id, self.creator_caller(), cause)
 
+    def creator_key(self):
+        """Whose budgets its runs count against: you, or one session (by its stable id), or local programs."""
+        c = self.creator or {}
+        if c.get("principal") == "user":
+            return "user"
+        return json.dumps([c.get("principal"), c.get("sid") if c.get("sid") is not None else c.get("session")])
+
 
 class Rules:
     def __init__(self, store, sdir=None):
@@ -128,7 +173,9 @@ class Rules:
         self.lock = threading.RLock()   # this module's state only; never held while calling a command or Store
         self.save_lock = _SAVE_LOCK
         self.rules = {}
-        self.global_runs = collections.deque()
+        self.runs_by = {}       # creator key -> deque of times of runs that acted (CREATOR_MAX, NONUSER_MAX)
+        self.made_by = {}       # creator key -> deque of times it made a rule (MADE_PER_HOUR)
+        self.told = {}          # creator key -> (time of the last notice, notices held back since)
         self.stream_cond = threading.Condition()
         self.dirty, self.saved_at = False, 0.0
         self.running = False
@@ -143,19 +190,38 @@ class Rules:
         self._load()
 
     # ------------------------------------------------------------ persistence
+    def _code_path(self, rid):
+        return os.path.join(self.logdir, rid + ".json")
+
+    def _check_code(self, r):
+        """Compile a rule's stored spec and function again (as rule.new does); raises CmdError."""
+        spec = watches.check(self.store, r.raw["watch"]) if r.raw.get("watch") is not None else None
+        try:
+            fn = fns.compile_fn(r.raw.get("fn"), NOTIFICATION if r.stream == "notification" else {}, ENV, "fn")
+        except fns.FnError as e:
+            raise CmdError("invalid", str(e))
+        return spec, fn
+
+    def _volatile(self, spec):
+        if spec is None or spec.get("map") is not None or "cmd" not in spec:
+            return ()
+        c = self.store.registry.get(spec["cmd"])
+        return tuple(getattr(c, "volatile", None) or ())
+
     def _load(self):
         raw = core.read_json(self.path, [])
         uncertain = []
         for d in raw if isinstance(raw, list) else []:
-            if not isinstance(d, dict) or not isinstance(d.get("id"), str):
+            if not isinstance(d, dict) or not isinstance(d.get("id"), str) or not re.fullmatch(r"[0-9a-f]{8}", d["id"]):
                 continue
-            r = Rule(d)
+            code = core.read_json(self._code_path(d["id"]), None)
+            r = Rule(dict(d, **code) if isinstance(code, dict) else d)
             try:   # re-checked as any new rule is: a stored function or spec this grovy can't run is an error
-                if r.watch is not None:
-                    r.watch = watches.check(self.store, r.watch)
-                r.fn = fns.compile_fn(r.fn, {}, ENV, "fn")
-            except (CmdError, fns.FnError, ValueError) as e:
-                r.state, r.why = "paused", f"can't be loaded: {getattr(e, 'message', e)}"
+                r.watch, r.fn = self._check_code(r)
+                r.volatile = self._volatile(r.watch)
+            except (CmdError, ValueError) as e:
+                r.broken = f"can't be loaded: {getattr(e, 'message', e)}"
+                r.state, r.why = "paused", r.broken
             r.log = records.RecordLog(os.path.join(self.logdir, r.id + ".jsonl"), LOG_KEEP)
             self.rules[r.id] = r
             if r.intent:
@@ -163,14 +229,15 @@ class Rules:
         self._uncertain = uncertain
 
     def _save(self, now=True):
-        """rules.json, atomically and synced (now=False: at most every SAVE_EVERY, for what can safely be redone)."""
-        with self.lock:
-            if not now and time.monotonic() - self.saved_at < SAVE_EVERY:
-                self.dirty = True
-                return
-            self.dirty, self.saved_at = False, time.monotonic()
-            data = [r.to_json() for r in self.rules.values() if not r.removed]
+        """rules.json, atomically and synced (now=False: at most every SAVE_EVERY, for what can safely be redone).
+        The snapshot is taken inside save_lock, so an older one can never be written over a newer one."""
         with self.save_lock:
+            with self.lock:
+                if not now and time.monotonic() - self.saved_at < SAVE_EVERY:
+                    self.dirty = True
+                    return
+                self.dirty, self.saved_at = False, time.monotonic()
+                data = [r.to_json() for r in self.rules.values() if not r.removed]
             try:
                 core.atomic_write_json(self.path, data)
             except OSError as e:
@@ -184,13 +251,80 @@ class Rules:
         self.store.objects.invalidate("rule:" + r.id, "rule")
 
     def _log(self, r, kind, **data):
+        if r.removed:   # (its log file is gone: never written again)
+            return
         r.log.append(dict(data, kind=kind), objects.current_cause())
         self._changed(r)
 
     def _tell(self, r, text, kind="error"):
+        """A notice about a rule: non-urgent, at most one per creator every NOTICE_GAP (the ones held back are
+        counted in the next). Also in the rule's log, always."""
+        key = r.creator_key()
+        now = time.monotonic()
+        with self.lock:
+            last, held = self.told.get(key, (None, 0))
+            if last is not None and now - last < NOTICE_GAP:
+                self.told[key] = (last, held + 1)
+                return
+            self.told[key] = (now, 0)
         c = r.creator or {}
+        label = r.name if c.get("principal") == "user" and r.name else r.id   # (a session's name for it: not in a push)
         self.store._notify(c.get("session") if c.get("principal") == "session" else "", kind,
-                           f"rule {r.name or r.id}: {text}")
+                           f"rule {label}: {text}" + (f" (and {held} more notices about rules)" if held else ""))
+
+    # ------------------------------------------------------------ owners
+    def _owner_ok(self, r):
+        """Whether its creator is still there: for a session, the same session (sessions.json's stable id, and in
+        the daemon's list), followed through renames (creator.session is updated). Can't tell: yes."""
+        c = r.creator or {}
+        if c.get("principal") != "session":
+            return True
+        try:
+            got = _session_ident(c.get("session"))
+        except (OSError, ValueError):
+            return True
+        if got is None or (c.get("sid") is not None and got[1] != c.get("sid")):
+            return False
+        with self.store.lock:
+            if got[0] not in self.store.sessions:
+                return False
+        if got[0] != c.get("session"):
+            with self.lock:
+                c["session"] = got[0]
+            self._save()
+        return True
+
+    def _disable_gone(self, r):
+        self._set_state(r, "disabled", f"{(r.creator or {}).get('session')}, the session that made it, is gone",
+                        tell=True)
+
+    def forgotten(self, name):
+        """A session was forgotten (Store.forget): its rules are disabled now, before a new one can take its name."""
+        with self.lock:
+            todo = [r for r in self.rules.values() if not r.removed and (r.creator or {}).get("principal") == "session"
+                    and (r.creator or {}).get("session") == name]
+        for r in todo:
+            with self.lock:
+                r.creator = dict(r.creator, gone=True)
+            self._disable_gone(r)
+
+    def renamed(self, old, new):
+        """A session was renamed: its rules follow it (what they see, who may see them, `self`)."""
+        with self.lock:
+            todo = [r for r in self.rules.values() if (r.creator or {}).get("principal") == "session"
+                    and (r.creator or {}).get("session") == old]
+            for r in todo:
+                r.creator = dict(r.creator, session=new)
+        if todo:
+            self._save()
+            for r in todo:
+                self._changed(r)
+
+    def authority_ok(self, rid):
+        """Whether rule `rid` may still act (its handles included): it exists and isn't disabled."""
+        with self.lock:
+            r = self.rules.get(rid)
+            return r is not None and not r.removed and r.state != "disabled" and not (r.creator or {}).get("gone")
 
     # ------------------------------------------------------------ running
     def start(self):
@@ -230,14 +364,6 @@ class Rules:
         r.thread = threading.Thread(target=self._loop, args=(r,), daemon=True, name="grovy-rule-" + r.id)
         r.thread.start()
 
-    def _owner_gone(self, r):
-        c = r.creator or {}
-        if c.get("principal") != "session":
-            return False
-        st = self.store
-        with st.lock:
-            return st._canon(c.get("session")) not in st.sessions
-
     def _alive(self, r):
         return self.running and not r.removed and r.state == "on"
 
@@ -247,9 +373,8 @@ class Rules:
                 r.wake.wait(5)
                 r.wake.clear()
                 continue
-            if self._owner_gone(r):
-                self._set_state(r, "disabled", f"{(r.creator or {}).get('session')}, the session that made it, "
-                                               "is gone", tell=True)
+            if not self._owner_ok(r):
+                self._disable_gone(r)
                 continue
             try:
                 if r.watch is not None:
@@ -278,7 +403,7 @@ class Rules:
                 if "error" in m and getattr(sub, "final", False):
                     raise CmdError(m["error"].get("code") or "failed", m["error"].get("message") or "")
                 v = watches.value_of(m)
-                fp = _fp(v)
+                fp = _fp(_stable(v, r.volatile))
                 if fp == r.fp:   # acted on this very value already (before a restart, a resume, a re-subscription)
                     continue
                 self._run(r, v, getattr(sub, "cause", None), fp=fp)
@@ -325,18 +450,31 @@ class Rules:
         return c.get("session") if c.get("principal") == "session" else None
 
     def _take(self, r):
-        """A rate token for a run that acts: None, or why not (the rule is then paused)."""
+        """Room for a run that acts: None (go), ("pause", why) or ("defer", why). Its own rate first, then its
+        creator's budget (yours apart from everyone else's), then all the others' together: over that, only the
+        creator with the most runs in the last minute is paused; anyone else's run is deferred."""
         now = time.monotonic()
         r.tokens = min(float(r.burst), r.tokens + (now - r.refilled) / r.every)
         r.refilled = now
         if r.tokens < 1:
-            return f"too many runs: more than {r.burst} at once, then one per {r.every:g} s (rule.set rate)"
+            return "pause", f"too many runs: more than {r.burst} at once, then one per {r.every:g} s (rule.set rate)"
+        key = r.creator_key()
         with self.lock:
-            while self.global_runs and now - self.global_runs[0] > 60:
-                self.global_runs.popleft()
-            if len(self.global_runs) >= GLOBAL_MAX:
-                return f"all rules together ran more than {GLOBAL_MAX} times in a minute"
-            self.global_runs.append(now)
+            for q in self.runs_by.values():
+                while q and now - q[0] > 60:
+                    q.popleft()
+            mine = self.runs_by.setdefault(key, collections.deque())
+            if len(mine) >= CREATOR_MAX:
+                return "pause", f"its maker's rules ran more than {CREATOR_MAX} times in a minute"
+            if key != "user":
+                others = {k: len(q) for k, q in self.runs_by.items() if k != "user" and q}
+                if sum(others.values()) >= NONUSER_MAX:
+                    heaviest = max(others, key=others.get)
+                    if heaviest == key:
+                        return "pause", (f"all sessions' rules together ran more than {NONUSER_MAX} times in a "
+                                         "minute, its maker's the most")
+                    return "defer", "all sessions' rules together are over their budget for now"
+            mine.append(now)
         r.tokens -= 1
         return None
 
@@ -344,7 +482,7 @@ class Rules:
         """One evaluation, and its actions if it returns any. Marks the input acted on before acting."""
         chain = tuple(cause or ()) + (r.id,)
         r.evals += 1
-        out = fns.run(r.fn, value, {"now": time.time(), "rule": r.id}, fns.FUEL_RULE)
+        out = fns.run(r.fn, value, {"now": time.time(), "rule": r.id}, fns.FUEL_RULE, fns.budget_key(r.caller()))
         try:
             actions = _callables(out)
         except ValueError as e:
@@ -356,15 +494,21 @@ class Rules:
             self._save(now=False)
             self._changed(r)
             return
+        if not self._owner_ok(r):   # gone since its source last said something: it never acts for a new owner
+            self._disable_gone(r)
+            return
         if len(chain) > CHAIN_MAX:
             self._mark(r, fp, offset)
             self._set_state(r, "paused", f"a loop: it would be the {len(chain)}th rule in one chain of causes "
                                          f"({' -> '.join(chain[-CHAIN_MAX - 1:])}), past {CHAIN_MAX}", tell=True)
             return
-        why = self._take(r)
-        if why:
+        got = self._take(r)
+        if got:
             self._mark(r, fp, offset)
-            self._set_state(r, "paused", why, tell=True)
+            if got[0] == "pause":
+                self._set_state(r, "paused", got[1], tell=True)
+            else:
+                self._log(r, "deferred", message=got[1], input=core.clip(value, 500))
             return
         acts = [{"cmd": c, "args": a} for c, a in actions]
         with self.lock:
@@ -423,8 +567,10 @@ class Rules:
     # ------------------------------------------------------------ commands
     def view(self, r, log_from=None, log_max=50):
         d = {"id": r.id, "name": r.name, "state": r.state, "why": r.why,
-             "source": {"watch": _spec_text(r.watch)} if r.watch is not None else {"stream": r.stream},
-             "fn": r.fn_text or fns.text(r.fn), "creator": {k: (r.creator or {}).get(k) for k in ("principal", "session")},
+             "source": {"watch": _spec_text(r.watch if r.watch is not None else r.raw.get("watch"))}
+             if r.stream is None else {"stream": r.stream},
+             "fn": r.fn_text or (fns.text(r.fn) if r.fn else None),
+             "creator": {k: (r.creator or {}).get(k) for k in ("principal", "session")},
              "created": r.created, "runs": r.runs, "evaluations": r.evals, "errors": r.errors,
              "last_run": r.last_run, "last_error": r.last_error, "rate": {"burst": r.burst, "every": r.every}}
         if r.stream is not None:
@@ -436,12 +582,40 @@ class Rules:
                 d["log"] = {"records": [], "next": e.args[0], "earliest": e.args[0], "gone": True}
         return d
 
-    def visible(self, caller, r):
-        """You see every rule; anyone else the rules they made (a rule sees none)."""
+    def _ident(self, caller):
+        """A caller's creator identity: (principal, session's canonical name, its stable id, sessions.json or
+        None)."""
+        if caller.principal == "session" and caller.session:
+            from . import sessions
+            try:
+                reg = sessions.registry()
+            except (OSError, ValueError):
+                reg = None
+            if reg is not None:
+                canon = sessions.canonical_name(reg, caller.session)
+                e = reg.get(canon)
+                if isinstance(e, dict):
+                    return "session", canon, e.get("created"), reg
+        return caller.principal, caller.session, None, None
+
+    def visible(self, caller, r, ident=None):
+        """You see every rule; anyone else the rules they made (the same session, by its stable id; a rule sees
+        none)."""
         if caller.is_user:
             return True
+        if caller.rule is not None:
+            return False
         c = r.creator or {}
-        return caller.rule is None and c.get("principal") == caller.principal and c.get("session") == caller.session
+        p, name, sid, reg = ident or self._ident(caller)
+        if c.get("gone") or c.get("principal") != p:
+            return False
+        made_by = c.get("session")
+        if reg is not None and made_by is not None:   # (a session renamed since: its old name leads to it)
+            from . import sessions
+            made_by = sessions.canonical_name(reg, made_by)
+        if made_by != name:
+            return False
+        return c.get("sid") is None or c.get("sid") == sid
 
     def get(self, rid, caller):
         with self.lock:
@@ -459,37 +633,49 @@ class Rules:
             raise CmdError("invalid", f"stream: one of {', '.join(STREAMS)}")
         spec = watches.check(self.store, watch) if watch is not None else None
         if spec is not None:   # its creator may follow it now (it is followed as the rule, on that authority)
-            watches.open_spec(self.store, Caller.for_rule("new", caller), spec, checked=True).close()
+            watches.open_spec(self.store, caller, spec, checked=True).close()
         try:
             core_ = fns.compile_fn(fn, NOTIFICATION if stream == "notification" else {}, ENV, "fn")
         except fns.FnError as e:
             raise CmdError("invalid", f"rule.new: {e}", {"errors": e.errors} if e.errors else None)
-        creator = {"principal": caller.principal, "session": caller.session, "cwd": caller.cwd,
-                   "claimed": caller.claimed}
+        p, sname, sid, _ = self._ident(caller)
+        creator = {"principal": p, "session": sname, "sid": sid, "cwd": caller.cwd, "claimed": caller.claimed}
+        probe = Rule({"creator": creator})
+        key = probe.creator_key()
+        now = time.monotonic()
         with self.lock:
             live = [r for r in self.rules.values() if not r.removed]
             if len(live) >= RULES_MAX:
                 raise CmdError("unavailable", f"too many rules ({RULES_MAX})")
-            mine = [r for r in live if (r.creator or {}).get("principal") == caller.principal
-                    and (r.creator or {}).get("session") == caller.session]
-            if not caller.is_user and len(mine) >= PER_CREATOR:
-                raise CmdError("unavailable", f"too many rules made by {caller.describe()} ({PER_CREATOR})")
+            mine = [r for r in live if r.creator_key() == key]
+            if not caller.is_user:
+                if len(mine) >= PER_CREATOR:
+                    raise CmdError("unavailable", f"too many rules made by {caller.describe()} ({PER_CREATOR})")
+                made = self.made_by.setdefault(key, collections.deque())
+                while made and now - made[0] > 3600:
+                    made.popleft()
+                if len(made) >= MADE_PER_HOUR:
+                    raise CmdError("unavailable", f"{caller.describe()} made {MADE_PER_HOUR} rules in the last "
+                                                  "hour: no more for now")
+                made.append(now)
             rid = secrets.token_hex(ID_LEN // 2)
             while rid in self.rules:
                 rid = secrets.token_hex(ID_LEN // 2)
-            r = Rule({"id": rid, "name": name, "watch": spec, "stream": stream, "fn": core_,
-                      "fn_text": fn if isinstance(fn, str) else fns.text(core_), "creator": creator,
-                      "created": core.now(), "state": "on",
-                      "offset": (1 if from_start else self.store.notifications.read(None, 1)["next"]) if stream else None,
-                      "burst": (rate or {}).get("burst"), "every": (rate or {}).get("every")})
+            code = {"watch": spec, "fn": core_, "fn_text": fn if isinstance(fn, str) else fns.text(core_)}
+            r = Rule(dict(code, id=rid, name=name, stream=stream, creator=creator, created=core.now(), state="on",
+                          offset=(1 if from_start else self.store.notifications.read(None, 1)["next"])
+                          if stream else None,
+                          burst=(rate or {}).get("burst"), every=(rate or {}).get("every")))
+            r.volatile = self._volatile(spec)
             r.log = records.RecordLog(os.path.join(self.logdir, rid + ".jsonl"), LOG_KEEP)
-            self.rules[rid] = r
         os.makedirs(self.logdir, mode=0o700, exist_ok=True)
+        core.atomic_write_json(self._code_path(rid), code)   # (before rules.json names it)
+        with self.lock:
+            self.rules[rid] = r
         self._save()
         self._log(r, "created", by=caller.describe())
-        if not caller.is_user:   # a notice you can pause it from, not a consent
-            self.store._notify(caller.session or "", "input",
-                               f"{caller.describe()} made a rule ({r.name or rid}): ⚙ → Rules to see, pause or remove it")
+        if not caller.is_user:   # a notice you can pause it from, not a consent (non-urgent, rate-limited)
+            self._tell(r, f"{caller.describe()} made this rule: ⚙ → Rules to see, pause or remove it")
         self._spawn(r)
         return self.view(r, log_from=False)
 
@@ -502,6 +688,18 @@ class Rules:
     def set(self, caller, rid, on=None, rate=None, name=None):
         r = self.get(rid, caller)
         self._may_change(caller, r)
+        if on and r.state == "disabled":
+            raise CmdError("conflict", f"disabled: {r.why}")
+        if on and r.broken:   # loaded unrunnable: only on if it checks now (this grovy, these grants)
+            try:
+                spec, fn = self._check_code(r)
+                if spec is not None:
+                    watches.open_spec(self.store, r.caller(), spec, checked=True).close()
+            except CmdError as e:
+                raise CmdError("conflict", f"it still can't run: {e.message}")
+            with self.lock:
+                r.watch, r.fn, r.broken = spec, fn, None
+                r.volatile = self._volatile(spec)
         if rate is not None:
             with self.lock:
                 r.burst, r.every = rate.get("burst", r.burst), rate.get("every", r.every)
@@ -509,12 +707,11 @@ class Rules:
         if name is not None:
             r.name = name
         if on is not None:
-            if on and r.state == "disabled" and self._owner_gone(r):
-                raise CmdError("conflict", f"disabled: {r.why}")
             self._set_state(r, "on" if on else "paused", None if on else f"paused by {caller.describe()}")
             if on:
-                with self.lock:
-                    r.tokens = float(r.burst)
+                if caller.is_user:   # only your resume starts it afresh; anyone else's keeps what it has spent
+                    with self.lock:
+                        r.tokens = float(r.burst)
                 self._spawn(r)
         self._save()
         self._changed(r)
@@ -529,17 +726,20 @@ class Rules:
         r.wake.set()
         self._save()
         self._changed(r)
-        try:
-            os.unlink(os.path.join(self.logdir, rid + ".jsonl"))
-        except OSError:
-            pass
+        r.log.close()
+        for p in (os.path.join(self.logdir, rid + ".jsonl"), self._code_path(rid)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
         return {"rule": rid, "status": "removed"}
 
     def list(self, caller):
         with self.lock:
             todo = [r for r in self.rules.values() if not r.removed]
+        ident = None if caller.is_user else self._ident(caller)
         return [self.view(r, log_from=False) for r in sorted(todo, key=lambda r: r.created or 0)
-                if self.visible(caller, r)]
+                if self.visible(caller, r, ident)]
 
 
 # ------------------------------------------------------------------ commands (defined by corecmds.build)
@@ -562,9 +762,9 @@ def _complete_rule(prefix, call):
     return [r["id"] for r in rs.list(call.caller) if r["id"].startswith(prefix)]
 
 
-RATE = {"type": "object", "additionalProperties": False, "properties": {
-    "burst": {"type": "integer", "minimum": 1, "maximum": 100, "description": "runs at once"},
-    "every": {"type": "number", "minimum": 0.1, "maximum": 86400, "description": "then one per this many seconds"}}}
+RATE = {"type": "object", "additionalProperties": False, "properties": {   # (well below a creator's budget)
+    "burst": {"type": "integer", "minimum": 1, "maximum": 20, "description": "runs at once"},
+    "every": {"type": "number", "minimum": 1, "maximum": 86400, "description": "then one per this many seconds"}}}
 
 
 def define(reg):

@@ -2290,18 +2290,19 @@ def _re_search(prog, s):
 
 # ------------------------------------------------------------------------------------------------- running twig
 
-def run(core, input=_NO, env=None, fuel=DEFAULT_FUEL):   # noqa: A002
+def run(core, input=_NO, env=None, fuel=DEFAULT_FUEL, stats=None):   # noqa: A002
     """Evaluate a core and, given an input, apply the result to it. Returns JSON: the value, or an
-    {"$err": {code, message}} (bad_core, bad_input, fuel, limit, internal, or any runtime failure). Never raises."""
+    {"$err": {code, message}} (bad_core, bad_input, fuel, limit, internal, or any runtime failure). Never raises.
+    `stats` (a dict), if given, gets "fuel": the fuel used (grovy charges it to the caller's budget)."""
     try:
-        return _run(core, input, env, fuel)
+        return _run(core, input, env, fuel, stats)
     except RecursionError:
         return encode(Err("limit", "nested too deeply"))
     except Exception:
         return {"$err": {"code": "internal", "message": "internal error"}}
 
 
-def _run(core, input, env, fuel):   # noqa: A002
+def _run(core, input, env, fuel, stats=None):   # noqa: A002
     try:
         e = validate(core)
     except CoreError as err:
@@ -2314,6 +2315,8 @@ def _run(core, input, env, fuel):   # noqa: A002
     except DecodeError as err:
         return encode(Err("bad_input", f"bad input: {err}"))
     cx = _Ctx(fuel, g)
+    if stats is not None:
+        stats["ctx"] = cx
     try:
         v = _ev(e, _EMPTY, cx)
         if arg is not _NO and not _special(v):
@@ -2330,6 +2333,12 @@ def _run(core, input, env, fuel):   # noqa: A002
         return encode(Err("limit", "value too large"))
     except Exception:   # a bug in twig itself: a clean error, never a crash in the daemon
         return encode(Err("internal", "internal error"))
+
+
+def fuel_used(stats, fuel):
+    """After run(..., stats=stats): the fuel it used (all of it, if it ran out; none if it never started)."""
+    cx = stats.pop("ctx", None)
+    return 0 if cx is None else min(fuel, max(0, fuel - cx.fuel))
 
 
 def evaluate(src_or_core, input=_NO, env=None, fuel=DEFAULT_FUEL):   # noqa: A002

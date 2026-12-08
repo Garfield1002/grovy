@@ -129,7 +129,9 @@ def _filtered(call, items, label):
     if a.get("where") is None and a.get("sort_by") is None:
         return items
     try:
-        return fns.apply_list(items, a.get("where"), a.get("sort_by"), label)
+        return fns.apply_list(items, a.get("where"), a.get("sort_by"), label, who=fns.budget_key(call.caller))
+    except fns.BudgetError as e:
+        raise CmdError("unavailable", f"{call.name}: {e}")
     except ValueError as e:
         raise CmdError("invalid", f"{call.name}: {e}")
 
@@ -172,7 +174,8 @@ def session_resume(call):
 
 
 def session_rename(call):
-    unwrap(*call.store.rename(call.args["session"], call.args["name"]))
+    unwrap(*call.store.rename(call.args["session"], call.args["name"],
+                              if_version=call.bound_version("session:" + call.args["session"])))
     return {"session": call.args["name"], "was": call.args["session"]}
 
 
@@ -203,8 +206,8 @@ def page_new(call):
 def page_remove(call):
     with call.store.lock:
         session = (call.store.pages.get(call.args["page"]) or {}).get("session")
-    unwrap(*call.store.delete_page(call.args["page"], if_version=call.args.get("if_version")
-                                   or call.bound_version("page:" + call.args["page"])))
+    unwrap(*call.store.delete_page(call.args["page"], if_version=[call.args.get("if_version"),
+                                                                  call.bound_version("page:" + call.args["page"])]))
     return {"page": call.args["page"], "session": session, "status": "removed"}
 
 

@@ -26,6 +26,7 @@ from . import fns, twig
 from .registry import CmdError
 
 ZIP_MAX = 8
+PARTS_MAX = 16   # leaves (commands, handles, times) in one spec, nested zips included: each is a subscription
 DEPTH_MAX = 4
 EVERY_MIN, EVERY_MAX = 1.0, 7 * 86400
 KEYS = {"cmd", "args", "handle", "every", "zip", "map", "filter"}
@@ -59,11 +60,13 @@ def value_of(m):
 class TimeSub:
     """Watch<Time>: the time now, at once and then every `every` seconds."""
 
-    def __init__(self, objs, every, client=None):
+    def __init__(self, objs, every, client=None, caller=None):
         self.objs, self.every, self.client = objs, every, client
         self.opened, self.cause, self.final = time.monotonic(), None, False
         self.due = time.monotonic()
         self.closed = threading.Event()
+        self.counted = None
+        objs.count_part(caller, self)   # against the caller's watch caps, like any part
 
     def next(self, timeout=None):
         end = None if timeout is None else time.monotonic() + timeout
@@ -84,14 +87,16 @@ class TimeSub:
             self.closed.wait(wait)
 
     def close(self):
-        self.closed.set()
+        if not self.closed.is_set():
+            self.closed.set()
+            self.objs.uncount_part(self)
 
 
 class MapSub:
     """`filter` then `map` over another watch: says "changed" only when the output changes."""
 
-    def __init__(self, inner, map_core=None, filter_core=None, env=None):
-        self.inner, self.map, self.filter, self.env = inner, map_core, filter_core, env
+    def __init__(self, inner, map_core=None, filter_core=None, env=None, who=None):
+        self.inner, self.map, self.filter, self.env, self.who = inner, map_core, filter_core, env, who
         self.client, self.opened = getattr(inner, "client", None), time.monotonic()
         self.last, self.cause = None, None
 
@@ -110,7 +115,7 @@ class MapSub:
                 return m
             v, failed = value_of(m), False
             if self.filter is not None:
-                ok = fns.run(self.filter, v, self.env, fns.FUEL_WATCH)
+                ok = fns.run(self.filter, v, self.env, fns.FUEL_WATCH, self.who)
                 if ok is False:
                     if end is not None and time.monotonic() >= end:
                         return None
@@ -118,7 +123,7 @@ class MapSub:
                 if ok is not True:   # never a guess: the condition's failure is what the watch says
                     v, failed = {"$err": {"code": "invalid", "message": "filter: " + fns.describe(ok)}}, True
             if self.map is not None and not failed:
-                v = fns.run(self.map, v, self.env, fns.FUEL_WATCH)
+                v = fns.run(self.map, v, self.env, fns.FUEL_WATCH, self.who)
             h = _h(v)
             if h == self.last:
                 if end is not None and time.monotonic() >= end:
@@ -215,7 +220,13 @@ def check(store, spec, depth=0):
     for k in ("filter", "map"):
         if spec.get(k) is not None:
             out[k] = _fn(store, spec, k, spec.get("cmd"))
+    if depth == 0 and leaves(out) > PARTS_MAX:
+        raise CmdError("invalid", f"watch spec: at most {PARTS_MAX} parts in all (commands, handles, times)")
     return out
+
+
+def leaves(spec):
+    return sum(leaves(x) for x in spec["zip"]) if "zip" in spec else 1
 
 
 def open_spec(store, caller, spec, min_interval=0.0, client=None, checked=False, env=None):
@@ -235,13 +246,13 @@ def open_spec(store, caller, spec, min_interval=0.0, client=None, checked=False,
             raise
         sub = ZipSub(objs, parts, client)
     elif "every" in spec:
-        sub = TimeSub(objs, spec["every"], client)
+        sub = TimeSub(objs, spec["every"], client, caller)
     elif "handle" in spec:
         sub = objs.subscribe(caller, handle=spec["handle"], min_interval=min_interval, client=client)
     else:
         sub = objs.subscribe(caller, spec["cmd"], spec.get("args") or {}, min_interval=min_interval, client=client)
     if spec.get("map") is not None or spec.get("filter") is not None:
-        sub = MapSub(sub, spec.get("map"), spec.get("filter"), env)
+        sub = MapSub(sub, spec.get("map"), spec.get("filter"), env, fns.budget_key(caller))
     return sub
 
 

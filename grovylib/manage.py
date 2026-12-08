@@ -105,14 +105,18 @@ class SessionLifecycle:
         self.reconcile()
         return 200, msg
 
-    def rename(self, old, new):
-        """Rename a session (live or ended) and move everything the daemon holds for it."""
+    def rename(self, old, new, if_version=None):
+        """Rename a session (live or ended) and move everything the daemon holds for it. `if_version`: only if its
+        version (session:NAME) is still that (an ask's OK), checked under the lock."""
         if not isinstance(new, str) or not core.valid_name(new):
             return 400, "name: letters, digits, - and _ (max 32)"
         with self.lock:  # held across the tmux rename so no reconcile sees a half-renamed session
             old = self._canon(old)
             if old not in self.sessions:
                 return 404, "unknown session"
+            why = if_version is not None and self.objects.check_version(if_version, "session:" + old)
+            if why:
+                return 409, why
             if new in self.sessions and new != old:
                 return 409, f"the name {new} is already taken"
             if (self.issues.get(old) or {}).get("tag") and new != old:   # its plugin knows it by this name
@@ -146,6 +150,8 @@ class SessionLifecycle:
                 self.objects.touch("session:" + old, "session:" + new)
                 self._save_state()
                 self._save_prompts()
+        if self.rules is not None and new != old:
+            self.rules.renamed(old, new)   # its rules follow it
         self.publish(old)
         self.publish(new)
         self._sync_socks()   # its new name's socket (the old one stays, for the Claude that still says it)
@@ -198,6 +204,8 @@ class SessionLifecycle:
             self._save_state()
             for pid in [k for k, p in self.pages.items() if p["session"] == name]:
                 self._drop_page(pid)
+        if self.rules is not None:
+            self.rules.forgotten(name)   # before a new session can take its name (and its rules)
         self.publish(name)
         self._sync_socks()
         return 200, "removed"

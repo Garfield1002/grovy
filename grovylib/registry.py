@@ -258,6 +258,9 @@ class Registry:
             c = caller.creator
             if c is None or c.rule is not None:
                 return "deny", "a rule without a creator can't do anything"
+            rs = getattr(store, "rules", None)   # (its handles too: only while it exists and isn't disabled)
+            if rs is None or not rs.authority_ok(caller.rule):
+                return "deny", f"rule {caller.rule} is gone or disabled"
             if c.is_user:
                 return "allow", f"rule {caller.rule}, made by you"
             as_creator = Caller(c.principal, c.session, c.cwd, c.claimed)

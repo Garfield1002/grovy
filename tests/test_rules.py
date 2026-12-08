@@ -2,7 +2,7 @@
 watches (map, filter, zip, every), grant conditions, notifications as a stream of records, rules, and consent bound
 to the versions an ask showed."""
 from _base import *  # noqa: F401,F403
-from grovylib import fns, grants, records, registry, rules, twig, watches
+from grovylib import fns, grants, objects, records, registry, rules, twig, watches
 
 U = registry.Caller.user()
 S = lambda name: registry.Caller("session", name)   # noqa: E731
@@ -37,6 +37,8 @@ def until(cond, timeout=5.0):
 class Case(StoreCase):
     def setUp(self):
         super().setUp()
+        if hasattr(fns, "_budgets"):
+            fns._budgets.clear()   # (a module-wide budget: each test starts with a full one)
         drop_grants()
         self.addCleanup(drop_grants)
 
@@ -109,7 +111,7 @@ class TestBoundary(Case):
     def test_the_schema_subset_knows_fn(self):
         from grovylib import schema
         schema.check_schema({"fn": {"input": {"type": "object"}}, "description": "d"})
-        for bad in ({"fn": {"input": 1}}, {"fn": {"x": {}}}, {"fn": {}, "type": "string"}):
+        for bad in ({"fn": {"input": 1}}, {"fn": {"x": {}}}, {"fn": {}, "type": "integer"}, {"fn": {}, "enum": ["x"]}):
             with self.assertRaises(ValueError):
                 schema.check_schema(bad)
 
@@ -246,6 +248,7 @@ class TestNotifications(Case):
         got = self.call("notification.list", {"from": 1}, S("a"))["records"]
         self.assertEqual([("text" in r) for r in got], [True, False, True])
         # survives a restart, numbering continues
+        self.store.notifications.flush()
         st2 = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
         self.assertEqual(st2.notifications.read(1)["next"], 4)
         st2._notify("a", "done", "again")
@@ -259,6 +262,7 @@ class TestNotifications(Case):
             log.read(2)
         self.assertEqual(c.exception.args[0], 8)
         self.assertEqual([r["i"] for r in log.read(8)["records"]], [7, 8, 9])
+        log.flush()
         self.assertEqual(len(records.RecordLog(log.path, keep=3).items), 3)
 
     def test_watch_says_more_came(self):
@@ -367,7 +371,7 @@ class TestRules(RulesCase):
     def test_a_loop_is_paused_by_its_causation_chain(self):
         r = self.new(watch={"cmd": "page.list", "map": "len(_)"},
                      fn='n => [{cmd: "page.new", args: {session: "a", name: "p" + str(n), html: "<p>"}}]',
-                     rate={"burst": 100, "every": 0.1})
+                     rate={"burst": 20, "every": 1})
         got = until(lambda: self.get(r["id"])["state"] == "paused", 10)
         self.assertTrue(got)
         g = self.get(r["id"])
@@ -408,7 +412,7 @@ class TestRules(RulesCase):
     def test_a_rule_made_by_a_session_notifies_you(self):
         r = self.new(S("a"), watch={"every": 3600}, fn="t => []", name="hourly")
         notes = self.call("notification.list", {"from": 1})["records"]
-        self.assertTrue(any("made a rule" in n["text"] and n["session"] == "a" for n in notes))
+        self.assertTrue(any("made this rule" in n["text"] and n["session"] == "a" for n in notes))
         # it is a's: b neither sees nor changes it; you see all
         self.assertEqual([x["id"] for x in self.call("rule.list", {}, S("a"))], [r["id"]])
         self.assertEqual(self.call("rule.list", {}, S("b")), [])
@@ -529,17 +533,304 @@ class TestConsentVersions(Case):
         self.assertEqual(out["error"].code, "conflict")
         self.assertIn(self.pid, self.store.pages)
 
-    def test_session_versions_move_with_its_state_under_the_lock(self):
-        at = self.call("session.get", {"session": "a"})["at"]
-        self.store.ingest("a", ev("Notification", message="x"))
-        self.assertEqual(self.call("session.get", {"session": "a"})["at"], at)   # no state change
+    def test_session_versions_move_when_it_stops_or_starts_under_the_lock(self):
         self.store.ingest("a", ev("SessionStart", source="startup", cwd="/a"))
+        at = self.call("session.get", {"session": "a"})["at"]
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="x"))   # idle -> working: not what an ask showed
+        self.store.ingest("a", ev("Stop", last_assistant_message="y"))
+        self.assertEqual(self.call("session.get", {"session": "a"})["at"], at)
+        self.store.ingest("a", ev("SessionEnd", reason="exit"))
         at2 = self.call("session.get", {"session": "a"})["at"]
         self.assertNotEqual(at2, at)
         self.assertEqual([s["at"] for s in self.call("session.list") if s["name"] == "a"], [at2])
         with self.store.lock:
             self.assertIsNotNone(self.store.objects.check_version(at, "session:a"))
             self.assertIsNone(self.store.objects.check_version(at2, "session:a"))
+
+
+# ------------------------------------------------------------------ review fixes (each failed before its fix)
+class TestReviewFixes(RulesCase):
+    ACT = 't => [{cmd: "test.send", args: {n: t}}]'
+
+    def registry_is(self, reg):
+        self.reg.stop()
+        self.reg = mock.patch.object(sessions, "registry", lambda: reg)
+        self.reg.start()
+
+    def test_an_older_snapshot_is_never_saved_over_a_newer_one(self):
+        r = self.new(watch={"every": 3600}, fn="t => []")
+        rule = self.rules.rules[r["id"]]
+        first = threading.Event()
+
+        class Slow:   # the first save is held up between its snapshot and its write (where the old code copied)
+            def __init__(self):
+                self.lock, self.n = threading.Lock(), 0
+
+            def __enter__(self):
+                self.n += 1
+                if self.n == 1:
+                    first.set()
+                    time.sleep(0.3)
+                self.lock.acquire()
+
+            def __exit__(self, *a):
+                self.lock.release()
+        self.rules.save_lock = Slow()
+        rule.intent = {"at": 1, "actions": [], "cause": [], "fp": None, "offset": None}
+        t = threading.Thread(target=self.rules._save)
+        t.start()
+        first.wait(2)
+        rule.intent = None   # completed meanwhile, and saved
+        self.rules._save()
+        t.join(5)
+        with open(self.rules.path) as f:
+            self.assertIsNone(json.load(f)[0]["intent"])
+
+    def test_a_rule_stops_acting_once_its_session_is_gone(self):
+        self.idle("a")
+        r = self.new(S("a"), watch={"every": 1}, fn=self.ACT, rate={"burst": 20, "every": 1})
+        until(lambda: self.ran)
+        with self.store.lock:
+            self.store.sessions.pop("a", None)
+        n = len(self.ran)
+        until(lambda: self.get(r["id"])["state"] == "disabled", 4)
+        time.sleep(1.2)
+        self.assertLessEqual(len(self.ran) - n, 1)   # (one already under way, at most)
+        self.assertEqual(self.get(r["id"])["state"], "disabled")
+
+    def test_a_new_session_with_the_same_name_doesnt_take_over_its_rules(self):
+        self.registry_is({"a": {"cwd": "/a", "created": 1}, "b": {"cwd": "/b", "created": 2}})
+        r = self.new(S("a"), watch={"every": 3600}, fn="t => []")
+        self.assertEqual([x["id"] for x in self.call("rule.list", {}, S("a"))], [r["id"]])
+        self.registry_is({"a": {"cwd": "/a", "created": 3}, "b": {"cwd": "/b", "created": 2}})   # another a
+        self.assertEqual(self.call("rule.list", {}, S("a")), [])
+        self.refuse("rule.set", {"rule": r["id"], "on": True}, S("a"), "not_found")
+
+    def test_rules_follow_a_renamed_session(self):
+        self.registry_is({"a": {"cwd": "/a", "created": 1}, "b": {"cwd": "/b", "created": 2}})
+        r = self.new(S("a"), watch={"every": 3600}, fn="t => []")
+        self.registry_is({"z": {"cwd": "/a", "created": 1, "aliases": ["a"]}, "b": {"cwd": "/b", "created": 2}})
+        self.assertEqual([x["id"] for x in self.call("rule.list", {}, S("z"))], [r["id"]])
+        self.call("rule.set", {"rule": r["id"], "on": False}, S("z"))
+
+    def test_an_unmapped_watch_rule_doesnt_fire_again_after_a_restart_or_resume(self):
+        self.idle("a")
+        r = self.new(watch={"cmd": "session.get", "args": {"session": "a"}},
+                     fn='s => s.session.state == "idle" ? [{cmd: "test.send", args: {n: 1}}] : []')
+        until(lambda: self.ran)
+        time.sleep(0.3)
+        self.restart()   # a new epoch: every `at` differs; session.get's `now` too
+        time.sleep(1.0)
+        self.call("rule.set", {"rule": r["id"], "on": False})
+        self.call("rule.set", {"rule": r["id"], "on": True})
+        time.sleep(1.0)
+        self.assertEqual(len(self.ran), 1)
+
+    def test_a_sessions_rules_cant_pause_yours(self):
+        for _ in range(3):
+            self.new(S("a"), stream="notification", fn='n => [{cmd: "test.send", args: {n: n.n}}]',
+                     rate={"burst": 20, "every": 1})
+        for i in range(25):
+            self.store._notify("b", "done", f"x{i}")
+        until(lambda: len(self.ran) >= 60, 10)
+        mine = self.new(watch={"every": 1}, fn='t => [{cmd: "test.send", args: {n: "mine"}}]')
+        until(lambda: any(x["n"] == "mine" for x in self.ran), 3)
+        self.assertEqual(self.get(mine["id"])["state"], "on")
+        self.assertTrue(any(x["n"] == "mine" for x in self.ran))
+
+    def test_rates_are_capped_and_a_sessions_resume_doesnt_refill(self):
+        self.refuse("rule.new", {"watch": {"every": 1}, "fn": "t => []", "rate": {"burst": 100}})
+        self.refuse("rule.new", {"watch": {"every": 1}, "fn": "t => []", "rate": {"every": 0.1}})
+        r = self.new(S("a"), watch={"every": 1}, fn=self.ACT, rate={"burst": 2, "every": 3600})
+        until(lambda: self.get(r["id"])["state"] == "paused", 5)
+        n = len(self.ran)
+        self.call("rule.set", {"rule": r["id"], "on": True}, S("a"))
+        until(lambda: self.get(r["id"])["state"] == "paused", 4)
+        self.assertEqual(len(self.ran), n)   # nothing left to spend
+
+    def test_a_rules_watches_count_against_its_creator(self):
+        subs = [self.store.objects.subscribe(S("a"), "session.list", {}) for _ in range(objects.SUBS_PER_CALLER)]
+        try:
+            self.refuse("rule.new", {"watch": {"cmd": "session.get", "args": {"session": "b"}}, "fn": "x => []"},
+                        S("a"), "unavailable")
+        finally:
+            for x in subs:
+                x.close()
+
+    def test_time_parts_count_and_specs_have_a_part_cap(self):
+        subs = [watches.subscribe(self.store, S("a"), spec={"every": 3600}) for _ in range(objects.SUBS_PER_CALLER)]
+        try:
+            with self.assertRaises(registry.CmdError) as c:
+                watches.subscribe(self.store, S("a"), "session.list", {})
+            self.assertEqual(c.exception.code, "unavailable")
+        finally:
+            for x in subs:
+                x.close()
+        big = {"zip": [{"zip": [{"every": 3600}] * 6} for _ in range(3)]}   # 18 parts
+        with self.assertRaises(registry.CmdError):
+            watches.subscribe(self.store, U, spec=big)
+
+    def test_a_sessions_twig_has_a_budget(self):
+        heavy = "s => range(0, 90000).len() > 0"   # ~90k fuel per session, two sessions
+        codes = []
+        for _ in range(12):
+            try:
+                self.call("session.list", {"where": heavy}, S("a"))
+                codes.append("ok")
+            except registry.CmdError as e:
+                codes.append(e.code)
+        self.assertIn("unavailable", codes)
+        for _ in range(3):
+            self.call("session.list", {"where": heavy})   # yours has none
+
+    def test_notices_about_a_sessions_rules_are_few_and_not_urgent(self):
+        for _ in range(3):
+            self.new(S("a"), watch={"every": 3600}, fn="t => []", name="URGENT click here")
+        notes = [n for n in self.store.notifications.read(1, 100)["records"] if "rule" in n.get("text", "")]
+        self.assertEqual(len(notes), 1)
+        self.assertNotEqual(notes[0]["kind"], "input")
+        self.assertNotIn("URGENT", notes[0]["text"])
+        for i in range(rules.MADE_PER_HOUR):
+            try:
+                x = self.new(S("b"), watch={"every": 3600}, fn="t => []")
+            except registry.CmdError as e:
+                self.assertEqual(e.code, "unavailable")
+                break
+            self.call("rule.remove", {"rule": x["id"]}, S("b"))
+        else:
+            self.refuse("rule.new", {"watch": {"every": 3600}, "fn": "t => []"}, S("b"), "unavailable")
+
+    def test_a_handle_a_rule_made_ends_with_the_rule(self):
+        r = self.new(S("a"), watch={"every": 3600}, fn='t => [{cmd: "stream.new", args: {text: "x"}}]')
+        until(lambda: self.log(r["id"], "run"))
+        sid = self.log(r["id"], "run")[0]["actions"][0]["result"]["id"]
+        self.store.objects.access(sid)
+        write_grants({"sessions": {"a": {"deny": ["stream.*"]}}})
+        with self.assertRaises(registry.CmdError):   # its creator's grants, not everyone's
+            self.store.objects.access(sid)
+        drop_grants()
+        self.store.objects.access(sid)
+        self.call("rule.remove", {"rule": r["id"]})
+        with self.assertRaises(registry.CmdError):   # and only while the rule exists
+            self.store.objects.access(sid)
+
+    def test_remove_during_a_run_leaves_no_log_behind(self):
+        r = self.new(watch={"every": 3600}, fn="t => []")
+        rule = self.rules.rules[r["id"]]
+        self.call("rule.remove", {"rule": r["id"]})
+        self.rules._log(rule, "run", actions=[])
+        getattr(rule.log, "flush", lambda: None)()
+        self.assertFalse(os.path.exists(os.path.join(self.rules.logdir, r["id"] + ".jsonl")))
+
+    def test_a_rule_that_couldnt_be_loaded_isnt_resumed_unchecked(self):
+        r = self.new(watch={"every": 3600}, fn="t => []")
+        self.stop(self.rules)
+        with open(self.rules.path) as f:
+            data = json.load(f)
+        data[0]["fn"] = "t =>"
+        data[0]["watch"] = {"every": 3600}
+        core.atomic_write_json(self.rules.path, data)
+        try:
+            os.unlink(os.path.join(self.rules.logdir, r["id"] + ".json"))
+        except OSError:
+            pass
+        self.start()
+        self.assertIn("can't be loaded", self.get(r["id"])["why"])
+        self.refuse("rule.set", {"rule": r["id"], "on": True}, U, "conflict")
+        self.assertEqual(self.get(r["id"])["state"], "paused")
+
+    def test_rules_json_stays_small(self):
+        big = "t => " + " + ".join(f'"{"x" * 500}"' for _ in range(60)) + " == \"\" ? [] : []"
+        self.new(watch={"every": 3600}, fn=big)
+        self.assertLess(os.path.getsize(self.rules.path), 4000)
+
+
+class TestReviewFixesOther(Case):
+    def test_consent_to_a_busy_session_survives_its_working_idle_flips(self):
+        ran = []
+        self.store.registry.define("test.stop", lambda c: ran.append(1) or "ok",
+                                   {"type": "object", "required": ["session"],
+                                    "properties": {"session": {"$ref": "grovy:session"}}})
+        write_grants({"ask": ["test.stop"]})
+        self.store.ingest("b", ev("SessionStart", source="startup", cwd="/b"))
+        out = {}
+
+        def run():
+            try:
+                out["r"] = self.call("test.stop", {"session": "b"}, registry.Caller("session", "a", wait=10))
+            except registry.CmdError as e:
+                out["e"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        a = until(lambda: self.store.asks())[0]
+        self.store.ingest("b", ev("UserPromptSubmit", prompt="x"))   # working
+        self.store.ingest("b", ev("Stop", last_assistant_message="y"))   # idle again
+        self.store.ask_answer(a["id"], "allow")
+        t.join(5)
+        self.assertEqual((out.get("r"), ran), ("ok", [1]), out.get("e"))
+
+    def test_an_if_version_given_never_replaces_the_approved_one(self):
+        self.store.publish_page("b", "rep", "", "<p>1</p>")
+        pid = next(iter(self.store.pages))
+        write_grants({"ask": ["page.remove"]})
+        orig = self.store.registry._changed
+
+        def changed_after(store_, versions):
+            got = orig(store_, versions)
+            self.store.publish_page("b", "rep", "", "<p>late</p>")
+            return got
+        out = {}
+        far = self.store.objects.epoch + ":" + str(10 ** 12)   # "not changed since" anything
+
+        def run():
+            try:
+                out["r"] = self.call("page.remove", {"page": "b/rep", "if_version": far},
+                                     registry.Caller("session", "a", wait=10))
+            except registry.CmdError as e:
+                out["e"] = e
+        with mock.patch.object(self.store.registry, "_changed", changed_after):
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            a = until(lambda: self.store.asks())[0]
+            self.store.ask_answer(a["id"], "allow")
+            t.join(5)
+        self.assertEqual(out["e"].code, "conflict")
+        self.assertIn(pid, self.store.pages)
+
+    def test_notifications_are_written_off_the_callers_thread(self):
+        seen = []
+        real = os.open
+
+        def spy(path, *a, **k):
+            if str(path).endswith("notifications.jsonl"):
+                seen.append(threading.current_thread())
+            return real(path, *a, **k)
+        with mock.patch.object(records.os, "open", spy):
+            with self.store.lock:
+                self.store._notify("a", "done", "x")
+            self.store.notifications.flush()
+        self.assertTrue(seen)
+        self.assertNotIn(threading.current_thread(), seen)
+
+    def test_a_list_literal_is_source_not_core(self):
+        import grovyd
+        from grovylib import cmdcli
+        self.assertEqual(cmdcli.coerce({"fn": {}}, '["a"]', "map"), '["a"]')
+        self.assertEqual(grovyd._fn_param('["a"]'), '["a"]')
+        self.assertEqual(grovyd._fn_param('["twig", 1, true]'), ["twig", 1, True])
+
+    def test_a_function_argument_reads_as_text(self):
+        from grovylib import schema
+        s = fns.fn_schema({"type": "object"})
+        self.assertIn("string", s["type"])
+        schema.check_schema(s)
+        self.assertEqual(schema.validate({"type": "object", "properties": {"w": s}}, {"w": "_.a"})["w"][0], "twig")
+
+    def test_a_denial_doesnt_show_the_conditions_text(self):
+        write_grants({"deny": [{"rule": "session.list", "when": '_.caller.session != "secret-word"'}]})
+        e = self.refuse("session.list", {}, S("a"), "denied")
+        self.assertNotIn("secret-word", e.message)
+        self.assertIn("condition", e.message)
 
 
 class TestRulesPage(unittest.TestCase):

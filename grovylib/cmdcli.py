@@ -60,11 +60,13 @@ def coerce(sch, raw, field, files=()):
     sch = sch if isinstance(sch, dict) else {}
     if "fn" in sch:   # a twig function: source text, or its core as JSON (an array); @FILE reads either
         text, _ = _read_at(raw, allowed=True)
-        if text.lstrip().startswith("["):
+        if text.lstrip().startswith("["):   # core only as ["twig", ...]: `["a"]` and `[_.a, _.b]` are source
             try:
-                return json.loads(text)
+                v = json.loads(text)
+                if isinstance(v, list) and v[:1] == ["twig"]:
+                    return v
             except ValueError:
-                pass   # source that starts with a list: `[_.a, _.b]`
+                pass
         return text
     t = sch.get("type")
     if "$ref" in sch:

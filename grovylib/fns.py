@@ -11,6 +11,8 @@ in the daemon, with a fuel budget for what it is used for, never under Store.loc
 failure is an {"$err": ...} value, never an exception.
 """
 import json
+import threading
+import time
 
 from . import schema, twig
 
@@ -19,6 +21,80 @@ FUEL_WATCH = 100_000      # a watch's map/filter, per change
 FUEL_RULE = 100_000       # a rule's function, per run
 FUEL_CONDITION = 10_000   # a grant condition, per decision (it runs on every call it applies to)
 CORE_MAX = 256 * 1024     # bytes of JSON in a core given as an argument (source is at most twig.MAX_SOURCE)
+# Every principal but you (a session, a program on this computer, and a rule as its creator) has one fuel budget for
+# all the twig it makes grovy run (where, watch map/filter, rule functions): BUDGET_RATE a second, up to
+# BUDGET_BURST at once. Spent: its functions give Err "budget" (a where call: unavailable) until it refills.
+BUDGET_RATE, BUDGET_BURST = 500_000, 1_000_000
+_budgets = {}
+_budget_lock = threading.Lock()
+
+
+def budget_key(caller):
+    """Whose budget `caller`'s twig is charged to: None for you and grovy itself (no budget)."""
+    if caller is None:
+        return None
+    if getattr(caller, "rule", None) is not None:
+        return budget_key(caller.creator) if caller.creator is not None else "rule:" + str(caller.rule)
+    if caller.principal in ("user", "grovy"):
+        return None
+    return json.dumps([caller.principal, caller.session])
+
+
+def _available(key):
+    if key is None:
+        return None
+    with _budget_lock:
+        tokens, at = _budgets.get(key, (BUDGET_BURST, time.monotonic()))
+        now = time.monotonic()
+        tokens = min(BUDGET_BURST, tokens + (now - at) * BUDGET_RATE)
+        _budgets[key] = (tokens, now)
+        return tokens
+
+
+def _charge(key, used):
+    if key is None or not used:
+        return
+    with _budget_lock:
+        tokens, at = _budgets.get(key, (BUDGET_BURST, time.monotonic()))
+        _budgets[key] = (tokens - used, at)
+
+
+BUDGET_ERR = {"$err": {"code": "budget", "message": "this caller's twig budget is used up for now: try again "
+                                                    "in a moment"}}
+
+
+def run_as(key, core, input, env, fuel):   # noqa: A002
+    """twig.run, charged to budget `key` (None: no budget), with at most what is left of it."""
+    have = _available(key)
+    capped = False
+    if have is not None:
+        if have < 1:
+            return dict(BUDGET_ERR)
+        capped = have < fuel
+        fuel = int(min(fuel, have))
+    stats = {}
+    out = twig.run(core, input, env, fuel, stats)
+    _charge(key, twig.fuel_used(stats, fuel))
+    if capped and is_err(out) and out["$err"]["code"] == "fuel":   # out of the budget, not of its own fuel
+        return dict(BUDGET_ERR)
+    return out
+
+
+def as_core(text):
+    """A function given as text (CLI word, query parameter): its core when it is a JSON ["twig", ...] array, else
+    the text itself (source, even one that starts with a list: `["a"]`, `[_.a, _.b]`)."""
+    if isinstance(text, str) and text.lstrip().startswith("["):
+        try:
+            v = json.loads(text)
+        except ValueError:
+            return text
+        if isinstance(v, list) and v[:1] == ["twig"]:
+            return v
+    return text
+
+
+class BudgetError(ValueError):
+    """The caller's twig budget is spent (unavailable, for a moment)."""
 
 
 class FnError(schema.SchemaError):
@@ -76,9 +152,10 @@ def text(core):
             return json.dumps(core)
 
 
-def run(core, input, env=None, fuel=FUEL_WATCH):   # noqa: A002
-    """Apply a function core to one input: its JSON result ({"$err": ...} for a failure). Never raises."""
-    return twig.run(core, input, env, fuel)
+def run(core, input, env=None, fuel=FUEL_WATCH, who=None):   # noqa: A002
+    """Apply a function core to one input: its JSON result ({"$err": ...} for a failure). Never raises. `who`: the
+    budget it is charged to (budget_key)."""
+    return run_as(who, core, input, env, fuel)
 
 
 def is_err(v):
@@ -106,21 +183,23 @@ def _map_core(core):
     return ["twig", core[1], ["fn", ["$xs"], ["call", "map", "$xs", core[2]]]]
 
 
-def map_all(core, items, fuel):
+def map_all(core, items, fuel, who=None):
     """[f(x) for x in items] in one run with `fuel` for all of them; raises ValueError(why) on a fatal failure."""
-    got = twig.run(_map_core(core), items, None, fuel)
+    got = run_as(who, _map_core(core), items, None, fuel)
+    if is_err(got) and got["$err"]["code"] == "budget":
+        raise BudgetError(got["$err"]["message"])
     if not isinstance(got, list):
         raise ValueError(describe(got))
     return got
 
 
-def apply_list(items, where=None, sort_by=None, label=None, fuel=FUEL_WHERE):
+def apply_list(items, where=None, sort_by=None, label=None, fuel=FUEL_WHERE, who=None):
     """A command's list filtered by `where` (Fn<item, Bool>) and ordered by `sort_by` (Fn<item, Number|String>).
     A condition that isn't true or false for some item (an Err, an Unknown, a missing field) is an error for the
     whole call, never a guess: default it with `??`. Raises ValueError(message)."""
     label = label or (lambda x: "")
     if where is not None:
-        got = map_all(where, items, fuel)
+        got = map_all(where, items, fuel, who)
         keep = []
         for x, ok in zip(items, got):
             if not isinstance(ok, bool):
@@ -131,7 +210,7 @@ def apply_list(items, where=None, sort_by=None, label=None, fuel=FUEL_WHERE):
                 keep.append(x)
         items = keep
     if sort_by is not None and items:
-        keys = map_all(sort_by, items, fuel)
+        keys = map_all(sort_by, items, fuel, who)
         kinds = {("n" if isinstance(k, (int, float)) and not isinstance(k, bool) else "s" if isinstance(k, str)
                   else "?") for k in keys}
         if "?" in kinds or len(kinds) > 1:
@@ -145,7 +224,7 @@ def apply_list(items, where=None, sort_by=None, label=None, fuel=FUEL_WHERE):
 
 def fn_schema(input=None, env=None, doc=""):   # noqa: A002
     """The schema of a function argument: Fn<input, _>."""
-    s = {"fn": {}}
+    s = {"fn": {}, "type": ["string", "array"]}   # source text, or core: what a form or the CLI sees
     if input is not None:
         s["fn"]["input"] = input
     if env is not None:

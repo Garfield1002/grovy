@@ -16,7 +16,8 @@ bug at start-up, not a silently ignored constraint).
     oneOf            the one union form: a TAGGED union, each branch an object whose `tag` property is a const
     $ref             only to a named domain type, "grovy:session" or "PLUGIN:NAME" (see registry.DomainType), alone
                      (with documentation and a default at most): the domain type has its own schema
-    fn               a function: {"fn": {"input": SCHEMA, "env": SCHEMA}} (both optional), alone like $ref. The value is
+    fn               a function: {"fn": {"input": SCHEMA, "env": SCHEMA}} (both optional), alone like $ref but for a
+                     `type` of string and/or array (what a form or the CLI should offer: source text). The value is
                      twig source (a string) or core (an array), compiled and checked against `input` at the boundary
                      (grovylib/fns.py); the command gets the core
 
@@ -104,7 +105,10 @@ def check_schema(s, path="schema", refs=None):
         f = s["fn"]
         if not isinstance(f, dict) or set(f) - {"input", "env"}:
             raise ValueError(f"{path}.fn: an object with input and env schemas (both optional)")
-        mixed = set(s) - {"fn", "description", "title", "examples"}
+        mixed = set(s) - {"fn", "description", "title", "examples", "type"}
+        t = s.get("type")
+        if t is not None and not set(t if isinstance(t, list) else [t]) <= {"string", "array"}:
+            mixed.add("type (a function's is string or array)")
         if mixed:
             raise ValueError(f"{path}: fn stands alone (a function is source text or core), not with "
                              + ", ".join(sorted(mixed)))
@@ -261,7 +265,7 @@ def type_label(s):
     if "$ref" in s:
         return s["$ref"].split(":", 1)[1] if s["$ref"].startswith("grovy:") else s["$ref"]
     if "fn" in s:
-        return "function (twig)"
+        return "twig (text)"
     if "enum" in s:
         return " | ".join(json.dumps(e) for e in s["enum"])
     if "oneOf" in s:

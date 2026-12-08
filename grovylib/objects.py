@@ -109,11 +109,16 @@ def handle_id(v):
 
 
 def caller_json(c):
-    return {"principal": c.principal, "session": c.session, "cwd": c.cwd}
+    d = {"principal": c.principal, "session": c.session, "cwd": c.cwd}
+    if getattr(c, "rule", None) is not None:   # a rule's handle: its creator's authority, and only while it exists
+        d["rule"], d["creator"] = c.rule, caller_json(c.creator) if c.creator is not None else None
+    return d
 
 
 def caller_from(d):
     d = d if isinstance(d, dict) else {}
+    if d.get("rule") is not None:
+        return registry.Caller.for_rule(str(d["rule"]), caller_from(d["creator"]) if d.get("creator") else None)
     return registry.Caller(str(d.get("principal") or "unknown"), d.get("session"), d.get("cwd"))
 
 
@@ -343,12 +348,8 @@ class Subscription:
     def close(self):
         o = self.objs
         with o.cond:
-            for k in (self.counted or []) if not self.closed else []:
-                left = o.sub_count.get(k, 1) - 1
-                if left > 0:
-                    o.sub_count[k] = left
-                else:
-                    o.sub_count.pop(k, None)
+            if not self.closed:
+                o._uncount(self)
             self.closed = True
             self.target.subs.discard(self)
             if isinstance(self.target, Derived) and not self.target.subs:
@@ -504,6 +505,9 @@ class Objects:
         """What a watch counts against: a session's (or plugin's) own key; a session-less socket caller (your
         terminal, a script outside grovy: all "local") its connection's, plus one ceiling for all of them, so a
         runaway script can't lock your terminal's watches out."""
+        if caller is not None and getattr(caller, "rule", None) is not None:   # a rule's: its creator's caps
+            return Objects._count_keys(caller.creator, None) if caller.creator is not None else \
+                [(_caller_key(caller), SUBS_PER_CALLER)]
         if caller is None or caller.is_user:
             return []
         if caller.principal == "local":
@@ -514,6 +518,25 @@ class Objects:
         for k, cap in self._count_keys(caller, client):
             if self.sub_count.get(k, 0) >= cap:
                 raise CmdError("unavailable", f"too many watches open ({cap}): close some first")
+
+    def _uncount(self, sub):
+        """Under cond: give back what `sub` counted against (once)."""
+        for k in sub.counted or []:
+            left = self.sub_count.get(k, 1) - 1
+            if left > 0:
+                self.sub_count[k] = left
+            else:
+                self.sub_count.pop(k, None)
+        sub.counted = []
+
+    def count_part(self, caller, sub):
+        """A watch part that isn't an object here (watches.TimeSub): counted against the caller's caps too."""
+        with self.cond:
+            self._count(caller, sub)
+
+    def uncount_part(self, sub):
+        with self.cond:
+            self._uncount(sub)
 
     def _count(self, caller, sub):
         """Under cond: count `sub` against its caller's caps (the user's are capped per client instead)."""
@@ -541,7 +564,10 @@ class Objects:
         value = {"result": reg.call(self.store, name, args, caller, info=info, ask=False)}   # raises: nothing to watch
         h = _change_hash(value, cmd.volatile)
         rargs, resources = info.get("args") or {}, info.get("resources") or []
-        independent = bool(getattr(cmd, "caller_independent", False))
+        # A function argument (where, sort_by) is the caller's own work: computed (and charged) as that caller
+        independent = bool(getattr(cmd, "caller_independent", False)) and not any(
+            isinstance(p, dict) and "fn" in p and rargs.get(k) is not None
+            for k, p in ((cmd.args or {}).get("properties") or {}).items())
         key = (name, _hash(rargs), "*" if independent else _caller_key(caller))
 
         def check():

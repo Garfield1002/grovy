@@ -104,8 +104,8 @@ class Rule:
         if self.resource is not None and not self.resource.strip():
             raise GrantsError(f"rule {text!r}: empty resource")
         self._rx = re.compile(_glob(self.resource) + r"\Z") if self.resource is not None else None
-        if self.when is not None:
-            self.text += " when " + self.when_text[:200]
+        if self.when is not None:   # (never the condition's text: a denial is shown to the caller)
+            self.text += " (with a condition)"
 
     def applies(self, kind, ctx):
         """A rule's condition, fail-closed: an allow rule applies only on exactly true; an ask or deny rule unless
@@ -146,6 +146,9 @@ def parse(obj, where):
         if not isinstance(v, list):
             raise GrantsError(f"{where}.{k}: a list of rules")
         out[k] = [Rule(r) for r in v]
+        for i, r in enumerate(out[k]):
+            if r.when is not None:
+                r.text = r.text.replace(" (with a condition)", f" (with a condition: {where}.{k}[{i}])")
     d = obj.get("defaults", True)
     if not isinstance(d, bool):
         raise GrantsError(f"{where}.defaults: true or false")

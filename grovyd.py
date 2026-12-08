@@ -295,12 +295,8 @@ def _fn_param(text):
     """A twig function from a query parameter: its core (a JSON array) or source."""
     if not text:
         return None
-    if text.lstrip().startswith("["):
-        try:
-            return json.loads(text)
-        except ValueError:
-            pass   # source that starts with a list
-    return text
+    from grovylib import fns
+    return fns.as_core(text)   # a ["twig", ...] array is core; anything else is source
 
 
 SLOT_WAIT = 60   # seconds a connection over a socket's cap waits for a free slot (hooks are never dropped for load)
@@ -1694,6 +1690,7 @@ def serve(bind, port):
         st.refuse_asks()   # consent never survives a restart: whoever waits is told no
         if st.rules is not None:
             st.rules.stop()
+        st.notifications.flush(2)
         st.socks.close_all()
         sock.server_close()
         try:
