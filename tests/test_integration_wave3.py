@@ -18,5 +18,23 @@ class TestNotForwarded(StoreCase):
         self.assertEqual(decision, "allow")
 
 
+
+class TestHubSide(StoreCase):
+    def test_prompt_ids_route_by_machine(self):
+        from grovylib import peercmds
+        self.assertIn("grovy:prompt", peercmds.ROUTED)
+
+    def test_the_hub_refuses_what_the_peer_always_refuses_before_asking(self):
+        from grovylib import peercmds
+        src = open(os.path.join(ROOT, "grovylib", "peercmds.py")).read()
+        i = src.index("def forward(")
+        j = src.index("typed_deny(reg, store, caller, name, args, resources)", i)
+        self.assertIn("grants.NOT_FORWARDED", src[i:j])   # checked before any grant decision or ask
+
+    def test_the_hint_names_only_nouns_claude_can_use(self):
+        with open(os.path.join(ROOT, "grovyd.py")) as f:
+            self.assertIn("if not st.registry.get(n).user_only", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

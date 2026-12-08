@@ -34,7 +34,7 @@ from . import core, grants, objects, peers, registry
 from .registry import CmdError
 
 HEADER = "X-Grovy-Principal"
-ROUTED = frozenset({"grovy:session", "grovy:page"})   # domain types whose values say their machine (MACHINE:...)
+ROUTED = frozenset({"grovy:session", "grovy:page", "grovy:prompt"})   # domain types whose values say their machine
 HUB_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}")
 PRINCIPAL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}(@[A-Za-z][A-Za-z0-9_.:-]{0,159})?")
 PROXY_MAX = 10000          # hub handles standing for peers' handles, at most (the oldest go first)
@@ -378,6 +378,9 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
         raise CmdError("invalid", "a command's name: noun.verb")
     if not caller.is_user and ((cmd is not None and cmd.user_only) or name in grants.NEVER):
         raise CmdError("denied", f"{name} is yours alone: it can only be run from the phone")
+    if not caller.is_user and name in grants.NOT_FORWARDED:   # the peer always refuses it: never ask the user first
+        raise CmdError("denied", f"{name} can't be called on another machine (it would start, drive or act there later "
+                                 "on its own): only you can, from the phone")
     if args is not None and not isinstance(args, dict):
         raise CmdError("invalid", f"{name}: arguments are one JSON object of named fields")
     for px in used:

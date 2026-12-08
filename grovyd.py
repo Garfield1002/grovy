@@ -1804,7 +1804,8 @@ def serve(bind, port):
             print(f"grovyd: plugins failed to load: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             st.plugins = plugins.Plugins(st, folder="/nonexistent")
         try:   # the nouns the SessionStart hint names (claude.session_hint, read by the hooks from this file)
-            claude.save_hint_nouns(st.registry.names())
+            claude.save_hint_nouns([n for n in st.registry.names()   # nouns Claude can use: not only user-only ones
+                                    if not st.registry.get(n).user_only])
         except Exception as e:
             print(f"grovyd: hint nouns not saved: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 

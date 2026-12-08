@@ -1757,8 +1757,9 @@ apart while both exist.
   counts as `local`, not as its session, so that session's own deny rules don't bind it (grants.json's top-level ones
   do). The older CLI verbs `grovy new/kill/resume/rename/forget` run the commands (phase 7c), but act on tmux and
   sessions.json directly when grovyd isn't running (or a session can make it look so by pointing `GROVY_STATE_DIR`
-  elsewhere), and a `--strict` session that is allowed `session.new` can still start an unrestricted one (the
-  new session's grants are what the call gives: delegation, handing on at most what you have, comes later). These
+  elsewhere, though the pidfile check (`$STATE/grovyd.pid`) catches the same-folder spellings). A session started
+  by another carries its starter's grants (its own and grants.json's sections for it) as narrowing layers, so it
+  never gets more than its starter had; full delegation (handing on a chosen subset) comes later. These
   rules stop accidents and prompt injection going through grovy's commands, not code running as you (Claude Code's
   own permission prompts are that boundary). A container that mounts only the session's own socket (tups, later)
   enforces them.
@@ -2069,7 +2070,7 @@ multiplexer.
   `"peers"` section for `HUB` and then for `HUB/PRINCIPAL` (`"defaults": false` drops the allow-all as anywhere); a
   rule (`rule:ID@CREATOR`) is decided twice, with its own sections and with its creator's (`HUB/CREATOR`), the
   stricter winning; never a user-only or `NEVER` command, nor what would act later on its behalf
-  (`grants.NOT_FORWARDED`: `rule.new`, `rule.set`); never an ask (`registry._clear`: the phone the caller watches
+  (`grants.NOT_FORWARDED`: `rule.new`, `rule.set`, `session.new/resume/restart/rename`, `prompt.send`, `prompt.side.send`); never an ask (`registry._clear`: the phone the caller watches
   isn't the peer's), so `ask` is `denied` there; no `self`; `session.get` gives it the limited view. A call a hub
   forwarded is never forwarded on (`denied`), nor one made on such a caller's authority (`peercmds.forwarded` follows
   a rule's creator). **Fail closed against an older peer**: every forwarded call, the user's included,
@@ -2107,9 +2108,7 @@ multiplexer.
   `command.list` with `machine`, `grovy help --machine pc`. Completion with `machine` (or a `pc:` prefix) asks the
   peer (3 s), prefixing what names a session or page.
 
-**When 7c is merged:** any command it adds that starts a session or schedules later work (`session.new`, `project.*`,
-`issue.*`, ...) must be `user_only` or in `grants.NOT_FORWARDED`: a forwarded caller otherwise gets the peer's
-default grants for it, and what it starts acts there after the call.
+**Since 7c is merged:** the session and prompt commands that start or drive a Claude (`session.new/resume/restart/rename`, `prompt.send`, `prompt.side.send`) are in `grants.NOT_FORWARDED`, and refused on the hub already (before any ask: the peer would always refuse them); `project.*` and `issue.*` are `user_only`. Prompt ids (`grovy:prompt`) route by their `MACHINE:` prefix like sessions and pages.
 
 **Limitations (7a).** Every forwarded call waits for the peer on the caller's thread, and one that isn't the user's
 costs a second round trip (the resolve). A hub handle is lost when the hub restarts (the peer's handle isn't). Arguments are checked by the peer,
