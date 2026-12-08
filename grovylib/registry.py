@@ -92,12 +92,13 @@ class Call:
 
 class Command:
     def __init__(self, name, fn, args=None, doc="", returns=None, read=False, destructive=False, user_only=False,
-                 columns=None, positional=None, owner="grovy"):
+                 columns=None, positional=None, files=None, owner="grovy"):
         self.name, self.fn, self.doc, self.owner = name, fn, doc, owner
         self.args = args if args is not None else {}
         self.returns = returns
         self.read, self.destructive, self.user_only = bool(read), bool(destructive), bool(user_only)
         self.columns = list(columns or [])
+        self.files = list(files or [])   # text arguments the CLI may read from a file (--html @page.html)
         # The CLI's positional arguments, in order (default: the required ones, in the order the schema lists them).
         props = self.args.get("properties") or {}
         req = self.args.get("required") or []
@@ -115,6 +116,8 @@ class Command:
             d["returns"] = self.returns
         if self.columns:
             d["columns"] = self.columns
+        if self.files:
+            d["files"] = self.files
         return d
 
 
@@ -142,7 +145,7 @@ class Registry:
             raise ValueError(f"command name {name!r}: lowercase noun.verb, e.g. session.stop")
         if not callable(fn):
             raise ValueError(f"{name}: needs a function")
-        args = {"type": "object", "properties": {}} if args is None else args
+        args = {"type": "object", "properties": {}, "additionalProperties": False} if args is None else args
         if not isinstance(args, dict) or args.get("type") != "object":
             raise ValueError(f"{name}: args is an object schema")
         schema.check_schema(args, f"{name}.args")
@@ -150,9 +153,9 @@ class Registry:
             schema.check_schema(meta["returns"], f"{name}.returns")
         cmd = Command(name, fn, args, **meta)
         props = args.get("properties") or {}
-        for p in cmd.positional:
+        for p in cmd.positional + cmd.files:
             if p not in props:
-                raise ValueError(f"{name}: positional {p!r} is not an argument")
+                raise ValueError(f"{name}: {p!r} is not an argument")
         with self.lock:
             if name in self.commands:
                 raise ValueError(f"{name}: already defined")
@@ -203,7 +206,14 @@ class Registry:
             if t is None:
                 raise CmdError("failed", f"{name}: unknown domain type {ref}")
             value = schema.validate(t.schema, value, path)
-            return t.resolve(value, c, path) if t.resolve else value
+            if not t.resolve:
+                return value
+            try:
+                return t.resolve(value, c, path)
+            except (CmdError, schema.SchemaError):
+                raise
+            except Exception as e:   # a bug in a resolver (a plugin's, later) fails this call, never the transport
+                raise CmdError("failed", f"{name}: resolving {path or ref} failed: {type(e).__name__}: {e}")
         try:
             c.args = schema.validate(cmd.args, args, "", resolve)
         except schema.SchemaError as e:

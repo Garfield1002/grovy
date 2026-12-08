@@ -28,7 +28,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, newproject, notify, oom, pages, peers, plugins, projects, registry, terminal, tls, tmuxctl, update
+from grovylib import appearance, claude, client, commands, core, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, terminal, tls, tmuxctl, update
 from grovylib.store import Store
 
 
@@ -94,9 +94,10 @@ class SockHandler(socketserver.StreamRequestHandler):
             if op == "publish":
                 code, res = store.publish_page(session, msg.get("name"), msg.get("title"), msg.get("html"))
                 if code == 200:
+                    res = corecmds.public_page(res)
                     res["url"] = (self.server.url or "").rstrip("/") + "/p/" + res["id"]
-            elif op == "ls":
-                code, res = 200, store.list_pages(session or None)
+            elif op == "ls":   # whether each is shared, never its link's secret: only the phone shares
+                code, res = 200, [corecmds.public_page(p) for p in store.list_pages(session or None)]
             elif op == "rm":   # sharing is deliberately not here: only the phone (a person) can share a page
                 pid = next((p["id"] for p in store.list_pages(session) if p["name"] == msg.get("name")), None)
                 code, res = store.delete_page(pid, session) if pid else (404, "no such page in this session")

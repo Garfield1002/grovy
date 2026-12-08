@@ -24,6 +24,17 @@ class CommandError(Exception):
         return self.EXIT.get(self.code, 1)
 
 
+TIMEOUT_MAX = 7 * 24 * 3600
+
+
+def check_timeout(t):
+    """A wait the caller picked: a finite number of seconds, more than 0 (a week at most)."""
+    import math
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or not 0 < t <= TIMEOUT_MAX:
+        raise CommandError("invalid", f"timeout: a number of seconds, more than 0 and at most {TIMEOUT_MAX}, not {t!r}")
+    return float(t)
+
+
 def _session():
     s = os.environ.get("GROVY_SESSION") or os.environ.get("CCS_SESSION")
     return s or None
@@ -57,7 +68,7 @@ def call(name, args=None, /, *, timeout=30.0, **kwargs):
     if args is not None and not isinstance(args, dict):
         raise TypeError("args: a dict of named arguments")
     args = dict(args or {}, **kwargs)
-    reply = request({"name": name, "args": args}, timeout=timeout)
+    reply = request({"name": name, "args": args}, timeout=check_timeout(timeout))
     err = reply.get("error")
     if isinstance(err, dict):
         raise CommandError(err.get("code") or "failed", err.get("message") or "", err.get("data"))

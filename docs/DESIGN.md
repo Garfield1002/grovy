@@ -1551,14 +1551,17 @@ the transports, and a first slice of commands. The older routes and CLI verbs st
 * **Results and errors.** A result is JSON; the frontends format it. Errors are
   `{"error": {"code", "message", "data"?}}` with `invalid` (400, exit 2), `not_found` (404, 3), `denied` (403, 4),
   `conflict` (409, 5), `unavailable` (503, 6), `failed` (500, 1). A Store method's `(status, result)` maps onto them
-  (`registry.unwrap`). An exception inside a command, or a result that isn't JSON, is `failed` for that call only.
+  (`registry.unwrap`). An exception inside a command or a domain type's resolver, or a result that isn't JSON, is
+  `failed` for that call only. A command defined without arguments refuses any (a typo never passes silently).
   `invalid` carries the argument schema (and the failing part), `not_found` near names: errors that teach.
 * **Who may call.** No grants yet. `user_only` commands need the user, and only an HTTP request with the login
   cookie (or bearer token) counts as the user. **A socket caller never does**: until sessions have sockets of their
   own (phase 2), a session's Bash and the user's terminal can't be told apart there. `GROVY_SESSION` in a socket
   request only says what `self` means. No core command is `user_only` yet (a test checks), so nothing a session
-  couldn't already do through the older CLI is exposed. Page sharing stays phone-only (`page.*` never returns a share
-  link's secret, only `shared: true/false`).
+  couldn't already do through the older CLI is exposed. Page sharing stays phone-only: neither `page.*` nor the older
+  socket `page ls`/`publish` returns a share link's secret, only `shared: true/false`. `session.get` of *another*
+  session from a socket caller leaves out its pending permissions (their tool inputs), queued prompts and side
+  questions: those are the phone's view; state, events and pages are what the older paths already showed.
 * **Transports.** HTTP: `GET /api/cmd` (every command and domain type, with schemas), `GET /api/cmd/NAME`,
   `POST /api/cmd/NAME` (body = the arguments; `{"result": ...}`), `GET /api/cmd-complete?type=&prefix=`. Socket:
   `{"type": "cmd", "name", "args", "session", "cwd"}` → `{"result"}` or `{"error"}`. Page: `grovy.call(name, args)`
@@ -1568,11 +1571,15 @@ the transports, and a first slice of commands. The older routes and CLI verbs st
   socket timeout is reported as "no answer within Ns", not as a dead daemon.
 * **CLI** (`grovylib/cmdcli.py`). `grovy NOUN VERB [args]` runs a command: positional arguments in the command's
   order, `--field VALUE` (typed by the schema: numbers, booleans with `--flag`/`--no-flag`, JSON for lists and
-  objects, text for strings and domain types), `--field @FILE` (`@-` stdin, `@@` a literal @), `--timeout`, `--json`
+  objects, text for strings, nullable text and domain types; a boolean `--flag` takes the next word only if it is
+  true/false/yes/no/on/off/1/0), `--field @FILE` (`@-` stdin, `@@` a literal @) for JSON-typed fields and for the
+  text fields a command lists in `files` (`page.new --html`; a `--title @notes` stays text), `--timeout` (finite,
+  0 < t ≤ a week, checked by `cmdclient.check_timeout` for every caller), `--json`
   (raw result on one line; an error as JSON on stdout too). `grovy call NAME '{json}'` and `grovy help [NOUN |
   NAME]`. `cli.main` asks the daemon (`command.get`, one round trip) only when the first word isn't one of the older
   subcommands, or for `page` with an operation other than `publish`/`rm`/`ls`; the older subcommands always win. With
-  grovyd down, an older subcommand's word falls back to its own usage error, anything else says grovyd isn't reachable.
+  grovyd down, only grovy's own nouns (`cmdcli.CORE_NOUNS`) say grovyd isn't reachable; any other word (a typo, an
+  older subcommand's operation, a plugin's noun) gets argparse's usage error.
 
 **Limitations (phase 1).** No grants, identities, watches, streams or twig yet; commands only on this machine; the
 older routes and CLI verbs are not yet aliases of the commands (they call the same Store methods); `page.new` over

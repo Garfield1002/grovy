@@ -14,7 +14,10 @@ bug at start-up, not a silently ignored constraint).
     default          filled in for a missing property
     description, title, examples                                                  documentation only
     oneOf            the one union form: a TAGGED union, each branch an object whose `tag` property is a const
-    $ref             only to a named domain type, "grovy:session" or "PLUGIN:NAME" (see registry.DomainType)
+    $ref             only to a named domain type, "grovy:session" or "PLUGIN:NAME" (see registry.DomainType), alone
+                     (with documentation and a default at most): the domain type has its own schema
+
+A const, default or enum value that could never validate against its own schema is refused too.
 
 No `pattern` (a plugin's regex is a ReDoS risk), no untagged unions, no `$ref` chains.
 """
@@ -55,10 +58,21 @@ def _json_type(v):
     return type(v).__name__
 
 
+def _norm(v):
+    """A value for JSON equality: true is not 1, 1 is 1.0, at every depth."""
+    if isinstance(v, bool) or v is None or isinstance(v, str):
+        return (type(v).__name__, v)
+    if isinstance(v, (int, float)):
+        return ("num", v)
+    if isinstance(v, list):
+        return ("list", tuple(_norm(x) for x in v))
+    if isinstance(v, dict):
+        return ("obj", tuple(sorted((k, _norm(x)) for k, x in v.items())))
+    return ("other", repr(v))
+
+
 def _same(a, b):
-    """JSON equality: True is not 1, 1 is 1.0."""
-    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True) if isinstance(a, (dict, list)) \
-        else (type(a) is bool) == (type(b) is bool) and a == b
+    return _norm(a) == _norm(b)
 
 
 def check_schema(s, path="schema", refs=None):
@@ -77,6 +91,10 @@ def check_schema(s, path="schema", refs=None):
     if "$ref" in s:
         if not isinstance(s["$ref"], str) or ":" not in s["$ref"]:
             raise ValueError(f"{path}.$ref: only a domain type such as 'grovy:session'")
+        mixed = set(s) - {"$ref", "description", "title", "examples", "default"}
+        if mixed:   # validate() checks only the domain type: anything beside it would be silently ignored
+            raise ValueError(f"{path}: $ref stands alone (the domain type has its own schema), not with "
+                             + ", ".join(sorted(mixed)))
         if refs is not None:
             refs.add(s["$ref"])
     if "enum" in s and (not isinstance(s["enum"], list) or not s["enum"]):
@@ -89,6 +107,8 @@ def check_schema(s, path="schema", refs=None):
             raise ValueError(f"{path}.{k}: a number")
     if "required" in s and (not isinstance(s["required"], list) or not all(isinstance(x, str) for x in s["required"])):
         raise ValueError(f"{path}.required: a list of names")
+    if "properties" in s and not isinstance(s["properties"], dict):
+        raise ValueError(f"{path}.properties: an object of name: schema")
     for k, sub in (s.get("properties") or {}).items():
         check_schema(sub, f"{path}.properties.{k}", refs)
     ap = s.get("additionalProperties")
@@ -111,8 +131,18 @@ def check_schema(s, path="schema", refs=None):
             if tag in seen:
                 raise ValueError(f"{path}.oneOf[{i}]: tag {tag!r} used twice")
             seen.add(tag)
-    if "default" in s:
-        validate(s, s["default"], f"{path}.default", resolve=None)
+    for k in ("const", "default"):   # a value that could never validate is a bug in the schema
+        if k in s:
+            try:
+                validate(s if k == "default" else {x: y for x, y in s.items() if x not in ("const", "default")},
+                         s[k], f"{path}.{k}", resolve=None)
+            except SchemaError as e:
+                raise ValueError(f"{path}.{k}: {e}")
+    for k in s.get("enum") or ():
+        try:
+            validate({x: y for x, y in s.items() if x not in ("enum", "default", "const")}, k, f"{path}.enum")
+        except SchemaError as e:
+            raise ValueError(f"{path}.enum: {e}")
 
 
 def validate(s, v, path="", resolve=None, _depth=0):

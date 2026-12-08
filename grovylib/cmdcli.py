@@ -14,7 +14,7 @@ import json
 import sys
 
 from . import tui
-from .cmdclient import CommandError, call, request
+from .cmdclient import CommandError, call, check_timeout, request
 
 
 def _fail(e, as_json):
@@ -28,10 +28,21 @@ def _fail(e, as_json):
     return e.exit_code
 
 
-def _read_at(v):
+BOOL_WORDS = {"true": True, "yes": True, "1": True, "on": True, "false": False, "no": False, "0": False, "off": False}
+# Nouns grovy itself defines: with grovyd down, `grovy session list` says so; any other unknown word gets argparse's
+# own "invalid choice" (a typo like `grovy kil t1` must not read as "grovyd is down").
+CORE_NOUNS = {"session", "page", "command"}
+
+
+def _prop(props, k):
+    s = props.get(k, {})
+    return s if isinstance(s, dict) else {}   # a property schema of `true` is "anything"
+
+
+def _read_at(v, allowed=True):
     if v.startswith("@@"):
         return v[1:], False
-    if v.startswith("@"):
+    if v.startswith("@") and allowed:
         path = v[1:]
         try:
             if path == "-":
@@ -43,20 +54,23 @@ def _read_at(v):
     return v, False
 
 
-def coerce(sch, raw, field):
-    """A command-line word as the value its schema wants."""
-    text, from_file = _read_at(raw)
-    t = sch.get("type") if isinstance(sch, dict) else None
-    if isinstance(sch, dict) and "$ref" in sch:
+def coerce(sch, raw, field, files=()):
+    """A command-line word as the value its schema wants. `@FILE` is read for JSON-typed fields, and for text only
+    where the command says so (`files`): a title of "@notes" must not quietly become the file notes."""
+    sch = sch if isinstance(sch, dict) else {}
+    t = sch.get("type")
+    if "$ref" in sch:
         t = "string"
-    if t == "string" or (t is None and isinstance(sch, dict) and all(isinstance(e, str) for e in sch.get("enum", [1]))):
+    if isinstance(t, list):   # nullable text is text
+        t = "string" if "string" in t else None
+    text_like = t == "string" or (t is None and "enum" in sch and all(isinstance(e, str) for e in sch["enum"]))
+    text, from_file = _read_at(raw, allowed=field in files or not text_like)
+    if text_like:
         return text
     if t == "boolean":
         low = text.strip().lower()
-        if low in ("true", "yes", "1", "on"):
-            return True
-        if low in ("false", "no", "0", "off"):
-            return False
+        if low in BOOL_WORDS:
+            return BOOL_WORDS[low]
         raise CommandError("invalid", f"--{field}: true or false, not {text!r}")
     if t in ("integer", "number") and not from_file:
         try:
@@ -75,6 +89,7 @@ def parse_args(desc, words):
     """(args dict, options) from the words after `grovy NOUN VERB`. Options: json, timeout."""
     props = (desc.get("args") or {}).get("properties") or {}
     positional = list(desc.get("positional") or [])
+    files = list(desc.get("files") or [])
     args, opts, i = {}, {"json": False, "timeout": 30.0}, 0
     while i < len(words):
         w = words[i]
@@ -82,36 +97,34 @@ def parse_args(desc, words):
             opts["json"] = True
         elif w == "--timeout":
             i += 1
-            try:
-                opts["timeout"] = float(words[i])
-                if opts["timeout"] <= 0:
-                    raise ValueError
-            except (IndexError, ValueError):
+            if i >= len(words):
                 raise CommandError("invalid", "--timeout: a number of seconds")
+            opts["timeout"] = timeout_arg(words[i])
         elif w == "--":
             for x in words[i + 1:]:
                 if not positional:
                     raise CommandError("invalid", f"unexpected {x!r}")
                 f = positional.pop(0)
-                args[f] = coerce(props.get(f, {}), x, f)
+                args[f] = coerce(_prop(props, f), x, f, files)
             break
         elif w.startswith("--") and len(w) > 2:
             key, eq, val = w[2:].partition("=")
             field = key.replace("-", "_")
-            if field not in props and field.startswith("no_") and props.get(field[3:], {}).get("type") == "boolean" and not eq:
+            if field not in props and field.startswith("no_") and _prop(props, field[3:]).get("type") == "boolean" and not eq:
                 args[field[3:]] = False
             elif field not in props:
                 raise CommandError("invalid", f"unknown option --{key}" + (": " + ", ".join("--" + k for k in props)
                                                                            if props else "") , {"name": desc["name"]})
-            elif not eq and props[field].get("type") == "boolean" and (i + 1 >= len(words) or words[i + 1].startswith("--")):
-                args[field] = True
+            elif not eq and _prop(props, field).get("type") == "boolean" and \
+                    (i + 1 >= len(words) or words[i + 1].strip().lower() not in BOOL_WORDS):
+                args[field] = True   # `--force t1`: the flag, then a positional (only true/false/yes/no... is its value)
             else:
                 if not eq:
                     i += 1
                     if i >= len(words):
                         raise CommandError("invalid", f"--{key} needs a value")
                     val = words[i]
-                args[field] = coerce(props[field], val, field)
+                args[field] = coerce(_prop(props, field), val, field, files)
                 if field in positional:
                     positional.remove(field)
         else:
@@ -120,9 +133,16 @@ def parse_args(desc, words):
             if not positional:
                 raise CommandError("invalid", f"unexpected {w!r}", {"name": desc["name"]})
             f = positional.pop(0)
-            args[f] = coerce(props.get(f, {}), w, f)
+            args[f] = coerce(_prop(props, f), w, f, files)
         i += 1
     return args, opts
+
+
+def timeout_arg(text):
+    try:
+        return check_timeout(float(text))
+    except ValueError:
+        raise CommandError("invalid", f"--timeout: a number of seconds, not {text!r}")
 
 
 def _cell(v):
@@ -183,7 +203,7 @@ def cmd_call(a):
             args = json.loads(text)
             if not isinstance(args, dict):
                 raise CommandError("invalid", "the arguments are one JSON object, e.g. '{\"session\": \"t1\"}'")
-        res = call(a.name, args, timeout=a.timeout)
+        res = call(a.name, args, timeout=timeout_arg(a.timeout))
     except ValueError as e:
         return _fail(CommandError("invalid", f"arguments: not JSON ({e})"), as_json)
     except CommandError as e:
@@ -202,6 +222,7 @@ def _usage(d):
     for k, s in props.items():
         if k in (d.get("positional") or []):
             continue
+        s = s if isinstance(s, dict) else {}
         opt = f"--{k} {type_label(s).upper()}" if s.get("type") != "boolean" else f"--{k}"
         words.append(opt if k in req else f"[{opt}]")
     return " ".join(words)
@@ -286,9 +307,9 @@ def dispatch(words, legacy):
         return None
     try:
         got = lookup(words)
-    except CommandError as e:   # grovyd can't be asked: for an older subcommand's word (grovy page share), its own
-        # usage error says more; for anything else, say grovyd is down rather than "invalid choice"
-        if words[0] not in legacy and len(words) >= 2 and not words[1].startswith("-"):
+    except CommandError as e:   # grovyd can't be asked: for one of grovy's own nouns say so; for anything else
+        # (an older subcommand's word, a typo, a plugin's noun) argparse's own usage error says more
+        if words[0] in CORE_NOUNS and len(words) >= 2 and not words[1].startswith("-"):
             return _fail(e, "--json" in words)
         return None
     if got:

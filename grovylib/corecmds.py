@@ -63,7 +63,7 @@ def _resolve_page(value, call, path):
     return pid
 
 
-def _public_page(p):
+def public_page(p):
     """A page as callers see it: whether it is shared, never its share link's secret (only the phone shares)."""
     p = dict(p)
     p["shared"] = bool(p.pop("share", None))
@@ -79,6 +79,11 @@ def session_get(call):
     d = call.store.detail(call.args["session"])
     if d is None:
         raise CmdError("not_found", f"no session {call.args['session']!r}")
+    if not call.caller.is_user and call.args["session"] != call.caller.session:
+        # Another session's waiting permission requests (tool inputs), queued prompts and side questions: the phone
+        # shows them to you; a session asking about a sibling gets its state and events, as the older paths allowed.
+        for k in ("permissions", "prompts", "side"):
+            d.pop(k, None)
     for p in (d.get("pages") or {}).values():
         p["shared"] = bool(p.pop("share", None))
     return d
@@ -98,7 +103,7 @@ def session_rename(call):
 
 
 def page_list(call):
-    return [_public_page(p) for p in call.store.list_pages(call.args.get("session"))]
+    return [public_page(p) for p in call.store.list_pages(call.args.get("session"))]
 
 
 def page_get(call):
@@ -107,12 +112,12 @@ def page_get(call):
         p = dict(p) if p else None
     if p is None:
         raise CmdError("not_found", "no such page")
-    return _public_page(p)
+    return public_page(p)
 
 
 def page_new(call):
     a = call.args
-    return _public_page(unwrap(*call.store.publish_page(a["session"], a["name"], a.get("title"), a["html"])))
+    return public_page(unwrap(*call.store.publish_page(a["session"], a["name"], a.get("title"), a["html"])))
 
 
 def page_remove(call):
@@ -154,7 +159,8 @@ def build(reg):
     reg.define("session.list", session_list, read=True, columns=["name", "state", "cwd"],
                doc="This machine's sessions: name, state, folder, and what the phone shows for each.")
     reg.define("session.get", session_get, one(), read=True,
-               doc="One session in detail: its state, recent events, pending permissions and prompts, pages.")
+               doc="One session in detail: its state, recent events, pages, and (for you, or a session asking about "
+                   "itself) its pending permissions, queued prompts and side questions.")
     reg.define("session.stop", session_stop, one(), destructive=True,
                doc="Stop a session: Claude exits; the conversation can be resumed later (session.resume).")
     reg.define("session.resume", session_resume, one(),
@@ -174,7 +180,7 @@ def build(reg):
                             "description": "letters, digits, '.', '-', '_'; the same name makes a new version"},
                    "title": {"type": "string", "maxLength": 200},
                    "html": {"type": "string", "description": "a self-contained HTML page"}}},
-               positional=["session", "name"],
+               positional=["session", "name"], files=["html"],
                doc="Publish an HTML page for the phone (a new version if the name exists). Only the user can share it.")
     reg.define("page.remove", page_remove, {"type": "object", "required": ["page"], "properties": {"page": PAGE}},
                destructive=True, doc="Delete a published page.")

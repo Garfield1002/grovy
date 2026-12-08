@@ -89,6 +89,92 @@ class TestSchema(unittest.TestCase):
         self.assertEqual(schema.type_label({"enum": ["a", "b"]}), '"a" | "b"')
 
 
+class TestReviewFixes(unittest.TestCase):
+    """Found by the phase-1 reviews; each fails on the commit before its fix."""
+
+    def test_schema_subset_edges(self):
+        with self.assertRaises(ValueError):
+            schema.check_schema({"type": "object", "properties": [1]})           # not an AttributeError
+        for bad in ({"type": "string", "const": 5}, {"enum": ["a", 1], "type": "string"},
+                    {"$ref": "grovy:session", "type": "integer"}):
+            with self.assertRaises(ValueError, msg=bad):
+                schema.check_schema(bad)
+        schema.check_schema({"$ref": "grovy:session", "description": "ok"})
+        self.assertEqual(schema.validate({"enum": [[1]]}, [1.0]), [1.0])         # equality is JSON's at every depth
+        with self.assertRaises(schema.SchemaError):
+            schema.validate({"enum": [[1]]}, [True])
+
+    def test_a_command_without_arguments_refuses_any(self):
+        reg = registry.Registry()
+        reg.define("x.list", lambda c: [])
+        with self.assertRaises(registry.CmdError) as c:
+            reg.call(None, "x.list", {"sesion": "a"}, registry.Caller.user())
+        self.assertEqual(c.exception.code, "invalid")
+
+    def test_a_resolver_bug_is_a_failed_call(self):
+        reg = registry.Registry()
+        reg.type("t:x", None, lambda v, c, p: {}["boom"])
+        reg.define("x.get", lambda c: 1, {"type": "object", "properties": {"x": {"$ref": "t:x"}}})
+        with self.assertRaises(registry.CmdError) as c:
+            reg.call(None, "x.get", {"x": "a"}, registry.Caller.user())
+        self.assertEqual(c.exception.code, "failed")
+
+    DESC = {"name": "x.set", "positional": ["session"], "files": ["html"], "args": {"type": "object", "properties": {
+        "session": {"type": "string"}, "force": {"type": "boolean"}, "title": {"type": "string"},
+        "html": {"type": "string"}, "note": {"type": ["string", "null"]}, "any": True, "tags": {"type": "array"}}}}
+
+    def test_cli_arguments(self):
+        f = os.path.join(TMP, "notes")
+        with open(f, "w") as fh:
+            fh.write('["from", "file"]')
+        p = lambda *w: cmdcli.parse_args(self.DESC, list(w))[0]  # noqa: E731
+        self.assertEqual(p("--force", "t1"), {"force": True, "session": "t1"})   # a flag doesn't eat a positional
+        self.assertEqual(p("--force", "no", "t1"), {"force": False, "session": "t1"})
+        self.assertEqual(p("--title", "@" + f), {"title": "@" + f})                 # text is never read from a file...
+        self.assertEqual(p("--html", "@" + f)["html"], '["from", "file"]')           # ...unless the command says so
+        self.assertEqual(p("--tags", "@" + f)["tags"], ["from", "file"])            # JSON fields may
+        self.assertEqual(p("--note", "hello"), {"note": "hello"})                    # nullable text is text
+        self.assertEqual(p("--any", "1"), {"any": 1})                                # a `true` schema: no crash
+        self.assertIn("--any", cmdcli._usage(self.DESC))
+        for t in ("nan", "inf", "0", "-1", "x"):
+            with self.assertRaises(cmdclient.CommandError, msg=t):
+                cmdcli.parse_args(self.DESC, ["--timeout", t])
+        for t in (float("nan"), float("inf"), 0, -1, True):
+            with self.assertRaises(cmdclient.CommandError, msg=t):
+                cmdclient.call("x.get", timeout=t)
+
+    def test_typos_with_grovyd_down_are_argparse_errors(self):
+        with mock.patch.object(client, "sock_request", side_effect=ConnectionRefusedError(111, "refused")):
+            self.assertIsNone(cmdcli.dispatch(["kil", "t1"], {"kill"}))
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(cmdcli.dispatch(["session", "list"], {"kill"}), 6)
+            err = io.StringIO()
+            with self.assertRaises(SystemExit) as c, mock.patch("sys.stderr", err):
+                cli.main(["kil", "t1"])
+            self.assertEqual(c.exception.code, 2)
+            self.assertIn("invalid choice", err.getvalue())
+
+    def test_the_real_parser_names_the_older_subcommands(self):
+        seen = {}
+        with mock.patch.object(cmdcli, "dispatch", lambda w, legacy: seen.update(legacy=legacy) or 0):
+            self.assertEqual(cli.main(["ls"]), 0)
+        self.assertLessEqual({"ls", "new", "kill", "rename", "resume", "page", "x", "hook", "statusline", "tail",
+                              "call", "help"}, seen["legacy"])
+
+
+class TestReviewFixesStore(StoreCase):
+    def test_another_sessions_waiting_things_are_the_users(self):
+        self.store.enqueue("b", "secret plan")
+        inside_a = registry.Caller("session", "a")
+        other = self.store.registry.call(self.store, "session.get", {"session": "b"}, inside_a)
+        self.assertNotIn("prompts", other)
+        self.assertNotIn("secret plan", json.dumps(other))
+        mine = self.store.registry.call(self.store, "session.get", {"session": "b"}, registry.Caller("session", "b"))
+        self.assertIn("prompts", mine)
+        self.assertIn("prompts", self.store.registry.call(self.store, "session.get", {"session": "b"},
+                                                          registry.Caller.user()))
+
+
 class TestRegistry(unittest.TestCase):
     def setUp(self):
         self.reg = registry.Registry()
@@ -102,7 +188,7 @@ class TestRegistry(unittest.TestCase):
             self.reg.define("x.get", lambda c: 2)
         with self.assertRaisesRegex(ValueError, "schema subset"):
             self.reg.define("x.list", lambda c: 1, {"type": "object", "properties": {"a": {"pattern": "x"}}})
-        with self.assertRaisesRegex(ValueError, "positional"):
+        with self.assertRaisesRegex(ValueError, "not an argument"):
             self.reg.define("x.set", lambda c: 1, positional=["nope"])
 
     def test_unknown_command_suggests(self):
@@ -249,7 +335,7 @@ class TestCoreCommands(StoreCase):
 
 
 class TestCommandCli(unittest.TestCase):
-    DESC = {"name": "x.set", "positional": ["session", "n"], "args": {"type": "object", "properties": {
+    DESC = {"name": "x.set", "positional": ["session", "n"], "files": ["text"], "args": {"type": "object", "properties": {
         "session": {"$ref": "grovy:session"}, "n": {"type": "integer"}, "on": {"type": "boolean"},
         "tags": {"type": "array"}, "text": {"type": "string"}}}}
 
@@ -406,7 +492,7 @@ class TestCommandSocket(unittest.TestCase):
         self.env = dict(os.environ, GROVY_STATE_DIR=self.sdir, GROVY_SESSION="a", PYTHONPATH=ROOT)
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
             self.sock = grovyd.SockServer(core.sock_path(), grovyd.SockHandler)
-        self.sock.store = self.store
+        self.sock.store, self.sock.url = self.store, "http://grovy.test/"
         threading.Thread(target=self.sock.serve_forever, daemon=True).start()
 
     def tearDown(self):
@@ -429,6 +515,18 @@ class TestCommandSocket(unittest.TestCase):
         r = self.cli("session", "get", "zz")
         self.assertEqual(r.returncode, 3)
         self.assertIn("no session 'zz'", r.stderr)
+
+    def test_the_older_page_socket_never_returns_a_share_secret(self):
+        code, p = self.store.publish_page("a", "rep", "", "<p>1</p>")
+        token = self.store.share_page(p["id"], True)[1]["share"]
+        for msg in ({"type": "page", "op": "ls", "session": "a"},
+                    {"type": "page", "op": "publish", "session": "a", "name": "rep", "html": "<p>2</p>"}):
+            with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
+                reply = client.sock_request(msg)
+            self.assertNotIn(token, json.dumps(reply), msg["op"])
+            self.assertIn("ok", reply)
+        r = self.cli("page", "ls")
+        self.assertIn("shared", r.stdout)   # the CLI still says which are shared
 
     def test_pages_from_a_session(self):
         page = os.path.join(self.sdir, "p.html")

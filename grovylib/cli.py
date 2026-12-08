@@ -249,14 +249,14 @@ def cmd_page(a):
         print(f"published {res['name']} (version {res['version']}): it's in the chat on the phone. {res.get('url', '')}")
     elif a.op == "ls" and tui.color_on(sys.stdout):
         rows = [([p["session"]] if a.all else []) + [p["name"], (f"v{p['version']}", "dim"),
-                                                     ("shared", "cyan") if p.get("share") else "", p["title"]]
+                                                     ("shared", "cyan") if (p.get("shared") or p.get("share")) else "", p["title"]]
                 for p in res]
         print("\n".join(tui.table(rows, header=(["SESSION"] if a.all else []) + ["NAME", "VER", "", "TITLE"])[0]
                         if res else [tui.paint("no pages", "dim")]))
     elif a.op == "ls":
         for p in res:
             print((f"{p['session']:<16} " if a.all else "") + f"{p['name']:<24} v{p['version']:<4} "
-                  + ("shared  " if p.get("share") else "        ") + p["title"])
+                  + ("shared  " if (p.get("shared") or p.get("share")) else "        ") + p["title"])
         if not res:
             print("no pages")
     else:
@@ -441,7 +441,7 @@ def build_parser():
     s = sub.add_parser("call", help="run one of grovy's commands with JSON arguments: grovy call session.get "
                                     "'{\"session\": \"t1\"}' (prints JSON; grovy help lists the commands)")
     s.add_argument("name"), s.add_argument("args", nargs="?", help="a JSON object (or @FILE, @- for stdin)")
-    s.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for the answer (default 30)")
+    s.add_argument("--timeout", default="30", help="seconds to wait for the answer (default 30)")
     s.add_argument("--compact", action="store_true", help="print the JSON on one line")
     s.set_defaults(fn=cmdcli.cmd_call)
     s = sub.add_parser("help", help="grovy's commands: grovy help, grovy help NOUN, grovy help NOUN.VERB")
