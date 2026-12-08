@@ -31,7 +31,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, rules, terminal, tls, tmuxctl, update, watches
+from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, rules, terminal, tls, tmuxctl, update, watches, widgets
 from grovylib.store import Store
 
 
@@ -508,6 +508,9 @@ def load_index():
     theme = appearance.current_theme()
     html = html.replace(b"</head>", b'<meta name="grovy-theme" content="'
                         + html_escape(json.dumps({"theme": theme, "themes": appearance.themes()})).encode() + b'">\n</head>', 1)
+    # the widget types' schemas (grovylib/widgets.py): the page checks each ```widget block before its renderer
+    wsch = html_escape(json.dumps(widgets.page_meta(), separators=(",", ":"))).encode()
+    html = html.replace(b"</head>", b'<meta name="grovy-widgets" content="' + wsch + b'">\n</head>', 1)
     css = custom_file("custom.css")
     if css:   # after the built-in styles, so the same selectors and tokens override them
         html = html.replace(b"</style>", b"</style>\n<style id=\"custom-css\">\n" + css + b"\n</style>", 1)
@@ -1567,7 +1570,8 @@ class HttpServer(http.server.ThreadingHTTPServer):
         except OSError:
             return
         for path in ([custom_path(name) for name in appearance.CUSTOM] + builtin_extensions()
-                     + [appearance.extensions_off_path(), appearance.theme_path()] + appearance.theme_files()):
+                     + [appearance.extensions_off_path(), appearance.theme_path()] + appearance.theme_files()
+                     + widgets.files()):
             try:
                 c = os.stat(path)   # the inode too: a save replaces the file, maybe within one mtime tick, same size
                 m.append((path, c.st_mtime_ns, c.st_size, c.st_ino))
@@ -1624,6 +1628,8 @@ def serve(bind, port):
         h.strip().lower() for h in core.env("HOSTS", "").split(",") if h.strip()}
     httpd.enforce = core.env("AUTH", "on") != "off"
     httpd.refresh_index()
+    for e in widgets.load()["errors"]:   # reported, never fatal (also in widget.list and grovy help widget)
+        print(f"grovyd: widget file {e['file']} not loaded: {e['error']}", file=sys.stderr)
     url = f"{'https' if httpd.ssl_ctx else 'http'}://{bind}:{port}/"
     sock.url = url
     sock.tls_cert = tls_paths[0] if tls_paths else None
@@ -1639,6 +1645,10 @@ def serve(bind, port):
         except Exception as e:   # never leave st.plugins None: its routes would answer "still loading" for good
             print(f"grovyd: plugins failed to load: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             st.plugins = plugins.Plugins(st, folder="/nonexistent")
+        try:   # the nouns the SessionStart hint names (claude.session_hint, read by the hooks from this file)
+            claude.save_hint_nouns(st.registry.names())
+        except Exception as e:
+            print(f"grovyd: hint nouns not saved: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
     threading.Thread(target=load_plugins, name="grovy-plugin-load", daemon=True).start()
 

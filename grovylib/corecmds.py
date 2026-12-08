@@ -485,6 +485,8 @@ def build(reg):
                    "list), and the ones that failed to load, with why.")
     from . import rules   # (rule.*: grovylib/rules.py)
     rules.define(reg)
+    from . import widgets   # (widget.*: grovylib/widgets.py)
+    widgets.define(reg)
     return reg
 
 

@@ -35,7 +35,7 @@ in `index.html`) and they drift. One registry makes the CLI, the page, a future 
 * Lowercase, dotted, **noun first, verb last**: `session.stop`, `page.remove`, `github.pr.list`. On the CLI the dots
   are words: `grovy session stop t1`. Today's `grovy ls/new/kill/…` stay as aliases.
 * Core owns the top-level nouns `session page permission prompt issue project machine extension plugin theme model
-  rule stream grovy`. **A plugin's or extension's names are forced to start with its own name** (`git.pull`,
+  rule stream grovy widget`. **A plugin's or extension's names are forced to start with its own name** (`git.pull`,
   `voice.toggle`): no collisions, and the name says where the code lives. Built-in plugins follow the same rule.
 * **Approved verbs** (PowerShell's idea): `list get new remove set rename start stop restart resume send answer cancel
   finish open` (`open`: page-only). `remove`, never `delete`/`rm`; `stop`, not `kill`. A test fails on a core command
@@ -501,7 +501,11 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    keep the routes for other machines' sessions until commands are forwarded, phase 7.)*
 6. **twig and rules**: parser, core, both evaluators, conformance suite, derived watches, rules.
 7. **The rest**: remaining core routes (incl. `permission.answer` behind phase 2), peer forwarding, the generated
-   SessionStart hint, the widget registry, optional `grovy mcp`.
+   SessionStart hint, the widget registry, optional `grovy mcp`. *(7b done: the hint (~550 characters, ~135 tokens,
+   from ~4000), `grovy help widget [TYPE]` and the topics `widget`, `live`, `page`, `doc` for what isn't a command;
+   `extensions/widgets.json` + `~/.config/grovy/widgets/*.json` with `widget.list/get`, checked on the page before the
+   renderer; a minimal `grovy mcp` (tools/list, tools/call). `grovy image` and `grovy x share` still print a block
+   (no stream yet), and doc notes are `doc.comment.new`; see `DESIGN.md` → "Widgets", "Commands".)*
 
 Later: delegation, the TUI, peer → hub calls, stream merge, twig in grants beyond simple conditions.
 

@@ -65,7 +65,8 @@ normal question in the terminal is still there.
 ## What Claude can show you
 
 - **Math:** formulas Claude writes in LaTeX (`$x^2$`, `$$\sum_i x_i$$`) show as real math.
-- **Widgets:** charts, checklists, diagrams, images, or buttons to pick from.
+- **Widgets:** charts, checklists, diagrams, images, or buttons to pick from. A widget Claude got wrong shows as
+  "Widget not shown" with the reason. `grovy help widget` lists them all.
 - **Pages:** full HTML pages (reports, dashboards) that open full-screen. You can share a page on your network with
   a link; Claude can't.
 - **Shared files:** Claude can hand you any file it made (a report, a CSV, a zip, a log) as a card with a Download
@@ -173,6 +174,9 @@ grovy notification list                                 # needs you / finished /
 ```
 
 Scripts can do the same in Python with `grovy.call("session.list")`, `grovy.watch(...)` and `grovy.read(...)`.
+
+An app that only speaks MCP can use the same commands as tools: `claude mcp add grovy -- grovy mcp` (off unless you
+add it; grovy's own sessions don't need it).
 
 ### Rules
 

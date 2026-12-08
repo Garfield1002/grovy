@@ -613,11 +613,12 @@ class TestLiveClient(unittest.TestCase):
             grovy.note("b")
         self.assertEqual(err.getvalue().count("too many"), 1)
 
-    def test_guide_spells_out_the_path_for_old_sessions(self):
+    def test_live_help_spells_out_the_path_for_old_sessions(self):
+        from grovylib import helptopics
         with mock.patch.dict(os.environ, {"PYTHONPATH": claude.session_pythonpath()}):
-            self.assertIn("(on PYTHONPATH;", claude.widget_guide())
+            self.assertIn("it is on PYTHONPATH", helptopics.live())
         with mock.patch.dict(os.environ, {"PYTHONPATH": "/elsewhere"}):
-            self.assertIn(f"sys.path.insert(0, {core.HERE!r})", claude.widget_guide())
+            self.assertIn(f"sys.path.insert(0, {core.HERE!r})", helptopics.live())
             self.assertEqual(claude.session_pythonpath(), "/elsewhere" + os.pathsep + core.HERE)
 
 

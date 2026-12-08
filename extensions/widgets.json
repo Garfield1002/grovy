@@ -1,0 +1,785 @@
+{
+ "widgets": [
+  {
+   "name": "chart",
+   "doc": "A bar, line or pie chart: one value per label in each series (keep it to ~12 bars or 8 slices).",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "kind": {
+      "enum": [
+       "bar",
+       "line",
+       "pie"
+      ],
+      "default": "bar"
+     },
+     "labels": {
+      "type": "array",
+      "items": {
+       "type": [
+        "string",
+        "number",
+        "null"
+       ]
+      },
+      "minItems": 1,
+      "maxItems": 60,
+      "description": "the x axis, or the slices"
+     },
+     "series": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": [
+          "string",
+          "null"
+         ],
+         "description": "for the legend"
+        },
+        "values": {
+         "type": "array",
+         "items": {
+          "type": "number"
+         },
+         "minItems": 1,
+         "maxItems": 60,
+         "description": "one per label"
+        }
+       },
+       "required": [
+        "values"
+       ]
+      },
+      "minItems": 1,
+      "maxItems": 6,
+      "description": "a pie uses the first; values not negative"
+     },
+     "unit": {
+      "type": [
+       "string",
+       "number",
+       "null"
+      ],
+      "description": "shown after each value, e.g. ms"
+     }
+    },
+    "required": [
+     "labels",
+     "series"
+    ]
+   },
+   "example": {
+    "type": "chart",
+    "kind": "bar",
+    "title": "Build time",
+    "labels": [
+     "main",
+     "branch"
+    ],
+    "series": [
+     {
+      "name": "s",
+      "values": [
+       41,
+       33
+      ]
+     }
+    ],
+    "unit": "s"
+   }
+  },
+  {
+   "name": "stats",
+   "doc": "A few big numbers as tiles, each with a label and an optional note and colour.",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "items": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": [
+          "string",
+          "number",
+          "null"
+         ]
+        },
+        "value": {
+         "type": [
+          "string",
+          "number",
+          "boolean"
+         ]
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "tone": {
+         "enum": [
+          "ok",
+          "warn",
+          "bad",
+          null
+         ],
+         "description": "colour: ok, warn or bad"
+        }
+       },
+       "required": [
+        "value"
+       ]
+      },
+      "minItems": 1,
+      "maxItems": 12
+     }
+    },
+    "required": [
+     "items"
+    ]
+   },
+   "example": {
+    "type": "stats",
+    "title": "Tests",
+    "items": [
+     {
+      "label": "Passed",
+      "value": "88/88",
+      "tone": "ok"
+     },
+     {
+      "label": "Time",
+      "value": "35 s",
+      "note": "was 41 s"
+     }
+    ]
+   }
+  },
+  {
+   "name": "progress",
+   "doc": "Progress bars: value out of max (a percentage without max).",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "eta": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "description": "a live card: show the time taken and left"
+     },
+     "items": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": [
+          "string",
+          "number",
+          "null"
+         ]
+        },
+        "value": {
+         "type": "number"
+        },
+        "max": {
+         "type": [
+          "number",
+          "null"
+         ]
+        },
+        "indeterminate": {
+         "type": [
+          "boolean",
+          "null"
+         ],
+         "description": "no end known: a moving bar"
+        },
+        "note": {
+         "type": [
+          "string",
+          "number",
+          "null"
+         ]
+        },
+        "tone": {
+         "enum": [
+          "ok",
+          "warn",
+          "bad",
+          null
+         ],
+         "description": "colour: ok, warn or bad"
+        }
+       },
+       "required": [
+        "value"
+       ]
+      },
+      "minItems": 1,
+      "maxItems": 20
+     }
+    },
+    "required": [
+     "items"
+    ]
+   },
+   "example": {
+    "type": "progress",
+    "title": "Migration",
+    "items": [
+     {
+      "label": "tables",
+      "value": 3,
+      "max": 10
+     }
+    ]
+   }
+  },
+  {
+   "name": "checklist",
+   "doc": "A list of steps, each done, todo, running, failed or skipped.",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "items": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": [
+          "string",
+          "number",
+          "null"
+         ]
+        },
+        "status": {
+         "enum": [
+          "done",
+          "todo",
+          "running",
+          "failed",
+          "skipped",
+          null
+         ],
+         "default": "todo"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "label"
+       ]
+      },
+      "minItems": 1,
+      "maxItems": 60
+     }
+    },
+    "required": [
+     "items"
+    ]
+   },
+   "example": {
+    "type": "checklist",
+    "title": "Release",
+    "items": [
+     {
+      "label": "tests",
+      "status": "done"
+     },
+     {
+      "label": "tag",
+      "status": "todo",
+      "note": "after review"
+     }
+    ]
+   }
+  },
+  {
+   "name": "choices",
+   "doc": "Options to tap: picking one (or several, with multi) puts its message in the user's message box; they send it.",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "question": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "multi": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": [
+          "string",
+          "number"
+         ],
+         "minLength": 1
+        },
+        "description": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "message": {
+         "type": [
+          "string",
+          "null"
+         ],
+         "description": "what goes in the message box (default: the label)"
+        }
+       },
+       "required": [
+        "label"
+       ]
+      },
+      "minItems": 1,
+      "maxItems": 12
+     }
+    },
+    "required": [
+     "options"
+    ]
+   },
+   "example": {
+    "type": "choices",
+    "question": "Which fix?",
+    "options": [
+     {
+      "label": "Retry",
+      "description": "keep the API",
+      "message": "Go with the retry."
+     },
+     {
+      "label": "Cache",
+      "message": "Go with the cache."
+     }
+    ]
+   }
+  },
+  {
+   "name": "form",
+   "doc": "A small form: the answers go into the user's message box as 'label: value' lines; they send it.",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "submit": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "the button's text"
+     },
+     "fields": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": [
+          "string",
+          "number",
+          "null"
+         ]
+        },
+        "label": {
+         "type": [
+          "string",
+          "number",
+          "null"
+         ]
+        },
+        "kind": {
+         "enum": [
+          "text",
+          "textarea",
+          "number",
+          "select",
+          "toggle"
+         ],
+         "default": "text"
+        },
+        "options": {
+         "type": "array",
+         "items": {
+          "type": [
+           "string",
+           "number"
+          ]
+         },
+         "minItems": 1,
+         "maxItems": 30,
+         "description": "for select"
+        },
+        "default": {
+         "type": [
+          "string",
+          "number",
+          "boolean",
+          "null"
+         ]
+        }
+       }
+      },
+      "minItems": 1,
+      "maxItems": 12
+     }
+    },
+    "required": [
+     "fields"
+    ]
+   },
+   "example": {
+    "type": "form",
+    "title": "Deploy",
+    "submit": "Use these",
+    "fields": [
+     {
+      "name": "env",
+      "label": "Environment",
+      "kind": "select",
+      "options": [
+       "staging",
+       "prod"
+      ]
+     },
+     {
+      "name": "dry",
+      "label": "Dry run",
+      "kind": "toggle",
+      "default": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "diagram",
+   "doc": "Boxes and arrows, laid out in layers (keep it to ~30 nodes).",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "direction": {
+      "enum": [
+       "down",
+       "right",
+       null
+      ],
+      "default": "down"
+     },
+     "nodes": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": [
+          "string",
+          "number"
+         ]
+        },
+        "label": {
+         "type": [
+          "string",
+          "number",
+          "null"
+         ]
+        },
+        "tone": {
+         "enum": [
+          "ok",
+          "warn",
+          "bad",
+          null
+         ],
+         "description": "colour: ok, warn or bad"
+        }
+       },
+       "required": [
+        "id"
+       ]
+      },
+      "minItems": 1,
+      "maxItems": 40
+     },
+     "edges": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "from": {
+         "type": [
+          "string",
+          "number"
+         ]
+        },
+        "to": {
+         "type": [
+          "string",
+          "number"
+         ]
+        },
+        "label": {
+         "type": [
+          "string",
+          "number",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "from",
+        "to"
+       ]
+      },
+      "maxItems": 80,
+      "description": "each names two node ids (one not in nodes is added)"
+     }
+    },
+    "required": [
+     "nodes"
+    ]
+   },
+   "example": {
+    "type": "diagram",
+    "direction": "right",
+    "nodes": [
+     {
+      "id": "a",
+      "label": "phone"
+     },
+     {
+      "id": "b",
+      "label": "grovyd",
+      "tone": "ok"
+     }
+    ],
+    "edges": [
+     {
+      "from": "a",
+      "to": "b",
+      "label": "HTTPS"
+     }
+    ]
+   }
+  },
+  {
+   "name": "image",
+   "doc": "An image (png, jpg, gif, webp) you made: run `grovy image FILE [--caption T]` and put the block it prints in your reply.",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "src": {
+      "type": "string",
+      "description": "what grovy image printed"
+     },
+     "caption": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "src"
+    ]
+   },
+   "example": {
+    "type": "image",
+    "src": "t1/20261208-101500-a1b2-plot.png",
+    "caption": "loss per epoch"
+   }
+  },
+  {
+   "name": "file",
+   "doc": "Any file for the user to download (a report, csv, zip): run `grovy share new FILE [--caption T]` and put the block it prints in your reply. Served from its path, so leave it there.",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "url": {
+      "type": "string",
+      "description": "what grovy share printed"
+     },
+     "name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "size": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": 0
+     },
+     "caption": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "url"
+    ]
+   },
+   "example": {
+    "type": "file",
+    "url": "/xfile/0123456789abcdef0123456789abcdef",
+    "name": "report.csv",
+    "size": 2048
+   }
+  },
+  {
+   "name": "note",
+   "doc": "A Markdown note in a coloured frame (live cards from scripts: grovy.note).",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "text": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "text"
+    ]
+   },
+   "example": {
+    "type": "note",
+    "title": "Heads up",
+    "text": "The **staging** DB is read-only today.",
+    "tone": "warn"
+   }
+  },
+  {
+   "name": "log",
+   "doc": "The last lines of some output (live cards from scripts: grovy.log, grovy tail).",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "a heading"
+     },
+     "lines": {
+      "type": "array",
+      "items": {
+       "type": [
+        "string",
+        "number",
+        "null"
+       ]
+      },
+      "maxItems": 200
+     }
+    },
+    "required": [
+     "lines"
+    ]
+   },
+   "example": {
+    "type": "log",
+    "title": "build",
+    "lines": [
+     "compiling...",
+     "done in 4.2s"
+    ]
+   }
+  }
+ ]
+}

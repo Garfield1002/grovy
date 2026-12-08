@@ -1491,15 +1491,18 @@ class TestSetupAndCustomCss(unittest.TestCase):
                 continue   # a vendored library inlined like the rest (e.g. prism.js), not a grovy.extension
             self.assertRegex(src, r'\}, \{about: "[^"]+"\}\);\s*$', f)
 
-    def test_builtin_widgets_cover_the_guide(self):
-        # Every type Claude is told about is drawn by extensions/widgets.js, which the page loads.
+    def test_builtin_widgets_match_the_registry(self):
+        # Every type declared in extensions/widgets.json (what Claude is told about) is drawn by extensions/widgets.js,
+        # which the page loads, and every type drawn there is declared.
+        from grovylib import widgets
         with open(os.path.join(ROOT, "extensions", "widgets.js")) as f:
             js = f.read()
         self.assertIn(js.strip().encode(), grovyd.load_index()[0])
-        told = set(re.findall(r'^- (\w+): ', claude.WIDGET_GUIDE, re.M))
+        told = {n for n, w in widgets.load()["widgets"].items() if w["from"] == "grovy"}
         drawn = set(re.findall(r"^    (\w+)\(s(?:, live)?\) \{", js, re.M))
-        self.assertGreaterEqual(told, {"chart", "stats", "progress", "checklist", "choices", "form", "image", "diagram"})
-        self.assertLessEqual(told, drawn)
+        self.assertGreaterEqual(told, {"chart", "stats", "progress", "checklist", "choices", "form", "image", "diagram",
+                                       "file", "note", "log"})
+        self.assertEqual(told, drawn)
 
     def test_no_time_line_above_user_messages(self):
         # The bubble shows when it was sent: a centred "10:53" above it said the same thing twice.

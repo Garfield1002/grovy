@@ -184,6 +184,8 @@ def validate(s, v, path="", resolve=None, _depth=0):
     if t is not None:
         want = t if isinstance(t, list) else [t]
         got = _json_type(v)
+        if got == "number" and "integer" in want and "number" not in want and v.is_integer():
+            v, got = int(v), "integer"   # 1.0 is an integer (as in JSON Schema, and in JS, which can't tell them apart)
         if not (got in want or (got == "integer" and "number" in want)):
             raise SchemaError(path, f"expected {' or '.join(want)}, got {got}", s)
     if "const" in s and not _same(v, s["const"]):

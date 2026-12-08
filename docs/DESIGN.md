@@ -32,8 +32,24 @@ claude ──hooks──► grovy hook NAME ──unix socket──► grovyd �
 `grovy new` (and the phone) writes a per-session settings file (`$STATE/hooks/NAME.json`, see
 `examples/claude-hooks.json`) and starts `claude --settings THAT_FILE`. Hook arrays from `--settings` are *merged*
 with the user's settings, so existing hooks keep working. Claude processes not started by grovy are unaffected.
-The SessionStart hook adds the widget/page guide (`WIDGET_GUIDE`, about 450 tokens) as `additionalContext`, followed
-by the user's own `~/.config/grovy/instructions.md` if there is one (see "Making it yours").
+The SessionStart hook adds a **generated hint** of one paragraph (`claude.session_hint`, about 550 characters, ~135
+tokens; the old `WIDGET_GUIDE` was about 4000 characters) as `additionalContext`, followed by the user's own
+`~/.config/grovy/instructions.md` if there is one (see "Making it yours"). The hint says the phone renders Markdown,
+LaTeX and ```` ```widget ```` blocks, names the widget types (the registry, see "Widgets"; at most 12, then "…") and
+grovy's nouns (at most 8, in a fixed order, then "…"), and points at `grovy help` and `grovy help widget TYPE`. Three
+fixed clauses stay up front because they matter before Claude would think to look: the terminal shows a widget's raw
+JSON (say key facts in text too), `choices`/`form` only prefill the message box, and a `.md`/`.tex` file it is asked to
+review or comment on is not to be edited (`grovy help doc`). Only
+names are generated, so a plugin or a user's widget file can't add words of its own. It is built in the hook process
+from files alone: the widget files, and `$STATE/hint.json`, the nouns grovyd writes once its plugins are loaded (no
+file yet: `session, page, stream, rule`). Those files, `instructions.md` and the widget files are read without ever
+blocking (`widgets.read_regular`: `O_NONBLOCK`, a regular file only, capped), so a FIFO in their place can't hang
+every hook. When `grovy` on `PATH` isn't this checkout, the hint gives its full path once, and the topics write it
+wherever they show a command. Everything the old guide said is on demand instead: each command's own doc (`grovy help NOUN.VERB`), the
+widget types (`grovy help widget [TYPE]`) and four topics for what isn't a command (`grovylib/helptopics.py`:
+`widget`, writing replies for the phone; `live`, live cards from scripts; `page`, making a page; `doc`, notes on the
+user's documents), listed at the end of `grovy help` and printed without the daemon. Describe, don't prescribe: they
+say what grovy can do, not when Claude must use it.
 
 **Model.** ⚙ → *Model* picks the model grovy starts sessions with on this machine: `claude --model NAME`, from a short
 list (`claude.MODELS`, full ids, so a stale `"model": "opus"` alias in the user's settings can't pick an older one) or
@@ -217,7 +233,7 @@ Settings entry disappears); point it at a fork's tags with `GROVY_UPDATE_REPO=ow
 | `GROVY_NOTIFY_CMD` | unset | command run with a short message on stdin (see below) |
 | `GROVY_PUBLIC_URL` | unset | appended to notifications as a link |
 | `GROVY_DEBUG` | unset | log HTTP requests |
-| `GROVY_WIDGETS` | `1` | `0` = don't tell Claude sessions about widgets and pages (applies to sessions started afterwards) |
+| `GROVY_WIDGETS` | `1` | `0` = no grovy hint at SessionStart (widgets, `grovy help`); `instructions.md` still goes (applies to sessions started afterwards) |
 | `GROVY_OOM_AVOID` | `1` | `0` = don't move sessions out of systemd-oomd's way (see "Out of memory") |
 | `GROVY_PLUGINS` | `1` | `0` = load no plugins: neither `~/.config/grovy/plugins/` nor the built-in ones (see "Making it yours") |
 | `GROVY_SUBAGENT_HOOKS` | `0` | `1` = forward every hook of subagents (normally only permission requests, notifications, start/stop and tool calls, which feed the background list) |
@@ -345,7 +361,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   Start-up waits for `DOMContentLoaded`, so everything the extensions register is there for the first paint. A callback
   that throws, and an error while an extension loads, shows an error at the top of the page that stays until tapped.
   The failing callback is skipped. A `send` callback that throws stops that send.
-* **`instructions.md`** (up to 16 KB) is appended to what the SessionStart hook tells Claude, after the widget guide
+* **`instructions.md`** (up to 16 KB) is appended to what the SessionStart hook tells Claude, after grovy's hint
   and even with `GROVY_WIDGETS=0`: for example how to use a widget type `custom.js` adds. It is read at each start,
   resume, `/clear` and `/compact`.
 * **`plugins/*.py`** run inside the daemon, loaded once it is serving (restart it to reload; `GROVY_PLUGINS=0` loads
@@ -973,8 +989,8 @@ the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two co
   notes, and *adds* its own with the plugin command `grovy x doc note FILE --body TEXT [--quote TEXT] [--prefix TEXT]`
   (one per plugin, via `grovy.command`), so it never hand-edits JSON and can't corrupt the file. The command resolves
   `FILE` against the folder Claude ran it in, with the same path safety as the routes, and writes the note as author
-  `claude`. Claude is told this at SessionStart (`WIDGET_GUIDE` in `grovylib/claude.py`): when reviewing, don't edit the
-  file; add notes with the command; quote the passage *as it reads* (a `.tex` verbatim, Markdown without its
+  `claude`. Claude can read this in `grovy help doc` (`grovylib/helptopics.py`): when reviewing, don't edit the
+  file; add notes with the command (`grovy doc comment new self PATH TEXT`, or the older `grovy x doc note`); quote the passage *as it reads* (a `.tex` verbatim, Markdown without its
   punctuation) so it anchors.
 * **Anchoring is by the quoted passage, not a line number**, so a note survives edits to the Markdown. The extension
   finds the note's `quote` in the *rendered* document and wraps it in `<mark>`; matching collapses runs of whitespace
@@ -1457,21 +1473,58 @@ code span, with the reason as its tooltip, and so does all math when the extensi
 only values taken from it into attributes are a colour matching `#rgb`, `#rrggbb` or a plain name, and `\hspace`-style
 lengths as numbers clamped to -2..10em. `\text{…}` keeps its words: spacing commands become spaces, other commands
 are dropped. A sign right after an operator or at the start is unary
-(`= -2`); plain `(`, `|` get no spacing, as in TeX. Claude is told about the delimiters in `WIDGET_GUIDE`. Not done:
+(`= -2`); plain `(`, `|` get no spacing, as in TeX. Claude reads the delimiters in `grovy help widget`. Not done:
 macros (`\newcommand`), `\tag` numbering, line breaking of long inline math, display math inside list items, and
 a `|` inside math in a table row (it splits the cell: Claude can write `\vert`). False positives remain possible
 for `\(…\)`/`\[…\]` in prose about regexes.
 
 **Widgets.** Claude's reply can contain ` ```widget ` blocks holding one JSON object: `chart` (bar, line, pie),
-`stats`, `progress`, `note`, `log`, `checklist`, `choices`, `form`, `diagram` or `image`. The page draws them itself with DOM and SVG
+`stats`, `progress`, `note`, `log`, `checklist`, `choices`, `form`, `diagram`, `image` or `file`. The page draws them itself with DOM and SVG
 (the renderers are the built-in extension `extensions/widgets.js`, one `grovy.widget` per type: `custom.js` can replace one,
 or turn them all off with `grovy.disable("widgets")`, after which every block shows as not shown);
-nothing from Claude is run or parsed as HTML. Invalid JSON or an unknown type shows "Widget not shown: <reason>"
-followed by the raw block. `choices` and `form` only fill your message box (asking first if it already holds a draft);
-you send it like any message. Claude learns the format from grovy's `SessionStart` hook (`additionalContext`, the
-`WIDGET_GUIDE` text in `grovylib/claude.py`), on every start, resume, `/clear` and `/compact`. Hooks run the code
-as it is on disk, so a changed guide applies without a restart. `GROVY_WIDGETS=0` turns the guide off. The terminal shows the raw JSON,
-so Claude is told to keep the key facts in plain text too.
+nothing from Claude is run or parsed as HTML. Invalid JSON, an unknown type or a block its schema refuses shows
+"Widget not shown: <reason>" followed by the raw block, on the phone only (handing the error back to Claude would be
+a decision made for the user). `choices` and `form` only fill your message box (asking first if it already holds a draft);
+you send it like any message. The terminal shows the raw JSON, so `grovy help widget` says to keep the key facts in plain text too.
+* **A schema registry** (`grovylib/widgets.py`). Each type is declared once as data: `name`, a one-line `doc`, a JSON
+  Schema in grovy's subset (`grovylib/schema.py`, minus `$ref` and `fn`: the page checks it alone) and an `example`.
+  grovy's are `extensions/widgets.json`; the user's are `~/.config/grovy/widgets/*.json` (one declaration, or
+  `{"widgets": [...]}`; up to 100 files of 256 KB), and one of the user's replaces grovy's type of the same name. Every
+  schema gets the frame's fields: `type` (the name, required) and `tone` (ok, warn, bad). A file is checked when
+  loaded (`check_schema`, a one-line doc, the example valid against the schema): a bad one is left out and reported
+  (`widget.list`, `grovy help widget`, the daemon's log at start), never fatal, whatever is wrong with it (any
+  exception, per file and per declaration). It is read without blocking (a FIFO is "not a regular file"), at most
+  256 KB, and refused past 40 levels of nesting, counted before parsing (`json.loads` recurses per level: 100k
+  brackets would otherwise raise RecursionError in the daemon's start and every page load). Loading is cached until a file
+  changes (mtime, size, inode, and the folder's listing).
+* **Commands** `widget.list` (types, where each is from, and the files not loaded, with why) and `widget.get {name}`
+  (doc, schema, example), read-only; `grovy widget list`, `grovy help widget [TYPE]` (fields, defaults, sizes and the
+  example as a block; `--json` for the schema; read from the files when grovyd is down).
+* **The page checks each block before its renderer.** `load_index()` puts `{schemas: {type: schema}, user: [types the
+  user's files declare]}` in a `grovy-widgets` meta tag (the page reloads when a widget file changes, like
+  extensions). `widgetNode` checks the spec with `wcheck` and the renderer gets the checked copy, defaults filled in.
+  `wcheck` strict is `schema.validate` for the subset, with the same verdicts (a test runs both on the same cases:
+  lengths in code points, 1.0 an integer on both sides (`validate` turns it into 1), enum/const compared as canonical
+  JSON, only own keys: a `"__proto__"` key is an ordinary field, never the result's prototype, and `constructor`
+  never finds a renderer). **Blocks are drawn leniently**, as the renderers before the schemas read them, because old
+  replies are drawn again on every load and scripts' `grovy.show` predate the schemas: unknown fields are dropped,
+  numbers given as text read as numbers, `"true"`/`"false"` (any case) and otherwise the old renderers' truthiness as
+  booleans (`"multi": 1` is still a multi-select), scalars as text; an optional value that doesn't fit is dropped (its
+  default applies) after matching the enum in any case and mapping known synonyms (`in_progress`→running,
+  `pending`/`blocked`→todo, `cancelled`→skipped, `error`→failed or bad, `LR`→right, `TB`/`TD`→down, `good`→ok,
+  `checkbox`→toggle, `radio`→select, `info`/`neutral`→none, ...); a missing or null required *scalar* is left to the
+  renderer; text over `maxLength` and lists over `maxItems` are cut. Refused, with its path, is what can't be drawn
+  right: not an object, a list or object missing or of the wrong kind, a list too short, a list item that doesn't fit
+  (`series[0].values[0]: expected number, got string "x"`), a required field given as something it can't be read as
+  (a note whose text is a list), and a number that is there but can't be read, even an optional one (`max: "10
+  files"` would otherwise draw 3 of 100). A test draws ~70 variations that drew before the registry. The strict schemas stay what `grovy help`, the docs and the
+  hint describe. Renderers keep only what a schema can't say: a series as long as its labels, a pie that adds up to
+  more than 0, unique node ids (an edge naming an unknown node adds it, labelled with its id, as Graphviz does), a
+  progress value that is a number, an image's `src` and a file's `url` in the shape grovy prints, a select with
+  options. **Whose renderer:** grovy's schema for a type checks only grovy's own renderer (registered by the built-in
+  `widgets` extension, `WIDGET_BY`); a `grovy.widget` from `custom.js` that replaces it gets the spec as it is and
+  checks it itself, unless the user's `widgets/TYPE.json` declares the type, which then checks whatever draws it. A
+  type with no schema is passed as it is, as before.
 
 **Image widget.** `grovy image FILE [--caption T]` checks the file is a real png/jpg/gif/webp (extension and magic
 bytes, ≤ 20 MB), copies it to `STATE/images/SESSION/DATE-TIME-RAND-NAME` (mode 600, kept like pages, never pruned)
@@ -1503,8 +1556,8 @@ appended to `PYTHONPATH` (after any entries of your own), so a script can `impor
 `.advance()`, `grovy.note(markdown)`, `grovy.log(title)` (a file-like object showing the last lines written, ANSI
 colours stripped) and `grovy.show(widget)` → `.update(widget)` for any widget type. Shell equivalents:
 `cmd | grovy tail --title T` (copies stdin to stdout unchanged), `grovy progress KEY N --max M [--done|--failed MSG]`,
-`grovy note TEXT`, `grovy show JSON --key K`. The guide tells Claude about them, for scripts it writes to run, not
-for your code. Sessions started earlier get the path spelled out in the guide until their next start.
+`grovy note TEXT`, `grovy show JSON --key K`. `grovy help live` describes them, for scripts Claude writes to run, not
+for your code; in a session started before `PYTHONPATH` was set it spells out the path.
 * **Never hurts the script.** Outside a grovy session every call does nothing. If the daemon can't be reached the
   library goes quiet for 30s instead of waiting on each call (1s timeout). The CLI reports problems on stderr and
   exits 0 (except for invalid JSON), so a `set -e` pipeline doesn't die because of the phone.
@@ -1531,7 +1584,7 @@ describing grovy as your own tool that only talks to your daemon over a private 
 that showing work to you through grovy (page, note, progress, show, tail, the Python functions) is answering you. It
 covers the grovy invocation only; anything else on the same command line is judged on its own. Both lists start with
 `"$defaults"`, and grovy never sets `soft_deny`/`hard_deny`, so every built-in rule stays. Check the effective
-config with `claude --settings $STATE/hooks/NAME.json auto-mode config`. The guide also tells Claude to run
+config with `claude --settings $STATE/hooks/NAME.json auto-mode config`. `grovy help page` also says to run
 `page publish` as a command of its own.
 
 **Pages.** For anything bigger than a widget (a report, a dashboard, an interactive explorer), Claude writes an HTML
@@ -1568,7 +1621,7 @@ apart while both exist.
   `destructive`, `user_only`, CLI `positional` arguments and table `columns`. Core verbs come from a fixed list
   (`registry.VERBS`; a test checks every core command). Commands so far: `session.list/get/stop/resume/rename/set/remove`,
   `page.list/get/new/remove`, `command.list/get`, `ask.list/answer` (user-only), `stream.*`, `notification.list`,
-  `rule.new/list/get/set/remove` (see "twig in grovy"), `plugin.list`, and the plugins' own (below: `git.*`,
+  `rule.new/list/get/set/remove` (see "twig in grovy"), `plugin.list`, `widget.list/get` (see "Widgets"), and the plugins' own (below: `git.*`,
   `github.*`, ...).
 * **Arguments** are one JSON object, checked by a small validator of a JSON Schema subset (`grovylib/schema.py`:
   types, enum/const, properties/required/additionalProperties, items/prefixItems, lengths, bounds, default, and only
@@ -1586,6 +1639,19 @@ apart while both exist.
   (`registry.unwrap`). An exception inside a command or a domain type's resolver, or a result that isn't JSON, is
   `failed` for that call only. A command defined without arguments refuses any (a typo never passes silently).
   `invalid` carries the argument schema (and the failing part), `not_found` near names: errors that teach.
+* **Surfaces for a model** (phase 7b). Sessions use the CLI and `import grovy`, told of them by the short SessionStart
+  hint ("Session settings and context"); `grovy help` lists the commands by noun and ends with the topics. **`grovy
+  mcp`** (`grovylib/mcp.py`) is an optional MCP server on stdin/stdout for clients that only speak MCP, off by default
+  (nothing starts it but a client configured to: `claude mcp add grovy -- grovy mcp`): each command but the user-only
+  ones is a tool named with `_` for `.` (`session_list`), its argument schema the input schema (a domain type is a
+  string, a twig function its source), its doc the description, `read`/`destructive` as annotations. A call goes
+  through the socket as `grovy call` does, so the caller and its grants are whoever runs it (inside a session, that
+  session). A command's failure is a tool result with `isError` and the error as JSON. It answers the client's
+  `protocolVersion` if it is one it knows (2025-06-18, 2025-03-26, 2024-11-05), else its own. Two commands whose
+  names map to one tool (`a.b_c`, `a_b.c`): the first wins, the other is named on stderr. A line it can't parse
+  (bad UTF-8, nesting too deep) is a parse error, and anything that goes wrong answering one is -32603: one bad line
+  never ends it. Minimal on purpose: JSON-RPC lines, `initialize`, `ping`, `tools/list`, `tools/call`; no change notifications (restart it after plugins change),
+  no streams, watches, resources or prompts; results are JSON text.
 * **Who is calling** is decided by the credential, never by what a request says (`registry.Caller`). **The user is
   HTTP with the login cookie (or bearer token), and nothing else**: what only you may do (answering an ask) is on
   the phone. **A session's own socket** (`core.session_sock_path(NAME)`: `$STATE/s/NAME.sock`, mode 0600, or, when

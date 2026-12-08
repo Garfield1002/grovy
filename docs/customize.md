@@ -20,8 +20,13 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
   right-click menu, keyboard shortcuts, commands of your own for the command palette, buttons under Claude's
   replies, or new kinds of widgets, and switch off or replace built-in parts such as the context bar. It starts with examples to uncomment (if you installed grovy
   before it existed, copy [`examples/custom.js`](../examples/custom.js) there). Reload the page to see it.
-- **Telling Claude something in every session** (for example how to use your new widget): write it in
-  `~/.config/grovy/instructions.md`.
+- **A new kind of widget:** draw it in `custom.js` (`grovy.widget`), and describe it in
+  `~/.config/grovy/widgets/NAME.json`: its name, a one-line description, the fields it takes (a JSON Schema) and an
+  example (see [`examples/widget.json`](../examples/widget.json)). Claude then finds it in `grovy help widget`, every
+  session hears its name, and the phone checks what Claude writes against it. (Replacing a built-in widget in
+  `custom.js` works the same way: without a file of yours for it, your code gets the block as Claude wrote it.) A file with a mistake is skipped and
+  `grovy widget list` says why.
+- **Telling Claude something in every session**: write it in `~/.config/grovy/instructions.md`.
 - **Behind the scenes:** a Python file in `~/.config/grovy/plugins/` can react to what your sessions do (log it,
   send it somewhere, answer in your place), give your `custom.js` its own data, and add commands of its own that you,
   your scripts and Claude can run (`grovy NAME ...`; `grovy plugin list` shows what each plugin adds). See
@@ -30,5 +35,6 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
   way to change it is to ask Claude, in a grovy session opened on the grovy folder: it knows how to change grovy
   safely while you use it.
 
-Each grovy session gets about 450 tokens of instructions about widgets and pages. `GROVY_WIDGETS=0` in grovy's
-environment turns that off.
+Each grovy session gets a two-line hint (about 85 tokens) saying the phone draws widgets and that `grovy help`
+explains the rest; Claude reads more only when it needs it. `GROVY_WIDGETS=0` in grovy's environment turns the hint
+off.

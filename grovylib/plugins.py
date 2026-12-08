@@ -41,7 +41,7 @@ QUIET_VERBS = ("pull", "push", "fetch", "merge")
 # Nouns that are grovy's own (docs/commands.md, "Naming"): a plugin of that name can't define commands.
 CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
                         "theme", "model", "rule", "stream", "grovy", "command", "ask", "grant", "login", "cell",
-                        "promise", "watch", "notification"})
+                        "promise", "watch", "notification", "widget"})
 # A route's (status, value) answer from a command function: the error code each status becomes.
 STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
 GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
