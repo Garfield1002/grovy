@@ -206,7 +206,7 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["bad"], [
             "labels: can't be empty",
             "series 1 has 2 values for 1 labels",
-            "series[0].values[0]: expected number, got string",
+            'series[0].values[0]: expected number, got string "x"',
             "series: expected array, got string",
             "items: required",
             "items[0]: expected object, got string",
@@ -266,6 +266,49 @@ console.log(JSON.stringify({drawn: C.map(draw), seen}));""")
         self.assertNotIn("tone", got["seen"]["diagram"][-1]["nodes"][0])                # info: no colour
         self.assertEqual(got["seen"]["stats"][1]["items"][0]["tone"], "ok")             # good
         self.assertEqual(got["seen"]["chart"][1]["series"][0]["values"], [1, 2])        # "1", "2"
+
+    def test_the_second_reviews_old_cases_render_with_no_stray_text(self):
+        """Second review of 7b: ~125 variations of the old guide's widgets; these 69 drew on 020124a (with no
+        "undefined"/"null"/"NaN" text) and must still draw, and with no such text either."""
+        with open(os.path.join(ROOT, "tests", "widget_old_cases.json")) as f:
+            cases = json.load(f)
+        got = self.run_js("const C = " + json.dumps(cases) + r""";
+const text = n => n == null ? "" : n instanceof El ? n.kids.map(text).join(" ") + " " + Object.values(n.a).filter(v => typeof v === "string").join(" ") : String(n);
+console.log(JSON.stringify(C.map(c => { try { return text(widgetNode(c)); } catch (e) { return "ERR " + e.message; } })));""")
+        for c, out in zip(cases, got):
+            self.assertFalse(out.startswith("ERR "), (c, out))
+            self.assertNotRegex(out, r"\bundefined\b|\bnull\b|NaN|\[object", c)
+
+    def test_lenient_but_not_silently_wrong(self):
+        """Second review of 7b: "multi":"true" (or 1) became a single choice, whose tap fills the message box at once;
+        a required text given as a list was dropped (an empty note); a max that can't be read was dropped (3 of 100)."""
+        got = self.run_js(self.DRAW + r"""
+let multi = []; const real = WIDGETS.choices; WIDGETS.choices = s => { multi.push(s.multi); return real(s); };
+for (const m of ["true", "TRUE", 1, "False", 0, true]) draw({type: "choices", multi: m, options: [{label: "a"}]});
+const kinds = []; const rf = WIDGETS.form; WIDGETS.form = s => { kinds.push(s.fields.map(f => f.kind)); return rf(s); };
+draw({type: "form", fields: [{name: "a", kind: "checkbox"}, {name: "b", kind: "Radio", options: ["x"]}]});
+const st = []; const rc = WIDGETS.checklist; WIDGETS.checklist = s => { st.push(s.items.map(i => i.status)); return rc(s); };
+draw({type: "checklist", items: [{label: "a", status: "Error"}, {label: "b", status: "cancelled"}, {label: "c", status: "blocked"}, {label: "d", status: "DONE"}]});
+const tn = []; const rs = WIDGETS.stats; WIDGETS.stats = s => { tn.push(s.items[0].tone); return rs(s); };
+draw({type: "stats", items: [{value: 1, tone: "OK"}]});
+console.log(JSON.stringify({multi, kinds, st, tn, refused: [
+  draw({type: "note", text: ["a", "b"]}),
+  draw({type: "stats", items: [{label: "x", value: {a: 1}}]}),
+  draw({type: "stats", items: [{label: "x", value: [1, 2]}]}),
+  draw({type: "progress", items: [{label: "x", value: 3, max: "10 files"}]}),
+  draw({type: "progress", items: [{label: "x", value: 3, max: "ten"}]}),
+  draw({type: "file", url: "/xfile/0123456789abcdef0123456789abcdef", size: "big"})]}));""")
+        self.assertEqual(got["multi"], [True, True, True, False, False, True])
+        self.assertEqual(got["kinds"], [["toggle", "select"]])
+        self.assertEqual(got["st"], [["failed", "skipped", "todo", "done"]])
+        self.assertEqual(got["tn"], ["ok"])
+        self.assertEqual(got["refused"], [
+            "text: expected string, got array",
+            "items[0].value: expected string or number or boolean, got object",
+            "items[0].value: expected string or number or boolean, got array",
+            'items[0].max: expected number or null, got string "10 files"',
+            'items[0].max: expected number or null, got string "ten"',
+            'size: expected number or null, got string "big"'])
 
     def test_a_replaced_renderer_isnt_held_to_grovys_schema(self):
         """Review of 7b: custom.js replacing "chart" got blocks checked against grovy's chart schema, which its own
@@ -347,6 +390,9 @@ class TestHint(unittest.TestCase):
         p = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.state, "GROVY_HOME": tempfile.mkdtemp(dir=TMP)})
         p.start()
         self.addCleanup(p.stop)
+        w = mock.patch("shutil.which", lambda name: claude.GROVY_BIN)   # sizes as a session with grovy on PATH sees them
+        w.start()
+        self.addCleanup(w.stop)
 
     def test_short_generated_and_capped(self):
         hint = claude.session_hint()

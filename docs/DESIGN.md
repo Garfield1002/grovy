@@ -1508,12 +1508,16 @@ you send it like any message. The terminal shows the raw JSON, so `grovy help wi
   JSON, only own keys: a `"__proto__"` key is an ordinary field, never the result's prototype, and `constructor`
   never finds a renderer). **Blocks are drawn leniently**, as the renderers before the schemas read them, because old
   replies are drawn again on every load and scripts' `grovy.show` predate the schemas: unknown fields are dropped,
-  numbers given as text read as numbers and scalars as text, an optional value that doesn't fit is dropped (its default
-  applies) after mapping known synonyms (`in_progress`→running, `pending`→todo, `LR`→right, `TB`/`TD`→down,
-  `good`/`success`→ok, `info`/`neutral`→none, ...), a missing or unusable required *scalar* is left to the renderer,
-  text over `maxLength` and lists over `maxItems` are cut. Only what a renderer can't use is refused, with its path:
-  not an object, a list or object missing or of the wrong kind, a list too short, a list item that doesn't fit
-  (`series[0].values[0]: expected number, got string`). The strict schemas stay what `grovy help`, the docs and the
+  numbers given as text read as numbers, `"true"`/`"false"` (any case) and otherwise the old renderers' truthiness as
+  booleans (`"multi": 1` is still a multi-select), scalars as text; an optional value that doesn't fit is dropped (its
+  default applies) after matching the enum in any case and mapping known synonyms (`in_progress`→running,
+  `pending`/`blocked`→todo, `cancelled`→skipped, `error`→failed or bad, `LR`→right, `TB`/`TD`→down, `good`→ok,
+  `checkbox`→toggle, `radio`→select, `info`/`neutral`→none, ...); a missing or null required *scalar* is left to the
+  renderer; text over `maxLength` and lists over `maxItems` are cut. Refused, with its path, is what can't be drawn
+  right: not an object, a list or object missing or of the wrong kind, a list too short, a list item that doesn't fit
+  (`series[0].values[0]: expected number, got string "x"`), a required field given as something it can't be read as
+  (a note whose text is a list), and a number that is there but can't be read, even an optional one (`max: "10
+  files"` would otherwise draw 3 of 100). A test draws ~70 variations that drew before the registry. The strict schemas stay what `grovy help`, the docs and the
   hint describe. Renderers keep only what a schema can't say: a series as long as its labels, a pie that adds up to
   more than 0, unique node ids (an edge naming an unknown node adds it, labelled with its id, as Graphviz does), a
   progress value that is a number, an image's `src` and a file's `url` in the shape grovy prints, a select with

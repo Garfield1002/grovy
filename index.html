@@ -808,17 +808,21 @@ const WIDGET_META = (() => { try { const m = document.querySelector('meta[name="
     ? {schemas: s.schemas, user: new Set(Array.isArray(s.user) ? s.user : [])} : {schemas: {}, user: new Set()};
   } catch (e) { return {schemas: {}, user: new Set()}; } })();
 const ownKey = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
-// Words Claude used for a value an enum names otherwise (a reply written before the schemas, or by habit): only taken
-// when the synonym is one of the enum's values; null drops it (the default applies).
-const WIDGET_SYNONYMS = {in_progress: "running", "in-progress": "running", active: "running", pending: "todo",
-  complete: "done", completed: "done", error: "bad", failed: "bad", danger: "bad", warning: "warn", good: "ok",
-  success: "ok", lr: "right", rl: "right", tb: "down", td: "down", bt: "down", info: null, neutral: null};
+// Words Claude used for a value an enum names otherwise (a reply written before the schemas, or by habit), matched
+// in any case: the first candidate that is one of the enum's values is taken; none (info, neutral): it is dropped
+// and the default applies.
+const WIDGET_SYNONYMS = {in_progress: ["running"], "in-progress": ["running"], active: ["running"], pending: ["todo"],
+  blocked: ["todo"], complete: ["done"], completed: ["done"], cancelled: ["skipped"], canceled: ["skipped"],
+  error: ["failed", "bad"], failed: ["bad"], danger: ["bad"], warning: ["warn"], good: ["ok"], success: ["ok"],
+  lr: ["right"], rl: ["right"], tb: ["down"], td: ["down"], bt: ["down"], checkbox: ["toggle"], radio: ["select"],
+  info: [], neutral: []};
 // grovylib/schema.py's validate() for what a page can check alone (widgets use no $ref or fn): the value with
 // defaults filled in (a copy), or an Error saying where and what was expected. Same verdicts as the Python one (a
 // test runs both): lengths in code points, 1.0 is an integer, values compared as canonical JSON.
 // lenient (how widget blocks are drawn: old replies keep rendering, as the renderers before the schemas did): unknown
-// fields are dropped, numbers given as text are read as numbers and scalars as text, an optional value that doesn't
-// fit is dropped (its default applies; known synonyms are mapped), a missing required scalar is left to the renderer,
+// fields are dropped, numbers given as text are read as numbers, "true"/"false" and the old truthiness as booleans,
+// scalars as text; an optional value that doesn't fit is dropped (its default applies; known synonyms are mapped),
+// except a number that is there but can't be read (refused); a missing (or null) required scalar is left to the renderer,
 // a list over its size is cut. Only what a renderer can't use is refused: a list or object where it needs one.
 function wcheck(s, v, path = "", depth = 0, lenient = false, optional = false) {
   const fail = m => { throw new Error((path ? path + ": " : "") + m); };
@@ -838,16 +842,22 @@ function wcheck(s, v, path = "", depth = 0, lenient = false, optional = false) {
   if (s.type != null) {
     const want = [].concat(s.type);
     const fits = x => { const got = jt(x); return want.includes(got) || (got === "integer" && want.includes("number")); };
+    const numeric = want.includes("number") || want.includes("integer");
     if (!fits(v) && lenient) {
-      if ((want.includes("number") || want.includes("integer")) && typeof v === "string" && v.trim() !== "" && isFinite(Number(v))) v = Number(v);
+      if (numeric && typeof v === "string" && v.trim() !== "" && isFinite(Number(v))) v = Number(v);
+      else if (want.includes("boolean") && typeof v === "string" && /^(true|false)$/i.test(v.trim())) v = v.trim().toLowerCase() === "true";
+      else if (want.includes("boolean") && (typeof v === "number" || typeof v === "string")) v = !!v;   // as the old renderers' truthiness
       else if (want.includes("string") && (typeof v === "number" || typeof v === "boolean")) v = String(v);
     }
+    // a number that is there but can't be read is refused, never dropped: without it a bar would read 3 of 100
+    if (!fits(v) && numeric && v !== null && v !== undefined) fail(`expected ${want.join(" or ")}, got ${jt(v)}${typeof v === "string" ? " " + show(v.slice(0, 30)) : ""}`);
     if (!fits(v)) { const r = soft(`expected ${want.join(" or ")}, got ${jt(v)}`); if (r === DROP) return DROP; }
   }
   if (ownKey(s, "const") && !same(v, s.const)) fail("must be " + show(s.const));
   if (s.enum && !s.enum.some(e => same(v, e))) {
-    const syn = lenient && typeof v === "string" && ownKey(WIDGET_SYNONYMS, v.toLowerCase()) ? WIDGET_SYNONYMS[v.toLowerCase()] : undefined;
-    if (syn !== undefined && syn !== null && s.enum.some(e => same(syn, e))) v = syn;
+    const low = lenient && typeof v === "string" ? v.trim().toLowerCase() : null;
+    const syn = low === null ? undefined : [low, ...(ownKey(WIDGET_SYNONYMS, low) ? WIDGET_SYNONYMS[low] : [])].find(x => s.enum.some(e => same(x, e)));
+    if (syn !== undefined) v = syn;
     else { const r = soft("must be one of " + s.enum.filter(e => e !== null).map(show).join(", ")); if (r === DROP) return DROP; }
   }
   if (typeof v === "string") {
@@ -892,7 +902,10 @@ function wcheck(s, v, path = "", depth = 0, lenient = false, optional = false) {
       }
       const t = sub && sub.type != null ? [].concat(sub.type) : [];
       const scalar = !t.includes("array") && !t.includes("object") && !(sub && ownKey(sub, "const"));
-      const x = wcheck(sub, v[k], join(k), depth + 1, lenient, !req.has(k) || scalar);   // (lenient: see below)
+      // lenient: a required scalar given as null is as if missing (left to the renderer, see below); given but of
+      // a kind it can't be read as, it is refused (a note whose text is a list would show nothing)
+      if (lenient && v[k] === null && req.has(k) && scalar) continue;
+      const x = wcheck(sub, v[k], join(k), depth + 1, lenient, !req.has(k));
       if (x !== DROP) put(k, x);
     }
     for (const k of req) if (!ownKey(out, k)) {
