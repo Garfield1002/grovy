@@ -256,7 +256,7 @@ class Registry:
         except Exception as e:   # a bug in a command is a failure of that call, never of the transport
             raise CmdError("failed", f"{name} failed: {type(e).__name__}: {e}")
         try:
-            json.dumps(res)
+            json.dumps(res, sort_keys=True)   # (keys that can't be sorted together, 1 and "1", aren't JSON objects)
         except (TypeError, ValueError):
             raise CmdError("failed", f"{name} returned something that isn't JSON")
         return res

@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import stat
+import sys
 import threading
 import time
 
@@ -47,6 +48,7 @@ VALUES_MAX = 32 << 20          # JSON bytes in all cells' and promises' values t
 COUNT_MAX = 10000              # streams, promises, cells: each
 DERIVED_MAX = 512              # distinct derived watches computed at once
 SUBS_PER_CALLER = 32           # live watches one caller (other than the user) may hold; the user's: WATCH_PER_CLIENT
+LOCAL_SUBS_MAX = 128           # live watches of every session-less socket caller together (each counted per connection)
 POOL = 4                       # derived watches recomputed at the same time (a slow one can't starve the rest)
 RECOMPUTE_EVERY = 0.1          # a derived watch is recomputed at most this often (invalidations in between coalesce)
 KINDS = ("$watch", "$stream", "$promise")
@@ -54,7 +56,11 @@ INTERRUPTED = {"code": "failed", "message": "interrupted: grovyd restarted befor
 
 
 def _hash(v):
-    return hashlib.sha256(json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    try:
+        text = json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except TypeError:   # keys that can't be sorted together (1 and "a"): stable enough, never an exception
+        text = json.dumps(v, ensure_ascii=False, separators=(",", ":"), default=repr)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _change_hash(value, volatile):
@@ -123,6 +129,20 @@ def _unlink(paths):
             os.unlink(p)
         except OSError:
             pass
+
+
+def _fd_path(fd):
+    """The path the system says fd was opened as, or None where it can't say."""
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+            return fcntl.fcntl(fd, 50, b"\0" * 1024).split(b"\0", 1)[0].decode()   # F_GETPATH
+        except (OSError, ValueError, ImportError):
+            return None
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
 
 
 class _Obj:
@@ -235,7 +255,7 @@ class Subscription:
         self.seen, self.last, self.grants = None, 0.0, objs.grants_gen
         self.closed = self.final = False
         self.client, self.opened = client, time.monotonic()
-        self.counted = None   # the caller key this watch counts against (SUBS_PER_CALLER)
+        self.counted = None   # the keys this watch counts against (SUBS_PER_CALLER, LOCAL_SUBS_MAX)
 
     def next(self, timeout=None):
         """The next message, None if nothing changed within `timeout` seconds, or {"end": True} once it is over
@@ -287,12 +307,12 @@ class Subscription:
     def close(self):
         o = self.objs
         with o.cond:
-            if not self.closed and self.counted is not None:
-                left = o.sub_count.get(self.counted, 1) - 1
+            for k in (self.counted or []) if not self.closed else []:
+                left = o.sub_count.get(k, 1) - 1
                 if left > 0:
-                    o.sub_count[self.counted] = left
+                    o.sub_count[k] = left
                 else:
-                    o.sub_count.pop(self.counted, None)
+                    o.sub_count.pop(k, None)
             self.closed = True
             self.target.subs.discard(self)
             if isinstance(self.target, Derived) and not self.target.subs:
@@ -439,15 +459,28 @@ class Objects:
         if d != "allow":
             raise CmdError("denied", f"{name}: no longer allowed for {caller.principal}")
 
-    def _count(self, caller, sub):
-        """Under cond: count `sub` against its caller's SUBS_PER_CALLER (the user's are capped per client instead)."""
+    @staticmethod
+    def _count_keys(caller, client):
+        """What a watch counts against: a session's (or plugin's) own key; a session-less socket caller (your
+        terminal, a script outside grovy: all "local") its connection's, plus one ceiling for all of them, so a
+        runaway script can't lock your terminal's watches out."""
         if caller is None or caller.is_user:
-            return
-        k = _caller_key(caller)
-        if self.sub_count.get(k, 0) >= SUBS_PER_CALLER:
-            raise CmdError("unavailable", f"too many watches open ({SUBS_PER_CALLER}): close some first")
-        self.sub_count[k] = self.sub_count.get(k, 0) + 1
-        sub.counted = k
+            return []
+        if caller.principal == "local":
+            return [(json.dumps(["local", None, repr(client)]), SUBS_PER_CALLER), ("local:*", LOCAL_SUBS_MAX)]
+        return [(_caller_key(caller), SUBS_PER_CALLER)]
+
+    def _room(self, caller, client):
+        for k, cap in self._count_keys(caller, client):
+            if self.sub_count.get(k, 0) >= cap:
+                raise CmdError("unavailable", f"too many watches open ({cap}): close some first")
+
+    def _count(self, caller, sub):
+        """Under cond: count `sub` against its caller's caps (the user's are capped per client instead)."""
+        self._room(caller, sub.client)
+        sub.counted = [k for k, _ in self._count_keys(caller, sub.client)]
+        for k in sub.counted:
+            self.sub_count[k] = self.sub_count.get(k, 0) + 1
 
     def watch_command(self, caller, name, args, min_interval=0.0, client=None):
         """Watch read command `name` with `args`, as `caller`. Raises CmdError if it can't be called now."""
@@ -460,18 +493,16 @@ class Objects:
             raise CmdError("invalid", f"{name} isn't a read command: only those can be watched")
         if isinstance(args, dict) and args.get("wait"):   # a watch already waits; a recomputation never may
             raise CmdError("invalid", "wait: not in a watch (the watch itself waits for changes)")
-        if not caller.is_user:
-            with self.cond:
-                if self.sub_count.get(_caller_key(caller), 0) >= SUBS_PER_CALLER:
-                    raise CmdError("unavailable", f"too many watches open ({SUBS_PER_CALLER}): close some first")
+        with self.cond:
+            self._room(caller, client)
         info = {}
         with self.cond:
             n0, gen0 = self._next(), self.inval
         value = {"result": reg.call(self.store, name, args, caller, info=info)}   # raises: nothing to watch
+        h = _change_hash(value, cmd.volatile)
         rargs, resources = info.get("args") or {}, info.get("resources") or []
         independent = bool(getattr(cmd, "caller_independent", False))
-        key = (name, json.dumps(rargs, sort_keys=True), "*" if independent else _caller_key(caller))
-        h = _change_hash(value, cmd.volatile)
+        key = (name, _hash(rargs), "*" if independent else _caller_key(caller))
 
         def check():
             if cmd.user_only and not caller.is_user:
@@ -555,22 +586,25 @@ class Objects:
                              name="grovy-watch-compute").start()
 
     def _recompute(self, d, n0, caller):
+        value = h = None
         try:
-            value = {"result": self.store.registry.call(self.store, d.name, d.args, caller)}
-        except CmdError as e:
-            value = e.to_json()
-        except Exception as e:   # never the worker's end
-            value = CmdError("failed", f"{d.name}: {type(e).__name__}: {e}").to_json()
-        h = _change_hash(value, d.volatile)
-        with self.cond:
-            d.computing = False
-            self.running -= 1
-            if n0 > d.n:   # never older than what a watcher may already have (watch_command can be newer)
-                if h != d.hash:
-                    d.value, d.hash = value, h
-                    d.changes += 1
-                d.n = n0   # (an unchanged value: a fresher version, silently)
-            self.cond.notify_all()
+            try:
+                value = {"result": self.store.registry.call(self.store, d.name, d.args, caller)}
+            except CmdError as e:
+                value = e.to_json()
+            except Exception as e:   # never the worker's end
+                value = CmdError("failed", f"{d.name}: {type(e).__name__}: {e}").to_json()
+            h = _change_hash(value, d.volatile)
+        finally:   # whatever happened, this thread's slot and the watch's flag are given back
+            with self.cond:
+                d.computing = False
+                self.running -= 1
+                if h is not None and n0 > d.n:   # never older than what a watcher may have (watch_command's can be)
+                    if h != d.hash:
+                        d.value, d.hash = value, h
+                        d.changes += 1
+                    d.n = n0   # (an unchanged value: a fresher version, silently)
+                self.cond.notify_all()
 
     # ------------------------------------------------------------ handles
     def _detach(self, o, why):
@@ -835,11 +869,18 @@ class Objects:
 
     @staticmethod
     def _opened_as(fd, path):
-        """Whether fd is the file at `path` itself, reached without a symlink swapped in along the way."""
+        """Whether fd is the file at `path` itself, reached without a symlink swapped in along the way. Where the
+        system says which path an fd has (Linux: /proc/self/fd; macOS: F_GETPATH), that path must be `path`.
+        Elsewhere (or without /proc), a weaker check: `path` is still canonical and names the same file (device
+        and inode) as the fd."""
+        got = _fd_path(fd)
+        if got is not None:
+            return got == path
         try:
-            return os.readlink(f"/proc/self/fd/{fd}") == path
+            st, fst = os.stat(path), os.fstat(fd)
         except OSError:
             return False
+        return os.path.realpath(path) == path and (st.st_dev, st.st_ino) == (fst.st_dev, fst.st_ino)
 
     @staticmethod
     def _same(fd, p):
@@ -899,7 +940,7 @@ class Objects:
                 core.atomic_write_json(os.path.join(self.sdir, s.id + ".json"), s.meta())
         except (CmdError, OSError) as e:   # nothing of it may stay: not its bytes, nor their count
             with self.cond:
-                self.disk -= len(data)
+                self.disk -= len(data) - s.earliest   # (what the window dropped was given back already)
             _unlink(self._stream_files(s.id))
             raise e if isinstance(e, CmdError) else CmdError("failed", f"writing the stream failed: {e.strerror or e}")
         with self.cond:
@@ -919,7 +960,8 @@ class Objects:
         """s.io held: drop whole segments an open stream no longer keeps. Returns whether any were dropped."""
         with self.cond:
             drop = []
-            while s.state == "open" and s.size - (s.earliest + SEG) >= OPEN_WINDOW:
+            # A removed stream's bytes were all given back by _detach; its removal unlinks them.
+            while s.gone is None and s.state == "open" and s.size - (s.earliest + SEG) >= OPEN_WINDOW:
                 drop.append(self._seg_path(s.id, s.earliest // SEG))
                 s.earliest += SEG
                 self.disk -= SEG

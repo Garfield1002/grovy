@@ -1617,8 +1617,10 @@ HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
   delays only its own watchers); a version never goes back. An invalidation that lands while a watch's first value is
   being computed marks it dirty (a global invalidation counter), so a quiet session's watch can't stay stale. A watch
   may not pass `wait` (`stream.get`'s long poll): the watch itself waits. Limits: 512 distinct derived watches, 32
-  live watches per caller other than the user (the phone's are capped per client address); past them,
-  `unavailable`. A watcher hears only when the value's hash changed, the first message at once, changes it didn't read
+  live watches per caller other than the user (a session's per session; a session-less socket caller, all "local",
+  per connection, with 128 for all of them together; the phone's are capped per client address); past them,
+  `unavailable`. A result whose keys can't be sorted together (`1` and `"a"`) is refused by the registry as not JSON
+  (`failed`); the change hash never raises, and a recomputation that fails in any way still gives back its slot. A watcher hears only when the value's hash changed, the first message at once, changes it didn't read
   coalesced into one, at most one per its chosen `min` interval. Every message re-checks the watcher's authorization;
   `objects.grants_changed()` (for phase 2) wakes every watcher to do so: one no longer allowed gets a last message
   whose reading is `denied`, then the end. A read command without `depends` only recomputes on `publish(None)`.
@@ -1638,8 +1640,10 @@ HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
   not copied; device, inode, size and mtime are recorded and checked before and during every read, so it is the
   original bytes or a `conflict` (a download that changes midway is cut short of its Content-Length). Recorded:
   device, inode, size, mtime **and ctime** (mtime can be set back with `utime`, ctime can't); on creation and on
-  every open, `/proc/self/fd/N` must name the resolved path itself, so a symlink swapped in after the grant saw
-  the realpath is refused. A read's file is held by a `Chunks` object whose `close()` releases it even unread. Watching a
+  every open, the path the system gives for the fd (Linux `/proc/self/fd/N`, macOS `F_GETPATH`) must be the resolved
+  path itself, so a symlink swapped in after the grant saw the realpath is refused. Where the system can't name an
+  fd, a weaker check: the path is still canonical and names the fd's device and inode (a swap between the two
+  checks isn't caught there). A read's file is held by a `Chunks` object whose `close()` releases it even unread. Watching a
   stream gives `{state, size, earliest, name, type, error?}`: follow it by watching, then reading from your offset.
 * **Locks.** `objects.cond` guards only in-memory bookkeeping, because `touch` takes it under `Store.lock` (every
   page change, and `publish` on every hook event): no file I/O ever happens under it. Decisions are made under it,
@@ -1674,7 +1678,7 @@ HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
 have no commands yet (no core noun for them), only the Python API. Only `page.new` takes `if_version`: `session.*`
 state is invalidated from `publish()`, outside the lock, so it has no lock-held version yet. Derived watches are
 local only (no `pc:`). A recomputation can't be interrupted: a read command that hangs holds one of the 4 threads.
-A file stream's checks are Linux-only (`/proc/self/fd`).
+Outside Linux and macOS a file stream's symlink check is the weaker one above.
 
 ## Other machines (peers)
 

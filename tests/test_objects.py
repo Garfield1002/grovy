@@ -453,11 +453,12 @@ class TestReviewFixes(StoreCase):
         self.assertEqual(c.exception.code, "invalid")
 
     def test_2_a_slow_read_command_does_not_starve_others(self):
-        slow = threading.Event()
+        slow, inside, gate = threading.Event(), threading.Event(), threading.Event()
 
         def slow_get(call):
             if slow.is_set():
-                time.sleep(2)
+                inside.set()
+                gate.wait(10)
             return "v"
         self.store.registry.define("test.get", slow_get, read=True, depends=["slow"])
         s1 = self.store.objects.watch_command(U, "test.get", {})
@@ -465,11 +466,12 @@ class TestReviewFixes(StoreCase):
         s1.next(1), s2.next(1)
         slow.set()
         self.store.objects.invalidate("slow")
-        time.sleep(0.15)   # the slow one is being recomputed now
-        self.store.publish_page("a", "rep", "", "<p>1</p>")
-        t = time.monotonic()
-        self.assertIsNotNone(s2.next(1.5))
-        self.assertLess(time.monotonic() - t, 1.5)
+        try:
+            self.assertTrue(inside.wait(5))   # the slow one is being recomputed now, and stays so
+            self.store.publish_page("a", "rep", "", "<p>1</p>")
+            self.assertIsNotNone(s2.next(3), "page.list waited for an unrelated slow command")
+        finally:
+            gate.set()
         s1.close(), s2.close()
 
     def test_3_cwd_is_not_part_of_a_watch(self):
@@ -548,11 +550,18 @@ class TestReviewFixes(StoreCase):
         with open(path, "wb") as f:
             f.write(b"abc")
         sid, w = self.store.objects.stream_new(U, path=path)
-        before = len(os.listdir("/proc/self/fd"))
-        for _ in range(5):
+        opened, real_open = [], os.open
+
+        def track(p, *a, **k):
+            fd = real_open(p, *a, **k)
+            if p == path:
+                opened.append(fd)
+            return fd
+        with mock.patch.object(os, "open", track), mock.patch.object(os, "close", wraps=os.close) as close:
             snap, n, chunks = self.store.objects.stream_chunks(sid)
-            chunks.close()
-        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+            chunks.close()   # never iterated: the client left while the headers were being sent
+        self.assertEqual(len(opened), 1)
+        self.assertIn(mock.call(opened[0]), close.call_args_list)
 
     def test_9_a_recomputation_never_moves_a_version_back(self):
         o = self.store.objects
@@ -599,6 +608,111 @@ class TestReviewFixes(StoreCase):
             with self.assertRaises(registry.CmdError):
                 o.stream_new(U, data=b"x" * 10)
         self.assertEqual((o.disk, sorted(os.listdir(o.sdir))), before)
+
+
+class TestReviewFixes2(StoreCase):
+    """The second review pass; each fails on 33b5949."""
+
+    def assert_disk(self, o):
+        with o.cond:
+            live = sum(s.size - s.earliest for s in o.streams.values() if not s.path)
+            self.assertEqual(o.disk, live)
+
+    def test_1_removed_during_an_append_past_the_window(self):
+        o = self.store.objects
+        with mock.patch.object(objects, "SEG", 4), mock.patch.object(objects, "OPEN_WINDOW", 8):
+            sid, w = o.stream_new(U, open_=True, data=b"0123456")
+            real = o._write
+
+            def write(s, start, data):
+                t = threading.Thread(target=o.stream_remove, args=(w,))
+                t.start()
+                for _ in range(200):   # removal has detached it (its cleanup then waits for this append)
+                    if s.gone is not None:
+                        break
+                    time.sleep(0.005)
+                return real(s, start, data)
+            with mock.patch.object(o, "_write", write):
+                o.stream_send(w, b"789abcdef")
+            for _ in range(200):
+                if not o._stream_files(sid):
+                    break
+                time.sleep(0.01)
+        self.assertEqual(o.disk, 0)
+        self.assertEqual(o._stream_files(sid), [])
+        self.assert_disk(o)
+
+    def test_2_a_failed_new_past_the_window_refunds_once(self):
+        o = self.store.objects
+        real = core.atomic_write_json
+
+        def fail(path, data):
+            if os.sep + "streams" + os.sep in path:
+                raise OSError(28, "No space left on device")
+            return real(path, data)
+        with mock.patch.object(objects, "SEG", 4), mock.patch.object(objects, "OPEN_WINDOW", 8), \
+                mock.patch.object(core, "atomic_write_json", fail):
+            with self.assertRaises(registry.CmdError):
+                o.stream_new(U, open_=True, data=b"x" * 20)
+        self.assertEqual(o.disk, 0)
+        self.assert_disk(o)
+
+    def test_3_path_streams_work_where_the_system_cant_name_an_fd(self):
+        path = os.path.join(self.dir, "f.txt")
+        with open(path, "wb") as f:
+            f.write(b"bytes")
+        real_readlink = os.readlink
+
+        def no_proc(p, *a, **k):
+            if str(p).startswith("/proc/self/fd/"):
+                raise OSError(2, "No such file or directory")
+            return real_readlink(p, *a, **k)
+        with mock.patch.object(os, "readlink", no_proc), mock.patch.object(sys, "platform", "freebsd14"):
+            sid, w = self.store.objects.stream_new(U, path=path)
+            self.assertEqual(self.store.objects.stream_read(sid)["data"], b"bytes")
+            link = os.path.join(self.dir, "link.txt")
+            os.symlink(path, link)
+            with self.assertRaises(registry.CmdError):   # still refused: not canonical
+                self.store.objects.stream_new(U, path=link)
+
+    def test_4_unsortable_result_keys_never_kill_the_recomputation(self):
+        o, bad = self.store.objects, threading.Event()
+        self.store.registry.define("test.get", lambda call: {1: "a", "b": 2} if bad.is_set() else {"ok": 1},
+                                   read=True, depends=["bad"], args={"type": "object", "properties": {
+                                       "i": {"type": "integer"}}})
+        with self.assertRaises(registry.CmdError):   # refused as not JSON, never a TypeError
+            bad.set()
+            o.watch_command(U, "test.get", {"i": 99})
+        bad.clear()
+        subs = [o.watch_command(U, "test.get", {"i": i}) for i in range(6)]
+        for x in subs:
+            x.next(1)
+        bad.set()
+        o.invalidate("bad")
+        for x in subs:
+            self.assertEqual(x.next(3)["error"]["code"], "failed")
+        page = o.watch_command(U, "page.list", {})
+        page.next(1)
+        self.store.publish_page("a", "rep", "", "<p>1</p>")
+        self.assertIsNotNone(page.next(3), "recomputation stopped")
+        with o.cond:
+            self.assertEqual(o.running, 0)
+        for x in subs + [page]:
+            x.close()
+
+    def test_5_local_callers_are_counted_per_connection(self):
+        o, L = self.store.objects, registry.Caller("local")
+        with mock.patch.object(objects, "SUBS_PER_CALLER", 2), mock.patch.object(objects, "LOCAL_SUBS_MAX", 3):
+            subs = [o.subscribe(L, "session.list", {}, client=("socket", i)) for i in range(3)]
+            with self.assertRaises(registry.CmdError):   # the ceiling for all of them
+                o.subscribe(L, "session.list", {}, client=("socket", 9))
+            subs[0].close()
+            subs.append(o.subscribe(L, "session.list", {}, client=("socket", 1)))   # one connection's second
+            with self.assertRaises(registry.CmdError):   # its third
+                o.subscribe(L, "session.list", {}, client=("socket", 1))
+        for x in subs:
+            x.close()
+        self.assertEqual(o.sub_count, {})
 
 
 class TestObjectTransports(unittest.TestCase):

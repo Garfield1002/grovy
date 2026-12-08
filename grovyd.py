@@ -157,7 +157,7 @@ class SockHandler(socketserver.StreamRequestHandler):
         changes (so a caller that left is noticed), {"end": true} last. A refused watch: one {"error"} line."""
         try:
             sub = store.objects.subscribe(self._caller(msg), msg.get("cmd"), msg.get("args"), msg.get("handle"),
-                                          msg.get("min", 0))
+                                          msg.get("min", 0), client=("socket", id(self)))   # (counted per connection)
         except registry.CmdError as e:
             try:
                 self._reply(e.to_json())
