@@ -290,7 +290,7 @@ def build(reg):
                             "description": "stays open for stream.send until stream.finish"},
                    "ttl": {"type": "number", "minimum": 1, "maximum": objects.TTL_MAX,
                            "description": f"seconds it is kept after its last change (default {objects.TTL})"}}},
-               columns=["id", "state", "size", "name"],
+               columns=["id", "state", "size", "name"], handles=True,
                doc="A stream of bytes: from data or text, a file on disk (path), or open, written with stream.send. "
                    "Gives its id (the handle to pass on) and its writer (keep that).")
     reg.define("stream.get", stream_get, {"type": "object", "required": ["stream"], "properties": {

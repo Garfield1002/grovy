@@ -110,6 +110,27 @@ def path():
 
 
 _cache = {"key": None, "val": None}
+_listeners = []   # weak references to callables run when grants.json changes (objects.Objects.grants_changed)
+
+
+def on_change(fn):
+    """Call `fn()` whenever grants.json is found changed (read again, or newly broken); held weakly."""
+    import weakref
+    _listeners.append(weakref.WeakMethod(fn) if hasattr(fn, "__self__") else weakref.ref(fn))
+
+
+def _changed(old_key):
+    if old_key is None:
+        return   # the first read is no change
+    for r in list(_listeners):
+        fn = r()
+        if fn is None:
+            _listeners.remove(r)
+            continue
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def load_file():
@@ -119,6 +140,12 @@ def load_file():
     try:
         st = os.stat(p)
     except FileNotFoundError:
+        if _cache["key"] not in (None, "none"):
+            old = _cache["key"]
+            _cache.update(key="none", val=None)
+            _changed(old)
+        else:
+            _cache.update(key="none", val=None)
         return None
     except OSError as e:
         raise GrantsError(f"{p}: {e}")
@@ -143,9 +170,13 @@ def load_file():
         for name, obj in per.items():
             val["sessions"][name] = parse(obj, f"grants.json.sessions.{name}")
     except GrantsError as e:
+        old = _cache["key"]
         _cache.update(key=key, val=e)
+        _changed(old)
         raise
+    old = _cache["key"]
     _cache.update(key=key, val=val)
+    _changed(old)
     return val
 
 

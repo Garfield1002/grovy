@@ -110,6 +110,26 @@ class SockHandler(socketserver.StreamRequestHandler):
         if not isinstance(msg, dict):
             return
         t = msg.get("type")
+        args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
+        wait = args.get("wait")
+        long_lived = t == "watch" or (t == "cmd" and isinstance(wait, (int, float)) and not isinstance(wait, bool)
+                                      and wait > 0)
+        long_slots = getattr(self.server, "long_slots", None)
+        if long_lived and long_slots is not None:
+            if not long_slots.acquire(blocking=False):
+                try:
+                    self._reply({"error": {"code": "unavailable", "message": "too many watches and waiting reads on "
+                                           "this socket at once: close some (short messages always have room)"}})
+                except OSError:
+                    pass
+                return
+            try:
+                return self._handle(store, caller, msg, t)
+            finally:
+                long_slots.release()
+        return self._handle(store, caller, msg, t)
+
+    def _handle(self, store, caller, msg, t):
         if caller.principal == "local" and core.valid_name(msg.get("session")):
             caller.claimed = msg["session"]   # what `self` means for it, never who it is
         if not caller.is_user and t not in SESSION_MESSAGES:
@@ -271,6 +291,9 @@ class SockHandler(socketserver.StreamRequestHandler):
 
 
 SLOT_WAIT = 60   # seconds a connection over a socket's cap waits for a free slot (hooks are never dropped for load)
+# Of a socket's slots, how many may be held by long-lived connections (a watch, a stream.get that waits), so short
+# ones (hooks, status lines, commands) always find room: a session can't blind its own hooks with watches.
+LONG_SESSION, LONG_SHARED = 8, 32
 
 
 class SockServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -286,6 +309,7 @@ class SockServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def server_activate(self):
         super().server_activate()
         self.slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+        self.long_slots = threading.BoundedSemaphore(LONG_SHARED)
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(timeout=SLOT_WAIT):
@@ -383,6 +407,7 @@ class SessionSocks:
         self.open[name] = s
         view = types.SimpleNamespace(store=self.main.store, session_name=name, read_timeout=self.READ_TIMEOUT,
                                      slots=threading.BoundedSemaphore(self.MAX_CONNECTIONS),
+                                     long_slots=threading.BoundedSemaphore(LONG_SESSION),
                                      url=getattr(self.main, "url", None), tls_cert=getattr(self.main, "tls_cert", None))
         threading.Thread(target=self._accept, args=(s, view), name=f"grovy-sock-{name}", daemon=True).start()
 

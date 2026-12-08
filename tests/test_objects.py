@@ -500,8 +500,8 @@ class TestReviewFixes(StoreCase):
         reg, first = self.store.registry, [True]
         real = reg.call
 
-        def call(store_, name, args, caller, info=None):
-            res = real(store_, name, args, caller, info=info)
+        def call(store_, name, args, caller, info=None, **kw):
+            res = real(store_, name, args, caller, info=info, **kw)
             if first and name == "session.get":
                 first.clear()
                 self.store.ingest("a", ev("UserPromptSubmit", prompt="hi"))   # after our read, before we register
@@ -841,6 +841,103 @@ class TestObjectTransports(unittest.TestCase):
                   "print(b''.join(grovy.read(h)).decode())\n")
         r = subprocess.run([sys.executable, "-c", script], env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.stdout.split(), ["3000003", "end", "small"], r.stderr)
+
+
+
+class TestPhase2And3Together(StoreCase):
+    """Found reviewing the merge of phases 2 (grants, asks) and 3 (objects); each fails on ca312b8."""
+
+    def setUp(self):
+        super().setUp()
+        from grovylib import grants
+        self.grants = grants
+        self.addCleanup(self._drop)
+
+    def _write(self, obj):
+        p = self.grants.path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + ".tmp", "w") as f:
+            json.dump(obj, f)
+        os.replace(p + ".tmp", p)
+
+    def _drop(self):
+        try:
+            os.unlink(self.grants.path())
+        except FileNotFoundError:
+            pass
+
+    def test_a_watch_never_asks_the_phone(self):
+        self._write({"ask": ["session.get(b)"]})
+        with mock.patch.object(type(self.store), "ask_open", side_effect=AssertionError("asked the phone")):
+            with self.assertRaises(registry.CmdError) as c:
+                self.store.objects.watch_command(S, "session.get", {"session": "b"})
+        self.assertEqual(c.exception.code, "denied")
+        self.assertIn("watch can't ask", c.exception.message)
+
+    def test_shared_recomputes_are_not_under_grants(self):
+        sub = self.store.objects.watch_command(U, "page.list", {})
+        drain(sub)
+        self._write({"defaults": False, "allow": ["session.*"]})   # nothing allows page.list for sessions or grovy
+        self.store.publish_page("a", "p", "t", "<p>x</p>")
+        got = drain(sub, 0.6)
+        self.assertTrue(got)
+        self.assertTrue(all("error" not in m for m in got), got)   # you still get your own watch's updates
+        self.assertEqual([p["name"] for p in got[-1]["result"]], ["p"])
+        sub.close()
+
+    def test_a_command_making_a_handle_needs_allow_not_ask(self):
+        self._write({"ask": ["stream.new"]})
+        with mock.patch.object(type(self.store), "ask_open", side_effect=AssertionError("asked the phone")):
+            with self.assertRaises(registry.CmdError) as c:
+                self.store.registry.call(self.store, "stream.new", {"text": "x"}, S)
+        self.assertIn("needs a grant that allows it", c.exception.message)
+
+    def test_editing_grants_ends_a_watch_no_longer_allowed(self):
+        sub = self.store.objects.watch_command(S, "session.get", {"session": "b"})
+        drain(sub)
+        self._write({"deny": ["session.get(b)"]})
+        self.assertIsNone(sub.next(0.05))   # an idle look notices the edit...
+        m = sub.next(2)                      # ...and the watch ends at once, without waiting for b to change
+        self.assertEqual(m["error"]["code"], "denied")
+        sub.close()
+
+
+class TestLongLivedSlots(unittest.TestCase):
+    """A session's watches can't take the slots its hooks need (merge review of phases 2 and 3)."""
+
+    def test_watches_are_capped_below_the_socket_cap(self):
+        self.assertLess(grovyd.LONG_SESSION, grovyd.SessionSocks.MAX_CONNECTIONS // 2)
+        self.assertLess(grovyd.LONG_SHARED, grovyd.SockServer.MAX_CONNECTIONS // 2)
+        sdir = tempfile.mkdtemp(dir=TMP)
+        reg = mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a"}})
+        reg.start()
+        self.addCleanup(reg.stop)
+        st = store.Store(sdir, tmux_live=lambda: {"a": "%1"}, paste=lambda *a: None)
+        st.reconcile()
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": sdir}):
+            srv = grovyd.SockServer(core.sock_path(), grovyd.SockHandler)
+        srv.store, srv.url = st, ""
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        conns, refused = [], None
+        for i in range(grovyd.LONG_SHARED + 1):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.settimeout(10)
+            c.connect(srv.server_address)
+            c.sendall(json.dumps({"type": "watch", "cmd": "page.list", "args": {}}).encode() + b"\n")
+            first = json.loads(c.makefile().readline())
+            if "error" in first and first["error"].get("code") == "unavailable":
+                refused = i
+                c.close()
+                break
+            conns.append(c)
+        self.assertEqual(refused, grovyd.LONG_SHARED)
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": sdir}):
+            reply = client.sock_request({"type": "status"}, timeout=5)   # a short message still gets through
+        self.assertIn("pid", reply)
+        for c in conns:
+            c.close()
 
 
 if __name__ == "__main__":

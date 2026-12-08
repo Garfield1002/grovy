@@ -1668,6 +1668,18 @@ asks is the next step). No UI for grants yet (the file, or `grovy new` flags); t
 
 ### Objects: watches, streams, promises (phase 3)
 
+**Objects and grants together.** A watch never asks: a grant saying `ask` for its read command refuses the watch at
+once (it would be recomputed again and again with nobody to wait on the phone), and recomputes run with `ask=False`.
+A command that makes a handle (`handles=True`: `stream.new`) needs a grant that *allows* it, never one that asks,
+since the handle's origin is checked again on every use and an OK covers one call only. A caller-independent watch is
+recomputed as the internal principal `grovy`, which grants don't restrict; every watcher is still authorized on its
+own before each message. An edit of `grants.json` is noticed on the next quiet tick of any watch
+(`grants.on_change` → `Objects.grants_changed`), so watches no longer allowed end without waiting for a change.
+Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that waits) may hold at most
+`LONG_SESSION` (8) on a session's own socket and `LONG_SHARED` (32) on the shared one; more are refused
+`unavailable`, so hooks, status lines and commands always find room.
+
+
 `grovylib/objects.py`, owned by Store as `store.objects`. State is watched, history is streamed, actions are called.
 
 * **Handles.** A stream, promise or cell is named by an unguessable id (32 hex digits), written in JSON as

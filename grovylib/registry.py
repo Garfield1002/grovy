@@ -112,14 +112,15 @@ class Call:
 
 class Command:
     def __init__(self, name, fn, args=None, doc="", returns=None, read=False, destructive=False, user_only=False,
-                 columns=None, positional=None, files=None, owner="grovy", depends=None, caller_independent=False,
+                 columns=None, positional=None, files=None, owner="grovy", handles=False, depends=None, caller_independent=False,
                  volatile=None):
         self.name, self.fn, self.doc, self.owner = name, fn, doc, owner
         self.args = args if args is not None else {}
         self.returns = returns
         self.read, self.destructive, self.user_only = bool(read), bool(destructive), bool(user_only)
         self.columns = list(columns or [])
-        self.files = list(files or [])   # text arguments the CLI may read from a file (--html @page.html)
+        self.files = list(files or [])
+        self.handles = bool(handles)   # it makes a handle (stream.new): its grant must allow, never ask   # text arguments the CLI may read from a file (--html @page.html)
         # Read commands: the invalidation keys a watch over it is recomputed on ("session:{session}", formatted with
         # the resolved arguments; or a function of them), and whether its result is the same whoever asks (then
         # one computation serves every watcher). grovylib/objects.py.
@@ -226,6 +227,8 @@ class Registry:
         canonical value) pairs, from the call's domain-type arguments): "allow", "ask" or "deny"."""
         if caller.is_user:
             return "allow", "you"
+        if caller.principal == "grovy":   # grovy itself (a shared watch's recompute): each watcher is checked on its own
+            return "allow", "grovy"
         cmd = self.get(name)
         if (cmd is not None and cmd.user_only) or name in grants.NEVER:
             return "deny", f"{name} is yours alone: it can only be run from the phone"
@@ -253,7 +256,7 @@ class Registry:
         handle's origin on every access."""
         return self.decide(store, caller, name, resources, call)[0]
 
-    def _clear(self, store, caller, name, resources, call, args, ask=True):
+    def _clear(self, store, caller, name, resources, call, args, ask=True, no_ask=None):
         """Raise unless `caller` may run this call now: deny refuses, ask holds it until the user decides on the
         phone (that one call only), and an approval is checked against the grants again before it runs. ask=False
         (an older socket message, whose client waits a second or two): an ask refuses at once instead."""
@@ -263,8 +266,9 @@ class Registry:
         if decision == "deny":
             raise CmdError("denied", f"{name}: not allowed for {caller.describe()} ({why})")
         if not ask or store is None or not hasattr(store, "ask_open"):
-            raise CmdError("denied", f"{name}: needs your OK on the phone ({why}), which this older form can't wait "
-                                     f"for: use the command (grovy call {name} ..., or grovy.call) instead")
+            raise CmdError("denied", f"{name}: needs your OK on the phone ({why}), " + (
+                no_ask or f"which this older form can't wait for: use the command (grovy call {name} ..., or "
+                          "grovy.call) instead"))
         # TODO(phase 3): bind the consent to the versions of the resources the phone showed (if_version), and
         # answer `conflict` (asking again) when one changed before the call runs.
         a = store.ask_open(caller, name, args, resources, why)
@@ -305,9 +309,10 @@ class Registry:
         return difflib.get_close_matches(name, self.names(), n=n, cutoff=0.5)
 
     # ------------------------------------------------------------ calling
-    def call(self, store, name, args, caller, info=None):
+    def call(self, store, name, args, caller, info=None, ask=True):
         """Validate and run one command. Returns its JSON result; raises CmdError. `info` (a dict), if given, gets
-        the validated arguments ("args") and the resolved resources ("resources"): what a watch keys and re-checks on."""
+        the validated arguments ("args") and the resolved resources ("resources"): what a watch keys and re-checks on.
+        ask=False (a watch: recomputed again and again, nobody to wait): a grant saying ask refuses at once."""
         cmd = self.get(name) if isinstance(name, str) else None
         if cmd is None:
             near = self.near(name) if isinstance(name, str) else []
@@ -322,7 +327,12 @@ class Registry:
         c.resources = list(resources)   # what a handle the command makes records as its origin (objects.py)
         if info is not None:
             info["args"], info["resources"] = c.args, list(resources)
-        self._clear(store, caller, name, resources, c, c.args)
+        if cmd.handles:   # a handle's origin is re-checked on every access, and an OK covers one call: needs allow
+            self._clear(store, caller, name, resources, c, c.args, ask=False,
+                        no_ask="but it makes a handle that is checked again on every use: it needs a grant that allows it")
+        else:
+            self._clear(store, caller, name, resources, c, c.args, ask=ask,
+                        no_ask="and a watch can't ask: it needs a grant that allows it")
         try:
             res = cmd.fn(c)
         except CmdError:

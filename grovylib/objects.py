@@ -34,6 +34,7 @@ import threading
 import time
 
 from . import core, registry
+from . import grants as grants_mod
 from .registry import CmdError
 
 SEG = 1 << 20                  # a byte stream lives on disk in segments of this size (dropped whole)
@@ -263,6 +264,7 @@ class Subscription:
         o = self.objs
         end = None if timeout is None else time.monotonic() + timeout
         while True:
+            timed_out = False
             with o.cond:
                 while True:
                     if self.closed or self.final:
@@ -275,12 +277,20 @@ class Subscription:
                     if t.gone is not None or regrant or (changed and now >= due):
                         break
                     if end is not None and now >= end:
-                        return None
+                        timed_out = True
+                        break
                     waits = [x for x in (None if end is None else end - now, due - now if changed else None)
                              if x is not None]
                     o.cond.wait(min(waits) if waits else None)
-                grants, changes, gone = o.grants_gen, t.changes, t.gone
-                version, value = o.version(t.n), t.snapshot()
+                if not timed_out:
+                    grants, changes, gone = o.grants_gen, t.changes, t.gone
+                    version, value = o.version(t.n), t.snapshot()
+            if timed_out:   # quiet: a cheap look at grants.json (an edit ends watches no longer allowed, via on_change)
+                try:
+                    grants_mod.load_file()
+                except Exception:
+                    pass
+                return None
             try:
                 if gone is None:
                     self.check()   # re-checked on every access (outside the lock: authorize may take others)
@@ -368,6 +378,7 @@ class Objects:
         self.vbytes = 0       # JSON bytes of all cells' and promises' values
         self.dirty_files = set()   # "promises", "cells": to write, after cond is released
         self.grants_gen = 0
+        grants_mod.on_change(self.grants_changed)   # grants.json edited: live watches re-check now
         self.worker = None
         self.running = 0      # recomputations in flight (at most POOL)
         self._load()
@@ -487,7 +498,7 @@ class Objects:
         reg = self.store.registry
         cmd = reg.get(name) if isinstance(name, str) else None
         if cmd is None:
-            reg.call(self.store, name, args, caller)   # its not_found, with near names
+            reg.call(self.store, name, args, caller, ask=False)   # its not_found, with near names
             raise CmdError("not_found", f"no command {name!r}")
         if not cmd.read:
             raise CmdError("invalid", f"{name} isn't a read command: only those can be watched")
@@ -498,7 +509,7 @@ class Objects:
         info = {}
         with self.cond:
             n0, gen0 = self._next(), self.inval
-        value = {"result": reg.call(self.store, name, args, caller, info=info)}   # raises: nothing to watch
+        value = {"result": reg.call(self.store, name, args, caller, info=info, ask=False)}   # raises: nothing to watch
         h = _change_hash(value, cmd.volatile)
         rargs, resources = info.get("args") or {}, info.get("resources") or []
         independent = bool(getattr(cmd, "caller_independent", False))
@@ -589,7 +600,7 @@ class Objects:
         value = h = None
         try:
             try:
-                value = {"result": self.store.registry.call(self.store, d.name, d.args, caller)}
+                value = {"result": self.store.registry.call(self.store, d.name, d.args, caller, ask=False)}
             except CmdError as e:
                 value = e.to_json()
             except Exception as e:   # never the worker's end
