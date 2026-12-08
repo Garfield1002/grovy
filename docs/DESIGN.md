@@ -2051,8 +2051,8 @@ multiplexer.
   doesn't answer `unavailable` (its reason). `session.set` (`PEER_OK`) is never routed by its argument (the pin is the
   hub's). The hub needs to know a command to route by its arguments; with `machine` it forwards any name (a plugin
   only the peer has).
-* **The result** comes back with `pc:` put back where it names something there: `session`, `was`, `page` (an id), a
-  page record's `id` (a dict with `session` and an id), `pages`' keys, a session summary's `name` (in `session`, and
+* **The result** comes back with `pc:` put back where it names something there: `session`, `was`, `page` (an id),
+  `prompt.cancel`'s `prompt` (an event's `data.prompt` is what was typed: untouched), a page record's `id` (a dict with `session` and an id), `pages`' keys, a session summary's `name` (in `session`, and
   `session.list`'s items, which also get `machine`). Nothing else is touched: a result is data, untrusted like any.
   A peer's error keeps its code, its message gets `pc: ` in front (control characters removed), its data as sent.
 * **Authority, both sides, never amplified.** The hub decides first, as for any call: user-only and `NEVER` refused

@@ -1429,6 +1429,14 @@ class TestPeerCommands(PeerLink):
         self.assertEqual(kind, "ask")
         self.assertEqual(a["command"], "session.cancel")
 
+    def test_prompt_cancel_names_the_peers_prompt(self):
+        """Review: prompt.cancel's result names the prompt on pc (pc:ID), never a bare id that names one here."""
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="busy"))   # working: a prompt queues
+        p = self.call("prompt.send", {"session": "pc:a", "text": "later"})
+        self.assertTrue(p["id"].startswith("pc:"), p)
+        r = self.call("prompt.cancel", {"prompt": p["id"]})
+        self.assertEqual(r, {"prompt": p["id"], "status": "cancelled"})
+
     def test_user_only_arguments_are_checked_before_forwarding(self):
         self.hub.registry.define("test.forceful", lambda c: c.args, {"type": "object", "properties": {
             "force": {"type": "boolean"}}}, user_only_args=["force"])

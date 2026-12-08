@@ -8,7 +8,7 @@ The hub (grovylib/peers.py) forwards a command to another machine's grovyd when 
 `grovy:session` and `grovy:page` arguments route by their `MACHINE:` prefix; a command without such an argument
 takes `machine` beside its arguments (HTTP `?machine=`, socket `"machine"`, CLI `--machine`, Python `machine=`).
 Arguments naming two machines (this one included) are `invalid`; a machine that doesn't answer is `unavailable`.
-The result comes back with the prefix put back (`session`, `was`, `page`, a page's `id`, `pages`' keys, session
+The result comes back with the prefix put back (`session`, `was`, `page`, `prompt`, a page's `id`, `pages`' keys, session
 summaries' `name`), and every handle in it replaced by a hub handle standing for it (Handles below): a peer's
 handle ids never reach the caller.
 
@@ -468,6 +468,8 @@ def rewrite_result(store, peer, name, value, origin, seen=None):
             out["id"] = j(v["id"])   # a page
         return out
     out = walk(value)
+    if name == "prompt.cancel" and isinstance(out, dict) and peers.is_id(out.get("prompt")):
+        out["prompt"] = j(out["prompt"])   # (only there: an event's data.prompt is what was typed)
     if name == "session.list" and isinstance(out, list):
         out = [dict(s, name=j(s["name"]), machine=peer) if isinstance(s, dict) and core.valid_name(s.get("name"))
                else s for s in out]
