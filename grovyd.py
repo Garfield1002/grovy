@@ -31,7 +31,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, terminal, tls, tmuxctl, update
+from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, rules, terminal, tls, tmuxctl, update, watches
 from grovylib.store import Store
 
 
@@ -261,8 +261,9 @@ class SockHandler(socketserver.StreamRequestHandler):
         `caller`, worked out from the socket like a command's (never from the message)."""
         caller.cwd = msg.get("cwd") if isinstance(msg.get("cwd"), str) else None
         try:
-            sub = store.objects.subscribe(caller, msg.get("cmd"), msg.get("args"), msg.get("handle"),
-                                          msg.get("min", 0), client=("socket", id(self)))   # (counted per connection)
+            sub = watches.subscribe(store, caller, msg.get("cmd"), msg.get("args"), msg.get("handle"),
+                                    msg.get("min", 0), client=("socket", id(self)),   # (counted per connection)
+                                    spec=msg.get("spec"), map=msg.get("map"), filter=msg.get("filter"))
         except registry.CmdError as e:
             try:
                 self._reply(e.to_json())
@@ -288,6 +289,14 @@ class SockHandler(socketserver.StreamRequestHandler):
             store.complete_permission(p, delivered=True)
         except OSError as e:
             store.complete_permission(p, delivered=False, error=str(e))
+
+
+def _fn_param(text):
+    """A twig function from a query parameter: its core (a JSON array) or source."""
+    if not text:
+        return None
+    from grovylib import fns
+    return fns.as_core(text)   # a ["twig", ...] array is core; anything else is source
 
 
 SLOT_WAIT = 60   # seconds a connection over a socket's cap waits for a free slot (hooks are never dropped for load)
@@ -675,7 +684,7 @@ class Http(http.server.BaseHTTPRequestHandler):
         finally:
             chunks.close()
 
-    def _watch_sse(self, query):
+    def _watch_sse(self, query):  # noqa: C901
         """GET /api/watch?cmd=NAME&args=JSON&min=SECONDS (a read command) or ?handle=ID (a cell, stream or promise):
         one `data:` event per "changed" ({"version", "result"|"value"|"error"}), the first at once; {"end": true}
         last. As the user (the login cookie got us here)."""
@@ -683,13 +692,16 @@ class Http(http.server.BaseHTTPRequestHandler):
         one = lambda k: (qs.get(k) or [None])[0]  # noqa: E731
         try:
             args = json.loads(one("args")) if one("args") else {}
+            spec = json.loads(one("spec")) if one("spec") else None
+            map_, filter_ = _fn_param(one("map")), _fn_param(one("filter"))
             min_interval = float(one("min") or 0)
         except ValueError:
-            return self._send(400, registry.CmdError("invalid", "args: a JSON object; min: seconds").to_json())
+            return self._send(400, registry.CmdError("invalid", "args, spec: JSON objects; map, filter: twig; "
+                                                                "min: seconds").to_json())
         store = self.server.store
         try:
-            sub = store.objects.subscribe(registry.Caller.user(), one("cmd"), args, one("handle"), min_interval,
-                                          client=self.client_address[0])
+            sub = watches.subscribe(store, registry.Caller.user(), one("cmd"), args, one("handle"), min_interval,
+                                    client=self.client_address[0], spec=spec, map=map_, filter=filter_)
         except registry.CmdError as e:
             return self._send(e.http_status, e.to_json())
         mine = sorted((s for s in list(self.server.watchers) if s.client == sub.client), key=lambda s: s.opened)
@@ -1630,6 +1642,15 @@ def serve(bind, port):
 
     threading.Thread(target=load_plugins, name="grovy-plugin-load", daemon=True).start()
 
+    def start_rules():   # (after reconcile: a rule whose creating session is gone is disabled, not run)
+        try:
+            st.rules = rules.Rules(st)
+            st.rules.start()
+        except Exception as e:   # the daemon runs without rules rather than not at all
+            print(f"grovyd: rules failed to start: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=start_rules, name="grovy-rules-start", daemon=True).start()
+
     def loop():
         while True:
             time.sleep(RECONCILE_EVERY)
@@ -1671,6 +1692,9 @@ def serve(bind, port):
     finally:
         httpd.stopping = True
         st.refuse_asks()   # consent never survives a restart: whoever waits is told no
+        if st.rules is not None:
+            st.rules.stop()
+        st.notifications.flush(2)
         st.socks.close_all()
         sock.server_close()
         try:

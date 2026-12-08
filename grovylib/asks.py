@@ -23,7 +23,7 @@ def _public(a):
 
 
 class Asks:
-    def ask_open(self, caller, name, args, resources, why=""):
+    def ask_open(self, caller, name, args, resources, why="", versions=None, note=None):
         """Hold one call for the user's decision. Returns the ask (pass it to ask_wait), or None when this caller
         already has MAX_PENDING waiting."""
         wait = caller.wait if isinstance(caller.wait, (int, float)) and caller.wait > 0 else 30.0
@@ -35,6 +35,8 @@ class Asks:
         a = {"id": uuid.uuid4().hex, "session": caller.session, "who": caller.describe(), "command": name,
              "args": core.clip(shown), "resources": [[t, v] for t, v in resources], "why": str(why)[:500],
              "created": core.now(), "expires": core.now() + wait, "status": "pending",
+             # the versions of what it names, as shown: the OK covers these only (registry._clear)
+             "versions": dict(versions or {}), "note": note,
              "_ev": threading.Event(), "_conn": caller.conn,
              # whose bucket (cap, pushes): the identified principal, never what a local caller claims to be
              "_key": (caller.principal, caller.session)}

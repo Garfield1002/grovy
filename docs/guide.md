@@ -167,9 +167,28 @@ grovy session list --json      # any command; --json for scripts
 grovy call session.get '{"session": "api"}'
 grovy watch session get api    # a line each time it changes
 make | grovy stream new --name build.log   # prints an id: grovy stream get ID shows the output so far
+grovy session list --where '_.state == "idle"'          # filters and watches take small twig functions
+grovy watch session get api --map '_.session.state'     # a line only when its state changes
+grovy notification list                                 # needs you / finished / failed, numbered
 ```
 
 Scripts can do the same in Python with `grovy.call("session.list")`, `grovy.watch(...)` and `grovy.read(...)`.
+
+### Rules
+
+A rule runs commands when something changes, with the authority of whoever made it (never more, and never what only
+you may do). Its function is a twig that returns the commands to run:
+
+```sh
+grovy rule new --name tidy --watch '{"cmd": "session.get", "args": {"session": "api"}, "map": "_.session.state"}' \
+  --fn 's => s == "idle" ? [{cmd: "page.remove", args: {page: "api/draft"}}] : []'
+```
+
+`--stream notification` instead of `--watch` runs it on every notification, in order (`{n, session, kind, text}`).
+
+⚙ → Rules lists them: pause, resume, remove, and each one's log. You're notified when a session makes one, when one
+is paused (a loop, too many runs) and when grovy stopped in the middle of one (it is never run again on its own).
+A rule follows changes, not every step: a state that comes and goes between two looks can be missed.
 
 ### Grants
 
@@ -185,7 +204,10 @@ permission rules:
 `self` is the session itself (`session.stop(self)`). One session can get its own rules when you start it:
 `grovy new api ~/src/api --ask 'session.*' --strict` (`--strict`: deny what no rule allows). The top-level rules
 apply to `grovy` commands typed in your own terminal too; requests waiting for your OK are answered on the phone.
-These rules cover grovy's commands, not the older `grovy new/kill/resume/forget`.
+These rules cover grovy's commands, not the older `grovy new/kill/resume/forget`. A rule may carry a condition
+(twig over the call): `{"rule": "page.remove", "when": "_.args.page.starts_with(\"api/\")"}`; when it can't be
+decided, an allow rule doesn't apply and an ask or deny rule does. What you allow on the phone is for what it
+showed: if that changed in between, you're asked again.
 
 In a terminal, `grovy ls` is a coloured table (sessions waiting on you stand out). Piped into another command, or
 with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.

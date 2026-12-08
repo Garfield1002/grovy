@@ -176,7 +176,7 @@ class TestReviewFixesStore(StoreCase):
         for caller in (registry.Caller("session", "a"), registry.Caller("local", claimed="b"), registry.Caller("local")):
             got = self.store.registry.call(self.store, "session.get", {"session": "b"}, caller)
             older = {x["name"]: x for x in self.store.list_sessions()}["b"]   # what `status` has always sent
-            self.assertEqual(set(got), {"session", "now", "pages", "limited"})
+            self.assertEqual(set(got), {"session", "now", "pages", "limited", "at"})
             self.assertEqual(set(got["session"]), set(older))
             self.assertNotIn("queued secret", json.dumps(got))
         full = self.store.registry.call(self.store, "session.get", {"session": "b"}, registry.Caller.user())
@@ -266,7 +266,7 @@ class TestCoreCommands(StoreCase):
 
     def test_core_names_use_approved_verbs(self):
         nouns = {"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
-                 "theme", "model", "rule", "stream", "grovy", "command", "ask"}
+                 "theme", "model", "rule", "stream", "grovy", "command", "ask", "notification"}
         for name in self.store.registry.names():
             noun, verb = name.split(".", 1)[0], name.rsplit(".", 1)[1]
             self.assertIn(verb, registry.VERBS, name)

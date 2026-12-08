@@ -88,13 +88,17 @@ def complete(type_name, prefix="", timeout=2.0):
 
 
 # ------------------------------------------------------------------ objects (grovylib/objects.py)
-def watch(name=None, args=None, /, *, handle=None, min_interval=0, timeout=None, **kwargs):
+def watch(name=None, args=None, /, *, handle=None, min_interval=0, timeout=None, spec=None, map=None, filter=None,  # noqa: A002
+          **kwargs):
     """Follow a watch: `for m in grovy.watch("session.get", session="t1"): ...`, or `grovy.watch(handle=h)` for a
     cell, stream or promise handle ({"$stream": id}, ...). Yields each "changed": {"version", "result"} for a read
     command, {"version", "value"} for a handle, {"version", "error"} when it can't be read. The first comes at once;
     changes while you weren't reading are one. Ends when the watch does (its object removed, no longer allowed);
     `timeout`: stop after that many seconds (None: never). `min_interval`: at most one message per that many seconds.
-    Raises CommandError if it can't be watched. Close the generator (or break out of the loop) to stop."""
+    Raises CommandError if it can't be watched. Close the generator (or break out of the loop) to stop.
+    `map` / `filter` (twig, run in grovyd: only output changes are sent) and `spec` (a watch spec: {"zip": [...]},
+    {"every": "5m"}, ...; DESIGN.md → "Derived watches with twig") compose watches on the server. A command's own
+    arguments named map, filter or spec go in `args`."""
     import json
     import socket
     from . import core
@@ -103,7 +107,13 @@ def watch(name=None, args=None, /, *, handle=None, min_interval=0, timeout=None,
         msg["cwd"] = os.getcwd()
     except OSError:
         pass
-    if handle is not None:
+    if map is not None:
+        msg["map"] = map
+    if filter is not None:
+        msg["filter"] = filter
+    if spec is not None:
+        msg["spec"] = spec
+    elif handle is not None:
         msg["handle"] = handle
     else:
         if args is not None and not isinstance(args, dict):

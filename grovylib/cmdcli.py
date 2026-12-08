@@ -31,7 +31,7 @@ def _fail(e, as_json):
 BOOL_WORDS = {"true": True, "yes": True, "1": True, "on": True, "false": False, "no": False, "0": False, "off": False}
 # Nouns grovy itself defines: with grovyd down, `grovy session list` says so; any other unknown word gets argparse's
 # own "invalid choice" (a typo like `grovy kil t1` must not read as "grovyd is down").
-CORE_NOUNS = {"session", "page", "command", "stream"}
+CORE_NOUNS = {"session", "page", "command", "stream", "rule", "notification"}
 
 
 def _prop(props, k):
@@ -58,6 +58,16 @@ def coerce(sch, raw, field, files=()):
     """A command-line word as the value its schema wants. `@FILE` is read for JSON-typed fields, and for text only
     where the command says so (`files`): a title of "@notes" must not quietly become the file notes."""
     sch = sch if isinstance(sch, dict) else {}
+    if "fn" in sch:   # a twig function: source text, or its core as JSON (an array); @FILE reads either
+        text, _ = _read_at(raw, allowed=True)
+        if text.lstrip().startswith("["):   # core only as ["twig", ...]: `["a"]` and `[_.a, _.b]` are source
+            try:
+                v = json.loads(text)
+                if isinstance(v, list) and v[:1] == ["twig"]:
+                    return v
+            except ValueError:
+                pass
+        return text
     t = sch.get("type")
     if "$ref" in sch:
         t = "string"
@@ -325,7 +335,9 @@ def _flag(words, name):
 def cmd_watch(words):
     """`grovy watch NOUN VERB [args]` (a read command, its arguments as `grovy NOUN VERB` takes them) or
     `grovy watch --handle ID`: one JSON line per change, the first at once. --min SECONDS between lines,
-    --count N to stop after N, --timeout SECONDS to stop after that long."""
+    --count N to stop after N, --timeout SECONDS to stop after that long. Composed on the server: --map TWIG,
+    --filter TWIG (only output changes are sent), --every 5m (the time, every 5 minutes), --spec JSON (a watch spec:
+    {"zip": [...]} and the rest, DESIGN.md)."""
     from .cmdclient import watch
     words = list(words)
     try:
@@ -333,11 +345,23 @@ def cmd_watch(words):
         count = _opt(words, "count", int)
         timeout = _opt(words, "timeout", float)
         handle = _opt(words, "handle", str)
+        fn = lambda t: coerce({"fn": {}}, t, "map")   # noqa: E731
+        map_, filter_ = _opt(words, "map", fn), _opt(words, "filter", fn)
+        spec = _opt(words, "spec", lambda t: json.loads(_read_at(t)[0]))
+        every = _opt(words, "every", str)
         _flag(words, "json")
-        if handle is not None:
+        if every is not None:
+            if spec is not None or handle is not None or words:
+                raise CommandError("invalid", "--every watches the time alone (zip it with --spec)")
+            spec = {"every": every}
+        if spec is not None:
+            if words or handle is not None:
+                raise CommandError("invalid", "--spec says what to watch: no command or --handle beside it")
+            it = watch(spec=spec, map=map_, filter=filter_, min_interval=mi, timeout=timeout)
+        elif handle is not None:
             if words:
                 raise CommandError("invalid", f"unexpected {words[0]!r} (--handle watches that handle alone)")
-            it = watch(handle=handle, min_interval=mi, timeout=timeout)
+            it = watch(handle=handle, min_interval=mi, timeout=timeout, map=map_, filter=filter_)
         else:
             got = lookup(words)
             if got is None:
@@ -345,7 +369,7 @@ def cmd_watch(words):
                                               "grovy watch --handle ID")
             name, rest, desc = got
             args, _ = parse_args(desc, rest)
-            it = watch(name, args, min_interval=mi, timeout=timeout)
+            it = watch(name, args, min_interval=mi, timeout=timeout, map=map_, filter=filter_)
         n = 0
         for m in it:
             print(json.dumps(m, ensure_ascii=False), flush=True)

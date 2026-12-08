@@ -116,14 +116,18 @@ class SessionLifecycle:
         self.reconcile()
         return 200, msg
 
-    def rename(self, old, new):
-        """Rename a session (live or ended) and move everything the daemon holds for it."""
+    def rename(self, old, new, if_version=None):
+        """Rename a session (live or ended) and move everything the daemon holds for it. `if_version`: only if its
+        version (session:NAME) is still that (an ask's OK), checked under the lock."""
         if not isinstance(new, str) or not core.valid_name(new):
             return 400, "name: letters, digits, - and _ (max 32)"
         with self.lock:  # held across the tmux rename so no reconcile sees a half-renamed session
             old = self._canon(old)
             if old not in self.sessions:
                 return 404, "unknown session"
+            why = if_version is not None and self.objects.check_version(if_version, "session:" + old)
+            if why:
+                return 409, why
             if new in self.sessions and new != old:
                 return 409, f"the name {new} is already taken"
             if (self.issues.get(old) or {}).get("tag") and new != old:   # its plugin knows it by this name
@@ -157,8 +161,11 @@ class SessionLifecycle:
                 self.aliases[old] = new
                 self.aliases.pop(new, None)
                 self._record(new, "Renamed", {"from": old, "to": new})
+                self.objects.touch("session:" + old, "session:" + new)
                 self._save_state()
                 self._save_prompts()
+        if self.rules is not None and new != old:
+            self.rules.renamed(old, new)   # its rules follow it
         self.publish(old)
         self.publish(new)
         self._sync_socks()   # its new name's socket (the old one stays, for the Claude that still says it)
@@ -207,12 +214,15 @@ class SessionLifecycle:
         with self.lock:
             self.sessions.pop(name, None)
             self.live.pop(name, None)
+            self.objects.touch("session:" + name)
             self._save_state()
             for pid in [k for k, p in self.pages.items() if p["session"] == name]:
                 self._drop_page(pid)
             if name in self.pins:   # a later session that reuses the name starts unpinned
                 self.pins.remove(name)
                 self._save_pins()
+        if self.rules is not None:
+            self.rules.forgotten(name)   # before a new session can take its name (and its rules)
         self.publish(name)
         self._sync_socks()
         return 200, "removed"
@@ -270,7 +280,7 @@ class SessionLifecycle:
 
     # ------------------------------------------------------------ reconciliation
     def reconcile(self):
-        changed, gone = set(), []
+        changed, gone, forgotten = set(), [], []
         try:   # outside the lock: reads the user's settings files
             expected = {n: claude.session_fingerprint(n) for n in sessions.registry()}
         except (OSError, ValueError) as e:
@@ -291,6 +301,13 @@ class SessionLifecycle:
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
                 if name in reg:
+                    sid = reg[name].get("created")
+                    if s.get("sid") is not None and sid is not None and sid != s["sid"]:
+                        # another session took this name between two looks (grovy forget + grovy new): nothing
+                        # given or made for the old one (an ask's OK, its rules) may reach this one
+                        self.objects.touch("session:" + name)
+                        forgotten.append((name, sid))
+                    s["sid"] = sid
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")
                     s["start_cwd"] = reg[name].get("cwd")   # where it was started: `cwd` follows Claude's `cd`
                     s["claude_session_id"] = s.get("claude_session_id") or reg[name].get("claude_session_id")
@@ -311,7 +328,9 @@ class SessionLifecycle:
                     self._set(name, "starting", "process started")
                     changed.add(name)
                 if name not in reg and name not in live:
-                    del self.sessions[name]  # forgotten
+                    del self.sessions[name]  # forgotten (grovy forget edits sessions.json: the daemon sees it here)
+                    self.objects.touch("session:" + name)
+                    forgotten.append((name, None))
                     changed.add(name)
                     if name in self.pins:   # (grovy forget): a later session that reuses the name starts unpinned
                         self.pins.remove(name)
@@ -335,6 +354,9 @@ class SessionLifecycle:
             if changed:
                 self._save_state()
                 self._save_prompts()
+        if self.rules is not None:   # (outside the lock) the old session's rules are disabled
+            for name, keep in forgotten:
+                self.rules.forgotten(name, keep)
         for name in changed:
             self.publish(name)
         self._sync_socks(reg)

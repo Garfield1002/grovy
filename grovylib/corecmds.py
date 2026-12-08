@@ -7,7 +7,7 @@ asks (`ask.list`, `ask.answer`): user_only, so only you answer them.
 import difflib
 import os
 
-from . import core, manage, objects, registry
+from . import core, fns, manage, objects, registry, states
 from .registry import CmdError, unwrap
 
 SESSION = {"$ref": "grovy:session"}
@@ -51,6 +51,14 @@ def _resolve_session(value, call, path):
         raise CmdError("not_found", f"no session {value!r}" + (": did you mean " + ", ".join(near) + "?" if near else ""),
                        {"near": near} if near else None)
     return name
+
+
+def _session_ident(store, name):
+    """A session's stable id: its sessions.json entry's `created` (None when it has none; raises if unreadable)."""
+    from . import sessions
+    reg = sessions.registry()
+    e = reg.get(sessions.canonical_name(reg, name))
+    return e.get("created") if isinstance(e, dict) else None
 
 
 def _complete_session(prefix, call):
@@ -119,20 +127,67 @@ def public_page(p):
     return p
 
 
+# What `where` / `sort_by` get (twig at the boundary, grovylib/fns.py): one item of the list. A session's summary
+# has more fields than these (open: a field it lacks is an error when the function runs); a page's is exact.
+SESSION_ITEM = {"type": "object", "additionalProperties": True, "properties": {
+    "name": {"type": "string"}, "state": {"enum": sorted(states.STATE_RANK)}, "cwd": {"type": ["string", "null"]},
+    "activity": {"type": ["string", "null"]}, "last_event": {"type": ["number", "null"]},
+    "last_error": {"type": ["string", "null"]}, "background": {"type": "integer"},
+    "pending_permissions": {"type": "integer"}, "queued_prompts": {"type": "integer"},
+    "accepts_input": {"type": "boolean"}, "at": {"type": "string"}, "goal": True, "tasks": {"type": "array"}, "repo": True, "issue": True,
+    "meta": {"type": ["object", "null"], "properties": {
+        "model": {"type": ["string", "null"]}, "effort": {"type": ["string", "null"]}, "fast": {"type": "boolean"},
+        "context": {"type": ["integer", "null"]}}}}}
+PAGE_ITEM = {"type": "object", "additionalProperties": False, "properties": {
+    "id": {"type": "string"}, "session": {"type": "string"}, "name": {"type": "string"},
+    "title": {"type": "string"}, "version": {"type": "integer"}, "updated": {"type": "number"},
+    "size": {"type": "integer"}, "shared": {"type": "boolean"}, "at": {"type": "string"}}}
+
+
+def _where_args(item, what):
+    return {"where": fns.fn_schema(item, doc=f"only the {what} for which this twig gives true, e.g. "
+                                            + ("'_.state == \"idle\"'" if what == "sessions" else "'_.session == \"t1\"'")),
+            "sort_by": fns.fn_schema(item, doc="order by this twig's value (all numbers or all strings), e.g. "
+                                               "'-_.updated'")}
+
+
+def _filtered(call, items, label):
+    """The command's list, through its `where` and `sort_by` (evaluated here: never under Store.lock)."""
+    a = call.args
+    if a.get("where") is None and a.get("sort_by") is None:
+        return items
+    try:
+        return fns.apply_list(items, a.get("where"), a.get("sort_by"), label, who=fns.budget_key(call.caller))
+    except fns.BudgetError as e:
+        raise CmdError("unavailable", f"{call.name}: {e}")
+    except ValueError as e:
+        raise CmdError("invalid", f"{call.name}: {e}")
+
+
 # ------------------------------------------------------------------ commands
 def session_list(call):
-    return call.store.list_sessions()
+    st = call.store
+    st._warm_repos()
+    with st.lock:   # each session's `at` in the same critical section as its summary
+        out = [dict(x, at=st.objects.version_of("session:" + x["name"])) for x in st.list_sessions(warm=False)]
+    return _filtered(call, out, lambda s: s.get("name"))
 
 
 def session_get(call):
-    d = call.store.detail(call.args["session"])
+    st = call.store
+    st._warm_repos()
+    with st.lock:   # its `at` in the same critical section as what it describes
+        d = st.detail(call.args["session"], warm=False)
+        if d is not None:
+            d["at"] = st.objects.version_of("session:" + call.args["session"])
     if d is None:
         raise CmdError("not_found", f"no session {call.args['session']!r}")
-    if not (call.caller.is_user or (call.caller.principal == "session" and call.caller.session == call.args["session"])):
+    sees = _sees_all_of(call.caller)   # (a rule sees what its creator sees)
+    if not (sees is True or sees == call.args["session"]):
         # Another session (or a caller that can't be tied to one) gets what the older socket gave it, the summary,
         # never this session's events (tool inputs, prompts), pending permissions or queued prompts. You and the
         # session itself get the full view.
-        d = {"session": d["session"], "now": d["now"], "pages": d["pages"], "limited": True}
+        d = {"session": d["session"], "now": d["now"], "pages": d["pages"], "limited": True, "at": d["at"]}
     for p in (d.get("pages") or {}).values():
         p["shared"] = bool(p.pop("share", None))
     return d
@@ -147,7 +202,8 @@ def session_resume(call):
 
 
 def session_rename(call):
-    unwrap(*call.store.rename(call.args["session"], call.args["name"]))
+    unwrap(*call.store.rename(call.args["session"], call.args["name"],
+                              if_version=call.bound_version("session:" + call.args["session"])))
     return {"session": call.args["name"], "was": call.args["session"]}
 
 
@@ -176,8 +232,9 @@ def session_remove(call):
 def page_list(call):
     st = call.store
     with st.lock:   # each page's `at` read in the same critical section as the page itself
-        return [dict(public_page(p), at=st.objects.version_of("page:" + p["id"]))
-                for p in st.list_pages(call.args.get("session"))]
+        out = [dict(public_page(p), at=st.objects.version_of("page:" + p["id"]))
+               for p in st.list_pages(call.args.get("session"))]
+    return _filtered(call, out, lambda p: f"{p.get('session')}/{p.get('name')}")
 
 
 def page_get(call):
@@ -199,7 +256,8 @@ def page_new(call):
 def page_remove(call):
     with call.store.lock:
         session = (call.store.pages.get(call.args["page"]) or {}).get("session")
-    unwrap(*call.store.delete_page(call.args["page"]))
+    unwrap(*call.store.delete_page(call.args["page"], if_version=[call.args.get("if_version"),
+                                                                  call.bound_version("page:" + call.args["page"])]))
     return {"page": call.args["page"], "session": session, "status": "removed"}
 
 
@@ -253,6 +311,32 @@ def ask_answer(call):
     return {"ask": a["ask"], "status": unwrap(*call.store.ask_answer(a["ask"], a["decision"]))}
 
 
+def _sees_all_of(caller):
+    """True: the caller sees everything (you, or a rule you made); else the one session whose details it may see
+    (its own; a rule's creator's), or None."""
+    c = caller.creator if caller.rule is not None else caller
+    if c is None:
+        return None
+    if c.is_user:
+        return True
+    return c.session if c.principal == "session" else None
+
+
+def notification_list(call):
+    a = call.args
+    try:
+        got = call.store.notifications.read(a.get("from"), a.get("max", 100))
+    except LookupError as e:
+        raise CmdError("gone", f"notifications before {e.args[0]} are no longer kept: read from there",
+                       {"earliest": e.args[0]})
+    sees = _sees_all_of(call.caller)
+    if sees is not True:   # another session's notification: that it happened, not what it said (as session.get)
+        got["records"] = [r if r.get("session") == sees else dict({k: v for k, v in r.items() if k != "text"},
+                                                                  limited=True)
+                          for r in got["records"]]
+    return got
+
+
 def command_list(call):
     out = []
     for name in call.store.registry.names():
@@ -282,10 +366,11 @@ def plugin_list(call):
 def build(reg):
     """Define grovy's own domain types and commands on `reg`."""
     reg.type("grovy:session", {"type": "string", "maxLength": 64}, _resolve_session, _complete_session,
-             doc="a session's name, or self (the session you are in)")
+             doc="a session's name, or self (the session you are in)", version_key="session:{}")
+    reg.types["grovy:session"].ident = _session_ident
     reg.type("grovy:page", {"type": "string", "maxLength": 200}, _resolve_page, _complete_page,
              doc="a page's id, SESSION/NAME, or (inside a session) the name it was published under",
-             grant_names=_page_grant_names)
+             grant_names=_page_grant_names, version_key="page:{}")
     reg.type("grovy:stream", {"type": "string", "maxLength": 32}, _resolve_stream,
              doc="a stream's id (the $stream of a handle)")
     reg.type("grovy:path", {"type": "string", "maxLength": 4096}, _resolve_path,
@@ -294,7 +379,8 @@ def build(reg):
         "type": "object", "required": list(req),
         "properties": {"session": dict(SESSION, description="the session"), **(extra or {})}}
 
-    reg.define("session.list", session_list, read=True, columns=["name", "state", "cwd"],
+    reg.define("session.list", session_list, {"type": "object", "properties": _where_args(SESSION_ITEM, "sessions")},
+               read=True, columns=["name", "state", "cwd"],
                depends=["session"], caller_independent=True,
                doc="This machine's sessions: name, state, folder, and what the phone shows for each.")
     reg.define("session.get", session_get, one(), read=True, depends=["session:{session}"], volatile=["now"],
@@ -315,7 +401,7 @@ def build(reg):
                doc="Remove an ended session from the list; its conversation stays resumable (grovy new --resume). "
                    "A running one must be stopped first (session.stop).")
     reg.define("page.list", page_list, {"type": "object", "properties": {
-                   "session": dict(SESSION, description="only this session's pages")}},
+                   "session": dict(SESSION, description="only this session's pages"), **_where_args(PAGE_ITEM, "pages")}},
                read=True, columns=["id", "session", "name", "title", "version"], depends=["page"],
                caller_independent=True,
                doc="Pages Claude published, newest first.")
@@ -331,7 +417,8 @@ def build(reg):
                    "if_version": VERSION}},
                positional=["session", "name"], files=["html"],
                doc="Publish an HTML page for the phone (a new version if the name exists). Only the user can share it.")
-    reg.define("page.remove", page_remove, {"type": "object", "required": ["page"], "properties": {"page": PAGE}},
+    reg.define("page.remove", page_remove, {"type": "object", "required": ["page"], "properties": {
+                   "page": PAGE, "if_version": VERSION}},
                destructive=True, doc="Delete a published page.")
     data = {"type": "string", "maxLength": 16 << 20, "description": "bytes, base64"}
     text = {"type": "string", "maxLength": 12 << 20, "description": "text (stored as UTF-8)"}
@@ -370,6 +457,13 @@ def build(reg):
     reg.define("stream.remove", stream_remove, {"type": "object", "required": ["writer"], "properties": {
                    "writer": writer}},
                destructive=True, doc="Remove a stream now, with its writer: every copy of its id stops working.")
+    reg.define("notification.list", notification_list, {"type": "object", "properties": {
+                   "from": {"type": "integer", "minimum": 1,
+                            "description": "the first record's number (next, from the last read); omitted: the latest"},
+                   "max": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}}},
+               read=True, depends=["notification"], columns=["n", "session", "kind", "text"],
+               doc="Notifications (needs you, finished, failed) as numbered records: read from `from`, then from "
+                   "`next`; watch it to hear of more. Another session's come without their text.")
     reg.define("ask.list", ask_list, read=True, user_only=True, columns=["id", "who", "command", "why"],
                doc="Calls waiting for your OK (a grant said ask): who asks, the command and its arguments.")
     reg.define("ask.answer", ask_answer, {"type": "object", "required": ["ask", "decision"], "properties": {
@@ -387,6 +481,8 @@ def build(reg):
                caller_independent=True,
                doc="The daemon plugins: loaded ones with their commands and any warnings (a verb outside grovy's "
                    "list), and the ones that failed to load, with why.")
+    from . import rules   # (rule.*: grovylib/rules.py)
+    rules.define(reg)
     return reg
 
 

@@ -1567,8 +1567,9 @@ apart while both exist.
   (lowercase, 2–4 dotted parts), defined once with a doc line and a JSON Schema for its arguments, plus `read`,
   `destructive`, `user_only`, CLI `positional` arguments and table `columns`. Core verbs come from a fixed list
   (`registry.VERBS`; a test checks every core command). Commands so far: `session.list/get/stop/resume/rename/set/remove`,
-  `page.list/get/new/remove`, `command.list/get`, `ask.list/answer` (user-only), `plugin.list`, and the plugins'
-  own (below: `git.*`, `github.*`, ...).
+  `page.list/get/new/remove`, `command.list/get`, `ask.list/answer` (user-only), `stream.*`, `notification.list`,
+  `rule.new/list/get/set/remove` (see "twig in grovy"), `plugin.list`, and the plugins' own (below: `git.*`,
+  `github.*`, ...).
 * **Arguments** are one JSON object, checked by a small validator of a JSON Schema subset (`grovylib/schema.py`:
   types, enum/const, properties/required/additionalProperties, items/prefixItems, lengths, bounds, default, and only
   tagged `oneOf`; no `pattern`, no `$ref` except to domain types). `check_schema` refuses anything outside the subset
@@ -1631,7 +1632,8 @@ apart while both exist.
   several: any deny denies, any ask asks once listing them all; a call naming none is matched by rules without a
   resource only. grants.json binds every caller but the user, your terminal's `local` included. A grants.json that
   can't be read, or holds a bad rule, denies every call but the user's, saying why
-  (fail closed); it is re-read when it changes (mtime, size, inode).
+  (fail closed); it is re-read when it changes (mtime, size, inode). A rule may be `{"rule": "...", "when": TWIG}`:
+  a **condition** (see "twig in grovy"), compiled and checked when the file is read (a bad one is a bad rule).
 * **Ask** (`grovylib/asks.py`, `Store.grant_asks`, in memory only): the call is held and the phone is told (an SSE
   message carrying `ask`, and a push notification, with no session link for a caller outside one); the built-in extension `extensions/asks.js` (on `grovy.on("event")`, `grovy.sheetOpen` and
   `grovy.call("ask.list")`) shows who asks, the command, what it names, its arguments and the rule, with Allow once /
@@ -1640,8 +1642,18 @@ apart while both exist.
   the sheet layer), and Allow works only a second after its card appears. At most 5 asks wait at once per caller, and
   one push per caller every 30 s: a caller is its principal and identified session, so every `local` caller shares one
   bucket whatever session it claims. More are refused at once without bothering the phone. The answer covers that one call; first answer
-  wins. On approval the grants are checked again before it runs (a deny meanwhile refuses it). Binding the consent to
-  the versions of what was shown comes with versions (phase 3, a TODO in `Registry._clear`). The caller waits as long
+  wins. On approval the grants are checked again before it runs (a deny meanwhile refuses it). **The consent is bound to
+  what was shown**: the ask records the versions (`versions`, see "Objects") of the resources it names that have one
+  (a domain type's `version_key`: `session:NAME`, which moves when the session stops or starts, is renamed or
+  forgotten, not at every working/idle flip, so an OK about a busy session holds; and `page:ID`), and for a session
+  its stable id too (`DomainType.ident`: its sessions.json `created`), so an OK given about one session never runs on
+  another that took its name since (`grovy forget` + `grovy new` between two looks); after the OK,
+  under `Store.lock`, any that moved means the call doesn't run on it: it is asked again (the new ask's `note` says
+  it changed; `extensions/asks.js` doesn't show the note yet), at most `registry.ASK_ROUNDS` (3) times in all, then
+  `conflict`. The versions also go to the command (`Call.bound_version`), which checks them in its own critical
+  section where it can: `page.remove` deletes only if the page is still the version you saw (and the caller's own
+  `if_version` holds too: one never replaces the other), `session.rename` renames only if the session's is. For
+  `session.stop/resume` (they act on tmux, outside grovy's state) the check is the one just before they run. The caller waits as long
   as it said (`timeout` in a socket `cmd`, less a second so the answer arrives before it gives up; at most
   `PERMISSION_TIMEOUT`; 30 s when it didn't say); then, or when its connection closes, the call is refused
   (`denied`). When grovyd stops, every waiting ask is refused (`refuse_asks`; killed outright, the callers' connections
@@ -1746,12 +1758,12 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   history (logged, replayed after a restart, scrolled back to), which a watch's value isn't. That needs a page-side
   watch multiplexer first.
 
-**Limitations (phases 1–3).** No twig yet; commands only on this machine; the older routes and CLI verbs are not yet
-aliases of the commands (they call the same Store methods); `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the
-socket takes up to the page limit. Commands in the page don't reach other machines (bindings use the older routes
-for `pc:` names; the palette's forms can't). Plugins' older routes and `grovy x` aren't commands (their commands are,
-below), so grants can't name those; live cards aren't commands yet. An ask's consent isn't yet bound to the versions shown (the versions exist now, see "Objects": wiring them into
-asks is the next step). No UI for grants yet (the file, or `grovy new` flags); the New session sheet gives none.
+**Limitations (phases 1–6).** Commands only on this machine; the older routes and CLI verbs are not yet aliases of the
+commands (they call the same Store methods); `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the socket takes up
+to the page limit. Commands in the page don't reach other machines (bindings use the older routes for `pc:` names; the
+palette's forms can't). Plugins' older routes and `grovy x` aren't commands (their commands are, below), so grants can't
+name those; live cards aren't commands yet. No UI for grants yet (the file, or `grovy new` flags); the New session
+sheet gives none.
 
 ### Plugin commands (phase 5)
 
@@ -1957,10 +1969,13 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
 
 **Limitations (phase 3).** Not yet on these objects (kept working on their older paths, for phases 4–5): live cards
 (`grovy.show`/`Live`/`liveNode`; a widget whose data is a watch), `grovy.download`'s `/xfile/` offers, uploads,
-`grovy tail` and notifications as a stream of records, jobs (`--detach`), Callables, watch combinators
-(`map`/`filter`/`zip`), and the read-only watch for sandboxed pages (needs the user's agreement). Cells and promises
-have no commands yet (no core noun for them), only the Python API. Only `page.new` takes `if_version`: `session.*`
-state is invalidated from `publish()`, outside the lock, so it has no lock-held version yet. Derived watches are
+`grovy tail`, jobs (`--detach`), and the read-only watch for sandboxed pages (needs the user's agreement). (Watch
+combinators and notifications as records came with phase 6b: "twig in grovy".) Cells and promises have no commands
+yet (no core noun for them), only the Python API. `page.new` and `page.remove` take `if_version`; a session's
+version (`session:NAME`, the `at` of `session.get`/`session.list`) moves under `Store.lock` when it stops or starts
+(`_set`, into or out of `exited`), is renamed or forgotten (by `Store.forget`, or by reconcile seeing it gone from
+sessions.json or its `created` changed), or appears anew (`_session`): not with every working/idle flip (an ask about a busy
+session would never hold). No session command takes `if_version` from callers yet. Derived watches are
 local only (no `pc:`). A recomputation can't be interrupted: a read command that hangs holds one of the 4 threads.
 Outside Linux and macOS a file stream's symlink check is the weaker one above.
 
@@ -1974,7 +1989,7 @@ a parse `error`, or `check` errors) runs through both (`tests/test_twig.py`, the
 tests/twig_check.js`), plus a seeded differential test of 4000 random cores with tight fuel (results and their `dumps()` text must match). The two evaluators are
 written line for line alike, fuel charged at the same places: change both, and add a case. `grovy twig EXPR [--input
 JSON] [--env JSON] [--schema JSON] [--fuel N] [--core | --print]` tries one locally (no daemon; exit 1 on an Err).
-Not yet wired into the daemon, the registry, grants or watches (phase 6b).
+How grovy uses it (function arguments, watches, grant conditions, rules): "twig in grovy" below.
 
 **Syntax.** Literals (`1`, `2.5e3`, `"s"`/`'s'` with JSON escapes and `\u{1F600}`, `true false null`), lists, records
 (`{a: 1, "b c": 2, name}`), `.field`, `.0` (after a member `.` only an integer: `t.0.1` is two fields), `[i]`, `?.`,
@@ -2059,8 +2074,8 @@ strings; `min`/`max` of `[]` is None; `contains` works on strings and (deep equa
 whitespace only. `matches` is a linear-time regex subset (literals, `.`, classes `[a-z]`/`[^…]`, `\d \w \s` and
 `\D \W \S`, `\n \t \r`, escaped punctuation, groups, `|`, `* + ?`, `^ $`; no `{n,m}`, backreferences or lookaround),
 compiled to a Thompson NFA and simulated without backtracking (`^(a+)+$` is fast), search semantics; the same code
-in both evaluators. Watch built-ins (`map`/`filter`/`zip` over a Watch, `time.every`) wait for phase 6b: there are no
-watches yet. `lower`/`upper` use each runtime's Unicode tables: a character newer than one side's tables could case
+in both evaluators. Watches are composed outside the language, by a watch spec (`map`/`filter`/`zip`/`every`: "twig in
+grovy"), not by built-ins. `lower`/`upper` use each runtime's Unicode tables: a character newer than one side's tables could case
 differently.
 
 **Fuel and limits.** Fuel (default 1,000,000) is charged one per node evaluated, plus what is produced: one per
@@ -2104,6 +2119,151 @@ types (no recursion, so it terminates; capped at 50,000 steps). It doesn't check
 given), `match` exhaustiveness, `??` making sense. Optional fields: test with `has(r, "f")` or default with `r.f ?? d` (a
 missing field is `Err no_field`, never None). A variable's error points at the node around it (variables carry
 no position of their own).
+
+## twig in grovy
+
+Phase 6b of [`commands.md`](commands.md) §5–6: twig at the boundary of commands, in watches, in grant conditions,
+and rules. One rule throughout: **grovy never evaluates code a principal sends, only twig, in the daemon, with a fuel
+budget, never under `Store.lock`** (the hook path never runs twig).
+
+**Functions as arguments** (`grovylib/fns.py`). A schema says an argument is a function with the keyword
+`{"fn": {"input": SCHEMA, "env": SCHEMA}}` (both optional; it stands alone, like `$ref`, but for a `type` of
+`string`/`array`, which `fns.fn_schema` adds so a form or the CLI offers text; `type_label` says "twig (text)"). The value
+is twig **source** (a string: parsed, then `twig.check`ed against `input`) or its **core** (an array: at most
+`fns.CORE_MAX` (256 KB) of JSON, `validate`d, then checked the same way); either way the command gets the core. A
+parse or type error is `invalid`, its message with `line:col`, and `data.errors` = `[{message, line, col}]`
+(warnings don't refuse). The CLI and `?map=`/`?filter=` read such text as source, or as core only when it is a JSON
+array starting `["twig", …` (`fns.as_core`: `["a"]` and `[_.a, _.b]` are source; `@FILE` reads either).
+**Budgets.** Every principal but you (a session; `local` programs together; a rule counts as its creator) has one
+fuel budget for all the twig it makes grovy run, where/sort_by, watch map/filter and rule functions alike
+(`fns.budget_key`, `BUDGET_RATE` 500,000 a second, `BUDGET_BURST` 1,000,000; `twig.run(stats=)` reports what a run
+used). A session's budget is keyed by its stable id (a rename keeps it); each `local` connection has its own, under
+a ceiling of 4 budgets for all of them: each run gets at most what is left; spent, a where call is `unavailable` and a function gives Err `budget`.
+A read command called with a function argument is never computed as `grovy` for everyone (not
+`caller_independent` then): each caller's own, charged to it. **`where` and `sort_by`** on `session.list` and `page.list` are the first: one `twig.run` over the whole list
+(`map` of the function, so one budget, `fns.FUEL_WHERE` = 200,000, for every item), evaluated by the command outside
+the lock. A condition that gives anything but true or false for some item (an Err such as a missing field, an
+Unknown, null) makes the call `invalid`, naming the item: never a guess (default with `??`). `sort_by` keys must be
+all numbers or all strings. A page's item schema is exact (a misspelt field is `invalid` before running); a session
+summary's lists its usual fields with their types (the state is an enum, so `== "idel"` is caught) but stays open, since
+sessions carry more fields than it lists: a field no session has is the runtime "no field" error instead.
+`session.list` and `session.get` now also give each session's `at` (its version), read in the same critical section.
+
+**Derived watches** (`grovylib/watches.py`). A **watch spec** says what to follow: `{"cmd", "args"}` (a read
+command, the derived watch of "Objects"), `{"handle": ID}`, `{"every": "5m" | seconds}` (Watch&lt;Time&gt;: the time
+now, at once and then every interval, 1 s to a week), `{"zip": [SPEC, …]}` (2–8 parts, nested at most 4 deep, at most `PARTS_MAX` (16) commands, handles and times in
+one spec: the
+list of their values, first once each has one, then at any part's change), each with optional `"filter"` (Fn&lt;T,
+Bool&gt;) and `"map"` (Fn&lt;T, U&gt;), applied in that order, checked against the command's `returns` schema when it
+declares one. A mapped watch says "changed" **only when the function's output changes** (canonical `dumps` hash),
+which is what gives rules their edges. A part's error reaches its function as an Err value (`{"$err"}`), so `??`
+works; a part no longer allowed, or removed, ends the whole watch with that error. A filter that gives anything but a
+bool is said as the watch's value (an Err), never treated as false. Each watcher runs its own functions, on its own
+transport thread (`fns.FUEL_WATCH` = 100,000 per change), outside every lock; each command or handle part is an
+ordinary subscription, authorized and counted (`SUBS_PER_CALLER`…) as one, an `every` part too. Transports: the socket `watch` message
+takes `spec`, `map`, `filter` (beside `cmd`/`args`/`handle`), `GET /api/watch?spec=JSON&map=&filter=`,
+`grovy watch … --map TWIG --filter TWIG`, `grovy watch --every 5m`, `grovy watch --spec JSON`, and
+`grovy.watch(name, args, map=, filter=, spec=)`. Messages are `{"version", "result"}` as for a read command (a
+zip's and a time's versions are fresh counters). A zip waits on the objects condition in 0.25 s steps (an `every`
+part is at most that late).
+
+**Grant conditions** (`grovylib/grants.py`). `{"rule": "page.remove(self/*)", "when": "…"}` in any allow/ask/deny
+list: the rule applies only when the twig over `grants.CONDITION_INPUT` gives exactly `true` for an allow rule, and
+unless it gives exactly `false` for an ask or deny rule: **fail closed** (an Err, an Unknown or a non-bool means an
+allow doesn't match and a deny or ask does). Its input: `caller` (`principal`, `session`, and `rule`, the rule's id
+when a rule acts), `command`, `args` (the validated arguments; **Unknown** where they aren't known: a handle's origin
+re-checked on use, so a condition on them closes there), `resource` (the one being decided, by its first name),
+`resources` (`[{type, value}]`), `now` (seconds). Compiled and type-checked when grants.json is read (a misspelt
+field, a parse error: a grants error, so everything but the user is denied, as for any bad rule); evaluated with
+`fns.FUEL_CONDITION` = 10,000 (out of fuel is an Err: closed). A decision's why names such a rule by its place
+(`(with a condition: grants.json.deny[0])`), never the condition's text (a denial is shown to the caller).
+`??` is allowed (the author picks the default); there is no lint for it yet.
+
+**Notifications as records** (`grovylib/records.py`). Every `Store._notify` (needs you / finished / failed, asks,
+rules' notices, peers' notifications) also appends `{n, ts, session, kind, text}` to `$STATE/notifications.jsonl`,
+numbered from 1 and never reused across restarts; the last 2,000 are kept (the file is rewritten to them past
+4,000 lines). Numbers are never reused: at start the next one is at least every stream rule's synced offset
+(`rules.read_offsets`), since records it read may not have reached the file before a crash. The record is in memory
+at once; a writer thread appends it to the file (no file I/O under
+`Store.lock`, where `_notify` is often called); grovyd flushes it when it stops. `notification.list {from?, max?}` → `{records, next, earliest}` (without `from`: the latest);
+reading before `earliest` is `gone` with `data.earliest`. A watch on it says "more came" (key `notification`).
+Another session's records come without their `text` (`limited: true`), as `session.get` limits; you and rules you
+made see all. The push plugin keeps its own path (`plugins.emit("notify")`) for now.
+
+**Rules** (`grovylib/rules.py`, `Store.rules`, started by grovyd after the first reconcile). `rule.new {watch: SPEC
+| stream: "notification", fn, name?, rate?, from_start?}`: `fn` is checked with the env `{now, rule}` and, for a
+stream, the record's schema (`rules.NOTIFICATION`; a watch's input is unknown, so only its body's names are). A rule
+runs `fn` on its source's value and runs the **Callables** it returns (`[{cmd, args}]`, at most 10 a run) in order,
+each as `registry.call` with the caller **`rule:ID`** (`Caller.for_rule`: `principal "rule:ID"`, `rule`, `creator`).
+`Registry.decide` for it: a user-only or NEVER command is denied **whoever made the rule, you included** (decided:
+a rule never does what is yours alone); a rule you made may do everything else; any other creator's rule gets that
+creator's decision now (re-read on every call: revoke the creator's grant and the rule can't act). Actions run with
+`ask=False`: **rules never ask** (an ask grant refuses the action, "rules never ask"). `self` means the creator's
+session; `session.get` and `notification.list` show a rule what they show its creator. The source watch itself is
+followed as `rule:ID`, counted against its creator's watch caps. A handle a rule makes records the rule and its
+creator in its origin (`objects.caller_json`), so it is re-checked on the creator's grants and only while the rule
+exists and isn't disabled (`Rules.authority_ok`, also checked for every action).
+* **Edges and restarts.** A watch rule runs when its (mapped) value changes; it keeps the fingerprint of the last
+  value it ran on (`fp`, taken without versions, whose epoch is new at every start, and without the command's
+volatile fields such as `session.get`'s `now`), so a restart, a resume or a re-subscription giving the same value
+doesn't run it again. A
+  stream rule runs once per record in order and keeps `offset` (the next record's number); a new one starts at the
+  next record (`from_start`: the oldest kept); records dropped before it read them are logged `missed` and you are
+  told. A watch rule can miss transient states (A → B → A between two recomputations): it is not an event handler.
+* **At most once.** For a run that returns actions: the input is marked, the intent (actions, cause chain, the
+  input's mark) written to `rules.json` atomically and synced, then the actions run, then the completion is written.
+  Each save takes its snapshot inside the save lock, so an older one is never written over a newer one. rules.json
+  stays small: a rule's spec and function are in `$STATE/rules/ID.json`, written once when it is made.
+  At start (`Rules.start`), an intent without a completion is **not re-run**: logged `uncertain`, its input marked
+  acted on, you notified ("may or may not have happened"). A run that returns no actions is saved lazily (every 30
+  s): after a crash it is just evaluated again.
+* **Loop bounds.** A **causation chain** rides along: the actions run inside `objects.caused_by(chain)` (a
+  thread-local), every invalidation they make (`touch`, `publish`, a notification) records it on the watches it
+  dirties (the longest wins when several coalesce), and the change those watches then report carries it
+  (`Subscription.cause`, through map and zip); a run whose chain would be longer than `CHAIN_MAX` (8) pauses its
+  rule. Per rule, a token bucket (`burst` 5, then one per `every` 12 s; `rate` in rule.new/rule.set, at most a
+  burst of 20 and one a second) counts runs that act; per creator, `CREATOR_MAX` (60) such runs a minute (yours
+  apart from everyone else's): over either, the rule is **paused** and its creator told why. All creators but you
+  together: `NONUSER_MAX` (120) a minute; past it only the busiest creator's rule is paused, anyone else's run is
+  **deferred**: logged, its input **not** marked, and tried again after `DEFER_RETRY` (5 s; a watch rule with the
+  value it was given unless a newer one came, a stream rule from that record), so a session's rules can never pause
+  yours or another's, nor make them lose an input. On a tie for busiest, the one that ran last is paused; still
+  tied, none (all deferred). A run whose function ran out of its creator's twig budget is deferred the same way. Only your resume
+  refills a rule's bucket; its creator's resume keeps what it spent. `FUEL_RULE` (100,000) per evaluation. An effect leaving grovy (tmux, a file, a hook event arriving
+  later) loses the chain: the rates are the backstop.
+* **One evaluation at a time per rule**: a thread each, following its source; a source that fails (not allowed,
+  a session gone) is logged and retried every 30 s. A function that fails (an Err, not a list of `{cmd, args}`) is
+  logged as an error, its input marked.
+* **Owners.** A session creator is its name and **stable id** (its sessions.json entry's `created`, kept through
+  restarts and renames). A rule a session or a `local` program makes **notifies you** (a notice you can pause it
+  from, not a consent). Notices about a creator's rules (made, paused, uncertain) are non-urgent (kind `error`), say
+  the rule's id (not a name a session chose), and come at most one a minute per creator (`NOTICE_GAP`); the ones in
+  between are held and sent together by a timer when the gap ends, so you hear of every one (and every one is in
+  the rule's log); a creator other than you makes at most
+  `MADE_PER_HOUR` (20) rules an hour. Only you and its creator (the same session, by id; under its new name after a
+  rename: `Store.rename` updates them, and the old name leads there) see, pause or remove it; a rule can't make or
+  change rules. A rule whose creating session is gone is **disabled**: at once when it is forgotten
+  (`Store.forget`, or reconcile seeing `grovy forget` / a new `created` → `Rules.forgotten`, before a new session can
+  take the name), and checked again before each run that acts (gone from the daemon's list, or its name now another
+  session's id; sessions.json unreadable: the run is deferred, never a guess). `Rules.authority_ok` (every action,
+  every use of a handle the rule made) checks the stable id too; a new session of the same name
+  sees nothing of it. Rules survive restarts; authority is never stored, only re-derived on every action. A rule
+  that couldn't be loaded (its spec or function no longer checks) stays paused; resuming it checks it again first.
+* **Observing.** `rule.list` (yours; you see all), `rule.get {rule, from?, max?}` (watchable: key `rule:ID`):
+  state and why, counts (`runs`, `evaluations`, `errors`), last run and error, rate, and `log`, numbered records
+  (`created`, `run` with each action's result, `error`, `paused`, `on`, `disabled`, `uncertain`, `missed`; last 500,
+  `$STATE/rules/ID.jsonl`) read on from `log.next`. `rule.set {rule, on, rate, name}` pauses or resumes (a disabled
+  rule whose creator is gone can't be resumed), `rule.remove`. On the phone: ⚙ → Rules (`extensions/rules.js`:
+  list, Pause/Resume, Remove, Log).
+
+**Limitations (phase 6b).** twig values can't name commands yet (no `session.send.bind(…)` in twig: a Callable is
+the record `{cmd, args}`); `time.every` isn't a twig built-in but a watch spec; streams don't zip. Rules: at most
+256 (32 per creator other than you); a watch rule's input isn't type-checked (no result schemas yet); the source
+retries every 30 s while it fails, logging each failure. The ask card doesn't show why it asks again. Consent bound
+to a session covers its lifecycle (stopped, started, renamed, forgotten), not its working/idle state or anything
+else about it; session.stop/resume check it just before acting, not atomically. Budgets are in memory (a restart
+refills them). Every watcher of a mapped watch runs its function
+itself (no sharing). Derived watches with twig are local only, like the rest.
 
 ## Other machines (peers)
 

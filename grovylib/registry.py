@@ -33,6 +33,7 @@ VERBS = ("list", "get", "new", "remove", "set", "rename", "start", "stop", "rest
 ERRORS = {"invalid": (400, 2), "not_found": (404, 3), "denied": (403, 4), "conflict": (409, 5),
           "unavailable": (503, 6), "failed": (500, 1),
           "gone": (410, 7)}   # (gone: a stream's bytes before what it still keeps; data.earliest says where to read)
+ASK_ROUNDS = 3   # an ask whose subject changed before it could run is asked again this many times in all
 # The Store's (code, result) convention, as error codes.
 STATUS_CODE = {400: "invalid", 413: "invalid", 404: "not_found", 403: "denied", 409: "conflict", 503: "unavailable"}
 
@@ -76,9 +77,17 @@ class Caller:
     with no session of its own, never who it is (grants never read it). `cwd` where a CLI call ran; `via` the
     transport; `wait` how long (s) the caller can wait for an ask, `conn` its socket (to notice it leaving)."""
 
-    def __init__(self, principal, session=None, cwd=None, claimed=None, via=None, note=None, wait=None, conn=None):
+    def __init__(self, principal, session=None, cwd=None, claimed=None, via=None, note=None, wait=None, conn=None,
+                 rule=None, creator=None, cause=None):
         self.principal, self.session, self.cwd = principal, session, cwd
         self.claimed, self.via, self.note, self.wait, self.conn = claimed, via, note, wait, conn
+        # A rule's actions (grovylib/rules.py) run as principal "rule:ID" (`rule` = ID) on its `creator`'s current
+        # authority, never more; `cause` is the causation chain they carry (loop bounds).
+        self.rule, self.creator, self.cause = rule, creator, cause
+
+    @classmethod
+    def for_rule(cls, rid, creator, cause=None):
+        return cls("rule:" + rid, rule=rid, creator=creator, cause=cause, via="rule")
 
     @classmethod
     def user(cls):
@@ -91,12 +100,16 @@ class Caller:
     @property
     def self_name(self):
         """What `self` names: the caller's session, else (an unidentified caller) the session it says it is in."""
+        if self.rule is not None:
+            return self.creator.self_name if self.creator is not None else None
         return self.session or (self.claimed if self.principal == "local" else None)
 
     def describe(self):
         """For the phone: who is asking."""
         if self.principal == "session":
             return f"session {self.session}"
+        if self.rule is not None:
+            return f"rule {self.rule}" + (f" (made by {self.creator.describe()})" if self.creator is not None else "")
         if self.principal == "local":
             return "a program on this computer" + (f" (it says it is in session {self.claimed})" if self.claimed else "")
         return self.principal
@@ -108,6 +121,12 @@ class Call:
     def __init__(self, store, name, args, caller):
         self.store, self.name, self.args, self.caller = store, name, args, caller
         self.resources = []   # (domain type, value) pairs the arguments named, once resolved
+        self.bound = {}       # version key -> the version an approved ask showed: the call runs only on that
+
+    def bound_version(self, key):
+        """The version of `key` the user's OK was given on (an ask), or None: pass it as if_version to check it in
+        the critical section that makes the change."""
+        return self.bound.get(key)
 
 
 class Command:
@@ -157,8 +176,14 @@ class DomainType:
     the canonical value or raising CmdError (not_found for a name that doesn't exist). complete(prefix, call)
     lists candidates for pickers and tab completion."""
 
-    def __init__(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None):
+    def __init__(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None, version_key=None):
         self.name, self.doc = name, doc
+        # "session:{}": the objects.py key whose version moves (under Store.lock) when the thing named changes; an
+        # ask's consent is bound to it (docs/commands.md: consent is bound to what was shown)
+        self.version_key = version_key
+        # ident(value) -> a stable id of the thing named now (a session's sessions.json `created`), or None: an
+        # ask's OK names that one thing, never another that took its name since
+        self.ident = None
         self.schema = schema_ or {"type": "string"}
         self.resolve, self.complete = resolve, complete
         # grant_names(value, call) -> the strings a grant rule's resource may match (default: the canonical value)
@@ -208,7 +233,8 @@ class Registry:
             self.commands[name] = cmd
         return cmd
 
-    def type(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None, owner="grovy"):
+    def type(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None, version_key=None,
+             owner="grovy"):
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*", name):
             raise ValueError(f"domain type {name!r}: owner:name, e.g. grovy:session")
         if schema_ is not None:
@@ -216,7 +242,7 @@ class Registry:
         with self.lock:
             if name in self.types:
                 raise ValueError(f"{name}: already defined")
-            self.types[name] = DomainType(name, schema_, resolve, complete, doc, grant_names)
+            self.types[name] = DomainType(name, schema_, resolve, complete, doc, grant_names, version_key)
             self.types[name].owner = owner
 
     def remove_owner(self, owner):
@@ -246,6 +272,19 @@ class Registry:
         cmd = self.get(name)
         if (cmd is not None and cmd.user_only) or name in grants.NEVER:
             return "deny", f"{name} is yours alone: it can only be run from the phone"
+        if caller.rule is not None:   # a rule: its creator's current authority, never more (and never user-only)
+            c = caller.creator
+            if c is None or c.rule is not None:
+                return "deny", "a rule without a creator can't do anything"
+            rs = getattr(store, "rules", None)   # (its handles too: only while it exists and isn't disabled)
+            if rs is None or not rs.authority_ok(caller.rule):
+                return "deny", f"rule {caller.rule} is gone or disabled"
+            if c.is_user:
+                return "allow", f"rule {caller.rule}, made by you"
+            as_creator = Caller(c.principal, c.session, c.cwd, c.claimed)
+            as_creator.via_rule = caller.rule   # what a grant condition sees as caller.rule
+            d, why = self.decide(store, as_creator, name, resources, call)
+            return d, f"rule {caller.rule}, on the authority of {c.describe()}: {why}"
         own, names = None, [caller.session] if caller.principal == "session" and caller.session else []
         if names and store is not None:
             own, names = _own_grants(caller.session)
@@ -263,7 +302,7 @@ class Registry:
                 except Exception:
                     names = [value]
             named.append((ref, names))
-        return grants.decide(sets, name, named, caller)
+        return grants.decide(sets, name, named, caller, args=call.args if call is not None else None)
 
     def authorize(self, store, caller, name, resources, call=None):
         """"allow", "ask" or "deny" (see decide). The one place grants are decided, for calls and (phase 3) for a
@@ -283,22 +322,76 @@ class Registry:
             raise CmdError("denied", f"{name}: needs your OK on the phone ({why}), " + (
                 no_ask or f"which this older form can't wait for: use the command (grovy call {name} ..., or "
                           "grovy.call) instead"))
-        # TODO(phase 3): bind the consent to the versions of the resources the phone showed (if_version), and
-        # answer `conflict` (asking again) when one changed before the call runs.
-        a = store.ask_open(caller, name, args, resources, why)
-        if a is None:
-            raise CmdError("denied", f"{name}: needs your OK on the phone, but too many of this caller's calls are "
-                                     "already waiting for it")
-        answer = store.ask_wait(a)
-        if answer != "allow":
-            raise CmdError("denied", {"deny": f"{name}: you said no on the phone",
-                                      "gone": f"{name}: the caller stopped waiting before you answered",
-                                      "restart": f"{name}: grovyd stopped before you answered"}.get(
-                answer, f"{name}: not answered on the phone in time (it asked for your OK; wait longer with "
-                        "--timeout, or timeout= in grovy.call)"))
-        decision, why = self.decide(store, caller, name, resources, call)
-        if decision == "deny":
-            raise CmdError("denied", f"{name}: the grants changed while you were asked: not allowed now ({why})")
+        # Consent is bound to what was shown: the ask records the versions of what it names, and an OK covers
+        # those versions only. Changed meanwhile: ask again (a few times), then conflict. The command checks them
+        # once more in its own critical section where it can (call.bound_version: page.remove).
+        note = None
+        for _ in range(ASK_ROUNDS):
+            versions = self._versions(store, resources)
+            a = store.ask_open(caller, name, args, resources, why, versions=versions, note=note)
+            if a is None:
+                raise CmdError("denied", f"{name}: needs your OK on the phone, but too many of this caller's calls "
+                                         "are already waiting for it")
+            answer = store.ask_wait(a)
+            if answer != "allow":
+                raise CmdError("denied", {"deny": f"{name}: you said no on the phone",
+                                          "gone": f"{name}: the caller stopped waiting before you answered",
+                                          "restart": f"{name}: grovyd stopped before you answered"}.get(
+                    answer, f"{name}: not answered on the phone in time (it asked for your OK; wait longer with "
+                            "--timeout, or timeout= in grovy.call)"))
+            decision, why = self.decide(store, caller, name, resources, call)
+            if decision == "deny":
+                raise CmdError("denied", f"{name}: the grants changed while you were asked: not allowed now ({why})")
+            changed = self._changed(store, versions)
+            if not changed:
+                if call is not None:
+                    call.bound = dict(versions)
+                return
+            note = "it changed since you were last asked: " + ", ".join(changed)
+        raise CmdError("conflict", f"{name}: what you were asked about kept changing before it could run "
+                                   f"({note}): call it again", {"changed": changed})
+
+    def _versions(self, store, resources):
+        """{version key: its version now} for what the call names (read under Store.lock), plus {"id:" + key: its
+        stable id} for a type that has one."""
+        keys, ids = [], {}
+        for ref, value in resources:
+            t = self.types.get(ref)
+            if t is not None and t.version_key and isinstance(value, str):
+                k = t.version_key.format(value)
+                keys.append(k)
+                if t.ident is not None:
+                    ids["id:" + k] = (t.ident, value)
+        objs = getattr(store, "objects", None)
+        if not keys or objs is None:
+            return {}
+        with store.lock:
+            out = {k: objs.version_of(k) for k in keys}
+        for k, (fn, value) in ids.items():
+            out[k] = self._ident(fn, store, value)
+        return out
+
+    @staticmethod
+    def _ident(fn, store, value):
+        try:
+            return fn(store, value)
+        except Exception:
+            return {"unknown": True}   # can't tell: never equal to anything, so the OK won't carry over
+
+    def _changed(self, store, versions):
+        if not versions:
+            return []
+        out = []
+        for k, v in versions.items():
+            if k.startswith("id:"):
+                t = next((t for t in self.types.values() if t.version_key and t.ident
+                          and k[3:].startswith(t.version_key.split("{")[0])), None)
+                value = k[3:][len(t.version_key.split("{")[0]):] if t else None
+                if t is None or v == {"unknown": True} or self._ident(t.ident, store, value) != v:
+                    out.append(k[3:] + " (another one now)")
+        with store.lock:
+            out += [k for k, v in versions.items() if not k.startswith("id:") and store.objects.check_version(v, k)]
+        return out
 
     def gate(self, store, caller, name, args, ask=False):
         """Grants for an older socket message that does what command `name` does (docs/commands.md: legacy paths
@@ -323,7 +416,7 @@ class Registry:
         return difflib.get_close_matches(name, self.names(), n=n, cutoff=0.5)
 
     # ------------------------------------------------------------ calling
-    def call(self, store, name, args, caller, info=None, ask=True):
+    def call(self, store, name, args, caller, info=None, ask=True, no_ask=None):
         """Validate and run one command. Returns its JSON result; raises CmdError. `info` (a dict), if given, gets
         the validated arguments ("args") and the resolved resources ("resources"): what a watch keys and re-checks on.
         ask=False (a watch: recomputed again and again, nobody to wait): a grant saying ask refuses at once."""
@@ -346,7 +439,7 @@ class Registry:
                         no_ask="but it makes a handle that is checked again on every use: it needs a grant that allows it")
         else:
             self._clear(store, caller, name, resources, c, c.args, ask=ask,
-                        no_ask="and a watch can't ask: it needs a grant that allows it")
+                        no_ask=no_ask or "and a watch can't ask: it needs a grant that allows it")
         try:
             res = cmd.fn(c)
         except CmdError:
@@ -389,6 +482,8 @@ class Registry:
             data = {"path": e.path, "args": cmd.args}
             if e.schema is not None:
                 data["expected"] = e.schema
+            if getattr(e, "errors", None):   # a function argument's parse/type errors, with line and column (fns.py)
+                data["errors"] = e.errors
             raise CmdError("invalid", f"{name}: {e}", data)
         return c, resources
 

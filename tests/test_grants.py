@@ -167,7 +167,7 @@ class TestGrantsOnCommands(StoreCase):
             self.assertIn("prompts", full)
         for caller in (S("a"), registry.Caller("local", claimed="b")):
             got = self.call("session.get", {"session": "b"}, caller)
-            self.assertEqual(set(got), {"session", "now", "pages", "limited"})
+            self.assertEqual(set(got), {"session", "now", "pages", "limited", "at"})
             self.assertNotIn("queued secret", json.dumps(got))
             self.assertNotIn("events", got)
         # an unidentified caller's claim is what `self` means for it, never who it is

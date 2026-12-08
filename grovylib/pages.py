@@ -104,11 +104,15 @@ class Pages:
         self.objects.touch("page:" + pid, "page")
         return p
 
-    def delete_page(self, pid, session=None):
+    def delete_page(self, pid, session=None, if_version=None):
         with self.lock:
             p = self.pages.get(pid)
             if not p or (session is not None and p["session"] != self._canon(session)):
                 return 404, "unknown page"
+            for v in (if_version if isinstance(if_version, list) else [if_version]):
+                why = v is not None and self.objects.check_version(v, "page:" + pid)
+                if why:   # (checked in the critical section that deletes it; every version given must hold)
+                    return 409, why
             self._drop_page(pid)
         self.publish(p["session"])
         return 200, "deleted"
