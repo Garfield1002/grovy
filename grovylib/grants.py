@@ -105,6 +105,8 @@ class Rule:
                 self.when = fns.compile_fn(text["when"], CONDITION_INPUT, path="when")
             except schema.SchemaError as e:
                 raise GrantsError(f"rule {text.get('rule')!r}: its condition: {e}")
+            except (ValueError, ArithmeticError, RecursionError) as e:   # never a traceback out of loading grants
+                raise GrantsError(f"rule {text.get('rule')!r}: its condition: {type(e).__name__}: {e}"[:500])
             self.when_text = text["when"] if isinstance(text["when"], str) else fns.text(self.when)
             text = text.get("rule")
         if not isinstance(text, str):

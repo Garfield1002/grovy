@@ -162,6 +162,8 @@ def compile_fn(value, input=None, env=None, path="fn"):   # noqa: A002
             core, pos = twig.parse(value)
         except twig.TwigError as e:
             raise FnError(path, f"{_where(e.to_json())}{e.message}", [e.to_json()]) from None
+        except RecursionError:   # parse() counts depth; a backstop
+            raise FnError(path, "nested too deeply") from None
     elif isinstance(value, list):
         try:
             size = len(json.dumps(value))

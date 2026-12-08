@@ -11,7 +11,7 @@
   const VERSION = 1;
   const SAFE = Number.MAX_SAFE_INTEGER;
   const DEFAULT_FUEL = 1000000, MAX_SIZE = 1000000, MAX_EVAL_DEPTH = 200, MAX_CORE_DEPTH = 100;
-  const MAX_VALUE_DEPTH = 64, MAX_PATTERN = 1000, STR_CHUNK = 64, MAX_CORE_SIZE = 1000000, QUOTE_MAX = 200;
+  const MAX_VALUE_DEPTH = 64, MAX_PATTERN = 1000, ENV_CHUNK = 16, BIND_CHUNK = 4, STR_CHUNK = 64, MAX_CORE_SIZE = 1000000, QUOTE_MAX = 200;
   const RESERVED = ["$err", "$unknown", "$fn"];
   const ARITY = {
     map: [2, 2], filter: [2, 2], reduce: [3, 3], sort_by: [2, 2], sort: [1, 1], reverse: [1, 1],
@@ -191,10 +191,15 @@
     }
   }
 
+  // names (variables, fields, record keys) are well-formed text, as _valname
+  const lone = s => s.isWellFormed ? !s.isWellFormed() : /[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]/.test(s);
+  function valname(s) { if (lone(s)) throw BadCore("a name with a lone surrogate"); }
+
   function val(e, d) {
     if (d > MAX_CORE_DEPTH) throw DEEP();
     if (isNum(e) && !Number.isFinite(e)) throw BadCore("number too large");
-    if (e === null || isBool(e) || isNum(e) || isStr(e)) return;
+    if (isStr(e)) { valname(e); return; }
+    if (e === null || isBool(e) || isNum(e)) return;
     if (!Array.isArray(e) || !e.length || !isStr(e[0]))
       throw BadCore(!Array.isArray(e) ? "an object" : !e.length ? "an empty form" : "a form without a name");
     const h = e[0], n = e.length;
@@ -206,11 +211,13 @@
     } else if (h === "record") {
       for (const f of e.slice(1)) {
         if (!(Array.isArray(f) && f.length === 2 && isStr(f[0]))) throw BadCore("record fields are [name, expr]");
+        valname(f[0]);
         val(f[1], d + 1);
       }
     } else if (h === "fn") {
       if (!Array.isArray(e[1])) throw BadCore("fn parameters are a list");
-      for (const p of e[1]) valpat(p, d + 1);
+      const names = new Set();
+      for (const p of e[1]) valpat(p, d + 1, names);
       val(e[2], d + 1);
     } else if (h === "call") {
       if (n < 2 || !isStr(e[1]) || !own(ARITY, e[1])) throw BadCore("unknown function " + (n > 1 ? pyJson(e[1]) : "(none)"));
@@ -223,13 +230,15 @@
     } else if (h === ".") {
       const f = e[2];
       if (!(isStr(f) || (isInt(f) && f >= 0))) throw BadCore("a field is a name or a non-negative integer");
+      if (isStr(f)) valname(f);
       val(e[1], d + 1);
     } else if (h === "?.") {
       if (!isStr(e[2])) throw BadCore("?. binds a name");
+      valname(e[2]);
       val(e[1], d + 1);
       val(e[3], d + 1);
     } else if (h === "let") {
-      valpat(e[1], d + 1);
+      valpat(e[1], d + 1, new Set());
       val(e[2], d + 1);
       val(e[3], d + 1);
     } else if (h === "match") {
@@ -240,7 +249,7 @@
           throw BadCore("a match arm is [kind, pattern, expr]");
         if (a[1] !== null) {
           if (a[0] === "none" || a[0] === "_") throw BadCore(a[0] + " binds nothing");
-          valpat(a[1], d + 1);
+          valpat(a[1], d + 1, new Set());
         }
         val(a[2], d + 1);
       }
@@ -255,14 +264,20 @@
     }
   }
 
-  function valpat(p, d) {
+  function valpat(p, d, names) {   // names: bound so far by this binder, none twice (as _valpat)
     if (d > MAX_CORE_DEPTH) throw DEEP();
-    if (isStr(p)) return;
-    if (Array.isArray(p) && p.length && p[0] === "tuple") { for (const x of p.slice(1)) valpat(x, d + 1); return; }
+    if (isStr(p)) {
+      valname(p);
+      if (names.has(p)) throw BadCore(quote(p) + " is bound twice");
+      names.add(p);
+      return;
+    }
+    if (Array.isArray(p) && p.length && p[0] === "tuple") { for (const x of p.slice(1)) valpat(x, d + 1, names); return; }
     if (Array.isArray(p) && p.length && p[0] === "fields") {
       for (const f of p.slice(1)) {
         if (!(Array.isArray(f) && f.length === 2 && isStr(f[0]))) throw BadCore("fields patterns are [name, pattern]");
-        valpat(f[1], d + 1);
+        valname(f[0]);
+        valpat(f[1], d + 1, names);
       }
       return;
     }
@@ -322,11 +337,17 @@
   const EMPTY = null;   // environments are linked {name, value, parent} nodes
   const extend = (name, value, parent) => ({name, value, parent});
 
-  function lookup(env, name, cx) {
+  function lookup(env, name, cx) {   // 1 fuel per ENV_CHUNK names passed over, as _lookup
+    let hops = 0;
     while (env !== EMPTY) {
-      if (env.name === name) return env.value;
+      if (env.name === name) {
+        if (hops >= ENV_CHUNK) cx.step(Math.floor(hops / ENV_CHUNK));
+        return env.value;
+      }
       env = env.parent;
+      hops++;
     }
+    if (hops >= ENV_CHUNK) cx.step(Math.floor(hops / ENV_CHUNK));
     if (own(cx.globals, name)) return cx.globals[name];
     return new Err("unbound", 'unbound variable "' + quote(name) + '"');
   }
@@ -457,7 +478,7 @@
     }
     if (h === "let") {
       const v = ev(e[2], env, cx);
-      const env2 = bind(e[1], v, env);
+      const env2 = bind(cx, e[1], v, env);
       if (!isEnvResult(env2)) return env2;
       return ev(e[3], env2.env, cx);
     }
@@ -468,7 +489,7 @@
         if (akind !== "_" && akind !== k) continue;
         let env2 = env;
         if (pat !== null) {
-          const r = bind(pat, armValue(v), env);
+          const r = bind(cx, pat, armValue(v), env);
           if (!isEnvResult(r)) return r;
           env2 = r.env;
         }
@@ -496,15 +517,23 @@
     return v;
   }
 
-  function bind(p, v, env) {
+  function bind(cx, p, v, env) {   // charged 1 fuel per BIND_CHUNK pattern nodes, as _bind
+    const n = [0];
+    const r = bind1(p, v, env, n);
+    if (n[0] >= BIND_CHUNK) cx.step(Math.floor(n[0] / BIND_CHUNK));
+    return r;
+  }
+
+  function bind1(p, v, env, n) {
+    n[0]++;
     if (isStr(p)) return new EnvResult(extend(p, v, env));
     if (special(v)) return v;
     if (p[0] === "tuple") {
-      const n = p.length - 1;
-      if (!Array.isArray(v)) return new Err("type", "expected a list of " + n + ", got " + typename(v));
-      if (v.length !== n) return new Err("type", "expected a list of " + n + ", got a list of " + v.length);
-      for (let i = 0; i < n; i++) {
-        const r = bind(p[i + 1], v[i], env);
+      const k = p.length - 1;
+      if (!Array.isArray(v)) return new Err("type", "expected a list of " + k + ", got " + typename(v));
+      if (v.length !== k) return new Err("type", "expected a list of " + k + ", got a list of " + v.length);
+      for (let i = 0; i < k; i++) {
+        const r = bind1(p[i + 1], v[i], env, n);
         if (!isEnvResult(r)) return r;
         env = r.env;
       }
@@ -513,7 +542,7 @@
     if (!isRec(v)) return new Err("type", "expected a record, got " + typename(v));
     for (const [k, sub] of p.slice(1)) {
       if (!own(v, k)) return new Err("no_field", 'no field "' + quote(k) + '"');
-      const r = bind(sub, v[k], env);
+      const r = bind1(sub, v[k], env, n);
       if (!isEnvResult(r)) return r;
       env = r.env;
     }
@@ -522,17 +551,19 @@
 
   function apply(cx, f, args) {
     if (!(f instanceof Fn)) return new Err("type", "not a function: " + typename(f));
-    const all = f.bound.concat(args);
-    if (all.length !== f.params.length) {
+    if (f.bound.length + args.length !== f.params.length) {
       const n = f.params.length - f.bound.length;
       return new Err("arity", "the function takes " + n + " argument" + (n === 1 ? "" : "s") + ", got " + args.length);
     }
-    let env = f.env;
+    const all = f.bound.concat(args), n = [0];
+    let env = f.env, r = null;
     for (let i = 0; i < all.length; i++) {
-      const r = bind(f.params[i], all[i], env);
-      if (!isEnvResult(r)) return r;
+      r = bind1(f.params[i], all[i], env, n);
+      if (!isEnvResult(r)) break;
       env = r.env;
     }
+    if (n[0] >= BIND_CHUNK) cx.step(Math.floor(n[0] / BIND_CHUNK));
+    if (r !== null && !isEnvResult(r)) return r;
     return ev(f.body, env, cx);
   }
 
@@ -963,6 +994,7 @@
       const n = f.params.length - f.bound.length;
       return new Err("arity", "bind: the function takes " + n + " argument" + (n === 1 ? "" : "s") + ", got " + args.length);
     }
+    if (f.bound.length + args.length >= BIND_CHUNK) cx.step(Math.floor((f.bound.length + args.length) / BIND_CHUNK));
     return new Fn(f.params, f.body, f.env, f.bound.concat(args));
   };
   const BUILTINS = B;

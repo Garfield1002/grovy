@@ -15,6 +15,7 @@ any change here is a change there too (and a conformance case).
 """
 import json
 import math
+import re
 
 from . import schema
 
@@ -23,7 +24,7 @@ SAFE = 2 ** 53 - 1            # numbers are IEEE doubles (as in JS); an integer 
 DEFAULT_FUEL = 1_000_000
 MAX_SIZE = 1_000_000          # a value's total size: 1 per value, list or record node, plus characters of strings and
                               # keys, nested, a part shared n times counted n times (what encoding it would write)
-MAX_FLOAT_INT = 2 ** 1024     # an integer this large has no float: "number too large"
+MAX_FLOAT_INT = 2 ** 1024 - 2 ** 970   # an integer this large has no float (it rounds to 2**1024): "number too large"
 MAX_CORE_SIZE = 1_000_000     # a core's size: its nodes plus the characters of its strings and literals
 QUOTE_MAX = 200               # user text quoted in an error message is cut to this many characters
 STR_CHUNK = 64                # string work (compare, search, hash) costs 1 fuel per this many characters
@@ -32,6 +33,8 @@ MAX_CORE_DEPTH = 100          # nesting of the core itself
 MAX_VALUE_DEPTH = 64          # nesting of values compared, passed in or returned
 MAX_SOURCE = 65536
 MAX_PATTERN = 1000
+ENV_CHUNK = 16                # looking a name up: 1 fuel per this many names passed over on the way
+BIND_CHUNK = 4                # binding: 1 fuel per this many pattern nodes (names, [..], {..}) bound
 RESERVED = ("$err", "$unknown", "$fn")   # a record whose only key is one of these would read back as something else
 
 # Built-in functions: name -> (fewest, most arguments; None = any number). Only ever added to (Compatibility).
@@ -612,6 +615,12 @@ class _Parser:
         return self.node(start, "fn", params, body)
 
     def pattern(self, names):
+        self.enter()
+        p = self.pattern1(names)
+        self.leave()
+        return p
+
+    def pattern1(self, names):
         t = self.next()
         if t.kind == "name" and t.value not in KEYWORDS:
             if t.value in names:
@@ -751,7 +760,9 @@ class _Parser:
                 self.gensym += 1
                 tmp = f"${self.gensym}"
                 self.scopes.append({tmp})
+                self.enter()
                 chain = self.postfix(self.member(tmp, t))
+                self.leave()
                 self.scopes.pop()
                 return self.node(t, "?.", e, tmp, chain)
             elif t.value == "[":
@@ -928,7 +939,10 @@ def _near_msg(word, options):
 def parse(src):
     """Source text -> (core, positions). Raises TwigError."""
     p = _Parser(src)
-    e = p.top()
+    try:
+        e = p.top()
+    except RecursionError:   # depth is counted (enter): this is only a backstop
+        raise TwigError(f"nested too deeply (over {MAX_CORE_DEPTH} levels)", 1, 1) from None
     core = ["twig", VERSION, e]
     try:
         validate(core)
@@ -988,6 +1002,7 @@ def _val(e, d):
             raise CoreError("bad core: number too large")
         return
     if isinstance(e, str):
+        _valname(e)
         return
     if not isinstance(e, list) or not e or not isinstance(e[0], str):
         raise CoreError("bad core: " + ("an object" if isinstance(e, dict) else "an empty form" if e == []
@@ -1007,12 +1022,14 @@ def _val(e, d):
         for f in e[1:]:
             if not (isinstance(f, list) and len(f) == 2 and isinstance(f[0], str)):
                 raise CoreError("bad core: record fields are [name, expr]")
+            _valname(f[0])
             _val(f[1], d + 1)
     elif h == "fn":
         if not isinstance(e[1], list):
             raise CoreError("bad core: fn parameters are a list")
+        names = set()
         for p in e[1]:
-            _valpat(p, d + 1)
+            _valpat(p, d + 1, names)
         _val(e[2], d + 1)
     elif h == "call":
         if n < 2 or not isinstance(e[1], str) or e[1] not in ARITY:
@@ -1029,16 +1046,19 @@ def _val(e, d):
             _val(x, d + 1)
     elif h == ".":
         f = e[2]
-        if not (isinstance(f, str) or (_int(f) and 0 <= f <= SAFE)):
+        if not (isinstance(f, str) or (_integral(f) and 0 <= f <= SAFE)):
             raise CoreError("bad core: a field is a name or a non-negative integer")
+        if isinstance(f, str):
+            _valname(f)
         _val(e[1], d + 1)
     elif h == "?.":
         if not isinstance(e[2], str):
             raise CoreError("bad core: ?. binds a name")
+        _valname(e[2])
         _val(e[1], d + 1)
         _val(e[3], d + 1)
     elif h == "let":
-        _valpat(e[1], d + 1)
+        _valpat(e[1], d + 1, set())
         _val(e[2], d + 1)
         _val(e[3], d + 1)
     elif h == "match":
@@ -1051,7 +1071,7 @@ def _val(e, d):
             if a[1] is not None:
                 if a[0] in ("none", "_"):
                     raise CoreError(f"bad core: {a[0]} binds nothing")
-                _valpat(a[1], d + 1)
+                _valpat(a[1], d + 1, set())
             _val(a[2], d + 1)
     elif h == "is":
         if not (isinstance(e[2], list) and e[2] and all(k in KINDS for k in e[2])):
@@ -1064,20 +1084,41 @@ def _val(e, d):
         raise CoreError(f"bad core: unknown form {json.dumps(h)}")
 
 
-def _valpat(p, d):
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _valname(s):
+    """Names (variables, fields, record keys) must be well-formed text: a lone surrogate (possible in JSON) would
+    read differently in JS and can't be encoded."""
+    if _SURROGATE.search(s):
+        raise CoreError("bad core: a name with a lone surrogate")
+
+
+def _integral(f):
+    """A field index: an integer, or a float with an integral value (JS can't tell 1.0 from 1)."""
+    return _int(f) or (isinstance(f, float) and f.is_integer())
+
+
+def _valpat(p, d, names):
+    """names: the names bound so far by this binder (a function's parameters, a let, a match arm): none twice."""
     if d > MAX_CORE_DEPTH:
         raise CoreError(f"bad core: nested too deeply (over {MAX_CORE_DEPTH} levels)")
     if isinstance(p, str):
+        _valname(p)
+        if p in names:
+            raise CoreError(f"bad core: {_quote(p)} is bound twice")
+        names.add(p)
         return
     if isinstance(p, list) and p and p[0] == "tuple":
         for x in p[1:]:
-            _valpat(x, d + 1)
+            _valpat(x, d + 1, names)
         return
     if isinstance(p, list) and p and p[0] == "fields":
         for f in p[1:]:
             if not (isinstance(f, list) and len(f) == 2 and isinstance(f[0], str)):
                 raise CoreError("bad core: fields patterns are [name, pattern]")
-            _valpat(f[1], d + 1)
+            _valname(f[0])
+            _valpat(f[1], d + 1, names)
         return
     raise CoreError("bad core: a pattern is a name, [\"tuple\", ...] or [\"fields\", ...]")
 
@@ -1144,10 +1185,16 @@ _EMPTY = ()   # environments are linked (name, value, parent) tuples; () is the 
 
 
 def _lookup(env, name, cx):
+    hops = 0
     while env:
         if env[0] == name:
+            if hops >= ENV_CHUNK:
+                cx.step(hops // ENV_CHUNK)
             return env[1]
         env = env[2]
+        hops += 1
+    if hops >= ENV_CHUNK:
+        cx.step(hops // ENV_CHUNK)
     if name in cx.globals:
         return cx.globals[name]
     return Err("unbound", f'unbound variable "{_quote(name)}"')
@@ -1206,7 +1253,8 @@ def _ev1(e, env, cx):
             return f
         return _apply(cx, f, args)
     if h == ".":
-        return _field(_ev(e[1], env, cx), e[2])
+        f = e[2]
+        return _field(_ev(e[1], env, cx), int(f) if isinstance(f, float) else f)   # 1.0 is 1 (as in JS)
     if h == "?.":
         v = _ev(e[1], env, cx)
         if _absent(v):
@@ -1282,7 +1330,7 @@ def _ev1(e, env, cx):
         return _ev(e[2] if c else e[3], env, cx)
     if h == "let":
         v = _ev(e[2], env, cx)
-        env2 = _bind(e[1], v, env)
+        env2 = _bind(cx, e[1], v, env)
         if not isinstance(env2, tuple):
             return env2
         return _ev(e[3], env2, cx)
@@ -1294,7 +1342,7 @@ def _ev1(e, env, cx):
                 continue
             env2 = env
             if pat is not None:
-                env2 = _bind(pat, _arm_value(v), env)
+                env2 = _bind(cx, pat, _arm_value(v), env)
                 if not isinstance(env2, tuple):
                     return env2
             return _ev(body, env2, cx)
@@ -1318,20 +1366,30 @@ def _arm_value(v):
     return v
 
 
-def _bind(p, v, env):
+def _bind(cx, p, v, env):
     """Bind pattern p to v: the new environment (a tuple), or an Err/Unknown to return instead."""
+    n = [0]
+    env = _bind1(p, v, env, n)
+    if n[0] >= BIND_CHUNK:
+        cx.step(n[0] // BIND_CHUNK)
+    return env
+
+
+def _bind1(p, v, env, n):
+    """_bind's work; n[0] counts the pattern nodes visited (charged by the caller)."""
+    n[0] += 1
     if isinstance(p, str):
         return (p, v, env)
     if _special(v):
         return v
     if p[0] == "tuple":
-        n = len(p) - 1
+        k = len(p) - 1
         if not isinstance(v, list):
-            return Err("type", f"expected a list of {n}, got {typename(v)}")
-        if len(v) != n:
-            return Err("type", f"expected a list of {n}, got a list of {len(v)}")
+            return Err("type", f"expected a list of {k}, got {typename(v)}")
+        if len(v) != k:
+            return Err("type", f"expected a list of {k}, got a list of {len(v)}")
         for sub, x in zip(p[1:], v):
-            env = _bind(sub, x, env)
+            env = _bind1(sub, x, env, n)
             if not isinstance(env, tuple):
                 return env
         return env
@@ -1340,7 +1398,7 @@ def _bind(p, v, env):
     for k, sub in p[1:]:
         if k not in v:
             return Err("no_field", f'no field "{_quote(k)}"')
-        env = _bind(sub, v[k], env)
+        env = _bind1(sub, v[k], env, n)
         if not isinstance(env, tuple):
             return env
     return env
@@ -1349,15 +1407,18 @@ def _bind(p, v, env):
 def _apply(cx, f, args):
     if not isinstance(f, Fn):
         return Err("type", f"not a function: {typename(f)}")
-    allargs = list(f.bound) + list(args)
-    if len(allargs) != len(f.params):
+    if len(f.bound) + len(args) != len(f.params):
         n = len(f.params) - len(f.bound)
         return Err("arity", f"the function takes {n} argument{'' if n == 1 else 's'}, got {len(args)}")
-    env = f.env
-    for p, a in zip(f.params, allargs):
-        env = _bind(p, a, env)
+    env, n = f.env, [0]
+    for p, a in zip(f.params, (*f.bound, *args)):
+        env = _bind1(p, a, env, n)
         if not isinstance(env, tuple):
-            return env
+            break
+    if n[0] >= BIND_CHUNK:
+        cx.step(n[0] // BIND_CHUNK)
+    if not isinstance(env, tuple):
+        return env
     return _ev(f.body, env, cx)
 
 
@@ -2052,6 +2113,8 @@ def b_bind(cx, f, *args):
     if len(f.bound) + len(args) > len(f.params):
         n = len(f.params) - len(f.bound)
         return Err("arity", f"bind: the function takes {n} argument{'' if n == 1 else 's'}, got {len(args)}")
+    if len(f.bound) + len(args) >= BIND_CHUNK:
+        cx.step((len(f.bound) + len(args)) // BIND_CHUNK)
     return Fn(f.params, f.body, f.env, f.bound + tuple(args))
 
 
@@ -2574,7 +2637,7 @@ class _Printer:
                 ftext = f"({s})"
             return ftext + "(" + ", ".join(self.pr(x, 0, True) for x in args) + ")", 11
         if h == ".":
-            f = e[2]
+            f = int(e[2]) if isinstance(e[2], float) else e[2]
             if isinstance(f, int) or _is_ident(f):
                 return f"{self.recv(e[1])}.{f}", 11
             if self.chain and e[1] == self.chain[0]:
@@ -2658,7 +2721,8 @@ ERR_T = {"type": "object", "properties": {"code": STR, "message": STR}, "require
 UNKNOWN_T = {"type": "object", "properties": {"reason": STR, "since": ANY}, "required": ["reason"],
              "additionalProperties": False}
 _KIND_OF = {"integer": "number"}
-MAX_CHECK_WORK = 50_000
+MAX_CHECK_WORK = 50_000   # steps (and types compared, scopes copied, by their size); beyond it, everything is "any"
+MAX_TYPE = 200            # nodes of a type the checker builds ([x, x], {a: x}, map, zip ...); beyond it, just its kind
 
 
 def _kinds(t):
@@ -2694,9 +2758,15 @@ def _non_null(t):
 
 
 def _same(a, b):
+    """Equal types (no function type is). Uncharged: _Checker.same charges for it."""
     if isinstance(a, tuple) or isinstance(b, tuple):
         return False
-    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    if a is b:
+        return True
+    try:
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    except RecursionError:
+        return False
 
 
 def _schema_of(t):
@@ -2730,7 +2800,10 @@ class _Checker:
         self.pos = positions or {}
         self.env = env
         self.errors = []
+        self.seen = set()      # errors given (as their json), so each is given once
         self.work = 0
+        self.sizes = {}        # id(type built here) -> its size in nodes (MAX_TYPE); a schema given counts 1
+        self.keep = []         # the types measured, so no id is reused
         self.guarded = set()   # ids of field accesses under ?? or ?.: a missing field there is expected
         self.has = []          # (receiver, field) proven present by has(receiver, "field") && ...
 
@@ -2738,8 +2811,37 @@ class _Checker:
         e = {"message": msg, "line": at[0] if at else None, "col": at[1] if at else None}
         if warning:
             e["severity"] = "warning"
-        if e not in self.errors:
+        key = json.dumps(e, sort_keys=True)
+        if key not in self.seen:
+            self.seen.add(key)
             self.errors.append(e)
+
+    def same(self, a, b):
+        """_same, charged for the text it compares: types are never compared for free."""
+        if a is b or isinstance(a, tuple) or isinstance(b, tuple):
+            return _same(a, b)
+        try:
+            ta, tb = json.dumps(a, sort_keys=True), json.dumps(b, sort_keys=True)
+        except RecursionError:
+            return False
+        self.work += (len(ta) + len(tb)) // 64
+        return ta == tb
+
+    def made(self, t, parts, kind):
+        """A type built from parts: itself, or just {"type": kind} once it's over MAX_TYPE nodes (types grow
+        exponentially through applications: f(x) = {a: x, b: x}; f(f(f(...))))."""
+        n = 1 + sum(self.sizes.get(id(x), 1) for x in parts)
+        self.work += len(parts)
+        if n > MAX_TYPE:
+            return {"type": kind}
+        self.sizes[id(t)] = n
+        self.keep.append(t)
+        return t
+
+    def scope(self, sc):
+        """A copy of a scope to bind in, charged for its size."""
+        self.work += len(sc) // 16
+        return dict(sc)
 
     def guard(self, e):
         """Mark the field accesses along e's chain (a.b.c, a?.b, a.b.len()) as allowed to miss."""
@@ -2757,14 +2859,21 @@ class _Checker:
 
     def lenient(self, e):
         f = e[2][1] if e[0] == "index" and isinstance(e[2], list) and e[2][:1] == ["lit"] else e[2]
-        return id(e) in self.guarded or (json.dumps(e[1]), f) in self.has
+        if id(e) in self.guarded:
+            return True
+        if not self.has:
+            return False
+        key = json.dumps(e[1])
+        self.work += len(key) // 64
+        return (key, f) in self.has
 
-    @staticmethod
-    def has_test(c):
+    def has_test(self, c):
         """has(x, "f") as a condition: (x, "f"), else None."""
         if isinstance(c, list) and len(c) == 4 and c[:2] == ["call", "has"] and isinstance(c[3], list) \
                 and c[3][:1] == ["lit"] and isinstance(c[3][1], str):
-            return (json.dumps(c[2]), c[3][1])
+            key = json.dumps(c[2])
+            self.work += len(key) // 64
+            return (key, c[3][1])
         return None
 
     def where(self, e, at):
@@ -2806,7 +2915,7 @@ class _Checker:
                     self.error(at, f'unknown field "{key}"' + (near or ": expected " + ", ".join(names)),
                                warning=lenient)
                     return ANY
-                return found[0] if all(_same(found[0], f) for f in found) else ANY
+                return found[0] if all(self.same(found[0], f) for f in found) else ANY
             props = t.get("properties") or {}
             if key in props:
                 return props[key]
@@ -2823,6 +2932,7 @@ class _Checker:
         return ANY
 
     def bind(self, p, t, sc, at):
+        self.work += 1
         if isinstance(p, str):
             sc[p] = t
             return
@@ -2845,7 +2955,7 @@ class _Checker:
                                 f"{'' if len(args) == 1 else 's'}, it takes {n}") if what else
                            f"the function takes {n} argument{'' if n == 1 else 's'}, got {len(args)}")
                 return ANY
-            sc2 = dict(sc)
+            sc2 = self.scope(sc)
             pat = self.where(node, at)
             for p, a in zip(params, args):
                 self.bind(p, a, sc2, pat)
@@ -2877,12 +2987,13 @@ class _Checker:
             return {"type": schema._json_type(e[1])} if not isinstance(e[1], (list, dict)) else ANY
         if h == "list":
             ts = [_schema_of(self.typ(x, sc, at)) for x in e[1:]]
-            items = ts[0] if ts and all(_same(ts[0], t) for t in ts) else ANY
-            return {"type": "array", "items": items} if items is not True else {"type": "array"}
+            items = ts[0] if ts and all(self.same(ts[0], t) for t in ts) else ANY
+            return self.made({"type": "array", "items": items}, [items], "array") if items is not True \
+                else {"type": "array"}
         if h == "record":
             props = {k: _schema_of(self.typ(x, sc, at)) for k, x in e[1:]}   # open: the same function may well be
-            return {"type": "object", "properties": props, "required": list(props),   # given other shapes
-                    "additionalProperties": True}
+            return self.made({"type": "object", "properties": props, "required": list(props),   # given other shapes
+                              "additionalProperties": True}, list(props.values()), "object")
         if h == "fn":
             return ("fn", e, sc)
         if h == "call":
@@ -2891,11 +3002,12 @@ class _Checker:
             ft = self.typ(e[1], sc, at)
             return self.apply(ft, [self.typ(x, sc, at) for x in e[2:]], at)
         if h == ".":
-            return self.field(self.typ(e[1], sc, at), e[2], at, lenient=self.lenient(e))
+            f = int(e[2]) if isinstance(e[2], float) else e[2]
+            return self.field(self.typ(e[1], sc, at), f, at, lenient=self.lenient(e))
         if h == "?.":
             self.guard(e[3])
             t = self.typ(e[1], sc, at)
-            sc2 = dict(sc)
+            sc2 = self.scope(sc)
             sc2[e[2]] = _non_null(t)
             return self.typ(e[3], sc2, at)
         if h == "index":
@@ -2912,7 +3024,7 @@ class _Checker:
             a = self.typ(e[1], sc, at)
             b = self.typ(e[2], sc, at)
             a = _non_null(a)
-            return a if _same(a, b) else ANY
+            return a if self.same(a, b) else ANY
         if h in ("and", "or", "not"):
             proven = self.has_test(e[1]) if h == "and" else None
             for i, x in enumerate(e[1:]):
@@ -2948,7 +3060,7 @@ class _Checker:
             if h in ("-", "*", "/", "%"):
                 for t in (a, b):
                     self.need(h, "num", t, at)
-                return INT if _same(a, INT) and _same(b, INT) and h != "/" else NUM
+                return INT if self.same(a, INT) and self.same(b, INT) and h != "/" else NUM
             if one(ka) and one(kb):
                 ok = ka == kb and ka <= ({"number", "string"} if h != "+" else {"number", "string", "array"})
                 if not ok:
@@ -2958,9 +3070,9 @@ class _Checker:
             if ka == kb == {"string"}:
                 return STR
             if ka == kb == {"number"}:
-                return INT if _same(a, INT) and _same(b, INT) else NUM
+                return INT if self.same(a, INT) and self.same(b, INT) else NUM
             if ka == kb == {"array"}:
-                return a if _same(a, b) else {"type": "array"}
+                return a if self.same(a, b) else {"type": "array"}
             return ANY
         if h == "if":
             c = self.typ(e[1], sc, at)
@@ -2969,21 +3081,21 @@ class _Checker:
                 self.error(at, f"if: expected a bool, got {_label(c)}")
             a = self.typ(e[2], sc, at)
             b = self.typ(e[3], sc, at)
-            return a if _same(a, b) else ANY
+            return a if self.same(a, b) else ANY
         if h == "let":
             v = self.typ(e[2], sc, at)
-            sc2 = dict(sc)
+            sc2 = self.scope(sc)
             self.bind(e[1], v, sc2, at)
             return self.typ(e[3], sc2, at)
         if h == "match":
             t = self.typ(e[1], sc, at)
             out = []
             for kind, pat, body in e[2:]:
-                sc2 = dict(sc)
+                sc2 = self.scope(sc)
                 if pat is not None:
                     self.bind(pat, _non_null(t) if kind == "ok" else ERR_T if kind == "err" else UNKNOWN_T, sc2, at)
                 out.append(self.typ(body, sc2, at))
-            return out[0] if all(_same(out[0], x) for x in out) else ANY
+            return out[0] if all(self.same(out[0], x) for x in out) else ANY
         if h == "is":
             self.typ(e[1], sc, at)
             x = e[1]
@@ -3009,7 +3121,8 @@ class _Checker:
         elif name == "reduce":
             fres = self.apply(ts[2], [ANY, elem], self.where(args[2], at), name)
         if name == "map":
-            return {"type": "array", "items": _schema_of(fres)} if fres is not True else {"type": "array"}
+            return self.made({"type": "array", "items": _schema_of(fres)}, [fres], "array") if fres is not True \
+                else {"type": "array"}
         if name in ("filter", "sort_by", "sort", "take", "drop", "reverse", "unique"):
             return t0 if _kinds(t0) == {"array"} else {"type": "array"}
         if name == "flat_map":
@@ -3025,11 +3138,12 @@ class _Checker:
         if name in ("min", "max"):
             return elem
         if name == "group_by":
-            return {"type": "object", "additionalProperties": _schema_of(t0)}
+            return self.made({"type": "object", "additionalProperties": _schema_of(t0)}, [t0], "object")
         if name == "zip":
             e1 = ts[1].get("items", ANY) if isinstance(ts[1], dict) and _kinds(ts[1]) == {"array"} else ANY
-            return {"type": "array", "items": {"type": "array", "prefixItems": [_schema_of(elem), _schema_of(e1)],
-                                               "items": False}}
+            pair = self.made({"type": "array", "prefixItems": [_schema_of(elem), _schema_of(e1)], "items": False},
+                             [elem, e1], "array")
+            return self.made({"type": "array", "items": pair}, [pair], "array")
         if name == "range":
             return {"type": "array", "items": INT}
         if name == "keys":

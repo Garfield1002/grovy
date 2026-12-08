@@ -2273,7 +2273,9 @@ a, b]`, `["and"|"or", a, b]`, `["not", e]`, `["neg", e]`, `[op, a, b]` for `+ - 
 b]`, `["let", pattern, value, body]`, `["match", e, [kind, pattern|null, body]...]` (kind `ok err unknown none _`),
 `["is", e, [kind...]]`. The parser's temporaries are `$1`, `$2`…, the placeholder parameter is `_`: neither can
 clash with a name written in source. `validate()` checks a core's shape (forms, built-in names and arities, depth,
-numbers that fit a double) in both evaluators; a bad one runs to `Err bad_core`. `to_text(core)` prints source that
+numbers that fit a double, no name bound twice by one function, `let` or arm, as the parser refuses, and no lone
+surrogate in a name: variable, field, record key or pattern key; values get U+FFFD instead) in both evaluators; a bad
+one runs to `Err bad_core`. A field index may be written `1.0` (JS can't tell it from `1`); it is `1`. `to_text(core)` prints source that
 compiles back to the same core for everything the parser produces (a test round-trips every conformance case). A
 hand-written core may not have a text form that parses back identically (a `_` parameter that isn't used as the
 placeholder, a `_` function where no boundary is): it prints with a named parameter (`it`) instead, equivalent but
@@ -2300,8 +2302,8 @@ never in insertion order (JS reorders integer-like keys).
 the Python side normalises (integral floats to int, larger ints to float, no -0) so both see one representation.
 Every result of `+ - * / %` (and `sum`) must lie within ±(2⁵³−1), else `Err overflow`: no silent rounding, no
 Infinity. Literals and input may be larger (`1e300` is a value; `1e300 + 1` is an overflow), and `neg`, `abs`,
-`round`/`floor`/`ceil` keep them. A number with no double at all (an integer of 2¹⁰²⁴ or more, a literal of over 400
-digits) is "number too large": a parse error, `bad_core`, or `bad_input`; `/` and `%` by zero are `Err div_zero` (no Infinity or NaN ever). `/` is real division
+`round`/`floor`/`ceil` keep them. A number with no double at all (an integer of 2¹⁰²⁴ − 2⁹⁷⁰ or more, which rounds to 2¹⁰²⁴, a literal of
+over 400 digits) is "number too large": a parse error, `bad_core`, or `bad_input`; `/` and `%` by zero are `Err div_zero` (no Infinity or NaN ever). `/` is real division
 (`7 / 2` = 3.5); `%` truncates toward zero (JS, CEL); `round` is half away from zero. `1 == 1.0`; cross-type `==` is
 `false` (CEL), and an Err or Unknown anywhere *inside* either side of `==`/`!=` (or in `contains`/`unique`) is the
 result, the first found (lists in order, records by key): errors are never compared as data; `<` etc. only between
@@ -2331,7 +2333,10 @@ and `entries` 3 per pair, `sort`/`sort_by` n + n·⌈log₂ n⌉, `matches` (len
 scanned or compared by `==`/`contains`/`unique`, and string work at one per 64 characters (`==` and `<` on strings,
 record keys matched by `==` and `unique`, `contains`, `starts_with`, `ends_with`, `split`, `replace`, `trim`,
 `lower`, `upper`, `duration`, `has`, `pick`/`omit` keys, `[key]`, `group_by` keys, string sort keys per comparison
-round). A literal is decoded once per run and costs its size / 64 each time it's evaluated. Running out is fatal: the whole result is `Err fuel`; `??` can't catch it (nor `limit`).
+round). A literal is decoded once per run and costs its size / 64 each time it's evaluated. Environments are
+linked lists: binding costs one per 4 pattern nodes bound at once (a function's parameters together, a `let`, an arm;
+`bind` one per 4 arguments it holds), and looking a name up one per 16 names passed over on the way, so a function of
+thousands of parameters can't make each lookup or call walk them for one fuel. Running out is fatal: the whole result is `Err fuel`; `??` can't catch it (nor `limit`).
 **Size**: every list or record built is measured, its total size (1 per value, plus the characters of strings and
 keys, and the code, message and reason of an Err or Unknown inside, nested, a part shared n times counted n
 times: what encoding it would write) memoised per object so a shared
@@ -2344,7 +2349,7 @@ size (nodes plus characters, literals included: `bad core: too large`). Other li
 evaluation nested deeper than 200 (function calls included: there is no recursion, but `(x => x(x))(x => x(x))` is
 expressible and stops here), core deeper than 100 (also the parser's limit, so a 120-term `a + b + …` is refused),
 values deeper than 64 to compare, pass in or return, patterns over 1000 characters or 50 nested groups, source over
-64 KB. `range(10000) |> xs => xs.flat_map(x => xs.map(y => [x, y]))` runs out of fuel in ~1.5 s in Python, a few ms
+64 KB. The parser counts nesting in patterns and `?.` chains too: too deep is a parse error, never a crash. `range(10000) |> xs => xs.flat_map(x => xs.map(y => [x, y]))` runs out of fuel in ~1.5 s in Python, a few ms
 in node. Python's own recursion stays under ~5 frames per level, inside the default limit. `run` never raises: an
 unexpected exception in either evaluator is `Err internal`, JS's RangeError and Python's RecursionError/MemoryError
 are `Err limit`.
@@ -2361,7 +2366,10 @@ operators expect against what they get when both sides are known single kinds, l
 built-in), a non-function applied to the input, a string literal compared (`==`/`!=`) with an enum- or const-typed value it
 can never equal (a typo in a deny rule would fail open), and, as a warning, `x.f is none` on a property that isn't
 required (a missing field is an Err, not none: use `has` or `??`). Functions are checked where applied, with that place's argument
-types (no recursion, so it terminates; capped at 50,000 steps). It doesn't check: anything typed "any", nullability
+types (no recursion, so it terminates; capped at 50,000 steps, types compared and scopes copied counting by their
+size). A type the checker builds (`[x, x]`, `{a: x}`, `map`, `zip`, `group_by`) over 200 nodes becomes just its kind
+(`list`, `record`): applications grow types exponentially (`f(x) = {a: x, b: x}` applied 2¹² times), and checking stays
+fast; a schema given counts as one node. It doesn't check: anything typed "any", nullability
 (`.x` on a value that may be null), bodies of functions never applied (e.g. the result, unless an `input` schema is
 given), `match` exhaustiveness, `??` making sense. Optional fields: test with `has(r, "f")` or default with `r.f ?? d` (a
 missing field is `Err no_field`, never None). A variable's error points at the node around it (variables carry
