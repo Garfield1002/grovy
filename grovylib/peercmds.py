@@ -284,24 +284,46 @@ def _send(p, path, body, caller, timeout):
     return r.status, obj
 
 
-def _hop_timeout(caller, args):
-    """How long the hop to the peer may take: what the caller said it waits (less a second, so the hub answers
-    first), else the usual; plus a `wait` the command was asked to do."""
+def deadline(caller):
+    """When the whole forwarded call must be over (monotonic): what the caller said it waits (less a second, so the
+    hub answers first: grovyd's socket `cmd` already took it off), else the usual. Every step (the resolve, an ask on
+    the phone, the call itself) gets what is left of it, never the whole again."""
     w = getattr(caller, "wait", None)
     t = float(w) if isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0 else peers.REQUEST_TIMEOUT
+    return time.monotonic() + t
+
+
+def _left(end, p, args=None):
+    """Seconds left before `end`, plus a `wait` the command was asked to do. Raises CmdError when nothing is left
+    (before anything was sent: nothing ran there)."""
+    t = end - time.monotonic()
+    if t <= 0.05:
+        raise CmdError("unavailable", f"{p.name}: no time was left to ask it (nothing ran there): wait longer "
+                                      "(--timeout, timeout=)")
     wait = (args or {}).get("wait") if isinstance(args, dict) else None
     if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
         t += min(float(wait), 3600.0)
     return t
 
 
-def resolve(store, p, name, args, caller, resources):
+def _clear_within(reg, store, caller, name, resources, call, end, p, **kw):
+    """registry._clear, an ask on the phone waiting only for what is left of the deadline."""
+    old = caller.wait
+    caller.wait = max(1.0, end - time.monotonic())
+    try:
+        reg._clear(store, caller, name, resources, call, call.args, **kw)
+    finally:
+        caller.wait = old
+
+
+def resolve(store, p, name, args, caller, resources, end=None):
     """Ask the peer what the call's arguments name, canonically (a renamed session's old name, a page by id or by
     SESSION/NAME), so the hub's grants decide on what it really is: (resources, {(type, value): grant names}).
     The user is never subject to grants: no round trip for them."""
     if caller.is_user or not any(ref in ROUTED for ref, _ in resources):
         return resources, {}
-    code, obj = _send(p, f"/api/peer/resolve/{quote(name)}", args or {}, caller, _hop_timeout(caller, None))
+    code, obj = _send(p, f"/api/peer/resolve/{quote(name)}", args or {}, caller,
+                      _left(deadline(caller) if end is None else end, p))
     got = obj.get("result") if code == 200 else None
     if not isinstance(got, list):
         raise _error(p, code, obj)
@@ -345,6 +367,7 @@ def _error(p, code, obj):
 def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None):
     """Run a call on the machine its arguments name: (True, result), or (False, None) when it is this machine's.
     Raises CmdError."""
+    end = deadline(caller)
     r = route(store, name, args, machine)
     if r is None:
         return False, None
@@ -360,14 +383,14 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
     for px in used:
         check_origin(store, px)
     typed_deny(reg, store, caller, name, args, resources)
-    resources, names = resolve(store, p, name, new, caller, resources)
+    resources, names = resolve(store, p, name, new, caller, resources, end)
     c = registry.Call(store, name, args or {}, caller)
     c.resources, c.grant_names = list(resources), names
     handles = cmd is not None and cmd.handles
-    reg._clear(store, caller, name, resources, c, c.args, ask=ask and not handles,
+    _clear_within(reg, store, caller, name, resources, c, end, p, ask=ask and not handles,
                no_ask=("but it makes a handle that is checked again on every use: it needs a grant that allows it"
                        if handles else no_ask or "and a watch can't ask: it needs a grant that allows it"))
-    code, obj = _send(p, f"/api/peer/cmd/{quote(name)}", new or {}, caller, _hop_timeout(caller, new))
+    code, obj = _send(p, f"/api/peer/cmd/{quote(name)}", new or {}, caller, _left(end, p, new))
     if code != 200 or "result" not in obj:
         raise _error(p, code, obj)
     origin = objects.origin(caller, name, resources)

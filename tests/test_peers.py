@@ -1209,6 +1209,45 @@ class TestPeerCommands(PeerLink):
         self.fwd.stop()
         self.assertEqual(self.err("test.slow", caller=slow, machine="pc").code, "unavailable")   # nothing ran
 
+    def test_one_deadline_for_every_step(self):
+        spec = {"type": "object", "properties": {"session": {"$ref": "grovy:session"}}}
+        self.hub.registry.define("test.slowsess", lambda c: 1, spec)
+        self.peer.registry.define("test.slowsess", lambda c: time.sleep(3) or 1, spec)
+        real = registry.Registry.resolve
+
+        def slow_resolve(reg, *a):
+            time.sleep(0.7)
+            return real(reg, *a)
+        caller = S("a")
+        caller.wait = 1.2   # the CLI gives up after this (plus the second grovyd took off)
+        with mock.patch.object(registry.Registry, "resolve", slow_resolve):
+            t0 = time.monotonic()
+            e = self.err("test.slowsess", {"session": "pc:a"}, caller=caller)
+            took = time.monotonic() - t0
+        self.assertEqual(e.code, "failed")
+        self.assertIn("may have run", e.message)
+        self.assertLess(took, 1.6)   # the resolve and the call share the caller's wait, not one each
+        self.assertEqual(caller.wait, 1.2)
+
+    def test_a_sessions_rules_share_its_forwarded_watch_cap(self):
+        m = mock.patch.object(grovyd, "HUB_PER_CALLER", 2)
+        m.start()
+        self.addCleanup(m.stop)
+        self.hub.rules = mock.Mock(authority_ok=lambda rid: True)
+        subs = []
+        for i in range(3):   # three rules made by one session: one caller to pc, whose own oldest ends first
+            sub = self.hub.objects.subscribe(registry.Caller.for_rule(f"r{i}", S("x")), "session.get", {"session": "pc:a"})
+            self.addCleanup(sub.close)
+            sub.next(timeout=5)
+            subs.append(sub)
+        ended = None
+        for _ in range(10):
+            ended = subs[0].next(timeout=1)
+            if ended and ended.get("end"):
+                break
+        self.assertEqual(ended, {"end": True})
+        self.assertIsNone(subs[2].next(timeout=0.3))
+
     def test_watch_follows_again_after_the_link_drops(self):
         sub = self.hub.objects.subscribe(USER, "session.get", {"session": "pc:a"})
         self.addCleanup(sub.close)

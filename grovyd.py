@@ -734,7 +734,9 @@ class Http(http.server.BaseHTTPRequestHandler):
                 sub.close()
                 return self._send(503, registry.CmdError("unavailable", "too many watches from other machines "
                                                                         "here: close some").to_json())
-            sub.hub_key = caller.principal
+            # one forwarded caller's: a rule's count as its creator's (rule:ID@CREATOR), or rules would multiply it
+            hub_id, _, rest = caller.principal.partition("/")
+            sub.hub_key = f"{hub_id}/{rest.rpartition('@')[2]}" if "@" in rest else caller.principal
             mine = sorted((s for s in pool if s.hub_key == sub.hub_key), key=lambda s: s.opened)
             for old in mine[:max(0, len(mine) - (HUB_PER_CALLER - 1))]:
                 old.close()

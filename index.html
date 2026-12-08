@@ -2731,8 +2731,11 @@ async function runCommand(name, args = {}, {machine = null} = {}) {   // machine
   const fn = interactives.get(name) || BUILTIN_FORMS[name];
   // grovyd's list first, always: without it a page command could stand in for a daemon command of the same name
   try { await loadCmdList(machine); } catch (e) { if (!cmdList) return say("Can't list grovy's commands: " + e.message); }
+  // a command picked from another machine's list runs there or not at all: never this machine's of the same name
+  if (machine && cmdOn !== machine) return say(`${machine} isn't reachable now: its commands can't be listed, so ${name} didn't run.`);
+  const on = machine;   // fixed now: a list reloaded before the form is sent can't change where it runs
   const desc = daemonCmd(name) || pageCmds.get(name);
-  const form = () => desc ? cmdForm(desc, args) : say(`No command ${name}.`);
+  const form = () => desc ? cmdForm(desc, args, on) : say(`No command ${name}.`);
   if (fn) {   // (the palette it was picked in goes); its failure is said like any command's
     closeSheet();
     try { return await fn(structuredClone(args), {form}); } catch (e) { return say(errText(e)); }
@@ -2740,7 +2743,7 @@ async function runCommand(name, args = {}, {machine = null} = {}) {   // machine
   if (!desc) return form();
   const props = Object.keys(desc.args.properties || {}), req = desc.args.required || [];
   // at once: nothing to ask, or a page command whose required arguments are all given (an optional one: the form)
-  if (!props.length || (desc.page && req.length && req.every(k => k in args))) { closeSheet(); return submitCmd(desc, args); }
+  if (!props.length || (desc.page && req.length && req.every(k => k in args))) { closeSheet(); return submitCmd(desc, args, null, desc.page ? null : on); }
   return form();
 }
 const errText = e => (e && e.message || String(e)) + (e && e.code ? ` (${e.code})` : "");
@@ -2755,13 +2758,13 @@ function argLines(args, first = []) {
   return [...lead, ...keys.filter(k => !lead.includes(k))].map(k => `${k}: ${short(args[k])}`);
 }
 const argBlock = lines => lines.length ? h("pre", {class: "cmdjson cmdargs"}, lines.join("\n")) : null;
-async function confirmText(desc, args) {   // -> nodes for ask(): the question, the arguments, the call it decides
+async function confirmText(desc, args, machine = null) {   // -> nodes for ask(): the question, the arguments, the call it decides
   const props = desc.args.properties || {};
   const refs = Object.keys(props).filter(k => props[k] && props[k].$ref);
-  const out = [`Run ${desc.name}?`, argBlock(argLines(args, refs))];
+  const out = [`Run ${desc.name}${machine ? " on " + machine : ""}?`, argBlock(argLines(args, refs))];
   if (desc.name === "ask.answer") {   // the call this decides, as the asks card shows it
     let a, failed = false;
-    try { a = ((await callCmd("ask.list", {}, cmdOn)) || []).find(x => x.id === args.ask); } catch (e) { failed = true; }
+    try { a = ((await callCmd("ask.list", {}, machine)) || []).find(x => x.id === args.ask); } catch (e) { failed = true; }
     if (failed) out.push("Couldn't look up this call: grovy didn't say which one it is.");
     else if (!a) out.push("That call isn't waiting any more.");
     else {
@@ -2776,13 +2779,14 @@ async function confirmText(desc, args) {   // -> nodes for ask(): the question, 
   out.push(firstLine(desc.doc));
   return h("div", {}, ...out.filter(Boolean).map(x => typeof x === "string" ? h("div", {class: "cmdq"}, x) : x));
 }
-async function submitCmd(desc, args, again = null) {   // again: reopens the form (after a cancelled confirm, an error)
-  if (mustConfirm(desc) && !await ask(await confirmText(desc, args), "Run", {danger: true})) {
+async function submitCmd(desc, args, again = null, machine = null) {   // again: reopens the form (after a cancelled
+  // confirm, an error); machine: where it runs (the palette's, for another machine's command), given, never read later
+  if (mustConfirm(desc) && !await ask(await confirmText(desc, args, machine), "Run", {danger: true})) {
     if (again) again();
     return;
   }
   let r;
-  try { r = desc.page ? await desc.run(structuredClone(args)) : await callCmd(desc.name, args, cmdOn); }
+  try { r = desc.page ? await desc.run(structuredClone(args)) : await callCmd(desc.name, args, machine); }
   catch (e) {
     if (again) return again(errText(e));
     return say(errText(e));
@@ -2818,7 +2822,7 @@ function resultNode(r, columns) {
 // A form from a command's argument schema: a text box, number, yes/no or a choice for top-level scalars; a domain type
 // (grovy:session, a plugin's) gets a text box with suggestions from its completion source; anything nested a JSON box.
 // Empty optional fields are left out, so the command's defaults apply.
-function cmdField(key, sch, required, value) {
+function cmdField(key, sch, required, value, machine = null) {
   sch = sch || {};
   if (Array.isArray(sch.type))   // ["integer", "string"] and the like: text when text is allowed (grovyd checks the rest)
     sch = {...sch, type: sch.type.includes("string") ? "string" : sch.type.find(t => t !== "null") || "string"};
@@ -2864,7 +2868,7 @@ function cmdField(key, sch, required, value) {
       const suggest = async () => {
         const mine = ++seq, prefix = inp.value.trim();
         let got = [];
-        const on = cmdOn ? "&machine=" + enc(cmdOn) : "";   // the machine the palette's commands run on
+        const on = machine ? "&machine=" + enc(machine) : "";   // the machine the command runs on
         try { got = (await api(`/api/cmd-complete?type=${enc(sch.$ref)}&prefix=${enc(prefix)}${on}`)).result || []; } catch (e) {}
         if (mine !== seq) return;
         chips.replaceChildren(...got.filter(x => x !== prefix).slice(0, 12).map(x =>
@@ -2883,17 +2887,17 @@ function cmdField(key, sch, required, value) {
     try { return JSON.parse(box.value); } catch (e) { throw new Error(key + ": not valid JSON (" + e.message + ")"); }
   }};
 }
-function cmdForm(desc, bound = {}) {
+function cmdForm(desc, bound = {}, machine = null) {
   const props = desc.args.properties || {}, req = new Set(desc.args.required || []);
   const fields = Object.entries(props).map(([k, sch]) => {
     let v = bound[k];   // a session argument starts as the open session
     if (v === undefined && view && req.has(k) && sch && sch.$ref === "grovy:session") v = view;
-    return [k, cmdField(k, sch, req.has(k), v)];
+    return [k, cmdField(k, sch, req.has(k), v, machine)];
   });
   const msg = h("div", {class: "note"}), go = h("button", {class: "btn " + (desc.destructive ? "deny" : "allow"), type: "submit"}, "Run");
   const form = h("form", {class: "cmdform", novalidate: ""}, ...fields.map(([, f]) => f.node), msg, h("div", {class: "row"}, go));
   const show = text => {
-    openSheet(h("h2", {}, desc.label || desc.name), desc.doc ? h("div", {class: "cmddoc"}, desc.doc) : null, form);
+    openSheet(h("h2", {}, (desc.label || desc.name) + (machine ? " on " + machine : "")), desc.doc ? h("div", {class: "cmddoc"}, desc.doc) : null, form);
     msg.className = text ? "errline" : "note"; msg.textContent = text || ""; go.disabled = false;
   };
   form.onsubmit = async ev => {
@@ -2902,7 +2906,7 @@ function cmdForm(desc, bound = {}) {
     try { for (const [k, f] of fields) { const v = f.get(); if (v === undefined) delete args[k]; else args[k] = v; } }
     catch (e) { msg.className = "errline"; msg.textContent = e.message; return; }
     go.disabled = true; msg.className = "note"; msg.textContent = "Running…";
-    await submitCmd(desc, args, show);
+    await submitCmd(desc, args, show, machine);
   };
   show();
   const first = form.querySelector("input, textarea, select");

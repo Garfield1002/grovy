@@ -1725,7 +1725,11 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   `loadCmdList("pc")` fetches `GET /api/cmd?machine=pc` and takes it only when the reply says `machine: "pc"` (a hub
   older than the page ignores `?machine=` and sends its own); that machine's registry, never merged with this one's
   (the sheet says "Commands on pc"); its entries run (`?machine=pc`) and complete (`&machine=pc`) there. A machine
-  that can't list them (offline, older) gives this machine's list. A key bound with `grovy.key(combo, "name")`, a menu
+  that can't list them (offline, older) gives this machine's list. A command picked from pc's list runs on pc or not
+  at all: if pc's list can't be had by then, `runCommand` says pc isn't reachable and stops (never this machine's
+  command of the same name). The machine is fixed when the form opens and passed down (`cmdForm`, `cmdField`'s
+  completions, `confirmText`, `submitCmd`, `callCmd`), never read again from the list (a reload meanwhile can't move
+  it); the form's title and the confirm say "on pc". A key bound with `grovy.key(combo, "name")`, a menu
   and `runCommand(name)` run on this machine whatever session is open (`runCommand(name, args, {machine})` for another). `grovy.call(name, args, {machine})` runs any command on a machine.
 * **Every command in the palette.** The palette fetches `GET /api/cmd` (once per page, refreshed each time it opens).
   Rule, so the list doesn't flood: grovy's own items, page commands (`grovy.define`) and jumps are listed as before;
@@ -1933,8 +1937,10 @@ forms that open their own sheets, is left for phase 7.
   `data: {machine, older: true}`, which the page takes as "use the older route". A grovyd that takes forwarded calls
   says so in its `GET /api/cmd` (`forwarding: 1`); the hub's `/api/cmd?machine=pc` refuses a peer's list without it
   (an older one, with `/api/cmd` but no `/api/peer/...`) and adds `machine` to one it passes on.
-* **Waiting.** The hop waits as long as the caller said it would (a socket `cmd`'s timeout, less a second), else 20 s,
-  plus a `wait` the command was given. A peer that can't be reached is `unavailable` (nothing ran); one that took the
+* **Waiting.** One deadline for the whole forwarded call (`peercmds.deadline`): what the caller said it waits (a
+  socket `cmd`'s timeout, less a second), else 20 s. The resolve, an ask on the phone and the call itself each get
+  what is left of it (the call plus a `wait` the command was given); with nothing left before the call is sent it is
+  `unavailable` (nothing ran). A peer that can't be reached is `unavailable` (nothing ran); one that took the
   call but didn't answer in time is `failed`, "it may have run on pc; check before trying again" (never a retry).
 * **Watches.** A watch on another machine (its arguments, `machine`, or a hub handle of a peer's) is a
   `peercmds.RemoteSub`: the hub checks it like a call (a read command, no `wait`, grants allowing it: a watch never
@@ -1942,7 +1948,8 @@ forms that open their own sheets, is left for phase 7.
   session, the phone's per client address), then holds one `GET /api/peer/watch` stream from the peer per watcher
   (as the attested principal; the peer counts a hub's streams apart from its browsers: at most `HUB_WATCHES` 256 in
   all, the last `HUB_USER_RESERVE` 32 only for the user's, and `HUB_PER_CALLER` 64 a forwarded caller, whose own
-  oldest end first; when the pool is full a new one is refused, so no caller ends another's). Each
+  oldest end first, a rule's counted as its creator's (`rule:ID@CREATOR` keys on CREATOR, so rules can't multiply a
+  session's share); when the pool is full a new one is refused, so no caller ends another's). Each
   "changed" is passed on with the result rewritten as above, the latest only when the reader is behind, and the hub
   re-checks the caller before every message (a grant taken away ends it with `denied`). When the link drops it says so
   once (`{"error": unavailable}`), reconnects (1 s doubling to 30 s), and the first message after is the value as it
@@ -1958,6 +1965,10 @@ forms that open their own sheets, is left for phase 7.
 * **Registries are per machine**: `GET /api/cmd?machine=pc`, `/api/cmd/NAME?machine=pc` (the peer's own description),
   `command.list` with `machine`, `grovy help --machine pc`. Completion with `machine` (or a `pc:` prefix) asks the
   peer (3 s), prefixing what names a session or page.
+
+**When 7c is merged:** any command it adds that starts a session or schedules later work (`session.new`, `project.*`,
+`issue.*`, ...) must be `user_only` or in `grants.NOT_FORWARDED`: a forwarded caller otherwise gets the peer's
+default grants for it, and what it starts acts there after the call.
 
 **Limitations (7a).** Every forwarded call waits for the peer on the caller's thread, and one that isn't the user's
 costs a second round trip (the resolve). A hub handle is lost when the hub restarts (the peer's handle isn't). Arguments are checked by the peer,

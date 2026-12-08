@@ -26,7 +26,7 @@ const CMDS = {
   "test.echo": {name: "test.echo", doc: "Says hi.", destructive: false, args: {type: "object", properties: {
                   n: {type: "integer"}, mode: {enum: ["a", "b"]}, opts: {type: "object"}}}},
 };
-let haveSetCmd = true, askListFails = false, peerIsOld = false, hubIsOld = false;   // hubIsOld: ignores ?machine=   // peerIsOld: pc's grovy has no forwarded commands   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
+let haveSetCmd = true, askListFails = false, peerIsOld = false, hubIsOld = false, pcDown = false;   // hubIsOld: ignores ?machine=   // peerIsOld: pc's grovy has no forwarded commands   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
 const reply = (code, d) => ({ok: code < 400, status: code, statusText: "x", headers: new Headers({"content-type": "application/json"}),
   json: async () => d, text: async () => JSON.stringify(d)});
 window.fetch = async (path, opt = {}) => {
@@ -38,6 +38,7 @@ window.fetch = async (path, opt = {}) => {
   if (u.pathname === "/api/pages") return reply(200, {pages: [{id: "p1", title: "Notes", version: 1, updated: 0, session: "alpha"}]});
   if (u.pathname === "/api/cmd") {
     const m = hubIsOld ? null : u.searchParams.get("machine");
+    if (m && pcDown) return reply(503, {error: {code: "unavailable", message: "pc is offline"}});
     if (m && peerIsOld) return reply(404, {error: {code: "not_found", message: "pc: its grovy is older", data: {machine: m, older: true}}});
     return reply(200, {commands: Object.values(CMDS), types: {"grovy:session": {doc: "a session's name"},
       "grovy:page": {doc: "a page"}}, ...(m ? {machine: m} : {})});
@@ -254,6 +255,25 @@ addEventListener("DOMContentLoaded", async () => {
   ok("pc's picker", gets.some(g => g.startsWith("/api/cmd-complete?") && g.endsWith("&machine=pc")), JSON.stringify(gets));
   ok("pc's session preset", (document.querySelector('#sheetbody [data-arg="session"] input') || {}).value === "pc:gamma");
   closeSheet();
+  // pc's form stays pc's even if the list is reloaded (another machine's) before it is sent; its title says so
+  await runCommand("test.echo", {}, {machine: "pc"}); await ticks();
+  ok("form title names pc", h2() === "test.echo on pc", h2());
+  await loadCmdList(); await ticks();
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks();
+  ok("sent where it was opened", queries[queries.length - 1] === "?machine=pc", queries.join());
+  // the confirm names the machine
+  p = runCommand("session.stop", {session: "pc:gamma"}, {machine: "pc"}); await ticks();
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks();
+  ok("confirm names pc", /Run session\.stop on pc\?/.test((document.querySelector("#sheetbody p") || {}).textContent || ""),
+     (document.querySelector("#sheetbody p") || {}).textContent);
+  btn("Cancel").click(); await ticks(); closeSheet(); await p;
+  // pc's list can't be had: a command picked from it never runs on this machine instead
+  pcDown = true; posts.length = 0;
+  await runCommand("session.list", {}, {machine: "pc"}); await ticks();
+  ok("pc down: nothing ran here", !posts.length, JSON.stringify(posts));
+  ok("pc down: said", /pc isn't reachable/.test((document.querySelector("#sheetbody p") || {}).textContent || ""),
+     (document.querySelector("#sheetbody p") || {}).textContent);
+  closeSheet(); pcDown = false;
   // a key runs on this machine even with pc's session open (only the palette follows the open session)
   await runCommand("test.echo"); await ticks();
   document.querySelector("#sheetbody form").requestSubmit(); await ticks();
@@ -263,7 +283,10 @@ addEventListener("DOMContentLoaded", async () => {
   peerIsOld = true;
   await loadCmdList("pc");
   ok("older peer: this machine's list", cmdOn === null);
-  p = runCommand("session.stop", {session: "pc:gamma"}, {machine: "pc"}); await ticks();
+  const stopEntry = commandEntries().find(c => c.label === "session.stop");   // from this machine's list: runs here
+  p = (async () => { await loadCmdList(); return runCommand("session.stop", {session: "pc:gamma"}); })();
+  await ticks();
+  ok("older peer: the entry is this machine's", !!stopEntry);
   document.querySelector("#sheetbody form").requestSubmit(); await ticks(); btn("Run").click(); await p; await ticks();
   ok("older peer: palette stop via the route", same(last(), ["/api/sessions/pc:gamma/kill", {}]), JSON.stringify(last()));
   await callCmd("session.stop", {session: "pc:gamma"}, "pc").catch(() => {});
