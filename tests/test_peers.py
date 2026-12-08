@@ -1239,7 +1239,7 @@ class TestPeerCommands(PeerLink):
 
     def test_hub_sessions_cant_end_the_users_remote_watches(self):
         for k, v in (("HUB_WATCHES", 3), ("HUB_USER_RESERVE", 1)):
-            m = mock.patch.object(grovyd, k, v)
+            m = mock.patch.object(grovyd, k, v, create=True)
             m.start()
             self.addCleanup(m.stop)
         mine = self.hub.objects.subscribe(USER, "session.get", {"session": "pc:a"})

@@ -1720,11 +1720,13 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
 * **Other machines.** A binding on a `pc:` session or page calls the command, which the hub forwards (see "Commands
   on other machines"). When that machine's grovy is older (`not_found` with `data.older`), or the hub is older than
   the page (`unavailable` "aren't supported yet"), `callCmd` uses the older route that does the same (`PEER_ROUTES`:
-  kill, resume, rename, forget, page delete), which the hub forwards too. `session.set` stays here (see Domain types).
-  **The palette asks the open session's machine**: with a `pc:` session open, `loadCmdList` fetches
-  `GET /api/cmd?machine=pc` (that machine's registry, never merged with this one's; the sheet says "Commands on pc"),
-  and the forms run (`?machine=pc`) and complete (`&machine=pc`) there; a machine that can't list them (offline, older)
-  falls back to this machine's list. `grovy.call(name, args, {machine})` runs any command on a machine.
+  kill, resume, rename, forget, page delete), which the hub forwards too, with or without `machine`. `session.set`
+  stays here (see Domain types). **The palette (only) asks the open session's machine**: with a `pc:` session open,
+  `loadCmdList("pc")` fetches `GET /api/cmd?machine=pc` and takes it only when the reply says `machine: "pc"` (a hub
+  older than the page ignores `?machine=` and sends its own); that machine's registry, never merged with this one's
+  (the sheet says "Commands on pc"); its entries run (`?machine=pc`) and complete (`&machine=pc`) there. A machine
+  that can't list them (offline, older) gives this machine's list. A key bound with `grovy.key(combo, "name")`, a menu
+  and `runCommand(name)` run on this machine whatever session is open (`runCommand(name, args, {machine})` for another). `grovy.call(name, args, {machine})` runs any command on a machine.
 * **Every command in the palette.** The palette fetches `GET /api/cmd` (once per page, refreshed each time it opens).
   Rule, so the list doesn't flood: grovy's own items, page commands (`grovy.define`) and jumps are listed as before;
   **grovyd's commands appear only once something is typed**, matched by substring of name or doc (never the loose
@@ -1907,25 +1909,40 @@ forms that open their own sheets, is left for phase 7.
   `session.list`'s items, which also get `machine`). Nothing else is touched: a result is data, untrusted like any.
   A peer's error keeps its code, its message gets `pc: ` in front (control characters removed), its data as sent.
 * **Authority, both sides, never amplified.** The hub decides first, as for any call: user-only and `NEVER` refused
-  for anyone but the user (`NEVER` by name, even a command the hub doesn't know), then its grants on the resources
-  as named here (`session.stop(pc:*)` matches; a `machine` call names `("grovy:machine", "pc")`, so `*(pc)` does), with
-  an ask on this phone if they say so (a command that makes a handle needs allow). Then it sends `X-Grovy-Principal`:
-  `user`, or `HUB/PRINCIPAL` (`peercmds.header_for`: HUB is the hub's short host name; `session:abc`, `local`,
-  `plugin:git`, `rule:ID`). Only the hub holds the peer's token, so the peer believes it. The peer
+  for anyone but the user (`NEVER` by name, even a command the hub doesn't know), then its grants: first on the
+  values as typed (a deny there refuses at once), then on what they really name there: for anyone but the user the
+  hub first asks the peer (`POST /api/peer/resolve/NAME`, `Registry.resolve`: nothing runs) for each argument's
+  canonical value and the names a grant may match it by, so `page.remove(pc:a/*)` also covers `pc:<page id>` and
+  `session.get(pc:a)` an old name `pc:old` a renamed session still answers to (`Call.grant_names`). A `machine` call
+  names `("grovy:machine", "pc")`, so `*(pc)` matches. An ask goes to this phone (a command that makes a handle needs
+  allow). (Between the resolve and the call the name could move: the peer resolves again when it runs.) Then it sends
+  `X-Grovy-Principal`: `user`, or `HUB/PRINCIPAL` (`peercmds.header_for`: HUB is the hub's short host name;
+  `session:abc`, `local`, `plugin:git`, and a rule as `rule:ID@CREATOR`, its creator's id, so it can't hide who made
+  it). Only the hub holds the peer's token, so the peer believes it. The peer
   (`peercmds.caller_from_header`; a missing or malformed header is 400) runs `user` as the user and anything else as
   the principal `peer:HUB/PRINCIPAL`, never its user: grants.json's top-level rules (a session's defaults) plus its
-  `"peers"` section for `HUB` and then for `HUB/PRINCIPAL` (`"defaults": false` drops the allow-all as anywhere);
-  never a user-only or `NEVER` command; never an ask (`registry._clear`: the phone the caller watches isn't the
-  peer's), so `ask` is `denied` there; no `self`; `session.get` gives it the limited view. A call a hub forwarded is
-  never forwarded on (`denied`). **Fail closed against an older peer**: every forwarded call, the user's included,
+  `"peers"` section for `HUB` and then for `HUB/PRINCIPAL` (`"defaults": false` drops the allow-all as anywhere); a
+  rule (`rule:ID@CREATOR`) is decided twice, with its own sections and with its creator's (`HUB/CREATOR`), the
+  stricter winning; never a user-only or `NEVER` command, nor what would act later on its behalf
+  (`grants.NOT_FORWARDED`: `rule.new`, `rule.set`); never an ask (`registry._clear`: the phone the caller watches
+  isn't the peer's), so `ask` is `denied` there; no `self`; `session.get` gives it the limited view. A call a hub
+  forwarded is never forwarded on (`denied`), nor one made on such a caller's authority (`peercmds.forwarded` follows
+  a rule's creator). **Fail closed against an older peer**: every forwarded call, the user's included,
   goes to the new `/api/peer/...` routes, never to `/api/cmd`: a grovyd from before this answers them 404, so a
   session's call can't run there as the user (the hub's token is the user's). That 404 is `not_found` with
-  `data: {machine, older: true}`, which the page takes as "use the older route".
+  `data: {machine, older: true}`, which the page takes as "use the older route". A grovyd that takes forwarded calls
+  says so in its `GET /api/cmd` (`forwarding: 1`); the hub's `/api/cmd?machine=pc` refuses a peer's list without it
+  (an older one, with `/api/cmd` but no `/api/peer/...`) and adds `machine` to one it passes on.
+* **Waiting.** The hop waits as long as the caller said it would (a socket `cmd`'s timeout, less a second), else 20 s,
+  plus a `wait` the command was given. A peer that can't be reached is `unavailable` (nothing ran); one that took the
+  call but didn't answer in time is `failed`, "it may have run on pc; check before trying again" (never a retry).
 * **Watches.** A watch on another machine (its arguments, `machine`, or a hub handle of a peer's) is a
   `peercmds.RemoteSub`: the hub checks it like a call (a read command, no `wait`, grants allowing it: a watch never
   asks), counts it against the caller's caps here (`objects.count_part`, the same keys as a local watch: 32 per
   session, the phone's per client address), then holds one `GET /api/peer/watch` stream from the peer per watcher
-  (as the attested principal; the peer counts a hub's streams apart from its browsers, `HUB_WATCHES` 256). Each
+  (as the attested principal; the peer counts a hub's streams apart from its browsers: at most `HUB_WATCHES` 256 in
+  all, the last `HUB_USER_RESERVE` 32 only for the user's, and `HUB_PER_CALLER` 64 a forwarded caller, whose own
+  oldest end first; when the pool is full a new one is refused, so no caller ends another's). Each
   "changed" is passed on with the result rewritten as above, the latest only when the reader is behind, and the hub
   re-checks the caller before every message (a grant taken away ends it with `denied`). When the link drops it says so
   once (`{"error": unavailable}`), reconnects (1 s doubling to 30 s), and the first message after is the value as it
@@ -1942,8 +1959,8 @@ forms that open their own sheets, is left for phase 7.
   `command.list` with `machine`, `grovy help --machine pc`. Completion with `machine` (or a `pc:` prefix) asks the
   peer (3 s), prefixing what names a session or page.
 
-**Limitations (7a).** Every forwarded call waits for the peer (20 s, plus a `wait` it asked for) on the caller's
-thread. A hub handle is lost when the hub restarts (the peer's handle isn't). Arguments are checked by the peer,
+**Limitations (7a).** Every forwarded call waits for the peer on the caller's thread, and one that isn't the user's
+costs a second round trip (the resolve). A hub handle is lost when the hub restarts (the peer's handle isn't). Arguments are checked by the peer,
 not the hub (version skew between the two can't refuse a call the peer accepts), so the hub's grants see only what
 names a machine. A rule or derived watch over a remote watch holds a connection to the peer for as long as it runs.
 The extensions (git, github, doc, overleaf, worktrees) still use their routes for another machine's sessions. A peer
