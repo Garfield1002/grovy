@@ -302,6 +302,22 @@ mark { background:color-mix(in srgb, var(--warn) 35%, transparent); color:inheri
 #ctx .item.haskey { display:flex; }
 .cmdrow.on { background:var(--code); }
 .cmdsec { flex:none; font-size:11px; letter-spacing:.05em; text-transform:uppercase; color:var(--mut); margin-left:10px; white-space:nowrap; }
+/* a command's generated form (cmdForm) and what it returned */
+.cmdf { display:block; margin:0 0 4px; }
+.cmdf .cmdk { display:block; font-size:13px; font-weight:650; margin:0 2px 4px; }
+.cmdf .cmdk i { font-style:normal; font-weight:400; color:var(--mut); }
+.cmdf .sub { font-size:12.5px; color:var(--mut); margin:-8px 2px 10px; }
+.cmdf .field { margin-bottom:10px; } .cmdf textarea.field { min-height:90px; resize:vertical; }
+.cmdf .json { font:13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.cmdchips { display:flex; flex-wrap:wrap; gap:6px; margin:-4px 0 12px; }
+.cmdchips:empty { display:none; }
+.cmdchips .chip { min-height:32px; padding:4px 12px; font-weight:500; font-size:14px; }
+.cmddoc { color:var(--mut); font-size:14px; margin:-6px 2px 14px; white-space:pre-line; }
+.cmdjson { font:12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--code); border-radius:10px;
+  padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:60vh; overflow:auto; margin:0; }
+#toast { position:fixed; left:50%; bottom:calc(96px + env(safe-area-inset-bottom)); transform:translateX(-50%); z-index:70;
+  max-width:calc(100vw - 32px); background:var(--fg); color:var(--bg); border-radius:12px; padding:10px 16px; font-size:14.5px;
+  box-shadow:0 4px 16px rgba(0,0,0,.25); overflow-wrap:anywhere; pointer-events:none; }
 #title.tap { cursor:pointer; } #title.tap::after { content:" ▾"; font-size:13px; color:var(--mut); }
 .hbtn { border:0; background:none; font-size:22px; line-height:1; min-width:40px; min-height:40px; padding:0 6px; color:var(--fg); }
 .hbtn svg { display:block; margin:auto; }
@@ -883,13 +899,6 @@ function md(src, opts = {}) {   // opts.widgets === false: ```widget stays code 
 }
 
 // ---------------------------------------------------------------- session list
-// Sessions the user pinned to the top of the list. Kept per device by name (⋯ → Pin session toggles it); a name no
-// longer in the list is simply ignored, so a stopped-then-forgotten session leaves nothing behind.
-function pinnedSessions() { try { return new Set(JSON.parse(localStorage.getItem("grovy-pins:sessions") || "[]")); } catch (e) { return new Set(); } }
-function setPinnedSessions(set) { try { localStorage.setItem("grovy-pins:sessions", JSON.stringify([...set])); } catch (e) {} }
-function isSessionPinned(name) { return pinnedSessions().has(name); }
-function toggleSessionPin(name) { const p = pinnedSessions(); if (!p.delete(name)) p.add(name); setPinnedSessions(p); }
-
 // An issue's session lives in a git worktree of a project; show it indented, right below that project's own
 // session (keeping each session's sorted order). A worktree whose root project has no session falls to the end.
 // Pinned sessions float to the top: a project and its indented issues move as one block, keeping their order, so
@@ -926,7 +935,7 @@ function orderSessions(sessions) {
     blocks.push(block);
   }
   for (const r in kids) for (const k of kids[r]) blocks.push([[k, true]]);   // root project has no session of its own
-  const pins = pinnedSessions(), hot = b => b.some(([s]) => pins.has(s.name));
+  const pins = pinnedSessions(sessions), hot = b => b.some(([s]) => pins.has(s.name));
   return [...blocks.filter(hot), ...blocks.filter(b => !hot(b))].flat();   // pinned blocks first, order kept otherwise
 }
 
@@ -938,7 +947,7 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
     h("span", {class: dotClass(s)}),
     h("div", {class: "body"},
       h("div", {class: "top"}, h("span", {class: "name"}, ...nameNode(s.name)),
-        isSessionPinned(s.name) ? sv("svg", {class: "pin", viewBox: "0 0 24 24", width: 13, height: 13, fill: "none",
+        isSessionPinned(s.name, s) ? sv("svg", {class: "pin", viewBox: "0 0 24 24", width: 13, height: 13, fill: "none",
           stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", role: "img", "aria-label": "Pinned"},
           sv("title", {}, "Pinned"), sv("path", {d: "M12 17v5"}),
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
@@ -980,6 +989,7 @@ async function renderList() {
   const [{sessions, now: srv, peers: machines}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   if (view !== null) return;
+  notePins(sessions);
   pages = Object.fromEntries(all.map(p => [p.id, p]));
   if (viewing && !pages[viewing.id]) closeViewer();
   else if (viewing && (pages[viewing.id].version !== viewing.version || pages[viewing.id].share !== viewing.share))
@@ -988,14 +998,18 @@ async function renderList() {
   paint(main, ...listNodes(sessions, all, machines));
 }
 
-async function removeSessions(names) {
+async function removeSessions(names) {   // session.remove for each (the ✕ on an ended card, "Remove all ended")
   const what = names.length === 1 ? `"${names[0]}"` : `${names.length} ended sessions`;
   if (!await ask(`Remove ${what} from the list? The conversation stays resumable from ＋.`, "Remove", {danger: true})) return;
+  const gone = [];
   for (const n of names) {
-    try { await api(`/api/sessions/${encodeURIComponent(n)}/forget`, {}); } catch (e) { say(n + ": " + e.message); }
+    try { await callCmd("session.remove", {session: n}); gone.push(n); } catch (e) { say(n + ": " + e.message); }
   }
-  const p = pinnedSessions(); if (names.some(n => p.delete(n))) setPinnedSessions(p);   // drop pins for removed sessions
-  if (view && names.includes(view)) go("#/"); else refresh();
+  forgotten(gone);
+}
+function forgotten(names) {   // sessions just removed from the list: leave one that was open; unpin another machine's
+  for (const n of names) if (machineOf(n) && pinSet.has(n)) callCmd("session.set", {session: n, pinned: false}).catch(() => {});
+  if (view && names.includes(view)) go("#/"); else { refresh(); refreshSide(true); }
 }
 
 // ---------------------------------------------------------------- messages: attachments, quotes, the user's text
@@ -2255,31 +2269,24 @@ const BUILTIN_SHORTCUTS = [
 
 // What can be done to a session: the ⋯ menu of the open one, and the right-click menu of any (s: its list entry or
 // the open session's detail). Searching and pages are about the conversation on screen, so only for the open one.
+// Items that a daemon command does are bindings ({cmd, args}, see "commands" below).
 function sessionCmds(name, s) {
-  const act = async (verb, ok) => {
-    closeSheet();
-    try { const r = await api(`/api/sessions/${encodeURIComponent(name)}/${verb}`, {}); if (ok) ok(r); }
-    catch (e) { say(e.message); }
-    refresh(); refreshSide(true);
-  };
-  const C = "Conversation", S = "Session", open = name === view;   // Login link lives in the home menu only, not here
+  const C = "Conversation", S = "Session", open = name === view, sess = {session: name};   // Login link lives in the home menu only, not here
   return [
     !open && {label: "Open", section: C, run: () => { closeSheet(); go("#/s/" + name); }},
     open && {label: "Search this conversation", section: C, run: searchSheet},
     open && Object.keys(pages).length && {label: "Pages", section: C,
       sub: Object.keys(pages).length + " published by Claude", run: () => pagesSheet(name)},
-    {label: isSessionPinned(name) ? "Unpin session" : "Pin session", section: S,
-      sub: isSessionPinned(name) ? "" : "Keep it at the top of the list",
-      run: () => { toggleSessionPin(name); closeSheet(); refresh(); refreshSide(true); }},
-    {label: "Rename", section: S, run: () => renameSheet(name)},
+    pinCmd(name, s),
+    {label: "Rename", section: S, run: () => runCommand("session.rename", sess)},
     (s.state !== "exited" && s.outdated) && {label: "Update session", section: S,
       sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
     ...(s.state === "exited"
-      ? [{label: "Resume session", section: S, run: () => act("resume")},
-         {label: "Remove from list", section: S, danger: true, run: () => { closeSheet(); removeSessions([name]); }}]
-      : [{label: "Stop session", section: S, danger: true, run: () =>
-          ask(`Stop session "${name}"? Claude exits; the conversation can be resumed later.`, "Stop", {danger: true})
-            .then(yes => yes && act("kill"))}]),
+      ? [{label: "Resume session", section: S, cmd: "session.resume", args: sess},
+         {label: "Remove from list", section: S, danger: true, cmd: "session.remove", args: sess, ok: "Remove",
+          confirm: `Remove "${name}" from the list? The conversation stays resumable from ＋.`, done: () => forgotten([name])}]
+      : [{label: "Stop session", section: S, danger: true, cmd: "session.stop", args: sess, ok: "Stop",
+          confirm: `Stop session "${name}"? Claude exits; the conversation can be resumed later.`}]),
     // extensions' items act on grovy.session (the open one): on another session's card they'd hit the wrong one
     ...(open ? extCmds("session") : []),
   ].filter(Boolean);
@@ -2422,7 +2429,7 @@ async function updateSession(name) {   // the server decides whether it's safe; 
 }
 $("resume").onclick = async () => {
   $("resume").disabled = true; $("resume").textContent = "Starting…";
-  try { await api(`/api/sessions/${encodeURIComponent(view)}/resume`, {}); } catch (e) { say(e.message); }
+  try { await callCmd("session.resume", {session: view}); } catch (e) { say(e.message); }
   $("resume").disabled = false; $("resume").textContent = "Resume session";
   refresh();
 };
@@ -2440,14 +2447,17 @@ function renameSheet(old) {
     save.disabled = true; msg.className = "note"; msg.textContent = "Renaming…";
     try {
       const nw = pre + inp.value;
-      await api(`/api/sessions/${encodeURIComponent(old)}/rename`, {name: inp.value});
+      await callCmd("session.rename", {session: old, name: inp.value});   // grovyd moves a pin with it
       try {   // carry the unsent draft over
         const d = localStorage.getItem("grovy-draft:" + old);
         if (d) { localStorage.setItem("grovy-draft:" + nw, d); localStorage.removeItem("grovy-draft:" + old); }
         const at = localStorage.getItem("grovy-att:" + old);
         if (at) { localStorage.setItem("grovy-att:" + nw, at); localStorage.removeItem("grovy-att:" + old); }
-        if (isSessionPinned(old)) { toggleSessionPin(old); toggleSessionPin(nw); }   // keep the pin on the new name
       } catch (e) {}
+      if (mach && pinSet.has(old)) {   // another machine's session is pinned here, by name: keep it on the new one
+        await callCmd("session.set", {session: old, pinned: false}).catch(() => {});
+        await callCmd("session.set", {session: nw, pinned: true}).catch(() => {});
+      }
       closeSheet();
       go("#/s/" + nw);
     } catch (e) { msg.className = "errline"; msg.textContent = e.message; save.disabled = !ok(); }
@@ -2542,14 +2552,16 @@ async function restartDaemon() {
 function currentCmds() {
   const all = view ? [...sessionCmds(view, cur || {}), {label: "All sessions", section: "Go", run: () => { closeSheet(); go("#/"); }}, ...settingsCmds(), restartCmd()]
                    : [...newCmds(), ...settingsCmds(), restartCmd()];
+  all.push(allCmdsEntry(), ...commandEntries());   // grovyd's commands once fetched (the palette fetches them), page ones
   const seen = new Set();   // a where:"both" item is in two buckets (session + home): show it once
   return all.filter(c => { const k = c.label + "\u0000" + (c.section || ""); return seen.has(k) ? false : seen.add(k); });
 }
 function palScore(q, it) {   // null: no match; higher is better. A substring beats a loose subsequence; earlier beats later.
-  if (!q) return 0;
+  if (!q) return it.cmdOnly ? null : 0;   // grovyd's commands only once something is typed, after everything else
   const hay = (it.label + " " + (it.section || "") + " " + (it.sub || "")).toLowerCase();
   const i = hay.indexOf(q);
-  if (i >= 0) return 1000 - i;
+  if (i >= 0) return 1000 - i - (it.cmdOnly ? 1500 : 0);
+  if (it.strict) return null;
   let k = 0; for (let n = 0; n < hay.length && k < q.length; n++) if (hay[n] === q[k]) k++;
   return k === q.length ? 1 : null;
 }
@@ -2564,7 +2576,7 @@ function palette() {
     enterkeyhint: "go", autocapitalize: "off", autocorrect: "off", spellcheck: "false"});
   const list = h("div", {class: "cmdp"});
   let items = currentCmds(), hits = [], active = null;   // active is the highlighted descriptor, kept across re-renders
-  const pick = it => { try { it.run(); } catch (e) { showError(e); } };
+  const pick = it => { try { runEntry(it); } catch (e) { showError(e); } };
   const render = () => {
     const v = q.value.trim().toLowerCase();
     hits = items.map(it => [palScore(v, it), it]).filter(x => x[0] != null).sort((a, b) => b[0] - a[0]).map(x => x[1]);
@@ -2589,7 +2601,9 @@ function palette() {
     let extra = [];
     try {
       const [{sessions}, {pages: ps}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
-      extra = [
+      const had = !!cmdList;
+      await loadCmdList().catch(() => {});
+      extra = [...(had ? [] : commandEntries().filter(c => c.cmdOnly)),   // grovyd's commands: first palette of a page
         ...sessions.filter(x => x.name !== view).map(x => ({label: x.name, section: "Go to session",
           sub: base(x.cwd) + " · " + (LABEL[x.state] || x.state), run: () => { closeSheet(); go("#/s/" + x.name); }})),
         ...ps.map(p => ({label: p.title || "page", section: "Open page", sub: "v" + p.version,
@@ -2599,6 +2613,264 @@ function palette() {
     if (!list.isConnected) return;   // the palette was closed or replaced while we fetched
     items = items.concat(extra); render();   // render keeps the highlighted command; it doesn't jump to the new top row
   })();
+}
+
+// ---------------------------------------------------------------- commands (the page layer, docs/commands.md)
+// grovyd's commands (GET /api/cmd) are the functions; menus, buttons, the palette and keys are bindings to them. A
+// binding is a descriptor with {cmd, args} instead of run: {label, section, sub, danger, cmd, args, confirm, ok, done}.
+// runEntry runs either kind; a binding asks first when it has `confirm` (the usual ask() dialog, `ok` its button), then
+// calls the command (an error is said), then done(result). The palette also finds every command by name (section
+// "Command", only once something is typed, or all of them under "All commands…"): runCommand opens a form built from
+// its schema (cmdForm), unless grovy.interactive replaced that form, and shows what it returned. Page commands
+// (grovy.define) live only here: the CLI and agents never see them.
+const enc = encodeURIComponent;
+// Commands don't reach another machine's session yet (docs/commands.md, phase 7): for one (pc:NAME, or a page id
+// pc:<hex>) a binding goes through the older route that does the same, which the hub forwards to that machine.
+const PEER_ROUTES = {
+  "session.stop": a => [`/api/sessions/${enc(a.session)}/kill`],
+  "session.resume": a => [`/api/sessions/${enc(a.session)}/resume`],
+  "session.rename": a => [`/api/sessions/${enc(a.session)}/rename`, {name: a.name}],
+  "session.remove": a => [`/api/sessions/${enc(a.session)}/forget`],
+  "page.remove": a => [`/api/pages/${enc(a.page)}/delete`],
+};
+function callCmd(name, args = {}) {
+  if (PEER_ROUTES[name] && [args.session, args.page].some(v => typeof v === "string" && machineOf(v))) {
+    const [path, body] = PEER_ROUTES[name](args);
+    return api(path, body || {});
+  }
+  return api("/api/cmd/" + encodeURIComponent(name), args).then(j => j.result);
+}
+const runEntry = e => e.run ? e.run() : runBinding(e);
+async function runBinding(b) {
+  closeSheet();
+  if (b.confirm && !await ask(b.confirm, b.ok || "OK", {danger: b.danger !== false})) return;
+  let r;
+  try { r = await callCmd(b.cmd, b.args || {}); }
+  catch (e) { say(e.message); refresh(); refreshSide(true); return; }
+  if (b.done) b.done(r);
+  refresh(); refreshSide(true);
+}
+let toastTimer = null;
+function toast(text) {   // a short note that goes by itself (a command's one-value result)
+  let t = $("toast");
+  if (!t) document.body.append(t = h("div", {id: "toast", role: "status"}));
+  t.textContent = String(text).slice(0, 300);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.remove(), 3500);
+}
+
+const CMD_NAME = /^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31}){1,3}$/;
+const pageCmds = new Map();       // grovy.define: name -> {name, run, doc, args, label, owner}
+const interactives = new Map();   // grovy.interactive: command name -> fn(args, {form}) replacing its generated form
+let cmdList = null;               // GET /api/cmd: {commands: [describe…], types: {name: {doc, schema}}}
+async function loadCmdList() {
+  try { cmdList = await api("/api/cmd"); } catch (e) { if (!cmdList) throw e; }
+  return cmdList;
+}
+const daemonCmd = name => ((cmdList && cmdList.commands) || []).find(c => c.name === name) || null;
+const firstLine = t => String(t || "").split("\n")[0];
+function definePage(owner, name, run, opts) {
+  name = String(name);
+  if (owner && !name.startsWith(owner + ".")) name = owner + "." + name;   // an extension's names start with its own
+  if (!CMD_NAME.test(name)) throw new Error(`grovy.define: "${name}" isn't a command name (lowercase noun.verb, e.g. "voice.toggle")`);
+  fnArg(run, "grovy.define");
+  const {doc = "", args = null, label = ""} = opts || {};
+  if (args != null && (typeof args !== "object" || args.type !== "object"))
+    throw new Error(`grovy.define ${name}: args is an object schema, {type: "object", properties: {...}, required: [...]}`);
+  if (pageCmds.has(name)) throw new Error(`grovy.define: ${name} is already defined`);
+  pageCmds.set(name, {name, run, doc: String(doc), args: args || {type: "object", properties: {}}, label: String(label), owner,
+                      page: true, destructive: false});
+}
+// The palette's entries for commands: page commands always (they are few, and someone chose to add each), grovyd's
+// only when searched for (strict: by name or doc text, never a loose subsequence), so they never flood the list.
+function commandEntries() {
+  const daemon = ((cmdList && cmdList.commands) || []).map(c => ({label: c.name, sub: firstLine(c.doc), section: "Command",
+    strict: true, cmdOnly: true, danger: c.destructive, run: () => runCommand(c.name)}));
+  const taken = new Set(daemon.map(c => c.label));   // a daemon command of the same name wins
+  const own = [...pageCmds.values()].filter(c => !taken.has(c.name)).map(c => ({label: c.label || c.name,
+    sub: c.label ? c.name : firstLine(c.doc), section: "Command", run: () => runCommand(c.name)}));
+  return [...own, ...daemon];
+}
+function commandsSheet() {   // palette → All commands…: every command, by noun
+  const all = commandEntries().map(c => ({...c, section: c.label.includes(".") ? c.label.split(".")[0] : "Page"}));
+  openSheet(h("h2", {}, "Commands"), h("div", {class: "cmddoc"}, "Each runs as you, with a form for what it needs."),
+    ...grouped([], "Page", all.map(ctxEntry)));
+}
+const allCmdsEntry = () => ({label: "All commands…", section: "grovy", sub: "Everything grovyd can do, by name",
+  run: async () => { try { await loadCmdList(); } catch (e) { return say(e.message); } commandsSheet(); }});
+
+// Run a command the way a person does: its own form (grovy.interactive), else one built from its schema, ready with
+// the bound args; with nothing to ask, a command runs at once (a destructive one asks first).
+async function runCommand(name, args = {}) {
+  const fn = interactives.get(name) || BUILTIN_FORMS[name];
+  if (!cmdList) { try { await loadCmdList(); } catch (e) { if (!fn && !pageCmds.has(name)) return say(e.message); } }
+  const desc = daemonCmd(name) || pageCmds.get(name);
+  const form = () => desc ? cmdForm(desc, args) : say(`No command ${name}.`);
+  if (fn) return fn(structuredClone(args), {form});
+  if (!desc) return form();
+  const props = Object.keys(desc.args.properties || {});
+  if (!props.length || (desc.page && (desc.args.required || []).every(k => k in args))) return submitCmd(desc, args);
+  return form();
+}
+async function submitCmd(desc, args, again = null) {   // again: reopens the form (after a cancelled confirm, an error)
+  if (desc.destructive && !await ask(`Run ${desc.name}?\n\n${firstLine(desc.doc)}`, "Run", {danger: true})) {
+    if (again) again();
+    return;
+  }
+  let r;
+  try { r = desc.page ? await desc.run(structuredClone(args)) : await callCmd(desc.name, args); }
+  catch (e) {
+    const text = (e && e.message || String(e)) + (e && e.code ? ` (${e.code})` : "");
+    if (again) return again(text);
+    return say(text);
+  }
+  refresh(); refreshSide(true);
+  if (desc.page && r === undefined) return;   // a page command shows what it does itself
+  showResult(desc, r);
+}
+function showResult(desc, r) {   // a scalar is a toast; anything else opens a sheet
+  if (r === null || typeof r !== "object") {
+    if (sheetOpen() && $("sheetbody").querySelector(".cmdform")) closeSheet();
+    return toast(`${desc.name}: ${r === null || r === undefined ? "done" : String(r)}`);
+  }
+  openSheet(h("h2", {}, desc.name), resultNode(r, desc.columns));
+}
+const cellText = v => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+function resultNode(r, columns) {
+  const rows = Array.isArray(r) && r.length && r.every(x => x && typeof x === "object" && !Array.isArray(x));
+  if (rows) {
+    const cols = (columns && columns.length ? columns : Object.keys(r[0])).slice(0, 8), shown = r.slice(0, 500);
+    if (cols.length <= 3) return h("div", {class: "tw"}, h("table", {},
+      h("thead", {}, h("tr", {}, cols.map(c => h("th", {}, c)))),
+      h("tbody", {}, shown.map(x => h("tr", {}, cols.map(c => h("td", {}, cellText(x[c]).slice(0, 300))))))));
+    return h("div", {}, shown.map(x => h("div", {class: "rc"}, h("div", {class: "t"}, cellText(x[cols[0]]).slice(0, 300)),
+      cols.slice(1).map(c => cellText(x[c]) ? h("div", {class: "kv"}, h("span", {class: "k"}, c + ": "), cellText(x[c]).slice(0, 300)) : null))));
+  }
+  if (Array.isArray(r) && !r.length) return h("div", {class: "sys"}, "Nothing.");
+  if (!Array.isArray(r) && Object.values(r).every(v => v === null || typeof v !== "object"))
+    return h("div", {}, Object.entries(r).map(([k, v]) => h("div", {class: "kv2"}, h("span", {}, k), h("span", {}, cellText(v)))));
+  return h("pre", {class: "cmdjson"}, JSON.stringify(r, null, 2).slice(0, 200000));
+}
+
+// A form from a command's argument schema: a text box, number, yes/no or a choice for top-level scalars; a domain type
+// (grovy:session, a plugin's) gets a text box with suggestions from its completion source; anything nested a JSON box.
+// Empty optional fields are left out, so the command's defaults apply.
+function cmdField(key, sch, required, value) {
+  sch = sch || {};
+  const desc = sch.description || (sch.$ref && cmdList && cmdList.types[sch.$ref] ? cmdList.types[sch.$ref].doc : "");
+  const label = h("span", {class: "cmdk"}, key, required ? "" : h("i", {}, " · optional"));
+  const wrap = (...kids) => h("label", {class: "cmdf", "data-arg": key}, label, ...kids, desc ? h("div", {class: "sub"}, desc) : null);
+  const defHint = "default" in sch ? "default: " + JSON.stringify(sch.default) : "";
+  const need = () => { throw new Error(key + ": needs a value"); };
+  if (Array.isArray(sch.enum)) {
+    const sel = h("select", {class: "field"}, ...(required ? [] : [h("option", {value: ""}, defHint || "—")]),
+      ...sch.enum.map((v, i) => h("option", {value: String(i)}, cellText(v))));
+    const at = sch.enum.findIndex(v => JSON.stringify(v) === JSON.stringify(value));
+    if (at >= 0) sel.value = String(at);
+    return {node: wrap(sel), get: () => sel.value === "" ? (required ? need() : undefined) : sch.enum[+sel.value]};
+  }
+  if (sch.type === "boolean") {
+    const sel = h("select", {class: "field"}, ...(required ? [] : [h("option", {value: ""}, defHint || "—")]),
+      h("option", {value: "true"}, "yes"), h("option", {value: "false"}, "no"));
+    if (typeof value === "boolean") sel.value = String(value);
+    return {node: wrap(sel), get: () => sel.value === "" ? (required ? need() : undefined) : sel.value === "true"};
+  }
+  if (sch.type === "integer" || sch.type === "number") {
+    const inp = h("input", {class: "field", type: "number", inputmode: sch.type === "integer" ? "numeric" : "decimal",
+      step: sch.type === "integer" ? "1" : "any", placeholder: defHint});
+    if (typeof value === "number") inp.value = String(value);
+    return {node: wrap(inp), get: () => {
+      if (inp.value.trim() === "") return required ? need() : undefined;
+      const n = Number(inp.value);
+      if (!Number.isFinite(n) || (sch.type === "integer" && !Number.isInteger(n))) throw new Error(key + ": " + (sch.type === "integer" ? "a whole number" : "a number"));
+      return n;
+    }};
+  }
+  if (sch.$ref || sch.type === "string") {
+    const long = !sch.$ref && (!sch.maxLength || sch.maxLength > 300);
+    const inp = h(long ? "textarea" : "input", {class: "field", autocapitalize: "off", autocorrect: "off", spellcheck: "false",
+      placeholder: defHint || (sch.$ref ? sch.$ref : "")});
+    if (typeof value === "string") inp.value = value;
+    const kids = [inp];
+    if (sch.$ref) {   // a picker: suggestions from the type's completion source, narrowed as you type
+      const chips = h("div", {class: "cmdchips"});
+      let seq = 0;
+      const suggest = async () => {
+        const mine = ++seq, prefix = inp.value.trim();
+        let got = [];
+        try { got = (await api(`/api/cmd-complete?type=${enc(sch.$ref)}&prefix=${enc(prefix)}`)).result || []; } catch (e) {}
+        if (mine !== seq) return;
+        chips.replaceChildren(...got.filter(x => x !== prefix).slice(0, 12).map(x =>
+          h("button", {class: "chip", type: "button", onclick: ev => { ev.preventDefault(); inp.value = x; suggest(); }}, x)));
+      };
+      inp.addEventListener("input", suggest);
+      suggest();
+      kids.push(chips);
+    }
+    return {node: wrap(...kids), get: () => inp.value === "" ? (required ? need() : undefined) : inp.value};
+  }
+  const box = h("textarea", {class: "field json", spellcheck: "false", autocapitalize: "off", placeholder: defHint || "JSON"});
+  if (value !== undefined) box.value = JSON.stringify(value, null, 2);
+  return {node: wrap(box), get: () => {
+    if (!box.value.trim()) return required ? need() : undefined;
+    try { return JSON.parse(box.value); } catch (e) { throw new Error(key + ": not valid JSON (" + e.message + ")"); }
+  }};
+}
+function cmdForm(desc, bound = {}) {
+  const props = desc.args.properties || {}, req = new Set(desc.args.required || []);
+  const fields = Object.entries(props).map(([k, sch]) => {
+    let v = bound[k];   // a session argument starts as the open session
+    if (v === undefined && view && req.has(k) && sch && sch.$ref === "grovy:session") v = view;
+    return [k, cmdField(k, sch, req.has(k), v)];
+  });
+  const msg = h("div", {class: "note"}), go = h("button", {class: "btn " + (desc.destructive ? "deny" : "allow"), type: "submit"}, "Run");
+  const form = h("form", {class: "cmdform", novalidate: ""}, ...fields.map(([, f]) => f.node), msg, h("div", {class: "row"}, go));
+  const show = text => {
+    openSheet(h("h2", {}, desc.label || desc.name), desc.doc ? h("div", {class: "cmddoc"}, desc.doc) : null, form);
+    msg.className = text ? "errline" : "note"; msg.textContent = text || ""; go.disabled = false;
+  };
+  form.onsubmit = async ev => {
+    ev.preventDefault();
+    const args = {...bound};
+    try { for (const [k, f] of fields) { const v = f.get(); if (v === undefined) delete args[k]; else args[k] = v; } }
+    catch (e) { msg.className = "errline"; msg.textContent = e.message; return; }
+    go.disabled = true; msg.className = "note"; msg.textContent = "Running…";
+    await submitCmd(desc, args, show);
+  };
+  show();
+  const first = form.querySelector("input, textarea, select");
+  if (first && finePointer.matches) setTimeout(() => first.focus(), 50);
+}
+// grovy's own forms for its commands (an extension's grovy.interactive takes precedence).
+const BUILTIN_FORMS = {
+  "session.rename": (a, {form}) => a.session || view ? renameSheet(a.session || view) : form(),
+};
+
+// Pins are grovyd's (session.set; each session in the list says `pinned`), so every device shows the same ones.
+let pinSet = new Set();   // from the last session list: another machine's session is pinned on this daemon
+const pinnedSessions = sessions => sessions ? new Set(sessions.filter(s => s.pinned).map(s => s.name)) : pinSet;
+const notePins = sessions => { pinSet = pinnedSessions(sessions); };
+const isSessionPinned = (name, s) => s && typeof s.pinned === "boolean" && !machineOf(name) ? s.pinned : pinSet.has(name);
+function pinCmd(name, s) {
+  const on = isSessionPinned(name, s);
+  return {label: on ? "Unpin session" : "Pin session", section: "Session", sub: on ? "" : "Keep it at the top of the list",
+    cmd: "session.set", args: {session: name, pinned: !on}};
+}
+// Before pins were grovyd's, each browser kept its own (localStorage). Once, at start-up, they are handed over, and
+// the old key goes; only when this grovyd has session.set (a page newer than its daemon tries again next time).
+const OLD_PINS = "grovy-pins:sessions";
+async function migratePins() {
+  let old;
+  try { old = localStorage.getItem(OLD_PINS); } catch (e) { return; }
+  if (old == null) return;
+  try { await api("/api/cmd/session.set"); } catch (e) { return; }
+  let names = [];
+  try { names = JSON.parse(old); } catch (e) {}
+  for (const n of (Array.isArray(names) ? names : []).filter(x => typeof x === "string").slice(0, 200)) {
+    try { await callCmd("session.set", {session: n, pinned: true}); }
+    catch (e) { if (!e.code) return; }   // unreachable: try again next time; a session that's gone is dropped
+  }
+  try { localStorage.removeItem(OLD_PINS); } catch (e) {}
+  refresh(); refreshSide(true);
 }
 
 async function newSession(state = {}) {
@@ -2760,11 +3032,9 @@ function lockIcon(open) {   // closed padlock: only you (with the token); open: 
       sv("rect", {x: 5, y: 11, width: 14, height: 10, rx: 2}),
       sv("path", {d: open ? "M8 11V7a4 4 0 0 1 7.5-2" : "M8 11V7a4 4 0 0 1 8 0v4"})));
 }
-async function deletePage(id, title) {
-  if (!await ask(`Delete the page "${title || "page"}"? Its link stops working.`, "Delete", {danger: true})) return;
-  try { await api(`/api/pages/${encodeURIComponent(id)}/delete`, {}); } catch (e) { return say(e.message); }
-  refresh(); refreshSide(true);
-}
+const pageRemoveCmd = (id, title) => ({label: "Delete", danger: true, cmd: "page.remove", args: {page: id}, ok: "Delete",
+  confirm: `Delete the page "${title || "page"}"? Its link stops working.`});
+const deletePage = (id, title) => runBinding(pageRemoveCmd(id, title));
 function syncViewer() {   // the open page was deleted, republished (reload) or its sharing changed
   const p = viewing && pageOf(viewing.id);
   if (viewing && !p) closeViewer();
@@ -2833,6 +3103,7 @@ function refreshSide(now = false) {
 async function renderSide() {
   const [{sessions, now: srv, peers: machines}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
+  notePins(sessions);
   sideList = orderSessions(sessions).map(([s]) => s); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
   if (!wide.matches) return;
   if (!view) {   // no conversation to keep pages in step with: these are every page
@@ -2883,7 +3154,7 @@ function ctxEntry(e) {   // -> {section, node}
   if (e.node !== undefined) return e;
   const kb = keyHint(e), text = [e.label, e.sub ? h("div", {class: "sub"}, e.sub) : null];
   return {section: e.section, node: h("button", {class: "item" + (e.danger ? " danger" : "") + (kb.length ? " haskey" : ""),
-    ...(e.disabled ? {disabled: ""} : {}), onclick: () => { try { e.run(); } catch (err) { showError(err); } }},
+    ...(e.disabled ? {disabled: ""} : {}), onclick: () => { try { runEntry(e); } catch (err) { showError(err); } }},
     ...(kb.length ? [h("div", {style: "flex:1;min-width:0"}, ...text), ...kb] : text))};
 }
 function closeCtx() { const c = $("ctx"); if (c.classList.contains("hidden")) return; c.classList.add("hidden"); c.replaceChildren(); }
@@ -2906,7 +3177,7 @@ function pageEntries(id) {
   return [{label: "Open", run: () => openPage(id)},
     {label: "Open in a new tab", run: () => window.open(`/p/${encodeURIComponent(id)}?v=${encodeURIComponent(p.version)}`, "_blank", "noopener")},
     ...(p.session !== view ? [{label: "Go to its session", sub: p.session, run: () => go("#/s/" + p.session)}] : []),
-    {label: "Delete", danger: true, run: () => deletePage(id, p.title)}];
+    pageRemoveCmd(id, p.title)];
 }
 function ctxTitle(el) {
   const n = el.getAttribute("data-name"); if (n) return n;
@@ -3285,8 +3556,27 @@ window.grovy = Object.freeze({
       label: String(x.label), sub: x.sub ? String(x.sub) : null, danger: !!x.danger, disabled: !!x.disabled,
       run: () => runExt("contextMenu " + x.label, fnArg(x.run, "grovy.contextMenu item"))}) : []; };
   },
-  key(combo, run, {label = ""} = {}) {   // a keyboard shortcut (see combosOf above); label names it in the shortcuts list
+  // a keyboard shortcut (see combosOf above); label names it in the shortcuts list. run: a function, or a command's
+  // name ("session.list", or one made with grovy.define), run as the palette runs it (its form, if it needs one)
+  key(combo, run, {label = ""} = {}) {
+    if (typeof run === "string") {
+      const name = run;
+      if (!CMD_NAME.test(name)) throw new Error(`grovy.key: "${name}" isn't a command name`);
+      run = () => { if (!sheetOpen()) runCommand(name); };
+      label = label || name;
+    }
     ext.keys.push({combo: normCombo(combo), run: fnArg(run, "grovy.key"), label: String(label)});
+  },
+  // a page command: in the palette (Ctrl/⌘+K) by name, bindable with grovy.key, never seen by the CLI or agents.
+  // From an extension, its name starts with the extension's ("toggle" in extension "voice" is voice.toggle).
+  // run(args) may be async; opts: doc (one line, shown in the palette), label (shown instead of the name), args (a
+  // schema like grovyd's, {type: "object", properties: {...}, required: [...]}: the palette asks for them with a form)
+  define(name, run, opts) { definePage(null, name, run, opts); },
+  // replace the form the palette builds for a command (grovyd's or a page one): fn(args, {form}) gets the arguments
+  // already bound (e.g. {session}) and does its own asking, then grovy.call; form() opens the generated one instead
+  interactive(name, fn) {
+    if (!CMD_NAME.test(String(name))) throw new Error(`grovy.interactive: "${name}" isn't a command name`);
+    interactives.set(String(name), fnArg(fn, "grovy.interactive"));
   },
   // a button's hover tooltip (and accessible name): tip(node, "Attach files") or, with a key, tip(node, "Send",
   // {combo: "Ctrl+Enter"}) -> "Send (Ctrl+Enter)" (the key only with a keyboard; combo written as for grovy.key).
@@ -3349,8 +3639,11 @@ setInterval(() => {
   if (document.visibilityState === "visible" && view && cur && /working|starting|needs_input/.test(cur.state)) refresh();
 }, 5000);
 document.addEventListener("DOMContentLoaded", () => {
-  for (const x of ext.named) if (extRuns(x.name)) runExt("extension " + x.name, x.setup, window.grovy);
-  booted = true; route(); connect();
+  // each extension gets grovy with its own define: the commands it makes are named after it
+  const own = name => Object.freeze(Object.create(window.grovy, {define: {enumerable: true,
+    value: (n, run, opts) => definePage(name, n, run, opts)}}));
+  for (const x of ext.named) if (extRuns(x.name)) runExt("extension " + x.name, x.setup, own(x.name));
+  booted = true; route(); connect(); migratePins();
 });
 </script>
 </body>
