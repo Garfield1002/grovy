@@ -54,6 +54,8 @@ window.fetch = async (path, opt = {}) => {
         args: {text: "x".repeat(150), session: "prod"}, resources: [["grovy:session", "prod"]]}]});
     if (name === "session.list") return reply(200, {result: [{name: "alpha", state: "idle", cwd: "/a", extra: 1}]});
     if (name === "session.set") return reply(200, {result: {session: body.session, pinned: !!body.pinned}});
+    if (name === "session.restart" && !body.force) return reply(409, {error: {code: "conflict", message: "not now: Claude is working"}});
+    if (name === "test.gone") return reply(404, {error: {code: "not_found", message: "no command 'test.gone'"}});
     return reply(200, {result: {status: "ok"}});
   }
   return reply(200, {status: "ok", events: [], commands: []});
@@ -125,6 +127,32 @@ addEventListener("DOMContentLoaded", async () => {
   await runEntry(item("Rename"));
   ok("rename: its own form", h2() === "Rename alpha", h2());
   closeSheet();
+  // phase 7: Update session is session.restart through grovy's own form; "update anyway" is a second, explicit yes
+  const upd = sessionCmds("alpha", {state: "idle", outdated: true}).find(i => i.label === "Update session");
+  posts.length = 0;
+  p = runEntry(upd); await ticks();
+  ok("update asks first", /Update "alpha"\?/.test(document.querySelector("#sheetbody p").textContent) && !posts.length);
+  btn("Update").click(); await ticks(200);
+  ok("update calls session.restart", same(posts[0], ["/api/cmd/session.restart", {session: "alpha"}]), JSON.stringify(posts));
+  ok("busy: asks again", !!btn("Update anyway") && posts.length === 1, JSON.stringify(posts));
+  btn("Update anyway").click(); await p; await ticks(200);
+  ok("update anyway: force", same(last(), ["/api/cmd/session.restart", {session: "alpha", force: true}]), JSON.stringify(posts));
+  posts.length = 0;
+  p = runEntry(upd); await ticks(); btn("Update").click(); await ticks(200);
+  btn("Cancel") ? btn("Cancel").click() : closeSheet(); await p; await ticks(200);
+  ok("no to anyway: no force", posts.length === 1 && !posts[0][1].force, JSON.stringify(posts));
+  // prompts, interrupt, cancel: commands here, the older route for another machine's (the hub forwards it)
+  await sendPrompt("alpha", "hi", false);
+  ok("send is prompt.send", same(last(), ["/api/cmd/prompt.send", {session: "alpha", text: "hi"}]), JSON.stringify(last()));
+  await sendPrompt("alpha", "hi", true);
+  ok("type anyway: force", same(last(), ["/api/cmd/prompt.send", {session: "alpha", text: "hi", force: true}]));
+  await sendPrompt("pc:gamma", "hi", false);
+  ok("peer send: older route", same(last(), ["/api/sessions/pc:gamma/prompts", {text: "hi", force: false}]), JSON.stringify(last()));
+  await cmdOrRoute("test.gone", {x: 1}, "/api/old", {y: 2});
+  ok("older grovyd: the route", same(posts.slice(-2), [["/api/cmd/test.gone", {x: 1}], ["/api/old", {y: 2}]]), JSON.stringify(posts.slice(-2)));
+  let refused = null;
+  try { await cmdOrRoute("session.restart", {session: "alpha"}, "/api/never", {}); } catch (e) { refused = e; }
+  ok("a refusal never tries the route", refused && refused.code === "conflict" && last()[0] !== "/api/never");
 
   // ---- generated forms
   await runCommand("session.set");

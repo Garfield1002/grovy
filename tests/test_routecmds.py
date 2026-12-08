@@ -1,0 +1,471 @@
+"""Phase 7c of the commands design: what the older routes do, as commands (grovylib/routecmds.py), who may run
+each, the routes still working beside them, the older CLI verbs going through them (and acting directly only when
+grovyd is down), and the plugins' interactive forms."""
+from _base import *  # noqa: F401,F403
+from grovylib import grants, identity, registry, routecmds
+
+S = lambda name: registry.Caller("session", name)   # noqa: E731
+LOCAL = registry.Caller("local", cwd="/tmp")
+
+
+def write_grants(obj):
+    p = grants.path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".tmp", "w") as f:
+        json.dump(obj, f)
+    os.replace(p + ".tmp", p)
+
+
+def drop_grants():
+    try:
+        os.unlink(grants.path())
+    except FileNotFoundError:
+        pass
+
+
+class FakeLifecycle(manage.Lifecycle):
+    def __init__(self, trusted=("/t",)):
+        self.trusted, self.started, self.killed, self.resumed = list(trusted), [], [], []
+
+    def trusted_projects(self):
+        return list(self.trusted)
+
+    def start(self, name, path, extra, grants=None):
+        self.started.append((name, path, extra, grants))
+
+    def kill(self, name):
+        self.killed.append(name)
+
+    def resume(self, name, fresh=False):
+        self.resumed.append((name, fresh))
+        return f"resumed {name}"
+
+    def conversations(self, path):
+        return []
+
+    def live_conversations(self):
+        return {}
+
+
+class RouteCmdCase(StoreCase):
+    def setUp(self):
+        super().setUp()
+        drop_grants()
+        self.addCleanup(drop_grants)
+        self.life = self.store.lifecycle = FakeLifecycle()
+
+    def call(self, name, args=None, caller=None):
+        return self.store.registry.call(self.store, name, args or {}, caller or registry.Caller.user())
+
+    def err(self, name, args=None, caller=None):
+        with self.assertRaises(registry.CmdError) as c:
+            self.call(name, args, caller)
+        return c.exception
+
+
+class TestPromptCommands(RouteCmdCase):
+    def test_prompt_send_queues_like_the_route(self):
+        p = self.call("prompt.send", {"session": "a", "text": "hello"})
+        self.assertEqual((p["session"], p["text"], p["force"]), ("a", "hello", False))
+        self.assertIn(p["id"], [x["id"] for x in self.store.prompts])
+        self.assertEqual(self.err("prompt.send", {"session": "a", "text": "!ls"}).code, "invalid")
+        self.assertEqual(self.err("prompt.send", {"session": "zz", "text": "x"}).code, "not_found")
+
+    def test_type_anyway_is_yours_alone(self):
+        """force ("type anyway") is a consent: never from a session, a local caller or a rule, whatever grants say."""
+        write_grants({"allow": ["*", "prompt.force", "prompt.send"]})
+        for who in (S("b"), LOCAL):
+            e = self.err("prompt.send", {"session": "a", "text": "x", "force": True}, who)
+            self.assertEqual(e.code, "denied")
+            self.assertIn("yours alone", e.message)
+        self.assertFalse(any(p["force"] for p in self.store.prompts))
+        self.assertEqual(self.store.prompts, [])
+        # without force a session may (the default grants), and the user may force
+        self.call("prompt.send", {"session": "a", "text": "x"}, S("b"))
+        p = self.call("prompt.send", {"session": "a", "text": "y", "force": True})
+        self.assertEqual(p["text"], "y")
+        self.assertFalse(p["force"], "the consent never outlives the moment it was given")
+
+    def test_prompt_send_follows_grants(self):
+        write_grants({"allow": ["*"], "deny": ["prompt.send(a)"]})
+        self.assertEqual(self.err("prompt.send", {"session": "a", "text": "x"}, S("b")).code, "denied")
+        self.call("prompt.send", {"session": "b", "text": "x"}, S("a"))
+
+    def test_prompt_cancel(self):
+        p = self.call("prompt.send", {"session": "a", "text": "hello"})   # (not idle: it stays queued)
+        self.assertEqual(self.call("prompt.cancel", {"prompt": p["id"]}), {"prompt": p["id"], "status": "cancelled"})
+        self.assertEqual(self.err("prompt.cancel", {"prompt": p["id"]}).code, "conflict")
+        self.assertEqual(self.err("prompt.cancel", {"prompt": "nope"}).code, "not_found")
+
+    def test_side_question(self):
+        self.assertEqual(self.err("prompt.side.send", {"session": "a", "question": "why?"}).code, "conflict")
+        self.assertEqual(self.err("prompt.side.send", {"session": "a", "question": " "}).code, "invalid")
+
+
+class TestSessionCommands(RouteCmdCase):
+    def test_session_new_from_the_phone_needs_a_trusted_folder(self):
+        e = self.err("session.new", {"name": "n1", "path": "/elsewhere"})
+        self.assertEqual(e.code, "invalid")
+        self.assertEqual(self.life.started, [])
+        r = self.call("session.new", {"name": "n1", "path": "/t", "ask": True, "model": "opus"})
+        self.assertEqual(r["status"], "started")
+        self.assertEqual(self.life.started, [("n1", "/t", ["--permission-mode", "default", "--model", "opus"], None)])
+        self.assertEqual(self.err("session.new", {"name": "bad name", "path": "/t"}).code, "invalid")
+
+    def test_session_new_from_a_terminal(self):
+        """`grovy new` (a local caller, or a session): any folder, claude's own arguments, the new session's grants."""
+        d = tempfile.mkdtemp(dir=TMP)
+        g = {"deny": ["page.*"], "defaults": False}
+        r = self.call("session.new", {"name": "n2", "path": d, "args": ["--model", "m"], "grants": g}, LOCAL)
+        self.assertEqual(r["path"], os.path.realpath(d))
+        self.assertEqual(self.life.started, [("n2", os.path.realpath(d), ["--model", "m"], g)])
+        sub = os.path.basename(d)
+        caller = registry.Caller("local", cwd=os.path.dirname(d))
+        self.call("session.new", {"name": "n3", "path": sub}, caller)   # relative to where the CLI ran
+        self.assertEqual(self.life.started[-1][:2], ("n3", os.path.realpath(d)))
+        self.assertEqual(self.err("session.new", {"name": "n4", "path": d, "grants": {"allow": ["bad rule"]}},
+                                  LOCAL).code, "invalid")
+
+    def test_session_new_follows_grants(self):
+        """A --strict session that isn't allowed session.new can no longer start an unrestricted one through grovy."""
+        write_grants({"allow": ["*"], "deny": ["session.new"]})
+        self.assertEqual(self.err("session.new", {"name": "n5", "path": "/t"}, S("a")).code, "denied")
+        self.assertEqual(self.life.started, [])
+
+    def test_session_restart_and_update_anyway(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="go"))   # working: an update would cut it off
+        e = self.err("session.restart", {"session": "a"})
+        self.assertEqual(e.code, "conflict")
+        self.assertTrue(e.message.startswith("not now: "), e.message)
+        self.assertEqual(self.life.killed, [])
+        r = self.call("session.restart", {"session": "a", "force": True})
+        self.assertTrue(r["status"].startswith("updated"), r)
+        self.assertEqual((self.life.killed, self.life.resumed), (["a"], [("a", False)]))
+
+    def test_session_cancel_is_interrupt(self):
+        self.assertEqual(self.err("session.cancel", {"session": "a"}).code, "conflict")   # nothing to interrupt
+        keys = []
+        self.store.key = lambda n, k: keys.append((n, k))
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.assertEqual(self.call("session.cancel", {"session": "a"}, S("b"))["status"], "interrupted")
+        self.assertEqual(keys, [("a", "Escape")])
+
+    def test_session_resume_fresh(self):
+        self.call("session.resume", {"session": "a", "fresh": True})
+        self.call("session.resume", {"session": "b"})
+        self.assertEqual(self.life.resumed, [("a", True), ("b", False)])
+
+    def test_history_is_yours_and_the_sessions(self):
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="find me"))
+        self.assertEqual(self.err("session.history.get", {"session": "a", "q": "find"}, S("b")).code, "denied")
+        self.assertEqual(self.err("session.history.get", {"session": "a", "q": "find"}, LOCAL).code, "denied")
+        got = self.call("session.history.get", {"session": "a", "q": "find"})["events"]
+        self.assertEqual([e["data"]["prompt"] for e in got], ["find me"])
+        self.assertEqual(self.call("session.history.get", {"session": "a", "q": "find"}, S("a"))["events"][0]["type"],
+                         "UserPromptSubmit")
+        self.assertEqual(self.err("session.history.get", {"session": "a"}).code, "invalid")
+
+
+class TestYoursAlone(RouteCmdCase):
+    """What is a consent or a decision of yours runs only from the phone, whatever grants.json says."""
+    YOURS = [("permission.answer", {"permission": "0" * 32, "decision": "allow"}),
+             ("login.get", {}), ("grovy.restart", {}), ("model.set", {"model": "opus"}),
+             ("theme.set", {"theme": None}), ("extension.set", {"name": "asks", "on": False}),
+             ("project.start", {"path": "/x", "token": "t", "trust": True}), ("project.new", {"kind": "blank"}),
+             ("project.remove", {"path": "/x", "token": "t"}), ("project.conversation.list", {"path": "/t"}),
+             ("issue.new", {"path": "/t", "text": "x"}), ("issue.finish", {"issue": "a", "tip": "0" * 40}),
+             ("issue.set", {"issue": "a", "rebase": True}), ("issue.remove", {"issue": "a"}),
+             ("grovy.report.new", {"note": "x"})]
+
+    def test_never_for_anyone_else(self):
+        write_grants({"allow": ["*"] + [n for n, _ in self.YOURS]})
+        self.store.restart_daemon = mock.Mock(return_value=(200, {"status": "restarting"}))
+        for name, args in self.YOURS:
+            for who in (S("a"), LOCAL, registry.Caller.for_rule("r1", registry.Caller.user())):
+                e = self.err(name, args, who)
+                self.assertEqual(e.code, "denied", (name, who.principal))
+        self.store.restart_daemon.assert_not_called()
+        for name in ("permission.answer", "login.get"):   # reserved in grants.NEVER too
+            self.assertIn(name, grants.NEVER)
+
+    def test_permission_answer_and_list(self):
+        p = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        got = self.call("permission.list")
+        self.assertEqual([x["id"] for x in got], [p["id"]])
+        self.assertEqual(self.call("permission.list", caller=S("b")), [])   # another session's: not shown
+        self.assertEqual([x["id"] for x in self.call("permission.list", caller=S("a"))], [p["id"]])
+        self.assertEqual(self.call("permission.list", caller=LOCAL), [])
+        self.assertEqual(self.err("permission.answer", {"permission": p["id"], "decision": "allow"}, S("a")).code,
+                         "denied")
+        self.assertEqual(self.store.perms[p["id"]]["status"], "pending")
+        r = self.call("permission.answer", {"permission": p["id"], "decision": "deny"})
+        self.assertEqual(r["permission"], p["id"])
+        self.assertEqual(self.err("permission.answer", {"permission": p["id"], "decision": "allow"}).code, "conflict")
+
+    def test_login_restart_settings_for_you(self):
+        self.store.login_token = lambda: "s3cret"
+        self.assertEqual(self.call("login.get"), {"token": "s3cret"})
+        self.store.restart_daemon = mock.Mock(return_value=(409, {"error": "not restarted: the code on disk doesn't load"}))
+        self.assertEqual(self.err("grovy.restart").code, "conflict")
+        self.store.restart_daemon = mock.Mock(return_value=(200, {"status": "restarting"}))
+        self.assertEqual(self.call("grovy.restart"), {"status": "restarting"})
+        self.assertEqual(self.call("model.set", {"model": "opus"})["model"], "opus")
+        self.assertEqual(self.call("model.get")["model"], "opus")
+        self.assertEqual(self.call("model.get", caller=S("a"))["model"], "opus")
+        self.call("model.set", {"model": None})
+        self.assertEqual(self.err("model.set", {"model": "-x"}).code, "invalid")
+        self.assertEqual(self.err("theme.set", {"theme": "no-such"}).code, "invalid")
+        self.assertIn("themes", self.call("theme.get"))
+        self.assertEqual(self.call("extension.set", {"name": "voice", "on": False}), {"off": ["voice"]})
+        self.assertEqual(self.call("extension.list", caller=S("a")), [{"name": "voice", "on": False}])
+        self.call("extension.set", {"name": "voice", "on": True})
+
+    def test_update_check_now_is_the_phones(self):
+        with mock.patch.object(update, "check_for_update") as check, \
+                mock.patch.object(update, "update_status", lambda: {"enabled": True}):
+            self.assertEqual(self.call("grovy.update.get", caller=S("a")), {"enabled": True})
+            self.assertEqual(self.err("grovy.update.get", {"check": True}, S("a")).code, "denied")
+            check.assert_not_called()
+            self.call("grovy.update.get", {"check": True})
+            check.assert_called_once_with(force=True)
+
+    def test_project_list_is_the_routes(self):
+        self.assertEqual([p["path"] for p in self.call("project.list", caller=S("a"))], ["/t"])
+        self.assertEqual(routecmds.projects_listing(self.store), self.call("project.list"))
+
+
+@slow
+class TestRoutesStillWork(unittest.TestCase):
+    """The older routes beside the commands: the same Store methods, the same answers."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.reg = mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a"}})
+        cls.reg.start()
+        cls.store = store.Store(tempfile.mkdtemp(dir=TMP), tmux_live=lambda: {"a": "%1"}, paste=lambda *a: None)
+        cls.store.lifecycle = FakeLifecycle()
+        cls.store.reconcile()
+        cls.httpd = grovyd.HttpServer(("127.0.0.1", 0), grovyd.Http)
+        cls.httpd.store, cls.httpd.token = cls.store, ""
+        cls.httpd.page = grovyd.load_index()
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.reg.stop()
+
+    def post(self, path, body):
+        r = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                   headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_route_and_command(self):
+        code, p = self.post("/api/sessions/a/prompts", {"text": "by route"})
+        self.assertEqual((code, p["text"]), (200, "by route"))
+        code, r = self.post("/api/cmd/prompt.send", {"session": "a", "text": "by command"})
+        self.assertEqual((code, r["result"]["text"]), (200, "by command"))
+        code, r = self.post(f"/api/prompts/{p['id']}/cancel", {})
+        self.assertEqual((code, r), (200, {"status": "cancelled"}))
+        code, r = self.post("/api/cmd/prompt.cancel", {"prompt": p["id"]})
+        self.assertEqual((code, r["error"]["code"]), (409, "conflict"))
+        code, r = self.post("/api/sessions", {"name": "n1", "path": "/t"})
+        self.assertEqual((code, r), (200, {"status": "started"}))
+        code, r = self.post("/api/cmd/session.new", {"name": "n2", "path": "/nope"})
+        self.assertEqual((code, r["error"]["code"]), (400, "invalid"))
+        code, r = self.post("/api/login-link", {})
+        self.assertEqual((code, r), (200, {"token": ""}))
+        code, r = self.post("/api/cmd/login.get", {})
+        self.assertEqual(code, 200)
+        with mock.patch.object(grovyd, "code_loads", lambda: "SyntaxError: x"):
+            self.assertEqual(self.post("/api/restart", {})[0], 409)
+        self.store.restart_daemon = lambda: grovyd.restart_daemon(self.httpd)
+        with mock.patch.object(grovyd, "code_loads", lambda: "SyntaxError: x"):
+            code, r = self.post("/api/cmd/grovy.restart", {})
+        self.assertEqual((code, r["error"]["code"]), (409, "conflict"))
+        self.assertIn("doesn't load", r["error"]["message"])
+        code, r = self.post("/api/cmd/project.list", {})
+        self.assertEqual((code, [p["path"] for p in r["result"]]), (200, ["/t"]))
+
+
+class TestOverSessionSockets(unittest.TestCase):
+    """The refusals over a session's own socket, as `grovy call` sends them."""
+
+    def setUp(self):
+        drop_grants()
+        self.addCleanup(drop_grants)
+        write_grants({"allow": ["*", "permission.answer", "prompt.force", "login.get", "grovy.restart"]})
+        self.sdir = tempfile.mkdtemp(dir=TMP)
+        self.reg = mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a"}, "b": {"cwd": "/b"}})
+        self.reg.start()
+        self.addCleanup(self.reg.stop)
+        self.store = store.Store(self.sdir, tmux_live=lambda: {"a": "%1", "b": "%2"}, paste=lambda *a, **k: None)
+        self.store.panes = identity.Panes(self.sdir, lambda: {})
+        self.store.login_token = lambda: "s3cret"
+        self.store.restart_daemon = mock.Mock(return_value=(200, {"status": "restarting"}))
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
+            self.main = grovyd.SockServer(core.sock_path(), grovyd.SockHandler)
+            self.store.socks = grovyd.SessionSocks(self.main, core.session_sock_dir())
+        self.main.store, self.main.url = self.store, "http://grovy.test/"
+        threading.Thread(target=self.main.serve_forever, daemon=True).start()
+        self.store.reconcile()
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        self.store.socks.close_all()
+        self.main.shutdown()
+        self.main.server_close()
+
+    def send(self, name, msg):
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
+            path = core.sock_path() if name is None else self.store.socks.path(name)
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(5)
+        s.connect(path)
+        try:
+            s.sendall(json.dumps(msg).encode() + b"\n")
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            return json.loads(data)
+        finally:
+            s.close()
+
+    def cmd(self, sock, name, args):
+        return self.send(sock, {"type": "cmd", "name": name, "args": args, "timeout": 5})
+
+    def test_refused_on_a_session_socket_and_the_shared_one(self):
+        p = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        for sock in ("a", "b", None):
+            r = self.cmd(sock, "permission.answer", {"permission": p["id"], "decision": "allow"})
+            self.assertEqual(r["error"]["code"], "denied", r)
+            r = self.cmd(sock, "prompt.send", {"session": "a", "text": "x", "force": True})
+            self.assertEqual(r["error"]["code"], "denied", r)
+            for name in ("login.get", "grovy.restart"):
+                r = self.cmd(sock, name, {})
+                self.assertEqual(r["error"]["code"], "denied", r)
+                self.assertNotIn("s3cret", json.dumps(r))
+        self.assertEqual(self.store.perms[p["id"]]["status"], "pending")
+        self.assertEqual(self.store.prompts, [])
+        self.store.restart_daemon.assert_not_called()
+        r = self.cmd("b", "prompt.send", {"session": "a", "text": "x"})   # without force: the grants allow it
+        self.assertEqual(r["result"]["text"], "x")
+
+
+class TestCliVerbsThroughCommands(unittest.TestCase):
+    """`grovy kill/resume/rename/forget/new` run the commands when grovyd is up (so grants and identity apply), and act
+    directly only when it is down (or older than the command); a refusal is never a reason to act anyway."""
+
+    def run_cli(self, argv, replies):
+        sent = []
+
+        def sock_request(msg, timeout=2.0, wait_reply=True):
+            sent.append(msg)
+            r = replies(msg) if callable(replies) else replies
+            if isinstance(r, BaseException):
+                raise r
+            return r
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(client, "sock_request", sock_request), mock.patch("sys.stdout", out), \
+                mock.patch("sys.stderr", err), mock.patch.object(cli, "here", lambda n: True):
+            try:
+                code = cli.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue(), sent
+
+    def test_verbs_send_the_commands(self):
+        cases = [(["kill", "t1"], "session.stop", {"session": "t1"}, {"session": "t1", "status": "stopped"}),
+                 (["resume", "t1", "--fresh"], "session.resume", {"session": "t1", "fresh": True},
+                  {"session": "t1", "status": "resumed t1 with a new conversation"}),
+                 (["rename", "t1", "t2"], "session.rename", {"session": "t1", "name": "t2"}, {"session": "t2"}),
+                 (["forget", "t1"], "session.remove", {"session": "t1"}, {"session": "t1", "status": "removed"})]
+        for argv, name, args, result in cases:
+            with mock.patch.object(sessions, "kill_session") as k, mock.patch.object(sessions, "resume_session") as r, \
+                    mock.patch.object(sessions, "rename_session") as rn, \
+                    mock.patch.object(sessions, "registry_locked") as rl:
+                code, out, err, sent = self.run_cli(argv, {"result": result})
+                for m in (k, r, rn, rl):
+                    m.assert_not_called()
+            self.assertEqual(code, 0, err)
+            self.assertEqual((sent[0]["type"], sent[0]["name"], sent[0]["args"]), ("cmd", name, args))
+        self.assertIn("killed t1", self.run_cli(["kill", "t1"], {"result": {}})[1])
+
+    def test_new_sends_session_new(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        with mock.patch.object(sessions, "start_session") as start, \
+                mock.patch.object(projects, "folder_trusted", lambda p: True):
+            code, out, err, sent = self.run_cli(["new", "t1", d, "--strict", "--", "--model", "m"],
+                                                {"result": {"session": "t1", "status": "started"}})
+            start.assert_not_called()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sent[0]["name"], "session.new")
+        self.assertEqual(sent[0]["args"], {"name": "t1", "path": os.path.realpath(d), "args": ["--model", "m"],
+                                           "grants": {"defaults": False}})
+        self.assertIn("started t1", out)
+
+    def test_refused_is_never_done_directly(self):
+        refusal = {"error": {"code": "denied", "message": "session.stop: not allowed for session a"}}
+        with mock.patch.object(sessions, "kill_session") as k, mock.patch.object(sessions, "start_session") as s:
+            code, out, err, _ = self.run_cli(["kill", "t1"], refusal)
+            self.assertNotEqual(code, 0)
+            self.assertIn("not allowed", err)
+            code, *_ = self.run_cli(["new", "t1", "/tmp"], refusal)
+            self.assertNotEqual(code, 0)
+            code, *_ = self.run_cli(["kill", "t1"], TimeoutError("timed out"))   # it may still be running
+            self.assertNotEqual(code, 0)
+            k.assert_not_called()
+            s.assert_not_called()
+
+    def test_grovyd_down_or_older_acts_directly(self):
+        for reply in (FileNotFoundError(2, "no socket"), ConnectionRefusedError(111, "refused"),
+                      {"error": {"code": "not_found", "message": "no command 'session.stop'"}},   # not restarted yet
+                      {"error": "'cmd': unknown"}, None):   # from before commands
+            with mock.patch.object(sessions, "kill_session") as k:
+                code, out, err, _ = self.run_cli(["kill", "t1"], reply)
+                k.assert_called_once_with("t1")
+            self.assertEqual(code, 0, err)
+            self.assertIn("killed t1", out)
+        with mock.patch.object(sessions, "start_session") as start, mock.patch.object(sessions, "check_started"), \
+                mock.patch.object(projects, "folder_trusted", lambda p: True):
+            code, *_ = self.run_cli(["new", "t1", "/tmp"], FileNotFoundError(2, "no socket"))
+            start.assert_called_once()
+        self.assertEqual(code, 0)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestInteractiveForms(unittest.TestCase):
+    """The plugins' user-only commands whose values only their pane shows get forms that open that pane."""
+
+    def test_extensions_register_them(self):
+        harness = r"""
+const names = [];
+const any = new Proxy(function () {}, {get: (t, k) => k === Symbol.iterator ? undefined : k === "then" ? undefined : any,
+                                       apply: () => any, construct: () => any});
+globalThis.document = any; globalThis.window = any; globalThis.matchMedia = () => ({matches: false, addEventListener() {}});
+globalThis.addEventListener = () => {}; globalThis.localStorage = {getItem: () => null, setItem() {}};
+globalThis.location = {hash: ""};
+const grovy = new Proxy({}, {get: (t, k) => k === "interactive" ? (n, f) => { if (typeof f !== "function") throw 1; names.push(n); }
+  : k === "extension" ? (n, setup) => setup(grovy) : k === "h" ? () => any : k === "session" ? null : any});
+globalThis.grovy = grovy;
+for (const f of process.argv.slice(1)) { try { require(f); } catch (e) { console.error(f, e.message); } }
+console.log(JSON.stringify(names.sort()));
+"""
+        files = [os.path.join(ROOT, "extensions", f + ".js") for f in ("git", "github", "worktrees", "issues", "projects")]
+        out = subprocess.run(["node", "-e", harness] + files, capture_output=True, text=True, timeout=30)
+        got = json.loads(out.stdout or "null")
+        self.assertEqual(got, sorted(["git.push", "git.pull", "github.pr.merge", "github.draft.send",
+                                      "github.review.start", "worktrees.remove", "issue.new", "issue.finish",
+                                      "issue.set", "issue.remove", "project.new", "project.start", "project.remove"]),
+                         out.stderr)
