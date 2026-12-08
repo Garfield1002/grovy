@@ -1696,7 +1696,9 @@ it), and grovy's built-in plugins offer their actions this way.
   (none free: `unavailable`), the 30 s deadline (`unavailable` after it), never under `Store.lock`. Two slots are kept
   for the user (`USER_RESERVED`: the phone's routes and commands), and any other caller (a session, `local`, a
   watch's recompute as `grovy`, a session's `grovy x`) holds at most 3 at once (`OTHER_PER_CALLER`), so sessions and
-  hung threads can't lock the phone out. A read may set `every` (seconds): a watch over it is recomputed at most that
+  hung threads can't lock the phone out. grovy itself (every shared watch recomputes as `grovy`) has no per-caller
+  cap, its pool (`objects.POOL`) bounds it; and a recompute that finds no slot (`unavailable`) is never kept as the
+  watch's value: it is tried again a second later (`objects.RETRY_AFTER`), so watchers see the last real value. A read may set `every` (seconds): a watch over it is recomputed at most that
   often (the git reads: 5 s, since they depend on `session:S`, touched at every hook event; doc: 2 s). It gets a
   `PluginCall`: `args`, `caller`, `session` (the identified calling session), `cwd`, `deadline`, and `method` "CALL",
   `query` and `body` both the arguments, so **a route's function serves as a command's unchanged**: the built-in plugins
@@ -1740,8 +1742,14 @@ the daemon has no such command, e.g. a plugin of the user's own replacing the bu
 **What runs for whom.** The plugins learn who calls (a route is always the phone; a command's `call.caller`):
 * Only the user viewing a PR (`github.pr.get`, `github.inbox.get` from the phone) ends the review sessions of merged
   or closed PRs (the lazy close, which deletes their worktrees): never a session or a watch's recompute.
-* `git.fetch` from anyone but the user never takes the Push/Pull lock (its own lock, and a repository at most every
-  60 s: `conflict` sooner), so a session fetching in a loop can't make your Push or Pull fail.
+* One push, fetch or pull at a time, whoever asks (two `fetch --prune` race on the refs; a pull checks the upstream
+  it showed). A fetch anyone but the user asks for is refused while one runs, and runs for a repository (its common
+  git dir, whichever folder of it) at most every 60 s, counted from when one actually starts (`conflict` sooner), so
+  a session rarely holds the lock when you tap Push or Pull. Of the git plugin's 3 heavy views (graph, ahead, commit,
+  push, fetch, pull), anyone but the user holds at most 2: the phone always has one.
+* `overleaf.get` for anyone but the user runs no `git status` when the repository's own config defines a filter
+  (its clean command would run): the uncommitted files are then `null` (unknown). The other plugins' reads already
+  check (`git.py` `changes()`, worktrees' `uncommitted()`), or run no filtering command.
 * `worktrees.new` for anyone but the user runs git with `core.hooksPath=/dev/null` and refuses a repository whose
   own config defines a filter: the repository's hooks and filters never run inside the daemon, outside Claude Code's
   prompts. A name or base starting with `-` is refused, and every path and branch goes after `--`.

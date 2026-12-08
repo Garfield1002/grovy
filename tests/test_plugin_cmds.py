@@ -34,6 +34,7 @@ def setup(grovy):
     grovy.define("demo.typed", lambda call: "nope", returns={"type": "integer"})
     grovy.define("demo.hang", lambda call: GATE.wait(5) and "late")
     grovy.define("demo.where", lambda call: threading.current_thread().name, read=True)
+    grovy.define("demo.shared.get", lambda call: VALUE["n"], read=True, depends=["demo"], caller_independent=True)
     def resolve(v, call):
         if v != "ok":
             raise grovy.Error("not_found", "no thing " + v)
@@ -148,6 +149,33 @@ class TestPluginApi(PluginCmdCase):
             for t in threads:
                 t.join(10)
         self.assertEqual((self.host.others, self.host.per_caller), (0, {}))
+
+    def test_shared_watches_wait_for_a_slot_instead_of_failing(self):
+        """Second review: every shared watch recomputes as grovy, which was capped at 3 slots like a session (POOL is
+        4), and an `unavailable` recompute was kept as the watch's value until the next change."""
+        self.assertIsNone(self.host._take(plugins.GROVY_KEY))   # grovy itself: not capped per caller
+        for _ in range(3):
+            self.assertIsNone(self.host._take(plugins.GROVY_KEY))
+        for _ in range(4):
+            self.host._give(plugins.GROVY_KEY)
+        sub = self.store.objects.subscribe(U, "demo.shared.get", {})
+        self.assertEqual(sub.next(5)["result"], 0)
+        gate = self.mod.GATE
+        hold = [threading.Thread(target=lambda c=c: self.store.registry.call(self.store, "demo.hang", {}, c))
+                for c in [S] * 3 + [registry.Caller("session", "b")] * 3]
+        for t in hold:
+            t.start()
+        try:
+            self.assertTrue(PluginCmdCase.wait(lambda: self.host.others == 6))
+            self.mod.VALUE["n"] = 7
+            self.mod.API.invalidate("demo")
+            self.assertIsNone(sub.next(1.5))   # no slot: nothing said (never an `unavailable` value), tried again
+        finally:
+            gate.set()
+            for t in hold:
+                t.join(10)
+        self.assertEqual(sub.next(5)["result"], 7)
+        sub.close()
 
     def test_user_only_and_grovy_call(self):
         self.assertEqual(self.call("demo.zap"), "z")
@@ -423,40 +451,88 @@ class TestGitCommands(BuiltinCase):
 
 @unittest.skipUnless(shutil.which("git"), "git not installed")
 class TestGitFetchYields(BuiltinCase):
-    def test_a_sessions_fetch_never_blocks_your_push(self):
-        """Review: git.fetch (open to sessions) held the push lock, so a session fetching in a loop made the user's
-        Push and Pull fail "already running"."""
-        bare = tempfile.mkdtemp(dir=TMP)
-        git("init", "-q", "--bare", "-b", "main", cwd=bare)
-        git("remote", "add", "origin", bare, cwd=self.repo)
-        mod = sys.modules["grovy_plugin_git"]
+    def setUp(self):
+        super().setUp()
+        self.bare = tempfile.mkdtemp(dir=TMP)
+        git("init", "-q", "--bare", "-b", "main", cwd=self.bare)
+        git("remote", "add", "origin", self.bare, cwd=self.repo)
+        mod = self.mod = sys.modules["grovy_plugin_git"]
         i, j = mod.PUSH_GIT.index("protocol.file.allow=never"), mod.SYNC_GIT.index("protocol.file.allow=never")
-        real, inside, go = mod.git, threading.Event(), threading.Event()
+        for p in (mock.patch.object(mod, "PUSH_GIT", mod.PUSH_GIT[:i - 1] + mod.PUSH_GIT[i + 1:]),
+                  mock.patch.object(mod, "SYNC_GIT", mod.SYNC_GIT[:j - 1] + mod.SYNC_GIT[j + 1:]),
+                  mock.patch.object(mod, "local_url", lambda url: False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def slowed(self, what):
+        """Patch the plugin's git so `what` (a git subcommand) waits for go: (inside, go) events."""
+        real, inside, go = self.mod.git, threading.Event(), threading.Event()
 
         def slow(cwd, *args, **kw):
-            if args and args[0] == "fetch":
+            if args and args[0] == what:
                 inside.set()
                 go.wait(10)
             return real(cwd, *args, **kw)
-        with mock.patch.object(mod, "PUSH_GIT", mod.PUSH_GIT[:i - 1] + mod.PUSH_GIT[i + 1:]), \
-                mock.patch.object(mod, "SYNC_GIT", mod.SYNC_GIT[:j - 1] + mod.SYNC_GIT[j + 1:]), \
-                mock.patch.object(mod, "local_url", lambda url: False), mock.patch.object(mod, "git", slow):
-            out = {}
-            t = threading.Thread(target=lambda: out.setdefault("r", self.call("git.fetch", {"session": "a"}, S)))
-            t.start()
+        p = mock.patch.object(self.mod, "git", slow)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(go.set)
+        return inside, go
+
+    def background(self, name, args, caller):
+        out = {}
+
+        def run():
             try:
-                self.assertTrue(inside.wait(5))
-                d = self.call("git.graph.get", {"session": "a"})
-                r = self.call("git.push", {"session": "a", "branch": "main", "head": d["head"], "to": d["push_to"],
-                                           "url": d["push_url"]})
-                self.assertEqual(r["dest"], "main")
-            finally:
-                go.set()
-                t.join(10)
-            self.assertEqual(out["r"]["remotes"], ["origin"])
-            e = self.err("git.fetch", {"session": "a"}, S)   # a session: one fetch a minute
-            self.assertEqual(e.code, "conflict")
-            self.assertEqual(self.call("git.fetch", {"session": "a"})["remotes"], ["origin"])   # you: whenever
+                out["r"] = self.call(name, args, caller)
+            except registry.CmdError as e:
+                out["e"] = e
+        t = threading.Thread(target=run)
+        t.start()
+        return t, out
+
+    def test_one_push_fetch_or_pull_at_a_time_and_a_session_fetches_once_a_minute(self):
+        """Second review: a session's fetch overlapped your own push, fetch or pull (two fetch --prune racing); its
+        rate limit was per folder (cd sub/: a new window) and a refused attempt used up the minute."""
+        inside, go = self.slowed("push")
+        d = self.call("git.graph.get", {"session": "a"})
+        t, out = self.background("git.push", {"session": "a", "branch": "main", "head": d["head"],
+                                              "to": d["push_to"], "url": d["push_url"]}, U)
+        self.assertTrue(inside.wait(5))
+        e = self.err("git.fetch", {"session": "a"}, S)   # your push is running: refused, and not counted
+        self.assertIn("already running", e.message)
+        go.set()
+        t.join(10)
+        self.assertEqual(out["r"]["dest"], "main")
+        sub = os.path.join(self.repo, "sub")
+        os.mkdir(sub)
+        self.assertEqual(self.call("git.fetch", {"session": "a"}, S)["remotes"], ["origin"])
+        with self.store.lock:
+            self.store.sessions["b"]["cwd"] = sub      # another session, another folder of the same repository
+        self.assertEqual(self.err("git.fetch", {"session": "b"}, registry.Caller("session", "b")).code, "conflict")
+
+    def test_a_session_never_takes_your_last_git_view(self):
+        """Second review: a session's slow graphs took all 3 of the plugin's git views; your Push got "3 git views
+        are still being read"."""
+        inside, go = self.slowed("log")
+        runs = [self.background("git.graph.get", {"session": "a"}, S) for _ in range(2)]
+        self.assertTrue(inside.wait(5))
+        self.assertTrue(PluginCmdCase.wait(lambda: self.mod_busy_others() == 2))
+        e = self.err("git.graph.get", {"session": "a"}, S)   # a third for anyone but you: refused
+        self.assertEqual(e.code, "unavailable")
+        self.assertEqual(self.call("git.ahead.get", {"session": "a"})["branch"], "main")   # yours still runs
+        go.set()
+        for t, _ in runs:
+            t.join(10)
+
+    def mod_busy_others(self):
+        # the plugin's own count of the git views others hold (a closure: read through the route function's cells)
+        fn = self.host.routes[("git", "GET", "graph")]
+        for c in fn.__closure__ or ():
+            v = c.cell_contents
+            if isinstance(v, list) and len(v) == 1 and isinstance(v[0], int):
+                return v[0]
+        return None
 
 
 class TestDocCommands(BuiltinCase):
@@ -528,6 +604,23 @@ class TestOverleafCommands(BuiltinCase):
         self.assertTrue(r["ok"], r)
         self.assertEqual(git("log", "-1", "--format=%s", "main", cwd=bare), "Edit")
         self.assertTrue(self.call("overleaf.pull", {"session": "a"})["ok"])
+
+
+@unittest.skipUnless(shutil.which("git"), "git not installed")
+class TestOverleafFilters(BuiltinCase):
+    def test_a_sessions_status_runs_no_filter_of_the_repository(self):
+        """Second review: overleaf.get ran `git status`, and so a clean filter the repository's own config names, for
+        any caller: a session could have the daemon run a command of its choosing."""
+        marker = os.path.join(TMP, f"filter-ran-{os.getpid()}-{id(self)}")
+        git("config", "filter.x.clean", f"sh -c 'touch {marker}; cat'", cwd=self.repo)
+        with open(os.path.join(self.repo, ".gitattributes"), "w") as f:
+            f.write("*.txt filter=x\n")
+        with open(os.path.join(self.repo, "a.txt"), "a") as f:
+            f.write("more\n")
+        st = self.call("overleaf.get", {"session": "a"}, S)
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual((st["dirty"], st["dirty_count"]), (None, None))   # unknown, not "clean"
+        self.assertIsNotNone(self.call("overleaf.get", {"session": "a"})["dirty_count"])   # you: as before
 
 
 class TestShareCommand(BuiltinCase):

@@ -586,6 +586,7 @@ def setup(grovy):
     # route slots (shared by all plugins) until it ends, even after the page has given up on it. At most BUSY_MAX of
     # them run at once, so repeated taps can't take every slot from resolve and the user's own plugins.
     busy = threading.BoundedSemaphore(BUSY_MAX)
+    others, others_lock = [0], threading.Lock()   # how many of `busy` callers other than the user hold
 
     def answer(fn, heavy=False):
         def run(request):
@@ -594,8 +595,15 @@ def setup(grovy):
             WHO.user = getattr(getattr(request, "caller", None), "is_user", True)
             if not isinstance(args, dict):
                 return 400, {"error": "expected a JSON object"}
-            if heavy and not busy.acquire(blocking=False):
-                return 503, {"error": f"git: {BUSY_MAX} git views are still being read: try again in a moment"}
+            other = heavy and not WHO.user
+            if heavy:   # anyone but the user holds at most BUSY_MAX - 1 of them: the phone always has one
+                with others_lock:
+                    if other and others[0] >= BUSY_MAX - 1:
+                        return 503, {"error": f"git: {BUSY_MAX - 1} git views are still being read for others: "
+                                              "try again in a moment"}
+                    if not busy.acquire(blocking=False):
+                        return 503, {"error": f"git: {BUSY_MAX} git views are still being read: try again in a moment"}
+                    others[0] += other
             try:
                 try:
                     cwd = repo(args.get("session"))
@@ -610,7 +618,9 @@ def setup(grovy):
                 return e.status, {"error": f"git: {e}"}
             finally:
                 if heavy:
-                    busy.release()
+                    with others_lock:
+                        others[0] -= other
+                        busy.release()
         return run
 
     @grovy.route("POST", "resolve")
@@ -736,7 +746,7 @@ def setup(grovy):
 
     # Two taps, or two pages, must not push, fetch or pull at once.
     push_lock = threading.Lock()
-    other_fetch, other_fetch_at, other_fetch_at_lock = threading.Lock(), {}, threading.Lock()
+    other_fetch_at, other_fetch_at_lock = {}, threading.Lock()   # repository -> when someone else's fetch started
 
     @grovy.route("POST", "push")
     @lambda fn: answer(fn, heavy=True)
@@ -774,20 +784,22 @@ def setup(grovy):
     @lambda fn: answer(fn, heavy=True)
     def fetch(cwd, args):
         started = time.monotonic()
-        # The user's Push and Pull come first: a fetch anyone else asks for never takes their lock (one such fetch at
-        # a time, a repository at most every FETCH_EVERY s), so a session fetching in a loop can't make them fail.
+        # One push, fetch or pull at a time (two fetches --prune race on the refs; a pull checks the upstream it was
+        # shown). A fetch anyone but the user asks for: a repository (its common git dir, whichever folder of it)
+        # at most every FETCH_EVERY s, counted from when one actually starts, so a session fetching in a loop rarely
+        # holds the lock when you tap Push or Pull.
         user = getattr(WHO, "user", True)
-        lock = push_lock if user else other_fetch
-        if not user:
-            with other_fetch_at_lock:
-                last = other_fetch_at.get(cwd)
-                if last is not None and time.monotonic() - last < FETCH_EVERY:
-                    raise Conflict(f"fetched {int(time.monotonic() - last)}s ago: fetch again in "
-                                   f"{int(FETCH_EVERY - (time.monotonic() - last)) + 1}s")
-                other_fetch_at[cwd] = time.monotonic()
-        if not lock.acquire(blocking=False):
+        key = None if user else os.path.realpath(os.path.join(cwd, git(cwd, "rev-parse", "--git-common-dir").strip()))
+        if not push_lock.acquire(blocking=False):
             raise GitError("a push, fetch or pull is already running")
         try:
+            if key is not None:
+                with other_fetch_at_lock:
+                    last = other_fetch_at.get(key)
+                    if last is not None and time.monotonic() - last < FETCH_EVERY:
+                        raise Conflict(f"fetched {int(time.monotonic() - last)}s ago: fetch again in "
+                                       f"{int(FETCH_EVERY - (time.monotonic() - last)) + 1}s")
+                    other_fetch_at[key] = time.monotonic()
             names = fetch_remotes(cwd, head(cwd)[1])
             if not names:
                 raise BadRequest("this repository has no remote to fetch from")
@@ -804,7 +816,7 @@ def setup(grovy):
                     timeout=max(1, PUSH_TIMEOUT - (time.monotonic() - started)), prefix=SYNC_GIT, env=_push_env(),
                     limit=64 * 1024)
         finally:
-            lock.release()
+            push_lock.release()
         return {"ok": True, "remotes": names}
 
     @grovy.route("POST", "pull")

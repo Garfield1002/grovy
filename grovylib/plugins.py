@@ -44,6 +44,7 @@ CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "pro
                         "promise", "watch"})
 # A route's (status, value) answer from a command function: the error code each status becomes.
 STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
+GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
 DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "handles", "depends", "caller_independent",
                "columns", "positional", "files", "volatile", "every"}
 
@@ -588,8 +589,9 @@ class Plugins:
         """A slot for a run: key None is the user's (any free slot), else another caller's (not the USER_RESERVED
         ones, and at most OTHER_PER_CALLER for that caller). An error message, or None once taken."""
         with self.slot_lock:
+            # grovy itself (a watch's recompute) isn't capped per caller: its own pool bounds it (objects.POOL)
             if key is not None and (self.others >= ROUTES_RUNNING - USER_RESERVED
-                                    or self.per_caller.get(key, 0) >= OTHER_PER_CALLER):
+                                    or (key != GROVY_KEY and self.per_caller.get(key, 0) >= OTHER_PER_CALLER)):
                 return (f"too many plugin requests of this caller are still running (at most {OTHER_PER_CALLER}, and "
                         f"{USER_RESERVED} are kept for the phone)")
             if not self.running.acquire(blocking=False):
