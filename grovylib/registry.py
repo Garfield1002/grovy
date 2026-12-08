@@ -372,7 +372,7 @@ class Registry:
         return difflib.get_close_matches(name, self.names(), n=n, cutoff=0.5)
 
     # ------------------------------------------------------------ calling
-    def call(self, store, name, args, caller, info=None, ask=True):
+    def call(self, store, name, args, caller, info=None, ask=True, no_ask=None):
         """Validate and run one command. Returns its JSON result; raises CmdError. `info` (a dict), if given, gets
         the validated arguments ("args") and the resolved resources ("resources"): what a watch keys and re-checks on.
         ask=False (a watch: recomputed again and again, nobody to wait): a grant saying ask refuses at once."""
@@ -395,7 +395,7 @@ class Registry:
                         no_ask="but it makes a handle that is checked again on every use: it needs a grant that allows it")
         else:
             self._clear(store, caller, name, resources, c, c.args, ask=ask,
-                        no_ask="and a watch can't ask: it needs a grant that allows it")
+                        no_ask=no_ask or "and a watch can't ask: it needs a grant that allows it")
         try:
             res = cmd.fn(c)
         except CmdError:

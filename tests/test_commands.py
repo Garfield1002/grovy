@@ -266,7 +266,7 @@ class TestCoreCommands(StoreCase):
 
     def test_core_names_use_approved_verbs(self):
         nouns = {"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
-                 "theme", "model", "rule", "stream", "grovy", "command", "ask"}
+                 "theme", "model", "rule", "stream", "grovy", "command", "ask", "notification"}
         for name in self.store.registry.names():
             noun, verb = name.split(".", 1)[0], name.rsplit(".", 1)[1]
             self.assertIn(verb, registry.VERBS, name)

@@ -183,7 +183,7 @@ def _fn(store, spec, key, cmd_name):
         c = store.registry.get(cmd_name)
         returns = getattr(c, "returns", None) if c is not None else None
     try:
-        return fns.compile_fn(spec[key], returns, path=key)
+        return fns.compile_fn(spec[key], returns if returns is not None else {}, path=key)
     except fns.FnError as e:
         raise CmdError("invalid", f"watch: {e}", {"errors": e.errors} if e.errors else None)
 

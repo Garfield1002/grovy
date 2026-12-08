@@ -408,6 +408,8 @@ def build(reg):
     reg.define("command.get", command_get, {"type": "object", "required": ["name"], "properties": {
                    "name": {"type": "string", "maxLength": 128}}},
                read=True, caller_independent=True, doc="One command's description and argument schema.")
+    from . import rules   # (rule.*: grovylib/rules.py)
+    rules.define(reg)
     return reg
 
 

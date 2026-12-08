@@ -31,7 +31,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, terminal, tls, tmuxctl, update, watches
+from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, rules, terminal, tls, tmuxctl, update, watches
 from grovylib.store import Store
 
 
@@ -1642,6 +1642,15 @@ def serve(bind, port):
 
     threading.Thread(target=load_plugins, name="grovy-plugin-load", daemon=True).start()
 
+    def start_rules():   # (after reconcile: a rule whose creating session is gone is disabled, not run)
+        try:
+            st.rules = rules.Rules(st)
+            st.rules.start()
+        except Exception as e:   # the daemon runs without rules rather than not at all
+            print(f"grovyd: rules failed to start: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=start_rules, name="grovy-rules-start", daemon=True).start()
+
     def loop():
         while True:
             time.sleep(RECONCILE_EVERY)
@@ -1683,6 +1692,8 @@ def serve(bind, port):
     finally:
         httpd.stopping = True
         st.refuse_asks()   # consent never survives a restart: whoever waits is told no
+        if st.rules is not None:
+            st.rules.stop()
         st.socks.close_all()
         sock.server_close()
         try:

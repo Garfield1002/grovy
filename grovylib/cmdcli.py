@@ -31,7 +31,7 @@ def _fail(e, as_json):
 BOOL_WORDS = {"true": True, "yes": True, "1": True, "on": True, "false": False, "no": False, "0": False, "off": False}
 # Nouns grovy itself defines: with grovyd down, `grovy session list` says so; any other unknown word gets argparse's
 # own "invalid choice" (a typo like `grovy kil t1` must not read as "grovyd is down").
-CORE_NOUNS = {"session", "page", "command", "stream"}
+CORE_NOUNS = {"session", "page", "command", "stream", "rule", "notification"}
 
 
 def _prop(props, k):
