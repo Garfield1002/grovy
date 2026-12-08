@@ -31,7 +31,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peercmds, peers, plugins, projects, corecmds, registry, rules, terminal, tls, tmuxctl, update, watches, widgets
+from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peercmds, peers, plugins, projects, corecmds, registry, routecmds, rules, terminal, tls, tmuxctl, update, watches, widgets
 from grovylib.store import Store
 
 
@@ -161,7 +161,7 @@ class SockHandler(socketserver.StreamRequestHandler):
             # The daemon's own facts always: cleanup, update, setup, doctor and `grovy url` need its pid, URL and
             # certificate, whatever the grants say. Only the session list is checked (as session.list).
             st = {"url": self.server.url, "tls": self.server.tls_cert, "claude": shutil.which(claude.claude_cmd()),
-                  "pid": os.getpid()}
+                  "pid": os.getpid(), "start_env": start_env()}
             why = None if caller.is_user else self._gate(store, caller, "session.list", {})
             if why:
                 st["error"] = why
@@ -179,6 +179,11 @@ class SockHandler(socketserver.StreamRequestHandler):
         elif t == "rename":
             why = None if caller.is_user else self._gate(store, caller, "session.rename",
                                                          {"session": msg.get("old"), "name": msg.get("new")})
+            if not why and not caller.is_user and isinstance(msg.get("new"), str) and msg.get("new") != msg.get("old"):
+                try:   # (as session.rename: a name grants.json has rules for is yours to give)
+                    routecmds.section_free(msg["new"], "rename")
+                except registry.CmdError as e:
+                    why = e.message
             code, res = (403, why) if why else store.rename(str(msg.get("old", "")), msg.get("new"))
             self._reply({"ok": res} if code == 200 else {"error": res})
         elif t == "live":
@@ -1115,13 +1120,9 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/projects":
             # each folder with a rough "last worked on" time, so the picker can offer a most-recent sort
             # ?main=1 (asked by a page whose Worktrees extension chooses a worktree after its repo): main checkouts only
+            # (the same as project.list: grovylib/routecmds.py)
             only_main = parse_qs(url.query).get("main") == ["1"]
-            trusted = store.lifecycle.trusted_projects()
-            have = {os.path.realpath(p) for p in trusted}
-            # a worktree is hidden only when its main checkout is listed too (else it is the only way in)
-            return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p)}
-                                                 for p in trusted
-                                                 if not (only_main and projects.main_of_worktree(p) in have)]})
+            return self._send(200, {"projects": routecmds.projects_listing(store, only_main)})
         if path == "/api/projects/new":   # where ⋯ → New project makes them
             return self._send(200, {"dir": newproject.projects_dir()})
         if path == "/api/update":   # is grovy up to date? (extensions/update.js) — from the daily cached check, no network
@@ -1435,11 +1436,7 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/issues":
             return _res(*store.create_issue(body.get("path"), body.get("text"), body.get("ask")))
         if path == "/api/restart":   # the command palette's "Restart grovy": the daemon, from the code on disk
-            why = code_loads()
-            if why:
-                return 409, {"error": "not restarted: the code on disk doesn't load: " + why}
-            restart_in_place(self.server)
-            return 200, {"status": "restarting"}
+            return restart_daemon(self.server)   # (and grovy.restart)
         if path == "/api/report":   # the "report" paint overlay (extensions/report.js): an issue in grovy's own repo
             return _res(*store.report_grovy_issue(body.get("note"), body.get("context"), body.get("ask")))
         m = re.fullmatch(r"/api/issues/([^/]+)/(finish|rebase|discard)", path)
@@ -1579,6 +1576,28 @@ def code_loads():
         return None
     lines = (r.stderr or r.stdout or "").strip().splitlines()
     return lines[-1] if lines else f"exit {r.returncode}"
+
+
+def start_env():
+    """What a session grovyd starts gets from grovyd's own environment (claude's path, GROVY_WIDGETS, GROVY_HOME): the
+    CLI compares its own before `grovy new/resume` go through session.new/resume (cli.check_start_env)."""
+    return {"claude": shutil.which(claude.claude_cmd()), "widgets": core.env("WIDGETS"), "home": core.home_env()}
+
+
+def pid_path():
+    """$STATE/grovyd.pid while grovyd runs: the CLI acts on tmux directly only when no grovyd is running, however the
+    socket's path was spelled (cli._command)."""
+    return os.path.join(core.state_dir(), "grovyd.pid")
+
+
+def restart_daemon(httpd):
+    """Restart grovyd from the code on disk, if it loads: /api/restart and the command grovy.restart (user-only).
+    Returns (status, JSON body)."""
+    why = code_loads()
+    if why:
+        return 409, {"error": "not restarted: the code on disk doesn't load: " + why}
+    restart_in_place(httpd)
+    return 200, {"status": "restarting"}
 
 
 def restart_in_place(httpd, delay=0.5, execv=os.execv):
@@ -1763,10 +1782,16 @@ def serve(bind, port):
     httpd.refresh_index()
     for e in widgets.load()["errors"]:   # reported, never fatal (also in widget.list and grovy help widget)
         print(f"grovyd: widget file {e['file']} not loaded: {e['error']}", file=sys.stderr)
+    st.restart_daemon = lambda: restart_daemon(httpd)   # grovy.restart and login.get (grovylib/routecmds.py)
+    st.login_token = lambda: httpd.token or ""
     url = f"{'https' if httpd.ssl_ctx else 'http'}://{bind}:{port}/"
     sock.url = url
     sock.tls_cert = tls_paths[0] if tls_paths else None
 
+    try:
+        core.atomic_write_json(pid_path(), {"pid": os.getpid()})
+    except OSError as e:
+        print(f"grovyd: can't write {pid_path()}: {e}", file=sys.stderr)
     st.peers = peers.Peers(st)
     st.peers.reload()   # other machines' grovy, from ~/.config/grovy/peers.json (none: nothing changes)
     st.reconcile()
@@ -1840,8 +1865,9 @@ def serve(bind, port):
         st.notifications.flush(2)
         st.socks.close_all()
         sock.server_close()
-        try:
-            os.unlink(sp)
-        except OSError:
-            pass
+        for f in (sp, pid_path()):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
     return 0

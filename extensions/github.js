@@ -679,6 +679,17 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   });
 
   grovy.menu("GitHub", openRepo, {section: "Conversation", sub: "This repository's pull requests"});
+  // The palette's merge, post-review and start-review commands open the pull request's pane: what they need (its head,
+  // your draft's version, the risky files) is what it shows, and its buttons ask before they post. Without a number:
+  // the session's pull requests, or the inbox.
+  const prForm = focus => (a, {form}) => {
+    const ctx = a.repo ? {repo: a.repo} : a.session || grovy.session ? {session: a.session || grovy.session} : null;
+    if (ctx && a.number != null && a.number !== "") return openPR(ctx, a.number, focus ? {focus} : {});
+    return !a.repo && !a.session && grovy.session ? openRepo() : a.repo || a.session ? form() : openInbox();
+  };
+  grovy.interactive("github.pr.merge", prForm("merge"));
+  grovy.interactive("github.draft.send", prForm("review"));
+  grovy.interactive("github.review.start", prForm(null));
   // where "both" with a key: Alt+G works on the home screen and in a session, but not over an open dialog
   grovy.menu("GitHub pull requests", openInbox, {where: "both", section: "Conversation", key: "Alt+G",
     sub: "Waiting on your review, and on your projects"});

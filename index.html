@@ -727,6 +727,16 @@ async function api(path, body) {
   }
   return j;
 }
+// One of grovyd's commands (POST /api/cmd/NAME, its result) for something on this machine. The older route that does
+// the same (the hub forwards it) for another machine's (any of `names` is MACHINE:...), or when grovyd is older than
+// the command: the page reloads at once, grovyd only when restarted. Never another route on a refusal.
+const cmdUnknown = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
+async function cmdOrRoute(name, args, route, body, names = []) {
+  if (names.some(n => machineOf(n))) return api(route, body);
+  try { return (await api("/api/cmd/" + encodeURIComponent(name), args)).result; }
+  catch (e) { if (!cmdUnknown(e)) throw e; }
+  return api(route, body);
+}
 
 // ---------------------------------------------------------------- markdown (subset, DOM-built, no HTML)
 function inline(text) {
@@ -1451,7 +1461,8 @@ function questionNode(p) {
   const send = async (decision, payload) => {
     submit.disabled = skip.disabled = true; card.querySelectorAll(".opt, textarea").forEach(b => b.disabled = true);
     note.textContent = "Sending…";
-    try { await api(`/api/permissions/${encodeURIComponent(p.id)}/decision`, {decision, answers: payload}); note.textContent = "Sent, waiting for Claude…"; waitingNote(note, Date.now()); }
+    try { await cmdOrRoute("permission.answer", {permission: p.id, decision, ...(payload ? {answers: payload} : {})},
+                           `/api/permissions/${encodeURIComponent(p.id)}/decision`, {decision, answers: payload}, [p.id]); note.textContent = "Sent, waiting for Claude…"; waitingNote(note, Date.now()); }
     catch (err) { note.textContent = "Failed: " + err.message; submit.disabled = skip.disabled = false; }
     refresh();
   };
@@ -1497,7 +1508,8 @@ function permNode(p) {
   const allow = h("button", {class: "btn allow"}, "Allow once"), deny = h("button", {class: "btn deny"}, "Deny");
   const decide = async d => {
     allow.disabled = deny.disabled = true; note.textContent = "Sending…";
-    try { await api(`/api/permissions/${encodeURIComponent(p.id)}/decision`, {decision: d}); note.textContent = "Sent, waiting for Claude…"; waitingNote(note, Date.now()); }
+    try { await cmdOrRoute("permission.answer", {permission: p.id, decision: d},
+                           `/api/permissions/${encodeURIComponent(p.id)}/decision`, {decision: d}, [p.id]); note.textContent = "Sent, waiting for Claude…"; waitingNote(note, Date.now()); }
     catch (err) { note.textContent = "Failed: " + err.message; }
     refresh();
   };
@@ -1527,8 +1539,12 @@ function promptNode(p) {
     : p.status === "unconfirmed" && p.typed ? [2, "typed, but Claude never confirmed it: check the terminal", "warn"]
     : PSTATUS[p.status] || [0, p.status, ""];
   const cancel = p.status === "queued" ? h("button", {class: "link", onclick: async () => {
-    try { await api(`/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}); } catch (e) { say(e.message); } refresh(); }}, "cancel") : null;
-  return h("div", {class: "u pending", ctx: () => [...userCtx(p.text), ...(cancel ? [press(cancel, "Cancel sending", null, true)] : [])]}, ...userText(p.text),
+    try { await cmdOrRoute("prompt.cancel", {prompt: p.id}, `/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}, [p.id]); }
+    catch (e) { say(e.message); } refresh(); }}, "cancel") : null;
+  // sent by another session (prompt.send), not by you: said on the message, so it never passes for your words
+  const from = typeof p.from === "string" && p.from ? h("span", {class: "st warn"}, "from " + p.from) : null;
+  return h("div", {class: "u pending", ctx: () => [...userCtx(p.text), ...(cancel ? [press(cancel, "Cancel sending", null, true)] : [])]},
+    ...(from ? [from] : []), ...userText(p.text),
     h("span", {class: "st " + cls}, sent(p.created), ...(n ? [ticks(n)] : []), label, p.error && p.status !== "unconfirmed" ? ": " + p.error : "", cancel));
 }
 // A side question (/btw): off the record — answered from the conversation without changing it. Rendered apart from
@@ -1746,7 +1762,7 @@ function renderGoal(s) {
 }
 async function clearGoal() {
   if (!view) return;
-  try { await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text: "/goal clear"}); }
+  try { await sendPrompt(view, "/goal clear", false); }
   catch (e) { say("Not cleared: " + e.message); }
   refresh();
 }
@@ -2170,7 +2186,7 @@ async function sendNow() {
               "Type anyway", {cancel: "Queue it"});
   $("send").disabled = true;
   try {
-    await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text, force});
+    await sendPrompt(view, text, force);
     box.clearAll(); try { localStorage.removeItem(draftKey()); } catch (e) {} autosize(); $("picker").replaceChildren();
     first = true;   // jump to the bottom to show the outgoing message
   } catch (e) { say("Not sent: " + e.message); }
@@ -2186,7 +2202,7 @@ async function askSide(question) {
   if (!question) return say("Add a question after /btw, e.g. /btw what did we change in auth?");
   $("send").disabled = true;
   try {
-    await api(`/api/sessions/${encodeURIComponent(view)}/side`, {question});
+    await cmdOrRoute("prompt.side.send", {session: view, question}, `/api/sessions/${encodeURIComponent(view)}/side`, {question}, [view]);
     input.value = ""; try { localStorage.removeItem(draftKey()); } catch (e) {} autosize(); $("picker").replaceChildren();
     first = true;
   } catch (e) { say("Not asked: " + e.message); }
@@ -2195,6 +2211,9 @@ async function askSide(question) {
   refresh();
 }
 
+// prompt.send (the older route for another machine's session). force: "type anyway", just confirmed on this screen
+const sendPrompt = (name, text, force) => cmdOrRoute("prompt.send", {session: name, text, ...(force ? {force: true} : {})},
+  `/api/sessions/${encodeURIComponent(name)}/prompts`, {text, force: !!force}, [name]);
 async function interrupt() {
   if (!view) return;
   const dialog = cur && cur.state === "needs_input";   // dismissing a terminal dialog, not stopping a turn
@@ -2203,7 +2222,8 @@ async function interrupt() {
       : "Interrupt Claude? (Same as pressing Esc in the terminal.)",
     dialog ? "Dismiss" : "Interrupt", {danger: true});
   if (!ok) return;
-  try { await api(`/api/sessions/${encodeURIComponent(view)}/interrupt`, {}); } catch (e) { say(e.message); }
+  try { await cmdOrRoute("session.cancel", {session: view}, `/api/sessions/${encodeURIComponent(view)}/interrupt`, {}, [view]); }
+  catch (e) { say(e.message); }
   refresh();
 }
 
@@ -2414,7 +2434,7 @@ function sessionCmds(name, s) {
     pinCmd(name, s),
     {label: "Rename", section: S, run: () => runCommand("session.rename", sess)},
     (s.state !== "exited" && s.outdated) && {label: "Update session", section: S,
-      sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
+      sub: "Restart Claude with the latest grovy, same conversation", run: () => runCommand("session.restart", sess)},
     ...(s.state === "exited"
       ? [{label: "Resume session", section: S, cmd: "session.resume", args: sess},
          {label: "Remove from list", section: S, danger: true, cmd: "session.remove", args: sess, ok: "Remove",
@@ -2465,7 +2485,7 @@ function newMenu() {   // one tap when there's a single way to start something, 
 }
 async function loginSheet() {   // the link `grovy url` prints, for the address this page was opened on
   let tok;
-  try { tok = (await api("/api/login-link", {})).token; } catch (e) { closeSheet(); return say(e.message); }
+  try { tok = (await cmdOrRoute("login.get", {}, "/api/login-link", {})).token; } catch (e) { closeSheet(); return say(e.message); }
   const link = location.origin + "/" + (tok ? "?token=" + encodeURIComponent(tok) : "");
   const copy = h("button", {class: "btn allow", onclick: () => copyText(link, copy)}, "Copy");
   openSheet(h("h2", {}, "Login link"),
@@ -2488,7 +2508,7 @@ function themeSheet() {
   const cur = themeInfo.themes.includes(themeInfo.theme) ? themeInfo.theme : null;
   const pick = async name => {
     if (name === cur) return closeSheet();
-    try { await api("/api/theme", {theme: name}); location.reload(); }
+    try { await cmdOrRoute("theme.set", {theme: name}, "/api/theme", {theme: name}); location.reload(); }
     catch (e) { say("Couldn't change it: " + e.message); }
   };
   openSheet(h("h2", {}, "Theme"),
@@ -2506,7 +2526,7 @@ async function modelSheet() {
   try { info = await api("/api/model"); } catch (e) { return say(e.message); }
   const cur = info.model || null;
   const save = async model => {
-    try { await api("/api/model", {model}); modelSheet(); }   // drawn again, with the choice marked
+    try { await cmdOrRoute("model.set", {model}, "/api/model", {model}); modelSheet(); }   // drawn again, with the choice marked
     catch (e) { say("Couldn't change it: " + e.message); }
   };
   const known = info.choices.some(c => c.id === cur);
@@ -2534,7 +2554,8 @@ function extensionsSheet() {   // the switches save at once (for every device); 
     box.disabled = inCode;
     box.onchange = async () => {
       box.disabled = true;
-      try { savedOff = new Set((await api("/api/extensions", {name: x.name, on: box.checked})).off); }
+      try { savedOff = new Set((await cmdOrRoute("extension.set", {name: x.name, on: box.checked}, "/api/extensions",
+                                                    {name: x.name, on: box.checked})).off); }
       catch (e) { box.checked = !box.checked; say("Couldn't change it: " + e.message); }
       box.disabled = false; pending();
     };
@@ -2550,7 +2571,8 @@ $("gear").onclick = $("sgear").onclick = settingsSheet;
 $("find").onclick = $("sfind").onclick = () => palette();
 async function updateSession(name) {   // the server decides whether it's safe; forcing is a separate, explicit tap
   if (!await ask(`Update "${name}"? Claude restarts with the latest grovy and resumes the same conversation.`, "Update")) return;
-  const post = force => api(`/api/sessions/${encodeURIComponent(name)}/restart`, {force});
+  const post = force => cmdOrRoute("session.restart", {session: name, ...(force ? {force: true} : {})},
+    `/api/sessions/${encodeURIComponent(name)}/restart`, {force}, [name]);   // (session.restart)
   try { await post(false); }
   catch (e) {
     if (!/^not now: /.test(e.message)) return say(e.message);
@@ -2671,7 +2693,7 @@ const restartCmd = () => ({label: "Restart grovy", section: "grovy", sub: "Reloa
 async function restartDaemon() {
   closeSheet();
   if (!await ask("Restart grovy's daemon with the code on disk?\nSessions keep running; the page reconnects in a moment.", "Restart")) return;
-  try { await api("/api/restart", {}); } catch (e) { return say(e.message); }
+  try { await cmdOrRoute("grovy.restart", {}, "/api/restart", {}); } catch (e) { return say(e.message); }
   const t0 = Date.now();
   while (Date.now() - t0 < 30000) {   // the old daemon answers for ~0.5s more: wait for it to go, then for the new one
     await new Promise(r => setTimeout(r, 700));
@@ -3046,6 +3068,8 @@ function cmdForm(desc, bound = {}, machine = null) {
 // grovy's own forms for its commands (an extension's grovy.interactive takes precedence).
 const BUILTIN_FORMS = {
   "session.rename": (a, {form}) => a.session || view ? renameSheet(a.session || view) : form(),
+  // Update session: asks, then the server decides whether it's safe; "update anyway" is a second, explicit tap
+  "session.restart": (a, {form}) => a.session || view ? updateSession(a.session || view) : form(),
 };
 
 // Pins are grovyd's (session.set; each session in the list says `pinned`), so every device shows the same ones.
@@ -3079,6 +3103,8 @@ async function migratePins() {
   refresh(); refreshSide(true);
 }
 
+// session.new for this machine's; the older route (with MACHINE:NAME, the hub forwards it) for another machine's
+const newSessionCmd = body => cmdOrRoute("session.new", body, "/api/sessions", body, [body.name]);
 async function newSession(state = {}) {
   let folders = [], taken = new Set(), machines = [], host = "";
   const machine = state.machine || null;   // null: this machine; else a peer's name (its sessions are "pc:NAME")
@@ -3147,7 +3173,7 @@ async function newSession(state = {}) {
   name.oninput = () => { delete name.dataset.auto; valid(); };
   go_.onclick = async () => {
     go_.disabled = true; note.textContent = "Starting Claude…";
-    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(model.value ? {model: model.value} : {})});
+    try { await newSessionCmd({name: full(name.value), path: picked, ask: ask.checked, ...(model.value ? {model: model.value} : {})});
           closeSheet(); go("#/s/" + full(name.value)); }
     catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
   };
@@ -3174,7 +3200,7 @@ async function newSession(state = {}) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(nm.value)) return fail("Name: letters, digits, - and _ only.");
       if (taken.has(nm.value)) return fail(`A session named "${nm.value}" already exists: pick another name.`);
       msg.className = "note"; msg.textContent = fork ? "Forking…" : "Starting Claude…";
-      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
+      try { await newSessionCmd({name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
       catch (e) { fail(e.message); }
     };
     const inCcs = c.open_in && c.open_in.startsWith("grovy:"), inTerm = c.open_in === "terminal";
@@ -3726,7 +3752,7 @@ window.grovy = Object.freeze({
     if (!view) throw new Error("grovy.send: no session is open");
     const t = sendHooks(String(text));
     if (t == null) return false;
-    await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text: t, force: false});
+    await sendPrompt(view, t, false);
     refresh();
     return true;
   },

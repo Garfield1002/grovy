@@ -1621,7 +1621,9 @@ apart while both exist.
   `destructive`, `user_only`, CLI `positional` arguments and table `columns`. Core verbs come from a fixed list
   (`registry.VERBS`; a test checks every core command). Commands so far: `session.list/get/stop/resume/rename/set/remove`,
   `page.list/get/new/remove`, `command.list/get`, `ask.list/answer` (user-only), `stream.*`, `notification.list`,
-  `rule.new/list/get/set/remove` (see "twig in grovy"), `plugin.list`, `widget.list/get` (see "Widgets"), and the plugins' own (below: `git.*`,
+  `rule.new/list/get/set/remove` (see "twig in grovy"), `plugin.list`, `widget.list/get` (see "Widgets"), what the
+  older routes do (phase 7c, below: `prompt.*`, `permission.*`, `session.new/restart/cancel/history.get`,
+  `model/theme/extension.*`, `project.*`, `issue.*`, `grovy.*`, `login.get`), and the plugins' own (below: `git.*`,
   `github.*`, ...).
 * **Arguments** are one JSON object, checked by a small validator of a JSON Schema subset (`grovylib/schema.py`:
   types, enum/const, properties/required/additionalProperties, items/prefixItems, lengths, bounds, default, and only
@@ -1696,7 +1698,14 @@ apart while both exist.
   session's own, given at `grovy new --allow/--ask/--deny/--strict` (before or after NAME PATH, up to the first `--`
   as typed, read from the raw command line since argparse drops a `--` right after PATH; everything after `--` is
   claude's, so a claude option whose value is "--deny" belongs there) and kept in sessions.json for its resumes. Any source with `"defaults": false` (`--strict`) drops the
-  allow-all, so what no rule matches is denied. Per resource deny > ask > allow > unmatched (deny); a call naming
+  allow-all, so what no rule matches is denied. **A session's own grants only narrow** (`grants.Narrow`, since the
+  phase 7c review): they decide among themselves (unmatched: allow, or deny with `"defaults": false`) and count only
+  where stricter than grants.json and the defaults, so a session's own `allow` never re-allows what a strict
+  grants.json leaves out. They may be a list of such layers (a session started by another carries its starter's
+  own too: `grants.layers`). The built-in defaults also **ask** before `prompt.send`, `prompt.side.send`,
+  `prompt.cancel`, `session.cancel` and `session.restart` aimed at another session than the caller's (a condition,
+  `grants.OTHER_SESSION`; `local` callers are outside every session, so they ask too); a grants.json `allow` can't
+  loosen that (ask beats allow), only `"defaults": false` with its own rules. Per resource deny > ask > allow > unmatched (deny); a call naming
   several: any deny denies, any ask asks once listing them all; a call naming none is matched by rules without a
   resource only. grants.json binds every caller but the user, your terminal's `local` included. A grants.json that
   can't be read, or holds a bad rule, denies every call but the user's, saying why
@@ -1746,8 +1755,10 @@ apart while both exist.
   `$STATE/token` and log in over HTTP, edit sessions.json or grants.json, or spoof another session's hooks from a
   process it starts outside its pane. A process that escapes its pane (`tmux new -d`, `systemd-run --user`, cron)
   counts as `local`, not as its session, so that session's own deny rules don't bind it (grants.json's top-level ones
-  do). The older CLI verbs `grovy new/kill/resume/forget` act on tmux and sessions.json directly and skip grants
-  (they become commands in phase 7), and `grovy new` run inside a `--strict` session starts an unrestricted one. These
+  do). The older CLI verbs `grovy new/kill/resume/rename/forget` run the commands (phase 7c), but act on tmux and
+  sessions.json directly when grovyd isn't running (or a session can make it look so by pointing `GROVY_STATE_DIR`
+  elsewhere), and a `--strict` session that is allowed `session.new` can still start an unrestricted one (the
+  new session's grants are what the call gives: delegation, handing on at most what you have, comes later). These
   rules stop accidents and prompt injection going through grovy's commands, not code running as you (Claude Code's
   own permission prompts are that boundary). A container that mounts only the session's own socket (tups, later)
   enforces them.
@@ -1781,8 +1792,19 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   command, says an error, then `done(result)` and a refresh. Bound so far: *Pin/Unpin session* (`session.set`), *Stop
   session* (`session.stop`), *Resume session* and the Resume button (`session.resume`), *Remove from list* and the ✕ on
   an ended card (`session.remove`), *Rename* (`session.rename`, through its own form, below), a page's *Delete*
-  (`page.remove`). *Update session* (restart, with its "update anyway" step) and the rest stay hand-written until they
-  are commands. Labels, sections and confirmations are as before.
+  (`page.remove`), and since phase 7c *Update session* (`session.restart` through grovy's own form, `BUILTIN_FORMS`:
+  its "update anyway" step stays a second, explicit yes that sends `force`), the composer's Send and `/goal clear`
+  and `grovy.send` (`prompt.send`), `/btw` (`prompt.side.send`), Interrupt (`session.cancel`), a queued message's
+  cancel (`prompt.cancel`), a permission's or question's answer (`permission.answer`), New session
+  (`session.new`), ⚙ → Model, Theme, Extensions, Login link (`model.set`, `theme.set`, `extension.set`,
+  `login.get`), Restart grovy (`grovy.restart`), and in the extensions New issue / Finish issue (`issue.*`), New
+  project (`project.*`), Report (`grovy.report.new`), Check now (`grovy.update.get {check}`) and a worktree's
+  sessions stopped before it goes (`session.stop`). These use `cmdOrRoute(name, args, route, body, names)` (next to
+  `api()`; each extension has its own few lines doing the same): the command, or the older route for another
+  machine's session, prompt or permission (a `MACHINE:` name) and when grovyd answers that it has no such command (a
+  page newer than its daemon: the page reloads at once, grovyd only when restarted). A refusal or any other error is
+  never retried on the route. Labels, sections and confirmations are as before. Reads (history, the project and
+  conversation lists, model and theme info) stay on their GET routes in the page.
 * **Other machines.** A binding on a `pc:` session or page calls the command, which the hub forwards (see "Commands
   on other machines"). When that machine's grovy is older (`not_found` with `data.older`), or the hub is older than
   the page (`unavailable` "aren't supported yet"), `callCmd` uses the older route that does the same (`PEER_ROUTES`:
@@ -1837,8 +1859,8 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   history (logged, replayed after a restart, scrolled back to), which a watch's value isn't. That needs a page-side
   watch multiplexer first.
 
-**Limitations (phases 1–6).** The older routes and CLI verbs are not yet aliases of the
-commands (they call the same Store methods); `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the socket takes up
+**Limitations (phases 1–7).** The older routes stay beside the commands, calling the
+same Store methods (and helpers: `routecmds.projects_listing`, `grovyd.restart_daemon`), not the dispatcher; `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the socket takes up
 to the page limit. Plugins' older routes and `grovy x` aren't commands (their commands are, below), so grants can't
 name those; live cards aren't commands yet. No UI for grants yet (the file, or `grovy new` flags); the New session
 sheet gives none.
@@ -1953,9 +1975,62 @@ so plugin commands loaded (or gone) since the last one show at once, and a daemo
 same name immediately. A schema type list that allows text (`["integer", "string"]`) is a text field. The page and the
 daemon refuse the same nouns for page and plugin commands (`CORE_NOUNS`, kept equal by a test). Limitation: some
 user-only plugin commands need values only their own pane shows (a head SHA, a draft `version`, a `confirm` token:
-`git.push/pull`, `github.pr.merge`, `github.draft.send`, `github.review.start`, `worktrees.remove`); their generated
-palette forms can be filled in by hand but aren't useful yet. The fix, the plugins registering `grovy.interactive`
-forms that open their own sheets, is left for phase 7.
+`git.push/pull`, `github.pr.merge`, `github.draft.send`, `github.review.start`, `worktrees.remove`). Since phase 7c
+their extensions register `grovy.interactive` forms that open their own pane (see below), so the palette's entries
+for them open where those values are shown.
+
+### The rest (phase 7c)
+
+What the older HTTP routes do, as commands (`grovylib/routecmds.py`, defined by `corecmds.build`), each wrapping the
+Store method (or helper) its route calls; the routes stay. **Yours alone** (`user_only`, so never a session, a
+`local` caller, a plugin or a rule, whatever grants.json says) is what is a consent or a decision of yours:
+
+| command | what | who |
+|---|---|---|
+| `prompt.send {session, text, force?}` | type a message (queued until a hook says idle); one a session sends carries `from` ("session t1"), shown on the phone with it while queued | anyone the grants allow (another session's: asks first by default); `force` ("type anyway") yours alone: `user_only_args` refuses it for anyone else before any grant or ask (`prompt.force` is in `grants.NEVER`), and the consent is gone once the call returns (`enqueue` resets it) |
+| `prompt.cancel {prompt}`, `prompt.side.send {session, question}` | take back a queued message (`grovy:prompt`, which names its session too: `DomainType.also`); a side question (/btw) | anyone; another session's asks first by default |
+| `session.new {name, path, ask, resume, fork, model, args, grants}` | start a session | anyone; from the phone only a folder Claude trusts (it can't answer the trust question). Anyone else never hands on more than it has: a folder Claude trusts or inside its own (the folder grovy started the session in, sessions.json, never the cwd its hooks report since; a rule's creator's; a local caller's cwd; never `/` or your home folder as that base); of claude's `args` only `--model` and `--effort` (`CLAUDE_ARGS_OK`; a permission mode, `--settings`, `--add-dir`, `--resume`, ... are the phone's); no `resume`/`fork`; `grants` only ask/deny (allow only with `"defaults": false`); never a name grants.json has a `sessions` section for (`section_free`; refused too when grants.json can't be read); and the new session carries, as narrowing layers, its starter's own grants, grants.json's sections for the starter (under all its names), and a reused name's. The name of a stopped session is reused as `grovy new` always did (`Store.create(reuse=)`; the phone's still refuses it), but by anyone else only when its remembered claude flags are ones anyone may give (`stored_args_ok`: `CLAUDE_ARGS_OK` and `--permission-mode default`) and no issue, pin or rule hangs on it |
+| `session.restart {session, force?}` | ⋯ → Update session; `conflict` "not now: ..." while something would be cut off | anyone (another session's asks first by default); `force` is your second tap on the phone only (`user_only_args`) |
+| `session.cancel {session}` | Interrupt (Esc): `cancel` is the approved verb nearest "interrupt" (what is cancelled is the current turn; the session runs on) | anyone |
+| `session.resume {session, fresh?}` | gains `fresh` (a new conversation, `grovy resume --fresh`) | anyone, but a session remembered with claude flags only you give (`stored_args_ok`) is resumed by you only |
+| `session.rename` | (phase 1) | anyone else never into a name grants.json has a section for (the older socket `rename` too) |
+| `session.history.get`, `permission.list` (read) | older events / search; waiting requests | the full view (you, the session itself), as `session.get`: another caller is refused the history and sees no permission of another session's |
+| `permission.answer {permission, decision, answers?}` | answer a permission or question | yours alone (and `grants.NEVER`) |
+| `model.get/set`, `theme.get/set`, `extension.list/set` | ⚙ settings | reads anyone; sets yours alone (an extension may be what shows you an ask) |
+| `project.list`, `project.conversation.list`, `project.new/start/remove` | trusted folders; past conversations; New project | the list anyone; the rest yours alone (`start` answers the trust question; `new` gives the token the others need) |
+| `issue.get`, `issue.new/finish/set/remove` | an issue's status; New issue, Finish (fast-forward your branch to the commit you reviewed), rebase (`issue.set {rebase: true}`: no approved verb fits), Discard | status you and the issue's own session; the rest yours alone (git runs in grovyd with the repository's hooks, outside Claude Code's prompts) |
+| `grovy.report.new`, `grovy.restart`, `grovy.update.get {check?}`, `login.get` | Report; Restart grovy (`store.restart_daemon`, set by `serve`); update status (`check`: ask GitHub now, the phone's only); the login token (`store.login_token`) | yours alone, but `grovy.update.get` without `check` |
+
+**The older CLI verbs** (`cli._command`): `grovy kill/resume/rename/forget/new` send `session.stop/resume/rename/remove/
+new` over the socket (the session's own inside a session), so grants and who is calling apply as for `grovy session
+stop`. They act directly (tmux, sessions.json, as before) only when nothing listens on grovyd's socket
+(`FileNotFoundError`/`ConnectionRefusedError`) **and** no grovyd runs (`$STATE/grovyd.pid`, written by `serve` and
+removed when it stops, names no live `serve` process: found through the state folder itself, so another spelling of
+its path, which moves a long path's socket, can't pass for "down"), or when grovyd is older than the command
+(`not_found` "no command", or an answer from before commands; a grovyd from before the pidfile can't be told apart
+from none). A refusal, a timeout, a connection closed without an answer (it may have run: never twice) or any other
+error is said and nothing is done, but for `grovy kill`: when grovyd gives no answer in 30 s and then none to a
+quick `status` either (wedged, not merely slow: an ask on the phone keeps `status` answering), it kills directly,
+with a note. `grovy new/resume` through grovyd start Claude with
+grovyd's environment, so they first compare which `claude` (GROVY_CLAUDE, PATH), GROVY_WIDGETS and GROVY_HOME with
+grovyd's (`status` → `start_env`; paths compared as the files they name, so a symlinked claude or `~` is the same)
+and refuse, saying which, when they differ. Their output is
+as before (`killed NAME`, `resumed ...`, `renamed A -> B`, `forget` silent off a terminal, `started NAME ...`);
+`grovy ls` is unchanged (it reads `status`, plain columns byte for byte). `grovy new` sends the folder made absolute
+where it ran; `grovy forget` now refuses an issue's session, as the phone does. With grovyd up, `grovy new` from a
+terminal gives claude only `--model`/`--effort` (other flags: start it from the phone, or with grovyd stopped).
+
+A session named `self`: from the phone (no session of its own) `self` names it literally when it exists.
+
+**Interactive forms** (phase 4's `grovy.interactive`), so the palette's entry opens where the values are: `git.push`
+and `git.pull` open the Git sheet (its Push / Pull buttons ask, then send the head and target it shows),
+`github.pr.merge` / `draft.send` / `review.start` the pull request's pane (scrolled to the merge or review box;
+without a number, the session's pull requests or the inbox), `worktrees.remove` its confirmation (which runs `check`
+and sends the `confirm`/`seen` it showed), `issue.finish/set/remove` the Finish issue sheet, `issue.new` New issue,
+`project.*` New project.
+
+**Live cards** stay as they are (see "The page layer"): moving them onto watches still needs a page-side watch
+multiplexer.
 
 ### Commands on other machines (phase 7a)
 

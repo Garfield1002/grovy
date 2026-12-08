@@ -202,6 +202,10 @@ button.gref { cursor:pointer; background:none; }
   });
 
   grovy.menu("Git", () => showGraph(grovy.session), {sub: "Branches and recent commits", section: "Conversation"});
+  // The palette's git.push and git.pull open the graph: their arguments (the head, where it goes) are what it shows,
+  // and its Push / Pull buttons ask before they run
+  for (const name of ["git.push", "git.pull"])
+    grovy.interactive(name, (a, {form}) => a.session || grovy.session ? showGraph(a.session || grovy.session) : form());
 
   // ---- on a wide screen, a chip in the top bar: how HEAD relates to origin/HEAD (origin's default branch), as of the
   // last fetch: "↑3 ↓1 origin/main", "= origin/main". Asked when a session opens, at each new Stop (Claude may have

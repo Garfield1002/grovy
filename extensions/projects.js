@@ -7,6 +7,12 @@
 // /api/projects/new). To turn it off: grovy.disable("projects") in custom.js.
 grovy.extension("projects", grovy => {
   const {h} = grovy;
+  // grovy's commands (project.new/start/remove, yours alone); the older route for a grovyd older than them
+  const noCmd = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
+  async function run(cmd, args, path) {
+    try { return await grovy.call(cmd, args); } catch (e) { if (!noCmd(e)) throw e; }
+    return grovy.api(path, args);
+  }
   grovy.css(`
 .np-kind { display:flex; gap:8px; margin:0 0 14px; }
 .np-kind .opt { flex:1; text-align:center; margin:0; }
@@ -29,7 +35,7 @@ grovy.extension("projects", grovy => {
     location.hash = "#/s/" + encodeURIComponent(r.name);
   }
 
-  grovy.menu("New project", async () => {
+  const newProject = async () => {
     let dir = "~/dev";
     try { dir = (await grovy.api("/api/projects/new")).dir; } catch (e) { /* shown as ~/dev */ }
     let kind = "blank", busy = false;
@@ -69,9 +75,9 @@ grovy.extension("projects", grovy => {
       note.textContent = kind === "clone" ? "Cloning…" : "Creating, starting Claude…";
       const words = text.value.trim(), asking = ask.checked;
       try {
-        const made = await grovy.api("/api/projects/new", {kind, name: name.value.trim(), url: url.value.trim()});
+        const made = await run("project.new", {kind, name: name.value.trim(), url: url.value.trim()}, "/api/projects/new");
         if (made.kind === "clone") return review(made, words, asking);
-        open(await grovy.api("/api/projects/start", {path: made.path, token: made.token, text: words, ask: asking}),
+        open(await run("project.start", {path: made.path, token: made.token, text: words, ask: asking}, "/api/projects/start"),
              words);
       } catch (e) { fail(e); } finally { busy = false; valid(); }
     };
@@ -79,7 +85,10 @@ grovy.extension("projects", grovy => {
     grovy.sheet(h("h2", {}, "New project"), kinds, urlBox, name, where,
       text, h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go));
     name.focus();
-  }, {where: "new", sub: "A blank repository, or a clone", key: "Alt+P"});
+  };
+  grovy.menu("New project", newProject, {where: "new", sub: "A blank repository, or a clone", key: "Alt+P"});
+  // the palette's project.new/start/remove open this sheet: start and remove need the token only it holds
+  for (const name of ["project.new", "project.start", "project.remove"]) grovy.interactive(name, () => newProject());
 
   // A clone is only trusted once you've seen what Claude would load from it; closing this sheet deletes the clone.
   function review(made, words, asking) {
@@ -97,8 +106,8 @@ grovy.extension("projects", grovy => {
       decided = true; all.forEach(b => { b.disabled = true; });
       note.className = "note np-note"; note.textContent = "Starting Claude, answering its trust question…";
       try {
-        open(await grovy.api("/api/projects/start", {path: made.path, token: made.token, text: words, ask: asking,
-                                                     trust: true}), words);
+        open(await run("project.start", {path: made.path, token: made.token, text: words, ask: asking, trust: true},
+                       "/api/projects/start"), words);
       } catch (e) {
         if (!note.isConnected) { grovy.say("Claude didn't start, so the clone is deleted: " + e.message); return discard(); }
         decided = false; all.forEach(b => { b.disabled = false; });
@@ -107,7 +116,7 @@ grovy.extension("projects", grovy => {
     };
     const discard = async () => {
       try {
-        const r = await grovy.api("/api/projects/discard", {path: made.path, token: made.token});
+        const r = await run("project.remove", {path: made.path, token: made.token}, "/api/projects/discard");
         if (r.message !== "deleted") grovy.say(r.message);
       } catch (e) { grovy.say("The clone wasn't deleted: " + e.message); }
     };

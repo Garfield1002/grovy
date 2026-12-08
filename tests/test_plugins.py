@@ -508,9 +508,9 @@ class TestPushRoutes(unittest.TestCase):
 
 
 class TestGitPlugin(StoreCase):
-    def git(self, *args, cwd=None):
+    def git(self, *args, cwd=None, **extra):
         env = dict(os.environ, GIT_AUTHOR_NAME="Ada", GIT_AUTHOR_EMAIL="a@x", GIT_COMMITTER_NAME="Ada",
-                   GIT_COMMITTER_EMAIL="a@x")
+                   GIT_COMMITTER_EMAIL="a@x", **extra)
         return subprocess.run(["git", *args], cwd=cwd or self.repo, env=env, check=True, capture_output=True,
                               text=True).stdout.strip()
 
@@ -525,6 +525,11 @@ class TestGitPlugin(StoreCase):
         self.git("add", ".")
         self.git("commit", "-q", "-m", "First\n\nThe body.")
         self.first = self.git("rev-parse", "HEAD")
+        for i in range(1, 200):   # an all-digit short hash reads as a number, never a link (~4% of runs): not this one
+            if not self.first[:7].isdigit():
+                break
+            self.git("commit", "-q", "--amend", "--no-edit", GIT_COMMITTER_DATE=f"{1700000000 + i} +0000")
+            self.first = self.git("rev-parse", "HEAD")
         self.git("checkout", "-q", "-b", "feature/x")
         self.git("mv", "a.txt", "b.txt")
         self.git("commit", "-q", "-m", "Rename")
@@ -556,6 +561,17 @@ class TestGitPlugin(StoreCase):
         self.assertEqual(self.call("POST", "resolve", {"session": "b", "names": ["main"]}), (200, {"repo": False}))
         self.assertEqual(self.call("POST", "resolve", {"session": "zz", "names": []})[0], 404)
         self.assertEqual(self.call("POST", "resolve", {"session": "a", "names": "main"})[0], 400)
+
+    def test_an_all_digit_short_hash_is_not_a_link(self):
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        for i in range(5000):   # a commit whose short hash is all digits (~4% of them)
+            h = self.git("commit-tree", tree, "-m", f"digits {i}")
+            if h[:7].isdigit():
+                break
+        else:
+            self.skipTest("no all-digit hash found")
+        code, res = self.call("POST", "resolve", {"session": "a", "names": [h[:7], "main"]})
+        self.assertEqual((code, sorted(res["found"])), (200, ["main"]))
 
     def test_resolve_files(self):
         # the working tree on main has b.txt and bin.dat (a.txt was renamed to b.txt on feature/x, then merged)

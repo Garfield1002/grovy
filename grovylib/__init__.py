@@ -24,6 +24,8 @@ Commands (docs/commands.md: every action named, typed, documented, called the sa
   schema.py      the JSON Schema subset arguments are checked against
   corecmds.py    grovy's own commands (session.*, page.*, stream.*, ask.*, command.*, notification.*; rule.* are in
                  rules.py) and domain types
+  routecmds.py   phase 7's commands for what the older HTTP routes do (prompt.*, permission.*, session.new/restart/
+                 cancel, model/theme/extension, project.*, issue.*, grovy.*, login.get)
   objects.py     watches (cells, and read commands recomputed on invalidation), streams, promises: handles, versions
   grants.py      grants: allow/ask/deny rules over command(resource), grants.json, never-grantable commands
   identity.py    who is on the shared socket: a session's pane process, a local caller, or you

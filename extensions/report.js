@@ -311,7 +311,12 @@ grovy.extension("report", grovy => {
         const seen = capture(strokes);
         const shot = page ? await upload(await picture(page, strokes)) : "";
         const ctxText = context(strokes, seen, shot);
-        const r = await grovy.api("/api/report", {note: words, context: ctxText});
+        let r;   // grovy.report.new (yours alone); the older route for a grovyd from before it
+        try { r = await grovy.call("grovy.report.new", {note: words, context: ctxText}); }
+        catch (e) {
+          if (!((e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message)))) throw e;
+          r = await grovy.api("/api/report", {note: words, context: ctxText});
+        }
         close();
         if (await grovy.ask(`Filed grovy issue ${r.name}` + (r.queued ? "." : " (open it to send your words).") +
                             " Open it now?", "Open", {cancel: "Stay here"})) {

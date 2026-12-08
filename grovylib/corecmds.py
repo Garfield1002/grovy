@@ -22,6 +22,10 @@ VERSION = {"type": "string", "maxLength": 40,
 
 def _resolve_session(value, call, path):
     """A session's name, `self` (the session the call came from), or an old name a renamed session still reports."""
+    if value == "self" and not call.caller.self_name:
+        with call.store.lock:   # a caller outside any session (the phone): a session that is really named "self"
+            if call.store._canon("self") in call.store.sessions:
+                return call.store._canon("self")
     if value == "self":
         if not call.caller.self_name:
             raise CmdError("invalid", f"{path or 'session'}: 'self' only means something inside a grovy session")
@@ -201,10 +205,21 @@ def session_stop(call):
 
 
 def session_resume(call):
-    return {"session": call.args["session"], "status": unwrap(*call.store.resume(call.args["session"]))}
+    if not call.caller.is_user:   # it would start Claude with flags this caller couldn't give it
+        from . import routecmds, sessions
+        reg = sessions.registry()
+        if not routecmds.stored_args_ok((reg.get(call.args["session"]) or {}).get("args")):
+            raise CmdError("denied", f"session.resume: {call.args['session']} starts with claude flags only you give: "
+                                     "resume it from the phone")
+    fresh = call.args.get("fresh") is True
+    return {"session": call.args["session"], "status": unwrap(*(call.store.resume(call.args["session"], fresh=True)
+                                                                if fresh else call.store.resume(call.args["session"])))}
 
 
 def session_rename(call):
+    if not call.caller.is_user and call.args["name"] != call.args["session"]:
+        from . import routecmds   # a name grants.json has rules of its own for is yours to give
+        routecmds.section_free(call.args["name"], "session.rename")
     unwrap(*call.store.rename(call.args["session"], call.args["name"],
                               if_version=call.bound_version("session:" + call.args["session"])))
     return {"session": call.args["name"], "was": call.args["session"]}
@@ -392,8 +407,9 @@ def build(reg):
                    "permissions, queued prompts and side questions.")
     reg.define("session.stop", session_stop, one(), destructive=True,
                doc="Stop a session: Claude exits; the conversation can be resumed later (session.resume).")
-    reg.define("session.resume", session_resume, one(),
-               doc="Start a stopped session's Claude again, in the same conversation.")
+    reg.define("session.resume", session_resume, one({"fresh": {"type": "boolean", "default": False,
+                                                             "description": "a new conversation instead"}}),
+               doc="Start a stopped session's Claude again, in the same conversation (or, with fresh, a new one).")
     reg.define("session.rename", session_rename,
                one({"name": {"type": "string", "maxLength": 64, "description": "the new name"}}, ("session", "name")),
                doc="Rename a session (live or stopped); everything grovy keeps for it follows.")
@@ -489,6 +505,8 @@ def build(reg):
     rules.define(reg)
     from . import widgets   # (widget.*: grovylib/widgets.py)
     widgets.define(reg)
+    from . import routecmds   # (phase 7: what the older routes do: prompt.*, permission.*, session.new, ...)
+    routecmds.define(reg)
     return reg
 
 

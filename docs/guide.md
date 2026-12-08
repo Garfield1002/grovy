@@ -196,7 +196,8 @@ A rule follows changes, not every step: a state that comes and goes between two 
 
 ### Grants
 
-Sessions may run any of these commands except the ones only you may answer. To have them ask you on the phone
+Sessions may run any of these commands except the ones only you may do: answering permissions, "type anyway", the
+login link, restarting grovy, ⚙ settings, new projects and merging issues (`grovy help` marks them). To have them ask you on the phone
 first (Allow once / Deny), or not at all, write `~/.config/grovy/grants.json`, in the style of Claude Code's
 permission rules:
 
@@ -208,7 +209,11 @@ permission rules:
 `self` is the session itself (`session.stop(self)`). One session can get its own rules when you start it:
 `grovy new api ~/src/api --ask 'session.*' --strict` (`--strict`: deny what no rule allows). The top-level rules
 apply to `grovy` commands typed in your own terminal too; requests waiting for your OK are answered on the phone.
-These rules cover grovy's commands, not the older `grovy new/kill/resume/forget`. A rule may carry a condition
+They cover `grovy new/kill/resume/rename/forget` too (they run `session.new`, `session.stop`, ...), except while
+grovyd isn't running: then those act on tmux directly. By default a session asks you before typing into, asking,
+interrupting or updating another session (allowed on itself); messages a session sends show "from session …". A
+session's own rules only ever narrow, and a session it starts gets no more than it has (claude's `--model` and
+`--effort` only; other claude flags from the phone, or with grovyd stopped). A rule may carry a condition
 (twig over the call): `{"rule": "page.remove", "when": "_.args.page.starts_with(\"api/\")"}`; when it can't be
 decided, an allow rule doesn't apply and an ask or deny rule does. What you allow on the phone is for what it
 showed: if that changed in between, you're asked again.

@@ -133,8 +133,11 @@ class Call:
 class Command:
     def __init__(self, name, fn, args=None, doc="", returns=None, read=False, destructive=False, user_only=False,
                  columns=None, positional=None, files=None, owner="grovy", handles=False, depends=None, caller_independent=False,
-                 volatile=None, every=0):
+                 volatile=None, every=0, user_only_args=None):
         self.name, self.fn, self.doc, self.owner = name, fn, doc, owner
+        # arguments only the user may give (prompt.send's force: "type anyway"): anyone else giving one is refused
+        # before any grant is looked at or any ask is made
+        self.user_only_args = list(user_only_args or [])
         self.args = args if args is not None else {}
         self.returns = returns
         self.read, self.destructive, self.user_only = bool(read), bool(destructive), bool(user_only)
@@ -169,6 +172,8 @@ class Command:
             d["columns"] = self.columns
         if self.files:
             d["files"] = self.files
+        if self.user_only_args:
+            d["user_only_args"] = self.user_only_args
         return d
 
 
@@ -185,6 +190,9 @@ class DomainType:
         # ident(value) -> a stable id of the thing named now (a session's sessions.json `created`), or None: an
         # ask's OK names that one thing, never another that took its name since
         self.ident = None
+        # also(value, call) -> more (domain type, canonical value) resources the call names through this one (a
+        # queued prompt names its session), so grants and asks see them too
+        self.also = None
         self.schema = schema_ or {"type": "string"}
         self.resolve, self.complete = resolve, complete
         # grant_names(value, call) -> the strings a grant rule's resource may match (default: the canonical value)
@@ -463,6 +471,10 @@ class Registry:
             raise CmdError("denied", f"{name} is yours alone: it can only be run from the phone")
         if args is None:
             args = {}
+        if cmd.user_only_args and not caller.is_user and isinstance(args, dict):
+            given = [k for k in cmd.user_only_args if args.get(k) not in (None, False)]
+            if given:
+                raise CmdError("denied", f"{name} {given[0]} is yours alone: it can only be given on the phone")
         c, resources = self._prepare(store, cmd, args, caller)
         c.resources = list(resources)   # what a handle the command makes records as its origin (objects.py)
         if info is not None:
@@ -504,6 +516,8 @@ class Registry:
             try:
                 value = t.resolve(value, c, path)
                 resources.append((ref, value))
+                if t.also is not None:
+                    resources.extend(t.also(value, c))
                 return value
             except (CmdError, schema.SchemaError):
                 raise
