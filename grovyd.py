@@ -72,20 +72,22 @@ class SockHandler(socketserver.StreamRequestHandler):
         return identity.main_socket_caller(self.connection, store)
 
     def _own(self, store, caller, name):
-        """The session a hook or status line message from `caller` may be about: the caller's own (a renamed
-        session's old name counts), or for you any. None: drop it."""
-        if caller.is_user:
-            return name if core.valid_name(name) else None
-        if caller.principal != "session":
+        """The session a hook or status line message from `caller` may be about. A session (its own socket, or found
+        by its process on the shared one) only its own (a renamed session's old name counts). A caller that couldn't
+        be identified (tmux not answering, a hook that sent and exited before its process was looked up, no
+        SO_PEERCRED): the name it gives, as before sessions had sockets, so the phone doesn't go blind; a same-UID
+        process spoofing it is the documented limit. None: drop it."""
+        if caller.principal == "session":
+            if name is None or (core.valid_name(name) and store._canon(name) == caller.session):
+                return caller.session
             return None
-        if name is None or (core.valid_name(name) and store._canon(name) == caller.session):
-            return caller.session
-        return None
+        return name if core.valid_name(name) else None
 
     def _gate(self, store, caller, name, args):
-        """None if `caller` may do what command `name` does with `args` (asking you if a grant says so), else why not."""
+        """None if `caller` may do what command `name` does with `args`, else why not. No asking here: the older
+        clients wait a second or two, so a grant's "ask" refuses (use the command form, which can wait)."""
         try:
-            store.registry.gate(store, caller, name, args)
+            store.registry.gate(store, caller, name, args, ask=False)
         except registry.CmdError as e:
             return e.message
         return None
@@ -93,8 +95,13 @@ class SockHandler(socketserver.StreamRequestHandler):
     def handle(self):
         store = self.server.store
         caller = self._caller(store)   # first: the calling process is surely there before it has sent anything
+        rt = getattr(self.server, "read_timeout", None)   # a session's own socket: its request line in time
         try:
+            if rt:
+                self.connection.settimeout(rt)
             line = self.rfile.readline(8 * pages.PAGE_MAX)   # a page's HTML, JSON-escaped
+            if rt:
+                self.connection.settimeout(None)
             msg = json.loads(line)
         except (ValueError, OSError):
             return
@@ -147,7 +154,8 @@ class SockHandler(socketserver.StreamRequestHandler):
             code, res = (403, why) if why else store.rename(str(msg.get("old", "")), msg.get("new"))
             self._reply({"ok": res} if code == 200 else {"error": res})
         elif t == "live":
-            target = msg.get("session") or (None if caller.is_user else caller.self_name)   # none given: its own
+            # a session's cards go to its own view only; a local caller's where it says
+            target = caller.session if caller.principal == "session" else (msg.get("session") or caller.self_name)
             code, res = store.live_update(str(target or ""), msg.get("key"), msg.get("spec"),
                                           msg.get("status", "running"), msg.get("message"))
             try:   # the client may not wait for the answer
@@ -189,8 +197,8 @@ class SockHandler(socketserver.StreamRequestHandler):
                 self._reply({"error": "plugins are still loading; try again in a moment" if plugins_on()
                              else "plugins are off (GROVY_PLUGINS=0)"})
             else:
-                # the plugin is told who called: a session's own name, never what its message says
-                session = msg.get("session") if caller.is_user else caller.self_name
+                # the plugin is told who called: an identified session's name, never what a message says
+                session = caller.session
                 code, res = store.plugins.command(plugin, msg.get("args") or [], session, msg.get("cwd"))
                 try:
                     self._reply(dict(res, code=code))
@@ -240,23 +248,48 @@ class SessionSocks:
     core.session_sock_path(NAME), mode 0600. Whatever arrives on one is that session's: SockHandler with
     `server.session_name` set. Opened and closed by Store._sync_socks from sessions.json (each reconcile)."""
 
+    MAX_CONNECTIONS = 32   # at once, per session socket: a session can't take the daemon's threads
+    READ_TIMEOUT = 10      # seconds to send its one request line
+
     def __init__(self, main, folder=None):
         self.main = main                   # the shared SockServer: store, url, tls_cert
         self.dir = folder or core.session_sock_dir()
         self.lock = threading.Lock()
         self.open = {}                     # name -> listening socket
-        try:   # left by a daemon that didn't stop cleanly (only one runs per state dir: serve() checks)
-            for f in os.listdir(self.dir):
-                if f.endswith(".sock") and stat.S_ISSOCK(os.lstat(os.path.join(self.dir, f)).st_mode):
-                    os.unlink(os.path.join(self.dir, f))
-        except OSError:
-            pass
+        self.warned = False
+        if self.dir and core.private_dir_ok(self.dir):
+            try:   # left by a daemon that didn't stop cleanly (only one runs per state dir: serve() checks)
+                for f in os.listdir(self.dir):
+                    if f.endswith(".sock") and stat.S_ISSOCK(os.lstat(os.path.join(self.dir, f)).st_mode):
+                        os.unlink(os.path.join(self.dir, f))
+            except OSError:
+                pass
 
     def path(self, name):
         return os.path.join(self.dir, name + ".sock")
 
+    def ready(self):
+        """The folder exists and is private (ours, 0700, not a symlink); otherwise no session sockets at all (the
+        sessions use the shared one, which tells them apart by their process), said once in the log."""
+        why = None
+        if not self.dir:
+            why = "no folder short enough for AF_UNIX (set XDG_RUNTIME_DIR, or use a shorter state dir)"
+        else:
+            try:
+                os.makedirs(self.dir, mode=0o700, exist_ok=True)
+            except OSError as e:
+                why = str(e)
+            if not why and not core.private_dir_ok(self.dir):
+                why = f"{self.dir} isn't a private folder of ours (owner, mode 0700, no symlink)"
+        if why and not self.warned:
+            self.warned = True
+            print(f"grovyd: no per-session sockets: {why}; sessions use the shared socket", file=sys.stderr, flush=True)
+        return not why
+
     def sync(self, names):
         with self.lock:
+            if not self.ready():
+                names = ()
             for n in sorted(set(self.open) - set(names)):
                 self._close(n)
             for n in sorted(set(names) - set(self.open)):
@@ -271,7 +304,6 @@ class SessionSocks:
                 self._close(n)
 
     def _open(self, name):
-        os.makedirs(self.dir, mode=0o700, exist_ok=True)
         p = self.path(name)
         try:
             os.unlink(p)   # left by a daemon that didn't stop cleanly (serve() refuses to run twice)
@@ -288,7 +320,8 @@ class SessionSocks:
             os.umask(old)
         s.listen(16)
         self.open[name] = s
-        view = types.SimpleNamespace(store=self.main.store, session_name=name,
+        view = types.SimpleNamespace(store=self.main.store, session_name=name, read_timeout=self.READ_TIMEOUT,
+                                     slots=threading.BoundedSemaphore(self.MAX_CONNECTIONS),
                                      url=getattr(self.main, "url", None), tls_cert=getattr(self.main, "tls_cert", None))
         threading.Thread(target=self._accept, args=(s, view), name=f"grovy-sock-{name}", daemon=True).start()
 
@@ -311,6 +344,9 @@ class SessionSocks:
                 conn, _ = s.accept()
             except OSError:
                 return   # closed
+            if not view.slots.acquire(blocking=False):
+                conn.close()   # at the cap: refused, not queued
+                continue
             threading.Thread(target=SessionSocks._serve, args=(conn, view), daemon=True).start()
 
     @staticmethod
@@ -320,6 +356,7 @@ class SessionSocks:
         except Exception as e:
             print(f"grovyd: {view.session_name}'s socket: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         finally:
+            view.slots.release()
             try:
                 conn.close()
             except OSError:

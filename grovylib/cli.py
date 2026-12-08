@@ -134,6 +134,30 @@ def cmd_ls(a):
     return 0
 
 
+def take_grant_flags(a):
+    """`grovy new NAME PATH --ask RULE ...`: argparse hands everything after PATH to claude, so grovy's own grant
+    flags written there (before any `--`) are taken back out here; after `--` everything is claude's."""
+    rest, out, i = list(a.claude_args), [], 0
+    while i < len(rest):
+        x = rest[i]
+        if x == "--":
+            out += rest[i:]
+            break
+        k, eq, v = x.partition("=")
+        if k in ("--allow", "--ask", "--deny"):
+            if not eq:
+                if i + 1 >= len(rest) or rest[i + 1] == "--":
+                    core.die(f"{k} needs a rule, e.g. {k} 'session.stop(self)'")
+                v, i = rest[i + 1], i + 1
+            getattr(a, k[2:]).append(v)
+        elif x == "--strict":
+            a.strict = True
+        else:
+            out.append(x)
+        i += 1
+    a.claude_args = out
+
+
 def new_grants(a):
     """--allow/--ask/--deny/--strict as a session's own grants, checked now; None when none was given."""
     from . import grants
@@ -518,6 +542,8 @@ def main(argv=None):
     if code is not None:
         return code
     a = parser.parse_args(argv)
+    if a.cmd == "new":
+        take_grant_flags(a)
     if a.cmd in remote.COMMANDS and remote.split(getattr(a, "name", None))[0]:
         return remote.run(a)   # MACHINE:NAME: another machine's session
     if a.cmd in remote.COMMANDS and a.cmd != "new" and not here(a.name):

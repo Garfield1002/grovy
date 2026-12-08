@@ -62,7 +62,7 @@ def start_session(name, cwd, extra_args=(), grants=None):
                      "-x", "200", "-y", "50", "-e", f"GROVY_SESSION={name}",
                      # its own socket (the daemon opens it at the next reconcile, see the refresh below; until then
                      # the client falls back to the shared one, where its process still identifies it)
-                     "-e", f"GROVY_SOCK={core.session_sock_path(name)}",
+                     *(["-e", f"GROVY_SOCK={core.session_sock_path(name)}"] if core.session_sock_path(name) else []),
                      "-e", f"GROVY_STATE_DIR={core.state_dir()}",
                      "-e", f"GROVY_PERMISSION_TIMEOUT={core.PERMISSION_TIMEOUT}",
                      "-e", f"PYTHONPATH={claude.session_pythonpath()}",
@@ -150,7 +150,8 @@ def rename_session(old, new):
             tmuxctl.tmux("rename-session", "-t", "=" + tmuxctl.tmux_name(old), tmuxctl.tmux_name(new))
             tmuxctl.tmux("set-option", "-t", "=" + tmuxctl.tmux_name(new) + ":", "@grovy", new)
             tmuxctl.tmux("set-environment", "-t", "=" + tmuxctl.tmux_name(new), "GROVY_SESSION", new)
-            tmuxctl.tmux("set-environment", "-t", "=" + tmuxctl.tmux_name(new), "GROVY_SOCK", core.session_sock_path(new))
+            if core.session_sock_path(new):
+                tmuxctl.tmux("set-environment", "-t", "=" + tmuxctl.tmux_name(new), "GROVY_SOCK", core.session_sock_path(new))
         entry = reg.pop(old)
         entry["name"] = new
         entry["aliases"] = sorted((set(entry.get("aliases") or []) | {old}) - {new})

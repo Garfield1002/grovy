@@ -149,19 +149,21 @@ def load_file():
     return val
 
 
-def sources(caller, own=None):
-    """The rule sets that apply to `caller` (not the user), most general first, and whether the built-in defaults
-    stay. `own`: the session's own grants from sessions.json (dict) or None. Raises GrantsError."""
+def sources(caller, own=None, names=()):
+    """The rule sets that apply to `caller` (not the user), most general first; the built-in defaults first unless a
+    source drops them. `own`: the session's own grants from sessions.json (dict) or None; `names`: the session's
+    name and its old ones (a section under an old name follows the rename). Raises GrantsError."""
     sets, keep = [], True
     f = load_file()
     if f is not None:
         rules, d = f["all"]
         sets.append(rules)
         keep = keep and d
-        if caller.session and caller.session in f["sessions"]:
-            rules, d = f["sessions"][caller.session]
-            sets.append(rules)
-            keep = keep and d
+        for n in dict.fromkeys(n for n in names if n):
+            if n in f["sessions"]:
+                rules, d = f["sessions"][n]
+                sets.append(rules)
+                keep = keep and d
     if own is not None:
         rules, d = parse(own, f"the grants of session {caller.session}")
         sets.append(rules)

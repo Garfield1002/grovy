@@ -3206,6 +3206,7 @@ window.grovy = Object.freeze({
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
   sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead
+  get sheetOpen() { return sheetOpen(); },              // whether a sheet (grovy's or an extension's) is open now
   // a searchable, sortable list for picking one item; returns the node to drop in a sheet (see pickList above for opts)
   picker(opts) {
     if (!opts || !Array.isArray(opts.items)) throw new Error("grovy.picker: opts.items must be an array");

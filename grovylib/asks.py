@@ -14,6 +14,8 @@ import uuid
 from . import core
 
 KEEP = 3600   # seconds a decided ask stays listed (as decided), for the phone to see what became of it
+MAX_PENDING = 5      # asks waiting at once per caller; more are refused, without bothering the phone
+NOTIFY_GAP = 30      # seconds between push notifications for one caller's asks (the sheet still shows each)
 
 
 def _public(a):
@@ -22,7 +24,8 @@ def _public(a):
 
 class Asks:
     def ask_open(self, caller, name, args, resources, why=""):
-        """Hold one call for the user's decision. Returns the ask (pass it to ask_wait)."""
+        """Hold one call for the user's decision. Returns the ask (pass it to ask_wait), or None when this caller
+        already has MAX_PENDING waiting."""
         wait = caller.wait if isinstance(caller.wait, (int, float)) and caller.wait > 0 else 30.0
         wait = min(float(wait), float(core.PERMISSION_TIMEOUT))
         try:
@@ -37,10 +40,17 @@ class Asks:
             for k in [k for k, x in self.grant_asks.items()
                       if x["status"] != "pending" and core.now() - x["created"] > KEEP]:
                 del self.grant_asks[k]
+            if sum(x["status"] == "pending" and x["who"] == a["who"] for x in self.grant_asks.values()) >= MAX_PENDING:
+                return None
             self.grant_asks[a["id"]] = a
+            push = core.now() - self.ask_pushed.get(a["who"], 0) >= NOTIFY_GAP
+            if push:
+                self.ask_pushed[a["who"]] = core.now()
         self.publish(caller.session, ask=a["id"])
-        target = ", ".join(str(v) for _, v in resources)
-        self._notify(caller.session, "input", f"{a['who']} asks to run {name}" + (f" ({target})" if target else ""))
+        if push:
+            target = ", ".join(str(v) for _, v in resources)
+            self._notify(caller.session or "", "input",   # "": a caller outside any session (no session's link)
+                         f"{a['who']} asks to run {name}" + (f" ({target})" if target else ""))
         return a
 
     def ask_wait(self, a):

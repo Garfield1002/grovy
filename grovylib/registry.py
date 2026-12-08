@@ -153,14 +153,16 @@ class DomainType:
 
 
 def _own_grants(session):
-    """A session's own grants, given when it was started (sessions.json); None if it has none."""
+    """(a session's own grants from sessions.json or None, [its name and the old names it had]): grants.json
+    sections under an old name keep applying after a rename."""
     from . import sessions   # here: the registry is imported by the hook chain's modules' tests, not by hooks
     try:
         reg = sessions.registry()
-        g = (reg.get(sessions.canonical_name(reg, session)) or {}).get("grants")
+        name = sessions.canonical_name(reg, session)
+        e = reg.get(name) or {}
     except (OSError, ValueError):
-        return {"defaults": False}   # can't tell: nothing beyond what the other sources allow
-    return g if g is not None else None
+        return {"defaults": False}, [session]   # can't tell: nothing beyond what the other sources allow
+    return e.get("grants"), [name, session] + [a for a in (e.get("aliases") or []) if isinstance(a, str)]
 
 
 class Registry:
@@ -216,11 +218,11 @@ class Registry:
         cmd = self.get(name)
         if (cmd is not None and cmd.user_only) or name in grants.NEVER:
             return "deny", f"{name} is yours alone: it can only be run from the phone"
-        own = None
-        if caller.principal == "session" and caller.session and store is not None:
-            own = _own_grants(caller.session)
+        own, names = None, [caller.session] if caller.principal == "session" and caller.session else []
+        if names and store is not None:
+            own, names = _own_grants(caller.session)
         try:
-            sets = grants.sources(caller, own)
+            sets = grants.sources(caller, own, names)
         except grants.GrantsError as e:
             return "deny", f"the grants can't be read, so nothing is allowed until they are fixed: {e}"
         named = []
@@ -240,18 +242,24 @@ class Registry:
         handle's origin on every access."""
         return self.decide(store, caller, name, resources, call)[0]
 
-    def _clear(self, store, caller, name, resources, call, args):
+    def _clear(self, store, caller, name, resources, call, args, ask=True):
         """Raise unless `caller` may run this call now: deny refuses, ask holds it until the user decides on the
-        phone (that one call only), and an approval is checked against the grants again before it runs."""
+        phone (that one call only), and an approval is checked against the grants again before it runs. ask=False
+        (an older socket message, whose client waits a second or two): an ask refuses at once instead."""
         decision, why = self.decide(store, caller, name, resources, call)
         if decision == "allow":
             return
-        if decision == "deny" or store is None or not hasattr(store, "ask_open"):
-            raise CmdError("denied", f"{name}: not allowed for {caller.describe()} ({why})"
-                           if decision == "deny" else f"{name}: needs your OK on the phone, which can't ask here")
+        if decision == "deny":
+            raise CmdError("denied", f"{name}: not allowed for {caller.describe()} ({why})")
+        if not ask or store is None or not hasattr(store, "ask_open"):
+            raise CmdError("denied", f"{name}: needs your OK on the phone ({why}), which this older form can't wait "
+                                     f"for: use the command (grovy call {name} ..., or grovy.call) instead")
         # TODO(phase 3): bind the consent to the versions of the resources the phone showed (if_version), and
         # answer `conflict` (asking again) when one changed before the call runs.
         a = store.ask_open(caller, name, args, resources, why)
+        if a is None:
+            raise CmdError("denied", f"{name}: needs your OK on the phone, but too many of this caller's calls are "
+                                     "already waiting for it")
         answer = store.ask_wait(a)
         if answer != "allow":
             raise CmdError("denied", {"deny": f"{name}: you said no on the phone",
@@ -263,22 +271,20 @@ class Registry:
         if decision == "deny":
             raise CmdError("denied", f"{name}: the grants changed while you were asked: not allowed now ({why})")
 
-    def gate(self, store, caller, name, args):
+    def gate(self, store, caller, name, args, ask=False):
         """Grants for an older socket message that does what command `name` does (docs/commands.md: legacy paths
-        are not a bypass): resolve `args` as `name` would and check, asking if needed. Raises CmdError denied. A call
-        `name` would refuse as invalid is checked without its resources (the older path refuses it itself)."""
+        are not a bypass): resolve and check `args` exactly as `name` would, then the grants. Raises CmdError: the
+        command's own error for arguments it would refuse (the older handler never runs on them), denied when the
+        grants say no (and, with ask=False, when they say ask)."""
         if caller.is_user:
             return
         cmd = self.get(name)
         if cmd is None:
             raise CmdError("denied", f"{name}: unknown command")
-        try:
-            c, resources = self._prepare(store, cmd, args or {}, caller)
-        except CmdError as e:
-            if e.code == "denied":
-                raise
-            c, resources = Call(store, name, args, caller), []
-        self._clear(store, caller, name, resources, c, args)
+        if (cmd.user_only or name in grants.NEVER):
+            raise CmdError("denied", f"{name} is yours alone: it can only be run from the phone")
+        c, resources = self._prepare(store, cmd, {} if args is None else args, caller)
+        self._clear(store, caller, name, resources, c, c.args, ask=ask)
 
     def names(self):
         with self.lock:

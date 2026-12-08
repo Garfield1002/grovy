@@ -569,15 +569,12 @@ class TestCommandSocket(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", script], env=self.env, capture_output=True, text=True, timeout=20)
         self.assertEqual(r.stdout.strip(), "['a']", r.stderr)
 
-    def test_the_shared_socket_tells_you_from_a_session(self):
-        """Phase 2: a process started with a session's environment is never the user (an unidentified local caller,
-        whatever its GROVY_SESSION says); your terminal, outside every grovy pane, is."""
-        r = self.cli("call", "test.answer")
-        self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (4, "denied"))
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "grovy.py"), "call", "test.answer"],
-                           env={k: v for k, v in self.env.items() if k != "GROVY_SESSION"},
-                           capture_output=True, text=True, timeout=20)
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, '"mine"'), r.stderr)
+    def test_the_shared_socket_is_never_the_user(self):
+        """Phase 2: whatever its environment, nothing on the shared socket is the user (the phone is)."""
+        for env in (self.env, {k: v for k, v in self.env.items() if k != "GROVY_SESSION"}):
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "grovy.py"), "call", "test.answer"],
+                               env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (4, "denied"))
 
 
 class TestPageCall(unittest.TestCase):

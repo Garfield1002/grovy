@@ -2,12 +2,15 @@
 // docs/DESIGN.md "Commands"), grovyd holds the call and this shows it: who asks, the command and what it names, with
 // Allow (that one call only) and Deny. Unanswered, the call is refused when its caller stops waiting.
 //
-// A built-in extension (window.grovy only, like your own custom.js). Turning it off doesn't stop the asks: they then
-// wait unanswered (`grovy ask list` / `grovy ask answer ID allow` from your own terminal still work).
+// A new ask never replaces a sheet you have open (it could swap the call under your thumb): it waits, counted in a
+// small badge, and shows once no sheet is open. Allow only works a second after a card appears.
+//
+// A built-in extension (window.grovy only, like your own custom.js). Only the phone can answer (ask.answer is
+// yours alone, and no terminal counts as you): turned off, asks wait unanswered until their callers give up.
 grovy.extension("asks", grovy => {
   const {h} = grovy;
-  const shown = new Set();   // asks already put in front of you (a dismissed one stays in ⚙ → Waiting for your OK)
-  let pending = [];
+  const shown = new Set();   // asks already put in front of you (a dismissed one stays in the menu)
+  let pending = [], open = null;   // open: the id of the ask whose card is up
 
   grovy.css(`
     .ask-what { font-weight:650; margin:4px 0 8px; overflow-wrap:anywhere; }
@@ -15,22 +18,40 @@ grovy.extension("asks", grovy => {
                 border-radius:8px; padding:8px; max-height:40vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
     .ask-why { opacity:.7; font-size:13px; margin:6px 0 12px; overflow-wrap:anywhere; }
     .ask-row { display:flex; gap:8px; margin-top:12px; }
+    .ask-badge { position:fixed; right:12px; bottom:calc(84px + env(safe-area-inset-bottom)); z-index:50;
+                 border-radius:999px; padding:8px 14px; font-weight:650; border:1px solid var(--line);
+                 background:var(--card); box-shadow:0 2px 10px rgba(0,0,0,.2); }
   `);
+  const badge = h("button", {class: "ask-badge", hidden: ""});
+  badge.onclick = () => { const a = next() || pending[0]; if (a && !grovy.sheetOpen) show(a); };
+  document.body.append(badge);
+
+  const next = () => pending.find(a => !shown.has(a.id));
+
+  function sync() {
+    if (open && !grovy.sheetOpen) open = null;   // its card was closed (answered or dismissed)
+    const waiting = pending.filter(a => a.id !== open).length;
+    badge.hidden = !waiting;
+    badge.textContent = waiting + (waiting === 1 ? " call waits" : " calls wait") + " for your OK";
+    const a = next();
+    if (a && !grovy.sheetOpen) show(a);   // never over a sheet that is open, ours included
+  }
 
   async function load() {
     try { pending = await grovy.call("ask.list"); }
-    catch (e) { pending = []; return; }
-    const fresh = pending.find(a => !shown.has(a.id));
-    if (fresh) show(fresh);
+    catch (e) { pending = []; }
+    sync();
   }
 
   function card(a) {
     const target = (a.resources || []).map(r => r[1]).join(", ");
-    const allow = h("button", {class: "btn allow"}, "Allow once"), deny = h("button", {class: "btn deny"}, "Deny");
+    const allow = h("button", {class: "btn allow", disabled: ""}, "Allow once"), deny = h("button", {class: "btn deny"}, "Deny");
+    setTimeout(() => { if (!deny.disabled) allow.disabled = false; }, 1000);   // no tap meant for what was there before
     const done = async decision => {
       allow.disabled = deny.disabled = true;
       try { await grovy.call("ask.answer", {ask: a.id, decision}); }
       catch (e) { grovy.say("Couldn't answer: " + e.message); }
+      open = null;
       grovy.closeSheet();
       load();
     };
@@ -47,15 +68,18 @@ grovy.extension("asks", grovy => {
 
   function show(a) {
     shown.add(a.id);
+    open = a.id;
     grovy.sheet(card(a));
+    sync();
   }
 
   grovy.menu("Waiting for your OK", () => {
-    const a = pending[0];
+    const a = next() || pending[0];
     if (a) show(a); else grovy.say("Nothing is waiting for your OK.");
   }, {where: "both", section: "Session", sub: "Calls a grant holds until you answer", when: () => pending.length > 0});
 
   grovy.on("event", m => { if (m.ask) load(); });
   grovy.on("route", () => load());   // the stream may have dropped one while the phone slept
+  setInterval(() => { if (pending.length) sync(); }, 1000);   // a sheet closed: show what waited behind it
   load();
 }, {about: "Asks you on the phone before running a call a grant holds for your OK"});

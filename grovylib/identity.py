@@ -1,10 +1,10 @@
 """Who is on the other end of grovyd's shared Unix socket (DESIGN.md, "Commands" → identity).
 
-A session's own socket says who it is by itself. The shared socket is for your terminal and for sessions started
-before sessions had sockets: there the caller's process (SO_PEERCRED) is looked up among the processes of this
-daemon's tmux panes. Inside a session's pane: that session. Outside every pane: the user, unless its environment
-says it was started inside a session of this daemon (a background job a session left behind): then an unidentified
-local caller, never the user. Anything that can't be checked is never the user.
+A session's own socket says who it is by itself. The shared socket is never the user: a process started from inside
+a session can easily end up outside every pane with a clean environment (`tmux new -d`, `systemd-run --user`, cron),
+so "outside every pane" proves nothing. There the caller's process (SO_PEERCRED) is looked up among the processes
+of this daemon's tmux panes: inside a session's pane it is that session; otherwise an unidentified local caller
+("local"), with a session's permissive defaults and nothing user-only. The user is the phone (the login cookie).
 """
 import os
 import socket
@@ -14,12 +14,12 @@ import time
 
 from . import core, registry, tmuxctl
 
-CACHE = 2.0   # seconds a pane list answers "this process is in session X"; "not in any" always asks tmux again
+CACHE = 2.0   # seconds a pane list answers "this process is in session X"; "not in any" asks tmux again
 
 
 class Panes:
     """{pane pid: session name}, cached briefly. Only a match may come from the cache: deciding a caller is outside
-    every pane (the user) always takes a fresh list, so a pane that just started can't be missed."""
+    every pane always takes a fresh list, so a pane that just started can't be missed."""
 
     def __init__(self, state, list_panes=None):
         self.state = state
@@ -57,21 +57,10 @@ def ancestors(pid, limit=64):
     return out
 
 
-def started_in_session(pid, state):
-    """Whether the process was started with a grovy session's environment for this state dir."""
-    try:
-        with open(f"/proc/{pid}/environ", "rb") as f:
-            env = dict(x.split(b"=", 1) for x in f.read().split(b"\0") if b"=" in x)
-    except OSError:
-        return True   # can't tell: never the user
-    name = (env.get(b"GROVY_SESSION") or env.get(b"CCS_SESSION") or b"").decode(errors="replace")
-    sd = (env.get(b"GROVY_STATE_DIR") or env.get(b"CCS_STATE_DIR") or b"").decode(errors="replace")
-    return core.valid_name(name) and bool(sd) and os.path.realpath(sd) == os.path.realpath(state)
-
-
 def main_socket_caller(conn, store, claimed=None, cwd=None):
-    """The Caller for a connection on the shared socket. `claimed` (GROVY_SESSION in the request) only says what
-    `self` means for a caller this can't identify; it is never who the caller is."""
+    """The Caller for a connection on the shared socket: "session" (found by its process) or "local", never the
+    user. `claimed` (GROVY_SESSION in the request) only says what `self` means for a local caller, for convenience;
+    grants never read it."""
     def local(why):
         return registry.Caller("local", None, cwd, claimed=claimed, via="socket", note=why)
     p = peer(conn)
@@ -93,8 +82,6 @@ def main_socket_caller(conn, store, claimed=None, cwd=None):
             hit = next((m[x] for x in chain if x in m), None)
             if hit:
                 return registry.Caller("session", store._canon(hit), cwd, via="socket")
-    except Exception as e:   # tmux can't answer: can't tell, so not the user
+    except Exception as e:   # tmux can't answer
         return local(f"tmux can't say ({e})")
-    if started_in_session(pid, store.dir):
-        return local("started inside a grovy session")
-    return registry.Caller("user", None, cwd, via="socket")
+    return local("not inside any session's pane")

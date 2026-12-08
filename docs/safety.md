@@ -6,10 +6,10 @@
   a home network or VPN you trust: it uses plain HTTP unless you turn on [HTTPS](setup.md#https).
 - **Nothing is approved without you.** If you don't answer on the phone, Claude's normal question in the terminal is
   still there. Your own Claude permission settings keep applying.
-- **A session can't act as you.** Each session talks to grovy on its own private channel; what only you may decide
-  stays on the phone. You can also make sessions ask you before some grovy commands
-  ([grants](guide.md#grants)). Code running as you can still get around this: Claude's own permission prompts are
-  the real boundary.
+- **A session can't act as you.** Each session talks to grovy on its own private channel, and only the phone counts
+  as you: what only you may decide (like a request waiting for your OK) is answered there, never from a terminal.
+  You can also make sessions ask you before some grovy commands ([grants](guide.md#grants)). Code running as you can
+  still get around this: Claude's own permission prompts are the real boundary.
 - **grovy only touches the sessions it started.** Your other Claude windows and tmux sessions are left alone.
 - **Pages are sandboxed.** Claude can publish pages but can't share them; only you can, from the phone. Pages can't
   see grovy or your login, or send data out (one exception, and other limits, in [`DESIGN.md`](DESIGN.md)).

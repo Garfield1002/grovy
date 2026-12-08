@@ -180,7 +180,9 @@ permission rules:
 ```
 
 `self` is the session itself (`session.stop(self)`). One session can get its own rules when you start it:
-`grovy new --ask 'session.*' --strict api ~/src/api` (`--strict`: deny what no rule allows).
+`grovy new api ~/src/api --ask 'session.*' --strict` (`--strict`: deny what no rule allows). The top-level rules
+apply to `grovy` commands typed in your own terminal too; requests waiting for your OK are answered on the phone.
+These rules cover grovy's commands, not the older `grovy new/kill/resume/forget`.
 
 In a terminal, `grovy ls` is a coloured table (sessions waiting on you stand out). Piped into another command, or
 with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.

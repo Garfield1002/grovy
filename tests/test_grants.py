@@ -146,6 +146,17 @@ class TestGrantsOnCommands(StoreCase):
             self.call("session.get", {"session": "b"}, S("a"))
         self.call("session.get", {"session": "a"}, S("b"))   # b has no grants of its own: the defaults
 
+    def test_grants_json_sections_follow_a_rename(self):
+        """Review fix: a section under a session's old name stopped applying once it was renamed."""
+        self.reg.stop()
+        self.reg = mock.patch.object(sessions, "registry", lambda: {
+            "a": {"cwd": "/a", "aliases": ["old"]}, "b": {"cwd": "/b"}})
+        self.reg.start()
+        write_grants({"sessions": {"old": {"deny": ["session.list"]}}})
+        with self.assertRaises(registry.CmdError):
+            self.call("session.list", {}, S("a"))
+        self.assertEqual(len(self.call("session.list", {}, S("b"))), 2)
+
     def test_session_get_full_for_you_and_the_session_itself(self):
         self.store.ingest("b", ev("UserPromptSubmit", prompt="delivered secret"))
         self.store.enqueue("b", "queued secret")
@@ -260,13 +271,50 @@ class TestAsks(StoreCase):
         self.assertIn("stopped waiting", out["error"].message)
         a.close()
 
+    def test_asks_are_capped_per_caller_and_pushes_rate_limited(self):
+        pushed = []
+        self.store._notify = lambda name, kind, text: pushed.append((name, text))
+        threads = [self.start(wait=10)[0]]
+        for _ in range(asks.MAX_PENDING - 1):
+            threads.append(self.start(wait=10)[0])
+            time.sleep(0.05)
+        for _ in range(200):
+            if len(self.store.asks()) == asks.MAX_PENDING:
+                break
+            time.sleep(0.01)
+        with self.assertRaises(registry.CmdError) as c:   # one more: refused at once, the phone not bothered
+            self.store.registry.call(self.store, "x.stop", {"session": "b"}, registry.Caller("session", "a", wait=10))
+        self.assertIn("too many", c.exception.message)
+        self.assertEqual(len(self.store.asks()), asks.MAX_PENDING)
+        self.assertEqual(len(pushed), 1)   # one push for the burst
+        for a in self.store.asks():
+            self.store.ask_answer(a["id"], "deny")
+        for t in threads:
+            t.join(5)
+
+    def test_an_ask_from_outside_any_session_notifies_without_a_session(self):
+        """Review fix: _notify(None, ...) broke GROVY_NOTIFY_CMD (None in its environment) and linked #/s/None."""
+        pushed = []
+        self.store._notify = lambda name, kind, text: pushed.append(name)
+        t, out = self.start(caller=registry.Caller("local", wait=5))
+        self.store.ask_answer(self.store.asks()[0]["id"], "deny")
+        t.join(5)
+        self.assertEqual(pushed, [""])
+        ran = []
+        n = notify.Notifier("true", url="https://grovy.test/")
+        with mock.patch.object(notify.threading, "Thread", lambda target, args, daemon: types.SimpleNamespace(
+                start=lambda: ran.append(args))):
+            n.send("", "input", "local asks")
+        msg, kind, name = ran[0]
+        self.assertEqual((msg, name), ("local asks\nhttps://grovy.test/", ""))
+
     def test_the_user_is_never_asked(self):
         self.assertEqual(self.store.registry.call(self.store, "x.stop", {"session": "b"}, registry.Caller.user()), "stopped")
         self.assertEqual(self.store.asks(), [])
 
 
 class TestSharedSocketIdentity(unittest.TestCase):
-    """The shared socket: a process inside a session's pane is that session, never the user."""
+    """The shared socket: a process inside a session's pane is that session; anything else is "local"; never the user."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(dir=TMP)
@@ -287,7 +335,8 @@ class TestSharedSocketIdentity(unittest.TestCase):
         self.assertEqual((c.principal, c.session), ("session", "a"))
         c = self.who(lambda: {os.getppid(): "old"})   # an ancestor's pane; a renamed session's old name
         self.assertEqual((c.principal, c.session), ("session", "a"))
-        self.assertTrue(self.who(lambda: {}).is_user)
+        c = self.who(lambda: {})   # outside every pane: never the user (it may be a job a session escaped into)
+        self.assertEqual((c.principal, c.session), ("local", None))
 
     def test_never_the_user_when_it_cant_tell(self):
         def broken():
@@ -299,7 +348,7 @@ class TestSharedSocketIdentity(unittest.TestCase):
         with mock.patch.object(identity, "peer", lambda conn: (os.getpid(), os.getuid() + 1)):
             self.assertEqual(self.who(lambda: {}).principal, "local")
 
-    def test_a_fresh_pane_list_before_saying_user(self):
+    def test_a_fresh_pane_list_before_saying_local(self):
         lists = [{}, {os.getpid(): "a"}]
         panes = identity.Panes(self.dir, lambda: lists.pop(0) if len(lists) > 1 else lists[0])
         panes.get(True)   # cached: "no panes"
@@ -309,8 +358,9 @@ class TestSharedSocketIdentity(unittest.TestCase):
         a.close(), b.close()
         self.assertEqual(c.session, "a")
 
-    def test_a_process_started_in_a_session_is_not_the_user(self):
-        """Outside every pane (a job a session left running), but started with that session's environment."""
+    def test_the_shared_socket_is_never_the_user(self):
+        """Whatever its environment: `tmux new -d`, systemd-run or cron put a session's command outside every pane
+        with a clean environment, so nothing there proves it is you."""
         path = os.path.join(self.dir, "id.sock")
         srv = socket.socket(socket.AF_UNIX)
         srv.bind(path)
@@ -318,8 +368,7 @@ class TestSharedSocketIdentity(unittest.TestCase):
         self.addCleanup(srv.close)
         self.store.panes = identity.Panes(self.dir, lambda: {})
         script = "import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(3)"
-        for env, want in (({"GROVY_SESSION": "a", "GROVY_STATE_DIR": self.dir}, "local"),
-                          ({"GROVY_SESSION": "a", "GROVY_STATE_DIR": "/elsewhere"}, "user"), ({}, "user")):
+        for env in ({"GROVY_SESSION": "a", "GROVY_STATE_DIR": self.dir}, {"GROVY_SESSION": "a"}, {}):
             base = {k: v for k, v in os.environ.items() if not k.startswith(("GROVY_", "CCS_"))}
             p = subprocess.Popen([sys.executable, "-c", script, path], env=dict(base, **env))
             conn, _ = srv.accept()
@@ -327,7 +376,7 @@ class TestSharedSocketIdentity(unittest.TestCase):
             conn.close()
             p.kill()
             p.wait()
-            self.assertEqual(c.principal, want, env)
+            self.assertEqual(c.principal, "local", env)
 
 
 class TestSessionSockets(unittest.TestCase):
@@ -341,7 +390,7 @@ class TestSessionSockets(unittest.TestCase):
         self.reg.start()
         self.addCleanup(self.reg.stop)
         self.store = store.Store(self.sdir, tmux_live=lambda: {"a": "%1", "b": "%2"}, paste=lambda *a, **k: None)
-        self.store.panes = identity.Panes(self.sdir, lambda: {})   # no panes: this test process is "you" on the shared one
+        self.store.panes = identity.Panes(self.sdir, lambda: {})   # no panes: this process is "local" on the shared one
         self.store.registry.define("test.answer", lambda c: "mine", user_only=True)
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
             self.main = grovyd.SockServer(core.sock_path(), grovyd.SockHandler)
@@ -423,13 +472,13 @@ class TestSessionSockets(unittest.TestCase):
         self.assertTrue(r["result"]["limited"])
         r = self.send("a", {"type": "cmd", "name": "test.answer"})
         self.assertEqual(r["error"]["code"], "denied")
-        r = self.send(None, {"type": "cmd", "name": "test.answer", "session": "a"})   # your terminal: you
-        self.assertEqual(r, {"result": "mine"})
+        r = self.send(None, {"type": "cmd", "name": "test.answer", "session": "a"})   # the shared socket: never you
+        self.assertEqual(r["error"]["code"], "denied")
 
     def test_older_messages_from_a_session(self):
         # nothing outside the list
         self.assertIn("error", self.send("a", {"type": "made-up"}))
-        self.assertIsNone(self.send(None, {"type": "made-up"}))   # you: ignored, as before
+        self.assertIn("error", self.send(None, {"type": "made-up"}))   # the shared socket is never you either
         self.assertLessEqual({"hook", "statusline", "status", "refresh", "peers", "rename", "page", "live", "plugin", "cmd"},
                              grovyd.SESSION_MESSAGES)
         # the listed ones are checked as the command they do
@@ -440,7 +489,109 @@ class TestSessionSockets(unittest.TestCase):
         self.assertIn("ok", self.send("a", {"type": "page", "op": "publish", "name": "p", "html": "<p>x</p>"}))
         self.assertEqual([p["session"] for p in self.store.list_pages()], ["a"])   # no session given: its own
         self.assertIn("not allowed", self.send("a", {"type": "status"})["error"])
-        self.assertIn("sessions", self.send(None, {"type": "status"}))   # you: never subject to grants
+        self.assertIn("not allowed", self.send(None, {"type": "status"})["error"])   # grants.json binds "local" too
+
+    def test_older_messages_refuse_what_the_command_refuses(self):
+        """Review fix: arguments the command would refuse were checked without resources and then handed to the
+        older handler anyway."""
+        write_grants({"deny": ["page.new(b)"]})
+        for msg in ({"type": "page", "op": "publish", "session": "a", "name": "p", "html": "<p>x</p>", "title": 5},
+                    {"type": "page", "op": "publish", "session": "a", "name": "p", "html": "<p>x</p>", "title": "t" * 201},
+                    {"type": "rename", "old": ["b"], "new": "c"}):
+            self.assertIn("error", self.send("a", msg), msg)
+        self.assertEqual(self.store.list_pages(), [])
+        self.assertIn("b", self.store.sessions)
+
+    def test_older_messages_never_ask(self):
+        """Their clients wait a second or two: an ask would be an unanswerable push. They refuse at once."""
+        write_grants({"ask": ["session.rename", "session.list"]})
+        t = time.monotonic()
+        self.assertIn("needs your OK", self.send("a", {"type": "rename", "old": "b", "new": "c"})["error"])
+        self.assertIn("needs your OK", self.send("a", {"type": "status"})["error"])
+        self.assertLess(time.monotonic() - t, 3)
+        self.assertEqual(self.store.asks(), [])
+        self.assertIn("b", self.store.sessions)
+
+    def test_live_cards_go_to_the_sessions_own_view(self):
+        self.send("a", {"type": "live", "session": "b", "key": "k", "spec": {"type": "note", "text": "from a"}})
+        self.assertNotIn("from a", json.dumps(list(self.store.events.get("b", []))))
+        self.assertIn("from a", json.dumps(list(self.store.events.get("a", []))))
+
+    def test_unidentified_hooks_keep_their_name(self):
+        """A hook that sent and exited before its process could be looked up (wait_reply=False), tmux not
+        answering, no SO_PEERCRED: the name it gives is taken, as before (dropping it would blind the phone)."""
+        with mock.patch.object(identity, "peer", lambda conn: (2 ** 22 + 12345, os.getuid())):   # no such process
+            self.send(None, {"type": "hook", "session": "b", "event": ev("UserPromptSubmit", prompt="gone hook")},
+                      reply=False)
+        self.assertIn("gone hook", json.dumps(list(self.store.events.get("b", []))))
+        # the real race: a hook process that sends and exits at once
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GROVY_", "CCS_"))}
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); from grovylib import client; "
+                  "client.sock_request({'type': 'hook', 'session': 'b', 'event': {'hook_event_name': 'Stop', "
+                  "'session_id': 'S1', 'last_assistant_message': 'raced'}}, wait_reply=False)")
+        subprocess.run([sys.executable, "-c", script, ROOT], env=dict(env, GROVY_STATE_DIR=self.sdir), timeout=20)
+        for _ in range(100):
+            if "raced" in json.dumps(list(self.store.events.get("b", []))):
+                break
+            time.sleep(0.02)
+        self.assertIn("raced", json.dumps(list(self.store.events.get("b", []))))
+        # identified as a session: still only its own
+        self.store.panes = identity.Panes(self.sdir, lambda: {os.getpid(): "a"})
+        self.send(None, {"type": "hook", "session": "b", "event": ev("UserPromptSubmit", prompt="as b")}, reply=False)
+        self.assertNotIn("as b", json.dumps(list(self.store.events.get("b", []))))
+
+    def test_plugins_are_told_the_identified_session_only(self):
+        seen = []
+        self.store.plugins = types.SimpleNamespace(command=lambda p, args, session, cwd: seen.append(session) or (200, {"out": ""}))
+        self.send("a", {"type": "plugin", "plugin": "x", "session": "b"})
+        self.send(None, {"type": "plugin", "plugin": "x", "session": "b"})   # local: its claim isn't who it is
+        self.assertEqual(seen, ["a", None])
+
+    def test_a_slow_or_greedy_session_cant_hold_the_daemon(self):
+        socks = grovyd.SessionSocks(self.main, tempfile.mkdtemp(dir=TMP))
+        os.chmod(socks.dir, 0o700)
+        socks.MAX_CONNECTIONS, socks.READ_TIMEOUT = 2, 0.3
+        socks.sync({"a"})
+        self.addCleanup(socks.close_all)
+        idle = []
+        for _ in range(2):
+            c = socket.socket(socket.AF_UNIX)
+            c.connect(socks.path("a"))
+            idle.append(c)
+        time.sleep(0.1)
+        extra = socket.socket(socket.AF_UNIX)
+        extra.settimeout(2)
+        extra.connect(socks.path("a"))
+        self.assertEqual(extra.recv(1), b"")   # over the cap: closed at once
+        extra.close()
+        for c in idle:   # they sent nothing within READ_TIMEOUT: closed
+            c.settimeout(2)
+            self.assertEqual(c.recv(1), b"")
+            c.close()
+        time.sleep(0.1)
+        c = socket.socket(socket.AF_UNIX)   # the slots came back
+        c.settimeout(5)
+        c.connect(socks.path("a"))
+        c.sendall(json.dumps({"type": "cmd", "name": "session.list"}).encode() + b"\n")
+        self.assertIn(b"result", c.recv(65536))
+        c.close()
+
+    def test_no_session_sockets_in_a_folder_that_isnt_ours(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        for bad in ("mode", "symlink"):
+            target = os.path.join(d, bad)
+            if bad == "mode":
+                os.makedirs(target, mode=0o755)
+                os.chmod(target, 0o755)
+            else:
+                os.makedirs(target + "-real", mode=0o700)
+                os.symlink(target + "-real", target)
+            self.assertFalse(core.private_dir_ok(target))
+            socks = grovyd.SessionSocks(self.main, target)
+            with mock.patch("sys.stderr", io.StringIO()):
+                socks.sync({"a"})
+            self.assertEqual(socks.open, {})
+            self.assertFalse(os.path.exists(os.path.join(target, "a.sock")))
 
     def test_client_picks_the_sessions_socket(self):
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir, "GROVY_SOCK": self.store.socks.path("a")}):
@@ -486,6 +637,71 @@ class TestCliAndPage(unittest.TestCase):
         self.assertIsNone(cli.new_grants(p.parse_args(["new", "t1", "/tmp"])))
         with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
             cli.new_grants(p.parse_args(["new", "--allow", "not a rule", "t1", "/tmp"]))
+
+    def test_new_takes_grants_after_the_folder_too(self):
+        """Review fix: flags after NAME PATH went to claude (argparse REMAINDER), silently dropping the grants."""
+        seen = {}
+        with mock.patch.object(sessions, "start_session", lambda n, p, extra, grants=None: seen.update(
+                extra=extra, grants=grants)), mock.patch.object(sessions, "check_started", lambda *a: None), \
+                mock.patch.object(projects, "folder_trusted", lambda p: True), redirect_stdout(io.StringIO()):
+            cli.main(["new", "t1", "/tmp", "--ask", "session.stop(self)", "--strict", "--model", "m", "--deny=page.*",
+                      "--", "--ask", "for-claude"])
+        self.assertEqual(seen["grants"], {"ask": ["session.stop(self)"], "deny": ["page.*"], "defaults": False})
+        self.assertEqual(seen["extra"], ["--model", "m", "--ask", "for-claude"])
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+            cli.main(["new", "t1", "/tmp", "--ask"])
+
+    def test_session_socket_folder_is_never_in_tmp(self):
+        long_state = os.path.join(TMP, "x" * 90)
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": long_state}):
+            env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertIsNone(core.session_sock_dir())
+                self.assertIsNone(core.session_sock_path("a"))
+                self.assertEqual(core.client_sock_path(), core.sock_path())
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/run/user/1"}):
+                self.assertTrue(core.session_sock_dir().startswith("/run/user/1/grovy-"))
+
+    def test_older_sessions_arent_marked_outdated(self):
+        self.assertEqual(claude.SESSION_ENV_VERSION, 1)   # they find their socket through GROVY_SESSION
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_a_new_ask_never_replaces_an_open_sheet(self):
+        """Review fix: a new ask replaced the sheet under the user's thumb, Allow in the same place."""
+        with open(os.path.join(ROOT, "extensions", "asks.js")) as f:
+            src = f.read()
+        harness = """
+const timers = []; globalThis.setTimeout = (f, ms) => timers.push(f); globalThis.setInterval = (f) => timers.push(f);
+const el = (tag, attrs, ...kids) => { const e = {tag, attrs: attrs || {}, kids, hidden: false, disabled: 'disabled' in (attrs || {}),
+  append() {}, set textContent(t) { this.text = t; } }; if ('hidden' in (attrs || {})) e.hidden = true; return e; };
+globalThis.document = {body: {append() {}}};
+let sheetOpen = true, sheets = [], pending = [];
+const handlers = {};
+const grovy = {h: el, css() {}, menu() {}, on(n, f) { handlers[n] = f; }, say() {}, closeSheet() { sheetOpen = false; },
+  get sheetOpen() { return sheetOpen; }, sheet(n) { sheets.push(n); sheetOpen = true; },
+  call: async (name) => name === "ask.list" ? pending : "ok",
+  extension: (n, setup) => setup(grovy)};
+""" + src + """
+(async () => {
+  pending = [{id: "1", who: "session a", command: "x.stop", resources: [], args: {}}];
+  handlers.event({ask: "1"});
+  await new Promise(r => globalThis.setImmediate(r));
+  const before = sheets.length;            // a sheet of grovy's was open: nothing shown over it
+  sheetOpen = false;                        // it closed
+  for (const t of timers.splice(0)) t();   // the 1 s check
+  const card = sheets[sheets.length - 1];
+  const row = card.kids[card.kids.length - 1], allow = row.kids[1];
+  const disabledAtFirst = allow.disabled;
+  pending.push({id: "2", who: "session a", command: "x.stop", resources: [], args: {}});
+  handlers.event({ask: "2"});
+  await new Promise(r => globalThis.setImmediate(r));
+  for (const t of timers.splice(0)) t();   // a second ask arrives while the card is up; and Allow's 1 s passes
+  console.log(JSON.stringify({before, after: sheets.length, disabledAtFirst, enabledLater: !allow.disabled}));
+})();
+"""
+        out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=20)
+        self.assertEqual(json.loads(out.stdout or "null"), {"before": 0, "after": 1, "disabledAtFirst": True,
+                                                             "enabledLater": True}, out.stderr)
 
     def test_the_page_asks(self):
         html = grovyd.load_index()[0]

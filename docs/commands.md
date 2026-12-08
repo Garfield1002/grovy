@@ -120,8 +120,9 @@ covers everything that is persisted or shared: schemas, plugin contracts, persis
 
 ## 2. Authority
 
-* **Principals**, identified by the credential presented, never by what they claim: `user` (phone/browser cookie,
-  or the main socket from outside any grovy pane), `session:<id>` (**its own socket**, `$STATE/s/<id>.sock`; the
+* **Principals**, identified by the credential presented, never by what they claim: `user` (phone/browser cookie
+  only; decided in phase 2: the main socket is never the user, since a session's command easily runs outside every
+  pane via `tmux new -d`, `systemd-run` or cron; there it is the session found by pane ancestry, else `local`), `session:<id>` (**its own socket**, `$STATE/s/<id>.sock`; the
   session's hooks move to it too, so a session can no longer send hook events for another), `plugin:<name>`
   (in-process), `peer:<name>`. Sessions started before per-session sockets are recognised on the shared socket by
   `SO_PEERCRED` + pane ancestry, **never as `user`**, until ⋯ → Update session.

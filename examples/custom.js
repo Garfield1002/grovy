@@ -16,6 +16,8 @@
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the
                                         conversation sits beside, rather than a modal; near-full-height on a phone)
+     grovy.sheetOpen                    whether a sheet is open right now (yours or grovy's): don't replace one the
+                                        user is reading or about to tap
      grovy.picker({items, title, …})    a searchable, sortable list for picking one item, to drop in a sheet;
                                         returns the node. title(x) is the main line, sub(x) the dimmed one (both
                                         strings); recent(x) a number (bigger = newer) adds a Recent ⇄ A–Z toggle
