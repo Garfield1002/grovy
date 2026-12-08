@@ -20,8 +20,16 @@ const order = new Function("ext", "runExt", "FAILED", "pinnedSessions", html.sli
 // ---- the real extension, against a fake grovy that records what it registers
 const reg = {groups: [], steps: []}, fakeApi = {};
 const h = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat()});
-const calls = [];
+const calls = [], cmds = [], fakeCmds = {};
+let oldDaemon = false;
 const grovy = {h, api: async (p, body) => { calls.push(p); if (!(p in fakeApi)) throw new Error("no route " + p); return fakeApi[p]; },
+  // a command: answered from fakeCmds (name + its arguments); none there: as a daemon without it ("no command"), or,
+  // with oldDaemon, as one from before commands (a bare 404 "not found"). Each is recorded with its arguments.
+  call: async (name, args) => {
+    cmds.push([name, args]);
+    const k = name + " " + JSON.stringify(args);
+    if (k in fakeCmds) return fakeCmds[k];
+    throw oldDaemon ? new Error("not found") : Object.assign(new Error("no command " + name), {code: "not_found"}); },
   sessionGroup: fn => reg.groups.push(fn), newSessionStep: fn => reg.steps.push(fn),
   picker: o => ({picker: o}), sheet: (...n) => { grovy.sheeted = n; }, closeSheet() {}, say: m => { grovy.said = m; }};
 let setup;
@@ -72,6 +80,7 @@ ext.groups.shift();
                 {path: "/w/app/gone", name: "gone", branch: "gone", dirty: null, mtime: 1, missing: true}]};
   fakeApi["/api/x/worktrees/list?path=%2Fr%2Fapp"] = info;
   fakeApi["/api/sessions"] = {sessions: [S("s1", "/w/app/feat/src", wt("feat")), S("s2", "/w/app/old", wt("old"), {state: "exited"})]};
+  fakeCmds['worktrees.list {"path":"/r/app"}'] = info;
   ok("peers skipped", await step({path: "/r/app"}, {machine: "pc"}) === null);
   const picked = [];
   const nodes = await step({path: "/r/app"}, {machine: null, done: p => picked.push(p), back() {}});
@@ -83,8 +92,17 @@ ext.groups.shift();
   pk.onPick(pk.items[1]);
   ok("a place with a session asks (open / start another)", picked.length === 1 && JSON.stringify(grovy.sheeted).includes("Start another here")
     && JSON.stringify(grovy.sheeted).includes("Open s1"));
+  ok("listed through the command", cmds.length === 1 && calls.every(c => !c.startsWith("/api/x/worktrees/")),
+    JSON.stringify([cmds, calls]));
+  // a daemon from before commands (the page hot-reloaded first): its bare "not found" falls back to the route
+  delete fakeCmds['worktrees.list {"path":"/r/app"}'];
+  oldDaemon = true; calls.length = 0;
+  ok("an old daemon: the route", (await step({path: "/r/app"}, {machine: null, done() {}, back() {}})) !== null
+    && calls.includes("/api/x/worktrees/list?path=%2Fr%2Fapp"), JSON.stringify(calls));
+  oldDaemon = false;
   delete fakeApi["/api/x/worktrees/list?path=%2Fr%2Fapp"];
   ok("not a repository: no step", await step({path: "/r/app"}, {machine: null}) === null);
   console.log(R.join("\n"));
+  console.log("CMDS " + JSON.stringify(cmds));   // test_worktrees checks each one's arguments against its schema
   process.exit(R.some(l => l.startsWith("FAIL")) ? 1 : 0);
 })();

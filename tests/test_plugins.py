@@ -101,6 +101,11 @@ class TestPlugins(StoreCase):
         self.assertTrue(self.wait_for(lambda: "a" in sys.modules["grovy_plugin_worktime"].since))
         code, res = host.handle("GET", "worktime", "totals", {}, None)
         self.assertEqual((code, list(json.loads(res))), (200, ["a"]))
+        from grovylib import registry
+        call = lambda args: self.store.registry.call(self.store, "worktime.total.get", args, registry.Caller.user())  # noqa: E731
+        self.assertEqual(list(call({})), ["a"])               # and as a command
+        self.assertEqual(list(call({"session": "a"})), ["a"])
+        self.assertEqual(host.warnings, {})
 
     def test_review_findings(self):
         """Each case broke a promise of the plugin API (adversarial review): see the comments."""
@@ -1962,7 +1967,7 @@ class TestDocPlugin(unittest.TestCase):
         # 404 and the page said "the doc plugin isn't loaded" though it was.
         import re
         with open(os.path.join(ROOT, "plugins", "doc.py")) as f:
-            routes = dict((p, m) for m, p in re.findall(r'@grovy\.route\("(GET|POST)", "(\w+)"\)', f.read()))
+            routes = dict((p, m) for m, p in re.findall(r'grovy\.route\("(GET|POST)", "(\w+)"', f.read()))
         with open(os.path.join(ROOT, "extensions", "doc.js")) as f:
             js = f.read()
         used = [("GET", p) for p in re.findall(r'\bget\("(\w+)"', js)] + \
@@ -1992,10 +1997,17 @@ class TestDocPlugin(unittest.TestCase):
                 test.command_fn = fn
                 return fn
 
+            def define(self, name, fn=None, args=None, **meta):   # the same functions, as commands
+                test.defined[name] = fn
+                return fn
+
+            def invalidate(self, *keys):
+                pass
+
             def log(self, msg):
                 pass
 
-        self.command_fn = None
+        self.command_fn, self.defined = None, {}
         self.mod.setup(G())
 
     def write(self, rel, text):
@@ -2524,7 +2536,7 @@ class TestExtensionRouteMethods(unittest.TestCase):
     def check(self, plugin, ext):
         import re
         with open(os.path.join(ROOT, "plugins", plugin)) as f:
-            routes = dict((p, m) for m, p in re.findall(r'@grovy\.route\("(GET|POST)", "(\w+)"\)', f.read()))
+            routes = dict((p, m) for m, p in re.findall(r'grovy\.route\("(GET|POST)", "(\w+)"', f.read()))
         with open(os.path.join(ROOT, "extensions", ext)) as f:
             js = f.read()
         used = [("GET", p) for p in re.findall(r'\bget\("(\w+)"', js)] + \

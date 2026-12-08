@@ -35,6 +35,10 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DEFAULT_TEMPLATE = "{repo_path}/.claude/worktrees/{name}"
 PLACEHOLDER = re.compile(r"\{(\w*)\}")
 STATUS_WORKERS = 8
+WHO = threading.local()   # .user: whether the route or command running on this thread is the user's (the phone)
+# For anyone else (a session, a script): the repository's own hooks never run inside the daemon, where Claude Code's
+# permission prompts can't see them.
+NO_HOOKS = ["-c", "core.hooksPath=/dev/null"]
 
 
 class Fail(Exception):
@@ -53,7 +57,7 @@ def _env():
 def git(cwd, *args, ok=(0,), stdin=None, timeout=GIT_TIMEOUT):
     """git in `cwd` (argument array, no credential prompt, no fsmonitor; see GIT): stdout, or Fail with git's own message. It runs in a process group of its own that the deadline kills whole."""
     try:
-        p = subprocess.Popen(GIT + ["-C", cwd, *args], env=_env(), start_new_session=True, text=True,
+        p = subprocess.Popen(GIT + ([] if getattr(WHO, "user", True) else NO_HOOKS) + ["-C", cwd, *args], env=_env(), start_new_session=True, text=True,
                              stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as e:
@@ -363,6 +367,8 @@ def setup(grovy):
     def guarded(fn):
         def run(request):
             args = request.body if request.method == "POST" else request.query
+            # a route is the phone's (behind the login); a command says who calls
+            WHO.user = getattr(getattr(request, "caller", None), "is_user", True)
             if not isinstance(args, dict):
                 return 400, {"error": "expected a JSON object"}
             try:
@@ -407,12 +413,18 @@ def setup(grovy):
         with lock:
             heads = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/").split()
             if name in heads:   # resume an existing branch (git refuses if another worktree has it checked out)
-                make = ["worktree", "add", dest, name]
+                make = ["worktree", "add", "--", dest, name]
             else:
                 base = base or default_branch(repo)
-                if base not in heads:
+                if not isinstance(base, str) or base.startswith("-") or base not in heads:
                     raise Fail(400, f"base: no local branch {base!r}")
-                make = ["worktree", "add", "-b", name, dest, base]
+                make = ["worktree", "add", "-b", name, "--", dest, base]
+            if not getattr(WHO, "user", True):   # a checkout runs the repository's own filters: not for anyone else
+                found = git(repo, "config", "-z", "--show-scope", "--get-regexp", r"^filter\.", ok=(0, 1),
+                            timeout=15).split("\0")
+                if any(scope not in ("global", "system") for scope in found[0:-1:2]):
+                    raise Fail(409, "the repository's own config defines a filter, which a checkout would run: make "
+                                    "this worktree from the phone")
             if os.path.lexists(dest):
                 raise Fail(409, f"{dest} already exists")
             git(repo, *make)   # git makes the parent folders; nothing is touched if it refuses
@@ -480,14 +492,52 @@ def setup(grovy):
             # changed since needs a new look
             if risks and (args.get("confirm") != risks or args.get("seen") != digest):
                 raise Fail(409, "what would be lost has changed: look again", risks=risks, branch=row["branch"])
-            git(repo, "worktree", "remove", *(["--force"] if risks else []), path)
+            git(repo, "worktree", "remove", *(["--force"] if risks else []), "--", path)
             kept = None
             if args.get("delete_branch") is True and row["branch"]:
                 if row["branch"] == default:
                     kept = "it is the default branch"
                 else:
                     try:
-                        git(repo, "branch", "-d", row["branch"])
+                        git(repo, "branch", "-d", "--", row["branch"])
                     except Fail as e:
                         kept = str(e)
         return {"removed": path, "branch": row["branch"], "branch_kept": kept}
+
+    # ---- The same, as commands (docs/commands.md): `grovy worktrees list ~/dev/app`, grovy.call("worktrees.new", ..).
+    # Each runs the route's own function (a command's call has .query and .body = its arguments). Removing one is
+    # yours alone: what it would lose is shown to you, and your yes covers exactly that.
+    def wt_args(props, required):
+        return {"type": "object", "required": list(required), "properties": props}
+
+    repo_path = {"$ref": "grovy:path", "description": "the repository's main checkout (a folder grovy trusts)"}
+
+    def changes(fn):   # a write: watches over the listing are recomputed after it, whatever happened
+        def run(call):
+            try:
+                return fn(call)
+            finally:
+                grovy.invalidate("worktrees")
+        return run
+
+    grovy.define("list", list_, wt_args({"path": repo_path}, ["path"]), read=True, depends=["worktrees"],
+                 caller_independent=True, volatile=[],
+                 doc="A repository's linked worktrees (wherever git says they are), its branches, and where a new one "
+                     "would go.")
+    grovy.define("new", changes(create), wt_args({
+        "path": repo_path,
+        "name": {"type": "string", "maxLength": 64, "description": "the worktree's (and its branch's) name"},
+        "base": {"type": "string", "maxLength": 255, "description": "the branch a new branch starts from (default: the "
+                 "repository's default branch)"}}, ["path", "name"]),
+        doc="Make a worktree: a new branch NAME from base (or an existing branch NAME), where worktrees.json says, "
+            "with the git-ignored files .worktreeinclude lists copied in.")
+    grovy.define("remove", changes(remove), wt_args({
+        "path": {"$ref": "grovy:path", "description": "the worktree's folder"},
+        "check": {"type": "boolean", "default": False,
+                  "description": "only say what removing it would put at risk (risks, seen), changing nothing"},
+        "confirm": {"type": "object", "additionalProperties": True, "description": "the risks you were shown"},
+        "seen": {"type": "string", "maxLength": 64, "description": "the `seen` you were shown with them"},
+        "delete_branch": {"type": "boolean", "default": False, "description": "delete its branch too (git branch -d)"}},
+        ["path"]), user_only=True, destructive=True,
+        doc="Remove a linked worktree (refused while a session runs in it, or for an issue's). With uncommitted, "
+            "ignored or unmerged work, only with confirm and seen as check gave them. Yours alone.")

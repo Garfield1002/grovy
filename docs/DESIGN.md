@@ -374,6 +374,8 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and
     only that plugin can close them; `close_issue` refuses, by default, while Claude is mid-turn or waiting on the
     user. The GitHub plugin's review sessions are made this way.
+  * `define(name, fn, ...)`, `type(name, ...)`, `call(name, args, caller=)`, `cell()`, `stream()`, `invalidate()`:
+    commands and domain types of the plugin's own, and grovy's objects (see "Commands" → "Plugin commands").
   * `log()`.
 
   Isolation:
@@ -382,8 +384,10 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     and logged.
   * Each `setup` runs on its own thread with a 10s deadline. A plugin that fails to import, raises (`SystemExit`
     included) or overruns is skipped whole: nothing it registered stays, and `on`/`route` refuse calls once `setup` is
-    over. Two files that map to the same module name (`a-b.py`, `a_b.py`): the second is skipped.
-  * A route runs on its own thread with a 30s deadline (504). At most 8 run at once, hung ones included (503), so they
+    over (`define` and `type` too). Two files that map to the same module name (`a-b.py`, `a_b.py`): the second is
+    skipped.
+  * A route runs on its own thread with a 30s deadline (504). At most 8 run at once (2 of them kept for the phone, 3 at
+    most for any other caller: see "Plugin commands"), hung ones included (503), so they
     can't use up the server's connections. An answer must be JSON (no NaN), at most 4 MB, with a status that can carry
     a body. A `command` runs the same way, sharing those 8 slots and the deadline; its answer is text (≤ 4 MB), and a
     non-zero status prints it on stderr with that exit code.
@@ -737,7 +741,8 @@ their next start.
 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
 and does three writes, each only when the user taps it: pushing the current branch, fetching, and fast-forwarding the
-current branch to its upstream (below).
+current branch to its upstream (below). Each route is also a command (`git.graph.get`, `git.push`, ...: see
+"Commands" → "Plugin commands"), which `extensions/git.js` calls for a session on this machine.
 The built-in extension `extensions/git.js` uses it:
 * ⋯ → Git: a graph of recent commits (all branches, or one), with the current branch, its upstream (ahead/behind) and
   the number of changed files, and a link to the remote's web page when there is one (the remote the branch tracks,
@@ -901,7 +906,8 @@ links, and ⋯ → Git says so (asked again after a minute: plugins load just af
 **Document notes.** Comments on — and, for LaTeX, edits to — a Markdown or LaTeX file a session works in, for reading
 and reviewing a document together with Claude. Markdown (`.md`, `.markdown`) is read-only: the user writes it
 themselves and grovy never changes it. LaTeX (`.tex`, `.latex`) is editable in the pane (an Overleaf project is a
-folder of `.tex` notes; see "Overleaf"). The built-in plugin `plugins/doc.py` serves the data and the built-in
+folder of `.tex` notes; see "Overleaf"). Its routes are also commands (`doc.list`, `doc.get`, `doc.set`,
+`doc.comment.new`, ...: see "Commands" → "Plugin commands"). The built-in plugin `plugins/doc.py` serves the data and the built-in
 extension `extensions/doc.js` is the UI (⋯ → Document notes). Best on a wide screen: the notes sit in a column beside
 the document (`#sheet .panel:has(.doc-view)` widens past about 860px into two columns).
 
@@ -1010,7 +1016,8 @@ plugin's lock are separate, so an Overleaf *Pull* that lands in the instant betw
 case above, and *Re-read* / another *Pull* shows the truth. Without the plugin (`GROVY_PLUGINS=0`, or a daemon started
 before it existed) ⋯ → Document notes says so.
 
-**Overleaf.** Pull and push the git repository a session works in, for syncing an Overleaf project (⋯ → Overleaf).
+**Overleaf.** Pull and push the git repository a session works in, for syncing an Overleaf project (⋯ → Overleaf;
+also the commands `overleaf.get`, and `overleaf.pull`/`overleaf.push`, yours alone).
 Overleaf projects can be shared as a git remote (`https://git.overleaf.com/<project>`), so a project cloned into the
 session's folder is just a git repository; this gives the phone a *Pull* / *Push* over it, and its `.tex` files are
 edited and reviewed in the document pane above. The built-in plugin `plugins/overleaf.py` serves the data and runs
@@ -1043,7 +1050,8 @@ git; `extensions/overleaf.js` is the UI.
   request; an unknown folder or a non-repository is reported as such, and without the plugin ⋯ → Overleaf says so.
 
 **GitHub.** Review and merge pull requests (`plugins/github.py` serves the data and acts; `extensions/github.js` is
-the UI). ⚙ → GitHub pull requests (Alt+G) is the inbox; ⋯ → GitHub lists the session's repository's open PRs, or, in a
+the UI; each route is also a command, `github.pr.get`, `github.pr.merge`, ..., the posting and merging ones yours
+alone: see "Commands" → "Plugin commands"). ⚙ → GitHub pull requests (Alt+G) is the inbox; ⋯ → GitHub lists the session's repository's open PRs, or, in a
 review session, opens its PR.
 
 * **gh, never a token.** Everything goes through the GitHub CLI over the user's own `gh auth login`; grovy stores no
@@ -1217,7 +1225,8 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   `TestIssuesExtension`.
 * **Worktrees** (the built-in extension `extensions/worktrees.js` and plugin `plugins/worktrees.py`; both off with the
   extension). Git worktrees as places to start a session in, apart from Issues (which keeps making its own, always under
-  `<repo>/.claude/worktrees/`; its worktrees simply appear in these lists, marked *issue*).
+  `<repo>/.claude/worktrees/`; its worktrees simply appear in these lists, marked *issue*). Also the commands
+  `worktrees.list`, `worktrees.new` and `worktrees.remove` (yours alone).
   * *Trust.* A linked worktree of a trusted repo is trusted without an entry of its own (verified, Claude Code 2.1.332:
     it starts with no dialog and writes none), so `projects.folder_trusted` and `trusted_projects` accept it
     (`_main_repo` reads its `.git` file; `_linked_worktrees` lists them from `<repo>/.git/worktrees/*/gitdir`, so ones
@@ -1472,7 +1481,7 @@ as an image with `default-src 'none'`), so a widget can only show images grovy c
 
 **File sharing.** The built-in plugin `plugins/share.py` lets a session's Claude hand the user *any* file to download
 on the phone: `grovy x share FILE [--caption T]` (the CLI `x` verb forwards to the plugin's `command`, see
-"Plugins"). Unlike the image widget, the file is **not** copied — `grovy.download(path)` registers the file's path
+"Plugins"), or the command `share.new {path, caption}` (`grovy share new FILE`), which answers the widget itself. Unlike the image widget, the file is **not** copied — `grovy.download(path)` registers the file's path
 and returns a `/xfile/TOKEN` URL (token = 16 random bytes), and the plugin prints a ` ```widget ` block
 `{"type":"file","name":..,"size":..,"url":..}` for Claude's reply; the phone draws it as a card with a Download
 button (the `file` widget in `extensions/widgets.js`). Tapping it is a top-level navigation, so the `SameSite=Lax`
@@ -1558,7 +1567,8 @@ apart while both exist.
   (lowercase, 2–4 dotted parts), defined once with a doc line and a JSON Schema for its arguments, plus `read`,
   `destructive`, `user_only`, CLI `positional` arguments and table `columns`. Core verbs come from a fixed list
   (`registry.VERBS`; a test checks every core command). Commands so far: `session.list/get/stop/resume/rename/set/remove`,
-  `page.list/get/new/remove`, `command.list/get`, `ask.list/answer` (user-only).
+  `page.list/get/new/remove`, `command.list/get`, `ask.list/answer` (user-only), `plugin.list`, and the plugins'
+  own (below: `git.*`, `github.*`, ...).
 * **Arguments** are one JSON object, checked by a small validator of a JSON Schema subset (`grovylib/schema.py`:
   types, enum/const, properties/required/additionalProperties, items/prefixItems, lengths, bounds, default, and only
   tagged `oneOf`; no `pattern`, no `$ref` except to domain types). `check_schema` refuses anything outside the subset
@@ -1739,9 +1749,105 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
 **Limitations (phases 1–3).** No twig yet; commands only on this machine; the older routes and CLI verbs are not yet
 aliases of the commands (they call the same Store methods); `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the
 socket takes up to the page limit. Commands in the page don't reach other machines (bindings use the older routes
-for `pc:` names; the palette's forms can't). Plugin routes (`grovy x`) and live cards aren't commands yet, so grants can't name
-them. An ask's consent isn't yet bound to the versions shown (the versions exist now, see "Objects": wiring them into
+for `pc:` names; the palette's forms can't). Plugins' older routes and `grovy x` aren't commands (their commands are,
+below), so grants can't name those; live cards aren't commands yet. An ask's consent isn't yet bound to the versions shown (the versions exist now, see "Objects": wiring them into
 asks is the next step). No UI for grants yet (the file, or `grovy new` flags); the New session sheet gives none.
+
+### Plugin commands (phase 5)
+
+Plugins define commands and domain types through their `Api` (`grovylib/plugins.py`; `examples/plugin.py` documents
+it), and grovy's built-in plugins offer their actions this way.
+
+* **`grovy.define(name, fn, args=, doc=, read=, depends=, caller_independent=, volatile=, destructive=, user_only=,
+  handles=, returns=, columns=, positional=, files=, every=)`** (also a decorator) defines `PLUGIN.NAME` on
+  `Store.registry`, owned by `plugin:NAME` (never grovy's own owner, so unloading a plugin, whatever its name, can't
+  remove a core command: `Registry.remove_owner` refuses anything but a `plugin:` owner): its name is put in front unless it is there already, so a plugin's names can't collide with
+  another's or grovy's. A plugin named after one of grovy's nouns (`plugins.CORE_NOUNS`: `session`, `page`, ...) or
+  starting with a digit can't define any (its load fails). A verb outside `registry.VERBS` loads, with a warning in the
+  log and in `plugin.list` (`Plugins.warnings`); `plugins.QUIET_VERBS` (`pull push fetch merge`, what a remote does:
+  git, GitHub and Overleaf have no better word) don't warn. `args` is the object schema, or just its properties (each
+  without a `default` required); `depends` a list of invalidation keys (never a function: it would run in grovy's
+  watch machinery); other options as `registry.Command`. Only inside `setup()`; a bad schema or an unknown option fails
+  the load.
+* **Running one.** `fn(call)` runs like a route (`Plugins._bounded`): a thread of its own, one of the 8 shared slots
+  (none free: `unavailable`), the 30 s deadline (`unavailable` after it), never under `Store.lock`. Two slots are kept
+  for the user (`USER_RESERVED`: the phone's routes and commands), and any other caller (a session, `local`, a
+  watch's recompute as `grovy`, a session's `grovy x`) holds at most 3 at once (`OTHER_PER_CALLER`), so sessions and
+  hung threads can't lock the phone out. grovy itself (every shared watch recomputes as `grovy`) has no per-caller
+  cap, its pool (`objects.POOL`) bounds it; and a recompute that finds no slot (`unavailable`) is never kept as the
+  watch's value: it is tried again a second later (`objects.RETRY_AFTER`), so watchers see the last real value. A read may set `every` (seconds): a watch over it is recomputed at most that
+  often (the git reads: 5 s, since they depend on `session:S`, touched at every hook event; doc: 2 s). It gets a
+  `PluginCall`: `args`, `caller`, `session` (the identified calling session), `cwd`, `deadline`, and `method` "CALL",
+  `query` and `body` both the arguments, so **a route's function serves as a command's unchanged**: the built-in plugins
+  define each command on the very function their older route runs, so the two can't drift apart. It returns a JSON
+  value or raises `grovy.Error` (`CmdError`); a route's `(status, value)` answer works too (a status of 300 or more
+  becomes the matching error code, `value["error"]` the message, the other keys its data). Any other exception, a
+  result that isn't JSON, over 4 MB, or not matching `returns` is `failed` for that call: plugin results are checked at
+  the boundary, always.
+* **`grovy.type(name, schema, resolve, complete, doc)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
+  `complete(prefix, call)` run like a command (a failing `complete` lists nothing).
+* **`grovy.call(name, args, caller=None)`**: any command, as the principal `plugin:NAME` (grants decide as for any
+  caller that isn't the user; `user_only` commands are refused), or on behalf of a `caller` the plugin was given
+  (`call.caller`): what that caller may do, never more. Never as the user on its own.
+* **`grovy.cell(value, ttl=)`, `grovy.stream(name=, type=, ttl=, path=)`, `grovy.invalidate(*keys)`** reach
+  `Store.objects`: a cell (`.handle`, `.set`, `.remove`) and a stream (open, written with `.write`/`.close`; or a
+  path-backed one, its original bytes or nothing; `.handle`, `.url` = `/api/stream/ID`) made by `plugin:NAME`
+  (`stream.new`/`cell.new` origins, re-checked on access as every handle's), lost on a restart (an open one fails).
+  `invalidate` recomputes the watches over read commands that depend on those keys.
+* **Unloading** (`Plugins.unload(name)`, and a plugin whose `setup()` fails) removes everything it registered: handlers,
+  routes, its `grovy x` command, its commands and types (`Registry.remove_owner`), its file offers, and its `Api`
+  stops working. There is no live reload: a daemon restart loads plugins again.
+* **`plugin.list`** (core, read): every plugin, loaded (its commands and warnings) or failed (why).
+* **`grovy.download`** stays as it is (`/xfile/TOKEN`, the current file, the `file` widget's URL): moving it onto
+  path-backed streams would change what a tap downloads (the file as it was offered, or a `conflict` once it changed)
+  and the URL the widget checks; a plugin that wants that uses `grovy.stream(path=...)`.
+
+**The built-in plugins' commands** (the older routes stay, calling the same functions; the extensions call the command
+for a session on this machine and the route for another machine's, since commands don't cross machines yet, or when
+the daemon has no such command, e.g. a plugin of the user's own replacing the built-in). Reads are `read` and
+`caller_independent`, with `depends`; writes invalidate those keys.
+
+| plugin | reads | writes | yours alone (`user_only`) |
+|---|---|---|---|
+| git | `git.link.get` (which names are refs, commits, files), `git.file.get`, `git.graph.get`, `git.ahead.get`, `git.commit.get` (on `session:S`, `git:S`) | `git.fetch` | `git.push`, `git.pull` |
+| github | `github.inbox.get`, `github.pr.list`, `github.pr.get`, `github.pr.diff.get`, `github.review.get`, `github.link.get` (on `github`) | | `github.pr.merge` (destructive), `github.draft.set`, `github.draft.send` (post the review), `github.review.start`, `github.review.stop` (destructive) |
+| worktrees | `worktrees.list` (on `worktrees`) | `worktrees.new` | `worktrees.remove` (destructive) |
+| doc | `doc.list`, `doc.get` (on `doc`, `session:S`) | `doc.comment.new`, `doc.reply.new` | `doc.set`, `doc.comment.remove` (destructive) |
+| overleaf | `overleaf.get` (on `session:S`, `git:S`) | | `overleaf.pull`, `overleaf.push` |
+| share | | `share.new` (the `file` widget for a path) | |
+
+**What runs for whom.** The plugins learn who calls (a route is always the phone; a command's `call.caller`):
+* Only the user viewing a PR (`github.pr.get`, `github.inbox.get` from the phone) ends the review sessions of merged
+  or closed PRs (the lazy close, which deletes their worktrees): never a session or a watch's recompute.
+* One push, fetch or pull at a time, whoever asks (two `fetch --prune` race on the refs; a pull checks the upstream
+  it showed). A fetch anyone but the user asks for is refused while one runs, and runs for a repository (its common
+  git dir, whichever folder of it) at most every 60 s, counted from when one actually starts (`conflict` sooner), so
+  a session rarely holds the lock when you tap Push or Pull. Of the git plugin's 3 heavy views (graph, ahead, commit,
+  push, fetch, pull), anyone but the user holds at most 2: the phone always has one.
+* `overleaf.get` for anyone but the user runs no `git status` when the repository's own config defines a filter
+  (its clean command would run): the uncommitted files are then `null` (unknown). The other plugins' reads already
+  check (`git.py` `changes()`, worktrees' `uncommitted()`), or run no filtering command.
+* `worktrees.new` for anyone but the user runs git with `core.hooksPath=/dev/null` and refuses a repository whose
+  own config defines a filter: the repository's hooks and filters never run inside the daemon, outside Claude Code's
+  prompts. A name or base starting with `-` is refused, and every path and branch goes after `--`.
+* Reads stay fresh whoever writes: doc reads depend on `doc` (invalidated by every note or document write: route,
+  command or `grovy x doc note`) and `session:S`; github reads on `github` (invalidated whenever the plugin saves a
+  draft, review or preference).
+
+**From your own terminal** you are not the user: a command there is `local` (see "Who is calling"). So a `doc` note
+you add with `grovy doc comment new` is authored "claude", and every `user_only` plugin command (`git.push`/`pull`,
+`doc.set`, `doc.comment.remove`, `worktrees.remove`, `overleaf.pull`/`push`, `github.pr.merge`, `github.draft.*`,
+`github.review.start`/`stop`) is refused: those are on the phone only.
+
+**A page newer than its daemon** (the page and extensions reload at once; the daemon only when restarted): an
+extension falls back to the route when the command is unknown (`not_found` "no command ...") or the daemon answers a
+bare `not found` (one from before commands).
+
+What is `user_only` follows one rule: what publishes with the user's credentials, changes their working tree or their
+words, or posts as them ("Claude drafts, the user posts", see "GitHub") is the user's decision. A session runs as the
+user's UID and can do much of it with its own tools, but then under Claude Code's own permission prompts; a grovy
+command would skip those, so it doesn't offer them to anyone but the phone. A `doc` note or reply is the user's when
+the phone adds it and Claude's when anyone else does (`author` from the caller, never from the arguments).
 
 ### Objects: watches, streams, promises (phase 3)
 

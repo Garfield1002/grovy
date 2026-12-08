@@ -1,6 +1,6 @@
 """grovy's built-in file-sharing plugin: a session's Claude can hand the user a file to download on the phone.
 
-    grovy x share FILE [--caption TEXT]
+    grovy x share FILE [--caption TEXT]      (or the command: grovy share new FILE [--caption TEXT])
 
 prints a ```widget block (a "file" card) for Claude to put in its reply; tapping it downloads the file. The file is
 NOT copied: grovy serves it straight from its path on disk (grovy.download), behind grovy's login, always as an
@@ -39,14 +39,38 @@ def setup(grovy):
         base = cmd.cwd if cmd.cwd and os.path.isabs(cmd.cwd) else os.getcwd()
         path = os.path.abspath(file if os.path.isabs(file) else os.path.join(base, file))
         try:
-            st = os.stat(path)
+            spec = offer(path, caption, cmd.session)
         except OSError as e:
             return 1, f"share: can't read {file}: {e}"
-        if not stat.S_ISREG(st.st_mode):
+        except ValueError:
             return 2, f"share: not a regular file: {file}"
+        return "```widget\n" + json.dumps(spec, ensure_ascii=False) + "\n```"
+
+    def offer(path, caption, session):
+        """The file widget offering `path` (absolute) as a download. OSError: can't read it; ValueError: not a file."""
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(path)
         name = os.path.basename(path)
-        url = grovy.download(path, name=name, session=cmd.session)
+        url = grovy.download(path, name=name, session=session)
         spec = {"type": "file", "name": name[:NAME_MAX], "size": st.st_size, "url": url}
         if caption:
             spec["caption"] = caption[:CAPTION_MAX]
-        return "```widget\n" + json.dumps(spec, ensure_ascii=False) + "\n```"
+        return spec
+
+    # The same as a command (docs/commands.md): `grovy share new report.csv --caption ...`, grovy.call("share.new").
+    # Its answer is the widget itself (put it in a ```widget block of a reply); the path is relative to where it runs.
+    def new(call):
+        try:
+            # the identified calling session, never one a caller only claims to be in
+            return offer(call.args["path"], call.args.get("caption"), call.session)
+        except OSError as e:
+            raise grovy.Error("not_found", f"share: can't read {call.args['path']}: {e.strerror or e}")
+        except ValueError:
+            raise grovy.Error("invalid", f"share: not a regular file: {call.args['path']}")
+
+    grovy.define("new", new, {"type": "object", "required": ["path"], "properties": {
+        "path": {"$ref": "grovy:path", "description": "the file (relative to where the command runs)"},
+        "caption": {"type": "string", "maxLength": CAPTION_MAX, "description": "a line under it"}}},
+        doc="Offer a file to download on the phone: the file widget to put in a ```widget block of a reply. Served "
+            "from its path (not copied), so it must still be there when the user taps.")

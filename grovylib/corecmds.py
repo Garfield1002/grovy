@@ -272,6 +272,13 @@ def command_get(call):
     return d
 
 
+def plugin_list(call):
+    p = call.store.plugins
+    if p is None:
+        raise CmdError("unavailable", "plugins are still loading (or off: GROVY_PLUGINS=0): try again in a moment")
+    return p.listing()
+
+
 def build(reg):
     """Define grovy's own domain types and commands on `reg`."""
     reg.type("grovy:session", {"type": "string", "maxLength": 64}, _resolve_session, _complete_session,
@@ -376,6 +383,10 @@ def build(reg):
     reg.define("command.get", command_get, {"type": "object", "required": ["name"], "properties": {
                    "name": {"type": "string", "maxLength": 128}}},
                read=True, caller_independent=True, doc="One command's description and argument schema.")
+    reg.define("plugin.list", plugin_list, read=True, columns=["name", "state", "commands", "warnings"],
+               caller_independent=True,
+               doc="The daemon plugins: loaded ones with their commands and any warnings (a verb outside grovy's "
+                   "list), and the ones that failed to load, with why.")
     return reg
 
 

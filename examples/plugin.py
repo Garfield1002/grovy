@@ -18,6 +18,41 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.download(path, name=None, session=None)   offer a file on disk to the phone; returns a "/xfile/.." URL to put
                              in a widget or a page. The file is NOT copied: grovy serves it from `path` (absolute),
                              behind its login, always as a download. (grovy's built-in share plugin uses both of these.)
+
+  Commands (docs/commands.md): named, typed actions every surface calls the same way: the CLI (`grovy worktime
+  total get`), the page (grovy.call in custom.js), scripts (grovy.call in Python), Claude, other plugins.
+    grovy.define(name, fn, args=None, doc=..., read=False, depends=None, user_only=False, destructive=False, ...)
+                             (or @grovy.define(name, args=...)): the command PLUGIN.NAME ("total.get" here becomes
+                             worktime.total.get). Name it noun first, verb last, with one of grovy's verbs (list get new
+                             remove set rename start stop restart resume send answer cancel finish open; another loads
+                             with a warning, shown by `grovy plugin list`). args: a JSON Schema of its one object of
+                             named arguments ({"type": "object", "properties": ..., "required": [...]}), or just the
+                             properties (each without a "default" is required); {"$ref": "grovy:session"} takes a
+                             session's name (or self), {"$ref": "grovy:path"} a path (made absolute and canonical).
+                             fn(call): call.args (checked, defaults filled), call.caller (call.caller.is_user: the
+                             phone), call.session (the calling session, or None), call.cwd, call.deadline. Return a
+                             JSON value, or raise grovy.Error(code, message, data=None) with code invalid, not_found,
+                             denied, conflict, unavailable or failed; a route's (status, value) answer works too (and
+                             call.query/call.body are call.args, so a route's function can serve as a command's).
+                             read=True for one that changes nothing; depends: the invalidation keys a watch over it is
+                             recomputed on ("worktime", "worktime:{session}"); user_only=True for what is the user's
+                             own decision (only the phone may run it: grovy's github plugin posts and merges this way);
+                             destructive=True asks "are you sure?" on the phone; every=SECONDS: a watch over a costly
+                             read is recomputed at most that often. Runs like a route: a thread of its own, 30s, never
+                             under grovy's lock (2 of the 8 slots are kept for the phone; any other caller gets 3 at
+                             most). Who else may call it is up to the user's grants; call.caller says who it is (from
+                             your own terminal you are "local", not the user: user_only commands are the phone's).
+    grovy.type(name, schema, resolve, complete)   a domain type PLUGIN:NAME for {"$ref": "PLUGIN:NAME"} arguments:
+                             resolve(value, call) gives the canonical value or raises grovy.Error("not_found", ...);
+                             complete(prefix, call) lists candidates for pickers and tab completion.
+    grovy.call(name, args, caller=None)   run any command: as this plugin (never the user: grants decide, user_only
+                             ones are refused), or on behalf of `caller`, a call.caller you were given. Raises grovy.Error.
+    grovy.invalidate(key, ...)   what `key` names changed: watches over read commands depending on it are recomputed
+                             (watchers hear only if the result really changed).
+    grovy.cell(value)        a value others can watch (`grovy watch`): .handle to hand out, .set(value), .remove().
+    grovy.stream(name=None, type=None, path=None)   bytes others can read: open (.write, .close) or, with path, a file
+                             as it is now (its original bytes or nothing; never copied). .handle, .url (a download).
+    (Defined commands and types live while the plugin is loaded: a plugin that fails to load leaves none behind.)
     grovy.sessions(), grovy.session(name)   the session list / one session's detail (copies)
     grovy.send(session, text)               send a message, with the phone's rules (never forced)
     grovy.trusted_projects()                 the folders a session may start in (main checkouts and worktrees), a list
@@ -31,14 +66,15 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.log(text)                          a line in grovy's log (journalctl --user -u grovy)
     grovy.data_dir()                        a folder of the plugin's own for its files (private, kept across restarts)
 
-The on() callbacks run one at a time on a thread of their own; each route call on a thread of its own. on() and route()
-only work inside setup(). If setup() fails or takes over 10s, the plugin is skipped; if a callback fails, the error is
+The on() callbacks run one at a time on a thread of their own; each route call on a thread of its own. on(), route(),
+define() and type() only work inside setup(). If setup() fails or takes over 10s, the plugin is skipped; if a callback fails, the error is
 logged and grovy carries on. GROVY_PLUGINS=0 turns plugins off.
 
-To show the totals on the phone, add to ~/.config/grovy/custom.js:
+It also defines the command worktime.total.get (`grovy worktime total get`, or `grovy worktime total get t1`). To show
+the totals on the phone, add to ~/.config/grovy/custom.js:
 
     grovy.menu("Working time", async () => {
-      const t = await grovy.api("/api/x/worktime/totals");
+      const t = await grovy.call("worktime.total.get");
       grovy.say(Object.entries(t).map(([s, sec]) => `${s}: ${Math.round(sec / 60)} min`).join("\\n") || "Nothing yet.");
     }, {where: "both"});
 """
@@ -57,9 +93,18 @@ def setup(grovy):
                 total[session] = total.get(session, 0) + time.time() - since.pop(session)
             if new == "working":
                 since[session] = time.time()
+        grovy.invalidate("worktime")   # a watch over worktime.total.get is recomputed
 
-    @grovy.route("GET", "totals")
-    def totals(request):
+    def totals():
         with lock:
             now = time.time()
             return {s: round(total.get(s, 0) + (now - since[s] if s in since else 0)) for s in set(total) | set(since)}
+
+    grovy.route("GET", "totals", lambda request: totals())   # the older way: /api/x/worktime/totals
+
+    @grovy.define("total.get", args={"type": "object", "properties": {
+                      "session": {"$ref": "grovy:session", "description": "only this session"}}},
+                  read=True, depends=["worktime"], doc="Seconds each session has spent working since grovy started.")
+    def total_get(call):
+        t, s = totals(), call.args.get("session")
+        return t if s is None else {s: t.get(s, 0)}

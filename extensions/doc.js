@@ -121,12 +121,28 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 
   // ---- data
   let pluginOff = 0;   // the doc plugin said it isn't there: wait a minute before asking again (it may be loading)
-  async function call(path, body) {
+  // The daemon has no such command: a plugin of your own replacing grovy's, or a daemon from before commands (it
+  // answers a bare "not found") while the page is newer. Then the route.
+  const noCmd = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
+  // cmd: the command (grovy.call) doing what the route does, used for a session on this machine (commands don't
+  // reach other machines yet); the route when it is on another, or the daemon has no such command (a doc.py of yours).
+  async function viaCmd(cmd, args) {
+    if (!cmd || String(args.session || "").includes(":")) return null;
+    const {_, ...rest} = args;   // the route's cache-buster: a command is a POST, never cached
+    try { const r = await grovy.call(cmd, rest); pluginOff = 0; return {r}; }
+    catch (e) { if (!noCmd(e)) throw e; return null; }
+  }
+  async function call(path, body, cmd) {
+    const got = body && await viaCmd(cmd, body);
+    if (got) return got.r;
     try { const r = await grovy.api("/api/x/doc/" + path, body); pluginOff = 0; return r; }
     catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
   }
   // list and read are GET routes: their arguments go in the query string (a body would make it a POST, which 404s)
-  const get = (path, args) => call(path + "?" + new URLSearchParams(args));
+  const get = async (path, args, cmd) => {
+    const got = await viaCmd(cmd, args);
+    return got ? got.r : call(path + "?" + new URLSearchParams(args));
+  };
   function age(t) {
     const s = Math.max(0, Date.now() / 1000 - (t || 0));
     if (!t) return "";
@@ -206,7 +222,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 
   async function reload(keepScroll) {
     const sc = keepScroll && scroller() ? scroller().scrollTop : 0;
-    try { state = await get("read", {session, path, _: Date.now()}); }
+    try { state = await get("read", {session, path, _: Date.now()}, "doc.get"); }
     catch (e) { return grovy.sheet(head(), note(e.message)); }
     try { render(); }
     catch (e) { return grovy.sheet(head(), note("Couldn't show the document: " + e.message, "doc-warn")); }
@@ -229,8 +245,8 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
       const body = ta.value.trim();
       if (!body) return grovy.say("Write something first.");
       try {
-        if (compose.reply) await call("reply", {session, path, id: compose.reply, body});
-        else await call("comment", {session, path, quote: compose.quote, prefix: compose.prefix, body});
+        if (compose.reply) await call("reply", {session, path, id: compose.reply, body}, "doc.reply.new");
+        else await call("comment", {session, path, quote: compose.quote, prefix: compose.prefix, body}, "doc.comment.new");
       } catch (e) { return grovy.say(e.message); }
       compose = null; await reload(true);
     };
@@ -246,7 +262,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 
   function noteCard(c, anchored, scrollToMark) {
     const resolve = async () => {   // ephemeral: resolving a note just clears it (addressed, or not wanted)
-      try { await call("remove", {session, path, id: c.id}); } catch (e) { return grovy.say(e.message); }
+      try { await call("remove", {session, path, id: c.id}, "doc.comment.remove"); } catch (e) { return grovy.say(e.message); }
       reload(true);
     };
     return h("div", {class: "doc-note " + c.author + (anchored ? "" : " orphan"), "data-id": c.id},
@@ -370,7 +386,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
   async function writeText(text, base_sha) {
     const body = {session, path, text};
     if (base_sha) body.base_sha = base_sha;
-    return call("write", body);
+    return call("write", body, "doc.set");
   }
   function endEdit() { editing = false; editDraft = null; diskState = null; editBanner = null; editSel = null; }
   // Still editing the same open document? Checked after every await before touching the editor, so a save or disk-read
@@ -488,7 +504,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
   async function editDiskCheck() {
     if (!editing || !docOpen() || session !== grovy.session || !state) return;
     let fresh;
-    try { fresh = await get("read", {session, path, _: Date.now()}); } catch (e) { return; }
+    try { fresh = await get("read", {session, path, _: Date.now()}, "doc.get"); } catch (e) { return; }
     if (!editing || !docOpen() || session !== grovy.session) return;
     diskState = fresh.sha && fresh.sha !== state.sha ? fresh : null;
     updateEditBanner();
@@ -531,7 +547,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
         if (/changed on disk/i.test(e.message)) {   // concurrent write: show the diff and let the user decide
           editDraft = mine;
           let fresh;
-          try { fresh = await get("read", {session, path, _: Date.now()}); } catch (_) { return grovy.say(e.message); }
+          try { fresh = await get("read", {session, path, _: Date.now()}, "doc.get"); } catch (_) { return grovy.say(e.message); }
           if (!stillEditing()) return;
           captureSel(ta); clearTimeout(hlTimer);     // remember where the caret was for "Back to editing"
           return openConflict(fresh, mine);
@@ -578,7 +594,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
   async function liveRefresh() {
     if (!docOpen() || session !== grovy.session || busy()) return;
     let fresh;
-    try { fresh = await get("read", {session, path, _: Date.now()}); } catch (e) { return; }
+    try { fresh = await get("read", {session, path, _: Date.now()}, "doc.get"); } catch (e) { return; }
     if (!docOpen() || session !== grovy.session || busy() || signature(fresh) === sig) return;
     const sc = scroller() ? scroller().scrollTop : 0;
     state = fresh;
@@ -606,7 +622,7 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
     if (Date.now() < pluginOff) return grovy.sheet(h("h2", {}, "Document notes"), note("The doc plugin isn't available."));
     grovy.sheet(h("h2", {}, "Document notes"), note("Loading…"));
     let r;
-    try { r = await get("list", {session: s}); }
+    try { r = await get("list", {session: s}, "doc.list"); }
     catch (e) { return grovy.sheet(h("h2", {}, "Document notes"), note(/not found/i.test(e.message) ? "The doc plugin isn't loaded." : e.message, "doc-warn")); }
     if (r.dir === null) return grovy.sheet(h("h2", {}, "Document notes"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
     if (!r.files.length) return grovy.sheet(h("h2", {}, "Document notes"), note("No Markdown or LaTeX files (.md, .tex) under this session's folder."));

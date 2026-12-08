@@ -70,11 +70,27 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   // ---- talking to the plugin
   let pluginOff = 0;   // the plugin said it isn't there: wait a minute before asking again (it may be loading)
-  async function call(path, body) {
+  // The daemon has no such command: a plugin of your own replacing grovy's, or a daemon from before commands (it
+  // answers a bare "not found") while the page is newer. Then the route.
+  const noCmd = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
+  // cmd: the command (grovy.call) doing what the route does, used for a session on this machine (commands don't
+  // reach other machines yet); the route when it is on another, or the daemon has no such command (a github.py of
+  // your own).
+  async function viaCmd(cmd, args) {
+    if (!cmd || String(args.session || "").includes(":")) return null;
+    try { const r = await grovy.call(cmd, args); pluginOff = 0; return {r}; }
+    catch (e) { if (!noCmd(e)) throw e; return null; }
+  }
+  async function call(path, body, cmd) {
+    const got = body && await viaCmd(cmd, body);
+    if (got) return got.r;
     try { const r = await grovy.api("/api/x/github/" + path, body); pluginOff = 0; return r; }
     catch (e) { if (/not found/i.test(e.message) && !/no such|github:/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
   }
-  const get = (path, args) => call(path + "?" + new URLSearchParams(Object.assign({_: Date.now()}, args)));
+  const get = async (path, args, cmd) => {
+    const got = await viaCmd(cmd, args);
+    return got ? got.r : call(path + "?" + new URLSearchParams(Object.assign({_: Date.now()}, args)));
+  };
   const note = (msg, cls = "gh-dim") => h("p", {class: cls}, msg);
   const offMsg = e => /not found/i.test(e.message) && !/github:/i.test(e.message)
     ? "The GitHub plugin isn't loaded (restart grovy after updating)." : e.message;
@@ -131,7 +147,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."));
     const marker = loading(title);
     let r;
-    try { r = await get("inbox", {}); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
+    try { r = await get("inbox", {}, "github.inbox.get"); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
     const byRepo = p => ({repo: p.repo});
     const sec = (name, list, empty) => {
       list = (list || []).filter(p => p.repo);
@@ -156,7 +172,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (Date.now() < pluginOff) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."));
     const marker = loading(title);
     let r;
-    try { r = await get("prs", {session: s}); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
+    try { r = await get("prs", {session: s}, "github.pr.list"); } catch (e) { return show(marker, title, note(offMsg(e), "gh-warn")); }
     if (!marker.isConnected) return;
     if (r.repo === null) return show(marker, title, note(NO_FOLDER));
     if (r.repo === false) return show(marker, title, note(NO_REPO));
@@ -220,7 +236,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       ext(opts.url, "Open on GitHub") || "");
     const marker = loading(title);
     let p;
-    try { p = await get("pr", Object.assign({number}, ctx)); }
+    try { p = await get("pr", Object.assign({number}, ctx), "github.pr.get"); }
     catch (e) { return show(marker, title, note(offMsg(e), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
     if (p.repo === null) return show(marker, title, note(NO_FOLDER));
     if (!p.repo || !p.repo.full) return show(marker, title, note(NO_REPO));
@@ -245,7 +261,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const root = h("div", {});
     const reload = async message => {
       let q;
-      try { q = await get("pr", Object.assign({number}, ctx)); } catch (e) { return root.isConnected && say(e.message, "bad"); }
+      try { q = await get("pr", Object.assign({number}, ctx), "github.pr.get"); } catch (e) { return root.isConnected && say(e.message, "bad"); }
       if (root.isConnected) drawPR(ctx, number, q, message);
     };
     // Buttons that act are disabled while one action runs.
@@ -303,7 +319,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         h("button", {class: "gh-btn", onclick: () => openSession(name)}, "Open"),
         act("Close", "bad", async () => {
           if (!(await confirmIn(row, `Close ${name}? Its session and worktree go; the draft review stays.`))) return;
-          try { await call("close", {session: name}); } catch (e) { return say(e.message, "bad"); }
+          try { await call("close", {session: name}, "github.review.stop"); } catch (e) { return say(e.message, "bad"); }
           await reload({text: name + " closed.", tone: "ok"});
         }));
       claudeKids.push(row);
@@ -319,7 +335,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     async function askClaude(b, confirm) {
       say("Fetching the PR and starting a review session…");
       let r;
-      try { r = await call("ask", Object.assign({number, head: p.head_sha}, ctx, confirm ? {confirm} : {})); }
+      try { r = await call("ask", Object.assign({number, head: p.head_sha}, ctx, confirm ? {confirm} : {}), "github.review.start"); }
       catch (e) { return say(e.message, "bad"); }
       if (r.risky) {
         say("");
@@ -347,7 +363,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     // one change at a time, in order: an older summary can't land after a newer one
     const op = args => {
       const run = chain.then(async () => {
-        const r = await call("draft", Object.assign({number}, ctx, args));
+        const r = await call("draft", Object.assign({number}, ctx, args), "github.draft.set");
         if (root.isConnected) takeDraft(r.draft_review);
         return r;
       });
@@ -386,7 +402,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       say("Posting…");
       try {   // the summary on screen goes too: the plugin refuses if the saved one differs (Claude changed it)
         await call("review", Object.assign({number, event, head: p.head_sha, version: draft.version, body: summary.value,
-          stale_ok: true}, ctx));
+          stale_ok: true}, ctx), "github.draft.send");
       }
       catch (e) {
         if (/changed since you looked/.test(e.message)) return reload({text: e.message, tone: "bad"});
@@ -423,7 +439,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
           (w.length ? "\n\nCareful: " + w.join("; ") + "." : "")))) return;
         say("Merging…");
         let r;
-        try { r = await call("merge", Object.assign({number, method: sel.value, head: p.head_sha, delete_branch: del.checked, auto}, ctx)); }
+        try { r = await call("merge", Object.assign({number, method: sel.value, head: p.head_sha, delete_branch: del.checked, auto}, ctx), "github.pr.merge"); }
         catch (e) { return say(e.message, "bad"); }
         const head = auto ? "GitHub merges it once the checks pass." : r.merged ? "Merged."
           : "GitHub took the merge but hasn't merged it yet (a merge queue?)" + (r.output ? ": " + r.output : ".");
@@ -498,7 +514,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       diffBox.replaceChildren(note("Loading the diff…"));
       let r;
       // the PR's answer carries its diff (one round trip); a daemon from before that is asked for it
-      try { r = p.diff || await get("diff", Object.assign({number}, ctx)); if (r.error) throw new Error(r.error); } catch (e) { return diffBox.replaceChildren(note(e.message, "gh-warn")); }
+      try { r = p.diff || await get("diff", Object.assign({number}, ctx), "github.pr.diff.get"); if (r.error) throw new Error(r.error); } catch (e) { return diffBox.replaceChildren(note(e.message, "gh-warn")); }
       if (!root.isConnected) return;
       const files = parseDiff(r.diff || "");
       diffBox.replaceChildren(h("div", {class: "gh-sec"}, "Files · " + (p.changed_files || files.length)),
@@ -571,7 +587,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     nums.forEach(n => st.queue.delete(n));
     st.busy = true;
     try {
-      const r = await call("resolve", {session: s, numbers: nums});
+      const r = await call("resolve", {session: s, numbers: nums}, "github.link.get");
       for (const n of nums) st.cache.set(n, {info: (r.found || {})[n] || null, at: Date.now()});
     } catch (e) {
       for (const n of nums) st.cache.set(n, {info: null, at: Date.now() - MISS_TTL + FAIL_TTL});   // try again in a minute
@@ -643,9 +659,12 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     if (asked === s.name || Date.now() < retryAt) return;
     asked = s.name;
     let r;
-    // grovy.api, not call(): a daemon running an older plugin (not restarted yet, or a peer's) answers "not found",
-    // which must not mark the whole plugin missing
-    try { r = await grovy.api("/api/x/github/review_of?" + new URLSearchParams({session: s.name})); }
+    // the command, else grovy.api, not call(): a daemon running an older plugin (not restarted yet, or a peer's)
+    // answers "not found", which must not mark the whole plugin missing
+    try {
+      const got = await viaCmd("github.review.get", {session: s.name});
+      r = got ? got.r : await grovy.api("/api/x/github/review_of?" + new URLSearchParams({session: s.name}));
+    }
     catch (e) {   // busy, a network blip, an older plugin: ask again at a later update
       if (asked === s.name) { asked = null; retryAt = Date.now() + 30000; }
       return;

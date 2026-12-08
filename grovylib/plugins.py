@@ -17,9 +17,11 @@ import re
 import secrets
 import sys
 import threading
+import time
 import traceback
 
-from . import core
+from . import core, registry, schema
+from .registry import CmdError
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROUTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,3}")
@@ -28,9 +30,23 @@ QUEUE_MAX = 1000
 SETUP_TIMEOUT = 10        # seconds for one plugin's setup(); past that it is skipped (and its thread left behind)
 ROUTE_TIMEOUT = 30        # seconds a route (or a `grovy x` command) may take before it gets 504
 ROUTES_RUNNING = 8        # routes/commands running at once (hung ones included); more get 503, so they can't use up the server
+USER_RESERVED = 2         # of those, kept for the user (the phone's routes and commands): sessions can't take them all
+OTHER_PER_CALLER = 3      # at most this many at once for one caller other than the user (a session, a watch, ...)
 ANSWER_MAX = 4 * 1024 * 1024
 DOWNLOADS_MAX = 4000      # file offers kept at once (grovy.download); the oldest are dropped past this
 BUILTIN_DIR = os.path.join(core.HERE, "plugins")
+# Verbs a plugin may use beside the approved ones (registry.VERBS) without a warning: what a remote does (git, GitHub
+# and Overleaf have no better word for them).
+QUIET_VERBS = ("pull", "push", "fetch", "merge")
+# Nouns that are grovy's own (docs/commands.md, "Naming"): a plugin of that name can't define commands.
+CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
+                        "theme", "model", "rule", "stream", "grovy", "command", "ask", "grant", "login", "cell",
+                        "promise", "watch"})
+# A route's (status, value) answer from a command function: the error code each status becomes.
+STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
+GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
+DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "handles", "depends", "caller_independent",
+               "columns", "positional", "files", "volatile", "every"}
 
 
 def log(msg):
@@ -114,6 +130,137 @@ class Api:
             while len(self._host.downloads) > DOWNLOADS_MAX:   # bounded: drop the oldest offer
                 self._host.downloads.pop(next(iter(self._host.downloads)))
         return f"/xfile/{token}"
+
+    # ---- commands (docs/commands.md): named, typed actions every surface calls the same way
+    Error = CmdError   # raise grovy.Error(code, message, data=None) in a command: invalid, not_found, conflict, ...
+
+    def _caller(self):
+        return registry.Caller(f"plugin:{self.name}")
+
+    def _full(self, name, what):
+        if self.name in CORE_NOUNS or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", self.name):
+            raise ValueError(f"grovy.{what}: a plugin named {self.name!r} can't name commands (its name must start "
+                             f"with a letter and not be one of grovy's own nouns)")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"grovy.{what}: a name such as 'pr.merge'")
+        return name if name.startswith(self.name + ".") else f"{self.name}.{name}"
+
+    def define(self, name, fn=None, args=None, **meta):
+        """grovy.define("pr.merge", fn, args={...}, doc="...", ...) (or @grovy.define("pr.merge", args=...)): a command
+        named PLUGIN.NAME (the plugin's name is put in front if it isn't there), callable from the CLI
+        (`grovy github pr merge`), the page (grovy.call), scripts and other plugins, as every command is. fn(call) gets
+        call.args (checked against `args`, defaults filled), call.caller (who: call.caller.is_user for the phone),
+        call.session (the calling session, None if none), call.cwd and call.deadline (time.monotonic() by which to
+        answer); call.query and call.body are call.args too, so a route's function can serve as a command's. It returns
+        a JSON value, or raises grovy.Error(code, message, data); a route's (status, value) answer works too (a status
+        of 400 or more becomes the matching error, value["error"] its message). It runs on a thread of its own with the
+        route deadline, never under grovy's lock; any other exception is `failed` for that call.
+        args: an object schema ({"type": "object", "properties": ..., "required": [...]}), or just its properties (then
+        every one without a "default" is required). meta: doc, returns (a schema the result is checked against),
+        read, depends (a list of invalidation keys, "git:{session}"), caller_independent, volatile, destructive,
+        user_only (only the user may run it: what is the user's own decision), handles, columns, positional, files.
+        A verb outside grovy's list (registry.VERBS) loads with a warning (grovy plugin list). Only inside setup()."""
+        bad = set(meta) - DEFINE_META
+        if bad:
+            raise TypeError(f"grovy.define: unknown option {', '.join(sorted(bad))}")
+        if fn is None:
+            return lambda f: self.define(name, f, args, **meta)
+        if not callable(fn):
+            raise TypeError("grovy.define needs a function")
+        full = self._full(name, "define")
+        if args is not None and not (isinstance(args, dict) and args.get("type") == "object"):
+            if not isinstance(args, dict):
+                raise ValueError(f"grovy.define {full}: args is a schema, or a dict of its properties")
+            args = {"type": "object", "properties": args,
+                    "required": [k for k, v in args.items() if not (isinstance(v, dict) and "default" in v)]}
+        dep = meta.get("depends")
+        if dep is not None and not (isinstance(dep, (list, tuple)) and all(isinstance(k, str) for k in dep)):
+            raise ValueError(f"grovy.define {full}: depends is a list of invalidation keys")
+        host, plugin, returns = self._host, self.name, meta.get("returns")
+
+        def run(call):
+            return host.run_command(plugin, full, fn, call, returns)
+
+        def add():
+            host.store.registry.define(full, run, args, owner=f"plugin:{plugin}", **meta)
+            verb = full.rsplit(".", 1)[1]
+            if verb not in registry.VERBS and verb not in QUIET_VERBS:
+                host.warn(plugin, f"{full}: {verb!r} isn't one of grovy's verbs ({', '.join(registry.VERBS)})")
+        self._register("define", add)
+        return fn
+
+    def type(self, name, schema=None, resolve=None, complete=None, doc=""):
+        """grovy.type("pr", schema={...}, resolve=fn, complete=fn, doc=...): a domain type PLUGIN:NAME, for arguments
+        written {"$ref": "github:pr"}. resolve(value, call) returns the canonical value or raises grovy.Error
+        (not_found for one that doesn't exist); grants name the resource by that value. complete(prefix, call) lists
+        candidates for pickers and tab completion. Both run like a command's function (a thread, the deadline).
+        Only inside setup()."""
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+            raise ValueError("grovy.type: a name such as 'pr' (lowercase)")
+        full = f"{self.name}:{name}"
+        self._full(name, "type")   # the same rule on the plugin's own name
+        for f, what in ((resolve, "resolve"), (complete, "complete")):
+            if f is not None and not callable(f):
+                raise TypeError(f"grovy.type: {what} must be a function")
+        host, plugin = self._host, self.name
+
+        def resolve_(value, call, path):
+            return host.run_type(plugin, full, resolve, value, call)
+
+        def complete_(prefix, call):
+            return host.run_complete(plugin, complete, prefix, call)
+        self._register("type", lambda: host.store.registry.type(full, schema, resolve_ if resolve else None,
+                                                                 complete_ if complete else None, doc,
+                                                                 owner=f"plugin:{plugin}"))
+        return full
+
+    def call(self, name, args=None, caller=None):
+        """Run a command (grovy's own or any plugin's): its result, or raises grovy.Error. As this plugin
+        (principal plugin:NAME: grants decide, and a user_only command is refused), or on behalf of `caller`, a
+        call.caller this plugin was given: what that caller may do, never more. Never call it under a lock of yours
+        that the command could need. Usable from any thread, after setup() too."""
+        self._alive("call")
+        if caller is None:
+            caller = self._caller()
+        elif not isinstance(caller, registry.Caller):
+            raise TypeError("grovy.call: caller is the .caller of a call this plugin was given")
+        store = self._host.store
+        return copy.deepcopy(store.registry.call(store, name, args, caller))
+
+    def cell(self, value=None, ttl=None):
+        """A cell: a value that changes, which others watch (`grovy watch HANDLE`, /api/watch?handle=). Returns an object
+        with .handle ({"$watch": id}: put it in a result to hand it out), .id, .set(value) (watchers hear only when the
+        value really changed; returns its version) and .remove(). Kept in memory: gone when grovyd restarts. ttl:
+        seconds it lives after its last change (default a day)."""
+        self._alive("cell")
+        objs = self._host.store.objects
+        hid, w = objs.cell_new(self._caller(), "cell.new", value, ttl=ttl)
+        return PluginCell(objs, hid, w)
+
+    def stream(self, name=None, type=None, ttl=None, path=None):
+        """A stream of bytes (docs/commands.md, "Stream"). Without path: an open stream, written with .write(bytes or
+        text) and ended with .close() (or .close(error="why")). With path (absolute): that file as it is now, served
+        from disk, never copied; its original bytes or nothing (a later change makes reads fail). Returns an object with
+        .handle ({"$stream": id}), .id, .url ("/api/stream/ID": a download for the phone), .write, .close, .remove.
+        An open stream fails when grovyd restarts. name: its file name; type: its media type."""
+        self._alive("stream")
+        res = []
+        if path is not None:
+            if not isinstance(path, str) or not os.path.isabs(path):
+                raise ValueError("grovy.stream: path must be an absolute path")
+            path = os.path.realpath(path)
+            res = [("grovy:path", path)]
+        objs = self._host.store.objects
+        sid, w = objs.stream_new(self._caller(), "stream.new", res, name=name, ctype=type, open_=path is None,
+                                 path=path, ttl=ttl, inside=True)
+        return PluginStream(objs, sid, w)
+
+    def invalidate(self, *keys):
+        """What the keys name may have changed: watches over read commands that depend on them (depends=[...]) are
+        recomputed, and watchers hear only if the result really changed. Cheap; usable from any thread."""
+        self._alive("invalidate")
+        if keys:
+            self._host.store.objects.invalidate(*[str(k) for k in keys])
 
     # Copies are made under Store's lock: the originals change under other threads, and a plugin must never hold
     # (or change) grovy's own objects.
@@ -212,6 +359,75 @@ class Request:
         self.method, self.path, self.query, self.body = method, path, query, body
 
 
+class PluginCall:
+    """What a plugin's command function (and a domain type's resolve/complete) gets. query and body are args too, and
+    method is "CALL", so a route's function serves as a command's unchanged."""
+
+    def __init__(self, call, deadline):
+        self.name, self.args, self.caller = call.name, call.args, call.caller
+        self.session = call.caller.session   # the calling session, as identified (never what it claims)
+        self.cwd = call.caller.cwd
+        self.deadline = deadline
+        self.method, self.path, self.query, self.body = "CALL", call.name, call.args, call.args
+
+
+class PluginCell:
+    def __init__(self, objs, hid, writer):
+        self._objs, self.id, self._w = objs, hid, writer
+        self.handle = {"$watch": hid}
+
+    def set(self, value):
+        return self._objs.cell_set(self._w, value)
+
+    def remove(self):
+        self._objs.revoke(self.id)
+
+
+class PluginStream:
+    def __init__(self, objs, sid, writer):
+        self._objs, self.id, self._w = objs, sid, writer
+        self.handle, self.url = {"$stream": sid}, f"/api/stream/{sid}"
+
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8", "surrogateescape")
+        return self._objs.stream_send(self._w, data)
+
+    def close(self, error=None):
+        return self._objs.stream_finish(self._w, error)
+
+    def remove(self):
+        self._objs.stream_remove(self._w)
+
+
+def _answer(plugin, name, res, returns):
+    """A plugin command's answer as a command result (raising CmdError for an error answer or a malformed one)."""
+    if (isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], int) and not isinstance(res[0], bool)
+            and 100 <= res[0] <= 599):   # a route's (status, value)
+        code, res = res
+        if code >= 300:
+            msg, data = res, None
+            if isinstance(res, dict) and isinstance(res.get("error"), str):
+                msg, data = res["error"], {k: v for k, v in res.items() if k != "error"} or None
+                try:
+                    json.dumps(data, allow_nan=False)
+                except (TypeError, ValueError):
+                    data = None
+            raise CmdError(STATUS_ERROR.get(code, "failed"), msg if isinstance(msg, str) else json.dumps(msg), data)
+    if returns is not None:
+        try:
+            schema.validate(returns, res, "result")
+        except schema.SchemaError as e:
+            raise CmdError("failed", f"plugin {plugin}: {name} returned something its schema doesn't allow: {e}")
+    try:
+        n = len(json.dumps(res, ensure_ascii=False, allow_nan=False).encode())
+    except (TypeError, ValueError):
+        raise CmdError("failed", f"plugin {plugin}: {name} returned something that isn't JSON")
+    if n > ANSWER_MAX:
+        raise CmdError("failed", f"plugin {plugin}: {name} returned more than {ANSWER_MAX // 1048576} MB")
+    return res
+
+
 class Cmd:
     def __init__(self, args, session, cwd):
         self.args = [str(a) for a in args] if isinstance(args, list) else []
@@ -229,10 +445,14 @@ class Plugins:
         self.commands = {}          # plugin name -> its `grovy x` handler
         self.downloads = {}         # token -> {path, name, session}: files offered with grovy.download (served by grovyd)
         self.loaded, self.failed = [], {}
+        self.warnings = {}          # plugin name -> [what it does that it shouldn't, though it loaded]
+        self.apis = {}              # plugin name -> its Api (made dead when it unloads)
         self.q = queue.Queue(maxsize=QUEUE_MAX)
         self.dropped = 0
         self.thread = None
         self.running = threading.BoundedSemaphore(ROUTES_RUNNING)
+        self.slot_lock = threading.Lock()
+        self.others, self.per_caller = 0, {}   # slots held by callers other than the user, in all and per caller
         self.reg_lock = threading.Lock()
         self.dl_lock = threading.Lock()
 
@@ -272,7 +492,7 @@ class Plugins:
         """Import one plugin and run its setup() on a thread of its own, with a deadline. Returns an error or None.
         A plugin that fails is removed whole: what it registered, and its module."""
         api = Api(self, name)
-        before = ({e: list(h) for e, h in self.handlers.items()}, dict(self.routes), dict(self.commands))
+        self.apis[name] = api
         out = {}
 
         def run():
@@ -295,12 +515,53 @@ class Plugins:
             api._open = False
             err = out.get("err") or (f"setup() took longer than {SETUP_TIMEOUT}s" if t.is_alive() else None)
             if err:
-                api._dead = True
-                self.handlers, self.routes, self.commands = before
-                with self.dl_lock:   # download() bypasses reg_lock, so its offers aren't in `before`: drop this plugin's
-                    self.downloads = {t: e for t, e in self.downloads.items() if e.get("plugin") != name}
+                self._drop(name)
                 sys.modules.pop(modname, None)
         return err
+
+    def _drop(self, name):
+        """Under reg_lock: remove everything plugin `name` registered (handlers, routes, its `grovy x` command, its
+        commands and domain types, its file offers), and make its Api dead."""
+        api = self.apis.pop(name, None)
+        if api is not None:
+            api._dead = True
+        self.handlers = {e: [(n, f) for n, f in h if n != name] for e, h in self.handlers.items()}
+        self.routes = {k: v for k, v in self.routes.items() if k[0] != name}
+        self.commands.pop(name, None)
+        self.warnings.pop(name, None)
+        reg = getattr(self.store, "registry", None)
+        if reg is not None:
+            reg.remove_owner(f"plugin:{name}")   # its own namespace: never grovy's commands, whatever its name
+        with self.dl_lock:   # download() bypasses reg_lock: its offers are dropped here
+            self.downloads = {t: e for t, e in self.downloads.items() if e.get("plugin") != name}
+
+    def unload(self, name):
+        """Take a loaded plugin out: nothing it registered stays reachable (its module stays imported; a thread it
+        left running finds its Api dead). Returns whether it was loaded."""
+        with self.reg_lock:
+            if name not in self.loaded:
+                return False
+            self.loaded.remove(name)
+            self._drop(name)
+        log(f"plugin {name} unloaded")
+        return True
+
+    def warn(self, plugin, msg):
+        self.warnings.setdefault(plugin, []).append(msg)
+        log(f"plugin {plugin}: warning: {msg}")
+
+    def listing(self):
+        """The plugins: loaded ones with their commands and warnings, then the ones that failed, and why."""
+        reg = getattr(self.store, "registry", None)
+        cmds = {}
+        for n in (reg.names() if reg else []):
+            c = reg.get(n)
+            if c is not None and c.owner.startswith("plugin:"):
+                cmds.setdefault(c.owner[len("plugin:"):], []).append(n)
+        return ([{"name": n, "state": "loaded", "commands": cmds.get(n, []), "warnings": list(self.warnings.get(n, []))}
+                 for n in self.loaded] +
+                [{"name": n, "state": "failed", "error": why, "commands": [], "warnings": []}
+                 for n, why in sorted(self.failed.items())])
 
     def emit(self, event, *args):
         """Called by Store, often under its lock: only queues, never waits."""
@@ -324,38 +585,81 @@ class Plugins:
                 except BaseException as e:   # SystemExit included: the worker must outlive any plugin
                     log(f"plugin {name} ({event}): {type(e).__name__}: {e}")
 
-    def handle(self, method, plugin, path, query, body):
-        """An /api/x/PLUGIN/PATH request. Returns (status, body): the JSON bytes to send, or an error dict. The route runs on a thread of its own with
-        a deadline, so one that never returns costs a thread, not one of the server's connection slots."""
-        fn = self.routes.get((plugin, method, path))
-        if fn is None:
-            return 404, {"error": "not found"}
-        if not self.running.acquire(blocking=False):
-            return 503, {"error": f"too many plugin requests are still running (at most {ROUTES_RUNNING})"}
+    def _take(self, key):
+        """A slot for a run: key None is the user's (any free slot), else another caller's (not the USER_RESERVED
+        ones, and at most OTHER_PER_CALLER for that caller). An error message, or None once taken."""
+        with self.slot_lock:
+            # grovy itself (a watch's recompute) isn't capped per caller: its own pool bounds it (objects.POOL)
+            if key is not None and (self.others >= ROUTES_RUNNING - USER_RESERVED
+                                    or (key != GROVY_KEY and self.per_caller.get(key, 0) >= OTHER_PER_CALLER)):
+                return (f"too many plugin requests of this caller are still running (at most {OTHER_PER_CALLER}, and "
+                        f"{USER_RESERVED} are kept for the phone)")
+            if not self.running.acquire(blocking=False):
+                return f"too many plugin requests are still running (at most {ROUTES_RUNNING})"
+            if key is not None:
+                self.others += 1
+                self.per_caller[key] = self.per_caller.get(key, 0) + 1
+        return None
+
+    def _give(self, key):
+        with self.slot_lock:
+            self.running.release()
+            if key is not None:
+                self.others -= 1
+                n = self.per_caller.get(key, 1) - 1
+                if n:
+                    self.per_caller[key] = n
+                else:
+                    self.per_caller.pop(key, None)
+
+    def _bounded(self, plugin, label, fn, *args, caller=None):
+        """Run fn(*args) on a thread of its own with the route deadline, in one of the ROUTES_RUNNING slots, so one
+        that never returns costs a thread, not one of the server's connection slots. caller: who asks (None or the
+        user: the phone; anyone else gets the slots left after USER_RESERVED, OTHER_PER_CALLER at most). Returns
+        ("ok", its result), ("exc", what it raised), or (503 | 504, why)."""
+        key = None if caller is None or caller.is_user else json.dumps([caller.principal, caller.session])
+        why = self._take(key)
+        if why:
+            return 503, why
         out = {}
 
         def run():
             try:
-                out["res"] = fn(Request(method, path, query, body))
-            except BaseException as e:
-                out["err"] = f"{type(e).__name__}: {e}"
+                out["res"] = fn(*args)
+            except BaseException as e:   # SystemExit included: a plugin must never stop the daemon
+                out["exc"] = e
             finally:
-                self.running.release()
+                self._give(key)
 
-        t = threading.Thread(target=run, name=f"grovy-route-{plugin}", daemon=True)
+        t = threading.Thread(target=run, name=f"grovy-{label}-{plugin}", daemon=True)
         try:
             t.start()
         except RuntimeError as e:   # no thread to run it: give the slot back
-            self.running.release()
-            return 503, {"error": f"can't run plugin {plugin} now: {e}"}
+            self._give(key)
+            return 503, f"can't run plugin {plugin} now: {e}"
         t.join(ROUTE_TIMEOUT)
         if t.is_alive():
+            return 504, f"plugin {plugin} didn't answer in {ROUTE_TIMEOUT}s"
+        if "exc" in out:
+            return "exc", out["exc"]
+        return "ok", out.get("res")
+
+    def handle(self, method, plugin, path, query, body):
+        """An /api/x/PLUGIN/PATH request. Returns (status, body): the JSON bytes to send, or an error dict. The route
+        runs on a thread of its own with a deadline (_bounded)."""
+        fn = self.routes.get((plugin, method, path))
+        if fn is None:
+            return 404, {"error": "not found"}
+        kind, res = self._bounded(plugin, "route", fn, Request(method, path, query, body))
+        if kind == 504:
             log(f"plugin {plugin} ({method} {path}): no answer after {ROUTE_TIMEOUT}s")
-            return 504, {"error": f"plugin {plugin} didn't answer in {ROUTE_TIMEOUT}s"}
-        if "err" in out:
-            log(f"plugin {plugin} ({method} {path}): {out['err']}")
-            return 500, {"error": f"plugin {plugin} failed: {out['err']}"}
-        res, code = out.get("res"), 200
+        if kind in (503, 504):
+            return kind, {"error": res}
+        if kind == "exc":
+            err = f"{type(res).__name__}: {res}"
+            log(f"plugin {plugin} ({method} {path}): {err}")
+            return 500, {"error": f"plugin {plugin} failed: {err}"}
+        code = 200
         if (isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], int) and not isinstance(res[0], bool)
                 and 100 <= res[0] <= 599):   # (status, value); other tuples are data
             code, res = res
@@ -372,38 +676,22 @@ class Plugins:
 
     def command(self, plugin, args, session, cwd):
         """A `grovy x PLUGIN ...` call forwarded from the CLI. Returns (status, {"out": text}) or (status, {"error": ..}).
-        Runs on a thread of its own with the route deadline and shares the route slots, so a hung command can't take
-        over the server any more than a hung route can."""
+        Runs like a route (_bounded): the same deadline and slots."""
         fn = self.commands.get(plugin)
         if fn is None:
             have = ", ".join(sorted(self.commands)) or "none"
             return 404, {"error": f"no plugin command {plugin!r} (plugins offering one: {have})"}
-        if not self.running.acquire(blocking=False):
-            return 503, {"error": f"too many plugin requests are still running (at most {ROUTES_RUNNING})"}
-        out = {}
-
-        def run():
-            try:
-                out["res"] = fn(Cmd(args, session, cwd))
-            except BaseException as e:
-                out["err"] = f"{type(e).__name__}: {e}"
-            finally:
-                self.running.release()
-
-        t = threading.Thread(target=run, name=f"grovy-cmd-{plugin}", daemon=True)
-        try:
-            t.start()
-        except RuntimeError as e:
-            self.running.release()
-            return 503, {"error": f"can't run plugin {plugin} now: {e}"}
-        t.join(ROUTE_TIMEOUT)
-        if t.is_alive():
+        kind, res = self._bounded(plugin, "cmd", fn, Cmd(args, session, cwd),
+                                  caller=registry.Caller("session", session) if session else registry.Caller("local"))
+        if kind == 504:
             log(f"plugin {plugin} (command): no answer after {ROUTE_TIMEOUT}s")
-            return 504, {"error": f"plugin {plugin} didn't answer in {ROUTE_TIMEOUT}s"}
-        if "err" in out:
-            log(f"plugin {plugin} (command): {out['err']}")
-            return 500, {"error": f"plugin {plugin} failed: {out['err']}"}
-        res, code = out.get("res"), 200
+        if kind in (503, 504):
+            return kind, {"error": res}
+        if kind == "exc":
+            err = f"{type(res).__name__}: {res}"
+            log(f"plugin {plugin} (command): {err}")
+            return 500, {"error": f"plugin {plugin} failed: {err}"}
+        code = 200
         if (isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], int) and not isinstance(res[0], bool)):
             code, res = res
         if res is None:
@@ -414,6 +702,40 @@ class Plugins:
         if len(res.encode("utf-8", "surrogatepass")) > ANSWER_MAX:
             return 500, {"error": f"plugin {plugin} answered more than {ANSWER_MAX // 1048576} MB"}
         return code, {"out": res}
+
+    def _called(self, plugin, name, kind, res):
+        """A command's or domain type's _bounded outcome: its result, or the CmdError it becomes."""
+        if kind == 504:
+            log(f"plugin {plugin} ({name}): no answer after {ROUTE_TIMEOUT}s")
+        if kind in (503, 504):
+            raise CmdError("unavailable", res)
+        if kind == "exc":
+            if isinstance(res, CmdError):
+                raise res
+            err = f"{type(res).__name__}: {res}"
+            log(f"plugin {plugin} ({name}): {err}")
+            raise CmdError("failed", f"plugin {plugin} failed: {err}")
+        return res
+
+    def run_command(self, plugin, name, fn, call, returns):
+        """A plugin's command (Api.define), called by the registry: fn(PluginCall) like a route (_bounded), never under
+        Store's lock; its answer checked (_answer). Raises CmdError."""
+        pc = PluginCall(call, time.monotonic() + ROUTE_TIMEOUT)
+        return _answer(plugin, name, self._called(plugin, name, *self._bounded(plugin, "call", fn, pc, caller=call.caller)), returns)
+
+    def run_type(self, plugin, name, resolve, value, call):
+        pc = PluginCall(call, time.monotonic() + ROUTE_TIMEOUT)
+        res = self._called(plugin, name, *self._bounded(plugin, "type", resolve, value, pc, caller=call.caller))
+        try:
+            json.dumps(res, allow_nan=False)
+        except (TypeError, ValueError):
+            raise CmdError("failed", f"plugin {plugin}: resolving {name} gave something that isn't JSON")
+        return res
+
+    def run_complete(self, plugin, complete, prefix, call):
+        pc = PluginCall(call, time.monotonic() + ROUTE_TIMEOUT)
+        kind, res = self._bounded(plugin, "complete", complete, prefix, pc, caller=call.caller)
+        return [x for x in res if isinstance(x, str)] if kind == "ok" and isinstance(res, (list, tuple)) else []
 
     def download_entry(self, token):
         """The file offered under TOKEN (a copy), or None: grovyd serves it as a download at /xfile/TOKEN.

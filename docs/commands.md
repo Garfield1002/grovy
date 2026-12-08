@@ -1,9 +1,9 @@
 # Everything is a command: design
 
-Status: **design agreed** (grill of 2026-12-08); **phases 1, 2, 3, 4 and 6a implemented** (see `DESIGN.md` →
-"Commands", "Objects", "The page layer" and "twig"; phase 2 without the tups part, which lives on its own branch;
-consent bound to versions and the live-card and download migrations still to do; twig is not yet wired into rules,
-watches or grants: phase 6b).
+Status: **design agreed** (grill of 2026-12-08); **phases 1, 2, 3, 4, 5 and 6a implemented** (see `DESIGN.md` →
+"Commands", "Objects", "The page layer", "Plugin commands" and "twig"; phase 2 without the tups part, which lives on its
+own branch; consent bound to versions and the live-card migration still to do; `grovy.download` stays on its own path
+(see "Plugin commands"); twig is not yet wired into rules, watches or grants: phase 6b).
 Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
@@ -37,7 +37,8 @@ in `index.html`) and they drift. One registry makes the CLI, the page, a future 
   `voice.toggle`): no collisions, and the name says where the code lives. Built-in plugins follow the same rule.
 * **Approved verbs** (PowerShell's idea): `list get new remove set rename start stop restart resume send answer cancel
   finish open` (`open`: page-only). `remove`, never `delete`/`rm`; `stop`, not `kill`. A test fails on a core command
-  with another verb; a plugin with one loads, with a warning in the log and ⚙ → Plugins.
+  with another verb; a plugin with one loads, with a warning in the log and `plugin.list`. A remote's own verbs
+  `pull push fetch merge` (git, GitHub, Overleaf: no approved word fits) are accepted from plugins without one.
 * Events/notifications are not commands (see watch/stream below).
 
 ### Two layers
@@ -494,7 +495,8 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    cards stay on their old path: one watch stream per card is over the per-client cap, and a card is conversation
    history, which a watch isn't; see `DESIGN.md` → "The page layer".)*
 5. **Plugins**: `define`/`type`/`cell`/`stream`/`invalidate` in `Api`; migrate git, github, worktrees, doc, overleaf;
-   extensions switch to `grovy.call`.
+   extensions switch to `grovy.call`. *(Done, with `grovy.call` from plugins, `plugin.list` and share; the extensions
+   keep the routes for other machines' sessions until commands are forwarded, phase 7.)*
 6. **twig and rules**: parser, core, both evaluators, conformance suite, derived watches, rules.
 7. **The rest**: remaining core routes (incl. `permission.answer` behind phase 2), peer forwarding, the generated
    SessionStart hint, the widget registry, optional `grovy mcp`.

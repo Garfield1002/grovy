@@ -113,7 +113,7 @@ class Call:
 class Command:
     def __init__(self, name, fn, args=None, doc="", returns=None, read=False, destructive=False, user_only=False,
                  columns=None, positional=None, files=None, owner="grovy", handles=False, depends=None, caller_independent=False,
-                 volatile=None):
+                 volatile=None, every=0):
         self.name, self.fn, self.doc, self.owner = name, fn, doc, owner
         self.args = args if args is not None else {}
         self.returns = returns
@@ -127,6 +127,7 @@ class Command:
         self.depends = depends if callable(depends) else list(depends or [])
         self.caller_independent = bool(caller_independent)
         self.volatile = list(volatile or [])   # top-level result fields that aren't state (a clock): not a change
+        self.every = float(every or 0)   # a watch over it is recomputed at most every this many seconds (a costly read)
         # The CLI's positional arguments, in order (default: the required ones, in the order the schema lists them).
         props = self.args.get("properties") or {}
         req = self.args.get("required") or []
@@ -207,7 +208,7 @@ class Registry:
             self.commands[name] = cmd
         return cmd
 
-    def type(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None):
+    def type(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None, owner="grovy"):
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*", name):
             raise ValueError(f"domain type {name!r}: owner:name, e.g. grovy:session")
         if schema_ is not None:
@@ -216,6 +217,19 @@ class Registry:
             if name in self.types:
                 raise ValueError(f"{name}: already defined")
             self.types[name] = DomainType(name, schema_, resolve, complete, doc, grant_names)
+            self.types[name].owner = owner
+
+    def remove_owner(self, owner):
+        """Drop every command a plugin defined (owner "plugin:NAME") and its domain types (NAME:...): the plugin
+        unloading. Only ever a plugin's: grovy's own commands are never removed."""
+        if not isinstance(owner, str) or not owner.startswith("plugin:") or len(owner) <= len("plugin:"):
+            raise ValueError(f"remove_owner: only a plugin's commands are removed, not {owner!r}")
+        name = owner[len("plugin:"):]
+        with self.lock:
+            for k in [k for k, c in self.commands.items() if c.owner == owner]:
+                del self.commands[k]
+            for k in [k for k, t in self.types.items() if getattr(t, "owner", None) == owner]:
+                del self.types[k]
 
     def get(self, name):
         with self.lock:

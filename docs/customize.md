@@ -23,7 +23,8 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
 - **Telling Claude something in every session** (for example how to use your new widget): write it in
   `~/.config/grovy/instructions.md`.
 - **Behind the scenes:** a Python file in `~/.config/grovy/plugins/` can react to what your sessions do (log it,
-  send it somewhere, answer in your place) and give your `custom.js` its own data. See
+  send it somewhere, answer in your place), give your `custom.js` its own data, and add commands of its own that you,
+  your scripts and Claude can run (`grovy NAME ...`; `grovy plugin list` shows what each plugin adds). See
   [`examples/plugin.py`](../examples/plugin.py).
 - **Anything else:** grovy is plain Python and one HTML file, with no dependencies and nothing to build. The easiest
   way to change it is to ask Claude, in a grovy session opened on the grovy folder: it knows how to change grovy

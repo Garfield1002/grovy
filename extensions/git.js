@@ -81,6 +81,21 @@ button.gref { cursor:pointer; background:none; }
     try { const r = await grovy.api("/api/x/git/" + path, body); pluginOff = 0; return r; }
     catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
   }
+  // The daemon has no such command: a plugin of your own replacing grovy's, or a daemon from before commands (it
+  // answers a bare "not found") while the page is newer. Then the route.
+  const noCmd = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
+  // A command (grovy.call: git.graph.get, git.push, ...) for a session on this machine; the older route for one on
+  // another machine (commands don't reach other machines yet), or when the daemon has no such command (a git.py of your
+  // own). raw: the route through grovy.api, so a missing route doesn't switch the links off.
+  async function run(cmd, route, args, post, raw) {
+    if (!String(args.session || "").includes(":")) {
+      try { const r = await grovy.call(cmd, args); pluginOff = 0; return r; }
+      catch (e) { if (!noCmd(e)) throw e; }
+    }
+    const q = Object.entries(args).filter(([, v]) => v !== undefined && v !== null);
+    const path = post ? route : route + "?" + new URLSearchParams(q);
+    return raw ? grovy.api("/api/x/git/" + path, post ? args : undefined) : call(path, post ? args : undefined);
+  }
   const short = x => String(x).slice(0, 8);
   function age(t) {
     const s = Math.max(0, Date.now() / 1000 - t);
@@ -122,7 +137,7 @@ button.gref { cursor:pointer; background:none; }
     for (const [s, names] of batch) for (let i = 0; i < names.size; i += 200) {
       const list = [...names.keys()].slice(i, i + 200);
       let res;
-      try { res = await call("resolve", {session: s, names: list}); }
+      try { res = await run("git.link.get", "resolve", {session: s, names: list}, true); }
       catch (e) { retry(s, list, names); continue; }
       if (!known.has(s)) known.set(s, new Map());
       const k = known.get(s), found = res.found || {};
@@ -223,13 +238,13 @@ button.gref { cursor:pointer; background:none; }
     topBtn.title = `HEAD (${where}) ${what}, as of ${when}. Tap for the graph, to fetch, pull or push.`;
     topBtn.setAttribute("aria-label", topBtn.title);
   };
-  // grovy.api, not call(): a plugin without this route (an older daemon, a git.py of your own) answers "not found",
-  // which must not switch the links off too
+  // raw (grovy.api, not call()): a plugin without this route (an older daemon, a git.py of your own) answers "not
+  // found", which must not switch the links off too
   async function askTop(session) {
     if (!session || !wide.matches || Date.now() < pluginOff) return;
     const seq = ++topSeq;
     let d = null;
-    try { d = await grovy.api("/api/x/git/ahead?" + new URLSearchParams({session})); }
+    try { d = await run("git.ahead.get", "ahead", {session}, false, true); }
     catch (e) { /* busy, a blip, an older plugin: no chip, asked again at the next Stop */ }
     if (seq !== topSeq || grovy.session !== session) return;
     topData = d;
@@ -317,7 +332,7 @@ button.gref { cursor:pointer; background:none; }
     const loading = h("p", {class: "gg-note"}, "Loading…");
     grovy.sheet(h("h2", {}, "Git"), loading);
     let d;
-    try { d = await call(`graph?session=${enc(session)}&limit=${limit}${ref ? "&ref=" + enc(ref) : ""}`); }
+    try { d = await run("git.graph.get", "graph", {session, limit, ref: ref || undefined}); }
     catch (e) {
       if (!loading.isConnected) return;
       return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, Date.now() >= pluginOff ? "Couldn't read the repository: " + e.message
@@ -371,7 +386,7 @@ button.gref { cursor:pointer; background:none; }
     const working = h("p", {class: "gg-note"}, "Fetching…");
     grovy.sheet(h("h2", {}, "Git"), working);
     let r;
-    try { r = await call("fetch", {session}); }
+    try { r = await run("git.fetch", "fetch", {session}, true); }
     catch (e) {
       return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, "Fetch failed: " + e.message),
         h("button", {class: "chip", onclick: () => back()}, "Back to Git"));
@@ -388,7 +403,7 @@ button.gref { cursor:pointer; background:none; }
     const working = h("p", {class: "gg-note"}, "Pulling…");
     grovy.sheet(h("h2", {}, "Git"), working);
     let r;
-    try { r = await call("pull", {session, branch: d.branch, head: d.head, onto: d.pull_onto}); }
+    try { r = await run("git.pull", "pull", {session, branch: d.branch, head: d.head, onto: d.pull_onto}, true); }
     catch (e) {
       return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, "Pull failed: " + e.message),
         h("button", {class: "chip", onclick: () => back()}, "Back to Git"));
@@ -411,7 +426,7 @@ button.gref { cursor:pointer; background:none; }
     const working = h("p", {class: "gg-note"}, `Pushing to ${to}…`);
     grovy.sheet(h("h2", {}, "Git"), working);
     let r;
-    try { r = await call("push", {session, branch: d.branch, head: d.head, to: d.push_to, url: d.push_url}); }
+    try { r = await run("git.push", "push", {session, branch: d.branch, head: d.head, to: d.push_to, url: d.push_url}, true); }
     catch (e) {
       return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, "Push failed: " + e.message),
         h("button", {class: "chip", onclick: () => back()}, "Back to Git"));
@@ -469,7 +484,7 @@ button.gref { cursor:pointer; background:none; }
     const loading = h("p", {class: "gg-note"}, "Loading…");
     grovy.sheet(top, h("h2", {}, "Commit " + short(hash)), loading);
     let c;
-    try { c = await call(`commit?session=${enc(session)}&hash=${enc(hash)}`); }
+    try { c = await run("git.commit.get", "commit", {session, hash}); }
     catch (e) { return loading.isConnected && grovy.sheet(top, h("h2", {}, "Commit " + short(hash)), h("p", {class: "gg-note"}, e.message)); }
     if (grovy.session !== session || !loading.isConnected) return;
     if (!c.repo) return grovy.sheet(top, h("p", {class: "gg-note"}, noRepo(c)));
@@ -577,7 +592,7 @@ button.gref { cursor:pointer; background:none; }
     const loading = h("p", {class: "gg-note"}, "Loading…");
     grovy.sheet({pane: true}, title(), loading);   // a full-height reading pane: room for a file's text
     let d;
-    try { d = await call(`file?session=${enc(session)}&path=${enc(path)}`); }
+    try { d = await run("git.file.get", "file", {session, path}); }
     catch (e) { return loading.isConnected && grovy.sheet({pane: true}, title(), h("p", {class: "gg-note"}, e.message)); }
     if (grovy.session !== session || !loading.isConnected) return;
     if (!d.repo) return grovy.sheet({pane: true}, title(), h("p", {class: "gg-note"}, noRepo(d)));

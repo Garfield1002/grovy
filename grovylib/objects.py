@@ -51,6 +51,7 @@ DERIVED_MAX = 512              # distinct derived watches computed at once
 SUBS_PER_CALLER = 32           # live watches one caller (other than the user) may hold; the user's: WATCH_PER_CLIENT
 LOCAL_SUBS_MAX = 128           # live watches of every session-less socket caller together (each counted per connection)
 POOL = 4                       # derived watches recomputed at the same time (a slow one can't starve the rest)
+RETRY_AFTER = 1.0              # a recomputation that was unavailable (no plugin slot free) is tried again after this
 RECOMPUTE_EVERY = 0.1          # a derived watch is recomputed at most this often (invalidations in between coalesce)
 KINDS = ("$watch", "$stream", "$promise")
 INTERRUPTED = {"code": "failed", "message": "interrupted: grovyd restarted before it finished"}
@@ -241,6 +242,7 @@ class Derived:
         self.n = self.changes = 0
         self.dirty, self.computing, self.computed, self.gone = False, False, 0.0, None
         self.subs, self.volatile, self.independent = set(), [], False
+        self.every = RECOMPUTE_EVERY   # at most this often (a costly read command may ask for less: Command.every)
 
     def snapshot(self):
         return self.value
@@ -526,6 +528,7 @@ class Objects:
                     raise CmdError("unavailable", f"too many different watches ({DERIVED_MAX})")
                 d = self.derived[key] = Derived(key, name, rargs, self._deps(cmd, rargs))
                 d.volatile, d.independent = cmd.volatile, independent
+                d.every = max(RECOMPUTE_EVERY, float(getattr(cmd, "every", 0) or 0))
                 d.value, d.hash, d.n, d.changes, d.computed = value, h, n0, 1, time.monotonic()
                 for k in d.deps:
                     self.by_dep.setdefault(k, set()).add(d)
@@ -580,11 +583,11 @@ class Objects:
                         return
                     now = time.monotonic()
                     due = [d for d in self.derived.values() if d.dirty and d.subs and not d.computing]
-                    ready = [d for d in due if now - d.computed >= RECOMPUTE_EVERY]
+                    ready = [d for d in due if now - d.computed >= d.every]
                     if ready and self.running < POOL:
                         break
                     wait = None if ready or not due else \
-                        min(RECOMPUTE_EVERY - (now - d.computed) for d in due)
+                        min(d.every - (now - d.computed) for d in due)
                     self.cond.wait(wait)
                 d = ready[0]
                 d.dirty, d.computing, d.computed = False, True, now
@@ -598,18 +601,24 @@ class Objects:
 
     def _recompute(self, d, n0, caller):
         value = h = None
+        retry = False
         try:
             try:
                 value = {"result": self.store.registry.call(self.store, d.name, d.args, caller, ask=False)}
             except CmdError as e:
-                value = e.to_json()
+                # unavailable (a plugin's slots all taken, a deadline): transient, not the watch's value; tried again
+                retry = e.code == "unavailable"
+                value = None if retry else e.to_json()
             except Exception as e:   # never the worker's end
                 value = CmdError("failed", f"{d.name}: {type(e).__name__}: {e}").to_json()
-            h = _change_hash(value, d.volatile)
+            h = None if retry else _change_hash(value, d.volatile)
         finally:   # whatever happened, this thread's slot and the watch's flag are given back
             with self.cond:
                 d.computing = False
                 self.running -= 1
+                if retry:   # again in RETRY_AFTER s (computed is when it may run next, less its interval)
+                    d.dirty = True
+                    d.computed = time.monotonic() + RETRY_AFTER - d.every
                 if h is not None and n0 > d.n:   # never older than what a watcher may have (watch_command's can be)
                     if h != d.hash:
                         d.value, d.hash = value, h

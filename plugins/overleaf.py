@@ -180,6 +180,16 @@ def ahead_behind(cwd, upstream):
     return ahead, behind
 
 
+WHO = threading.local()   # .user: whether the route or command running on this thread is the user's (the phone)
+
+
+def repo_filters(cwd):
+    """Whether the repository's own config (local or worktree scope) defines a filter, whose clean command `git
+    status` would run (as plugins/git.py checks)."""
+    found = one(cwd, "config", "-z", "--show-scope", "--get-regexp", r"^filter\.", ok=(0, 1), strip=False).split("\0")
+    return any(scope not in ("global", "system") for scope in found[0:-1:2])
+
+
 def dirty_files(cwd):
     """[{path, status}] of the working tree (untracked included), capped, and the total count. `status` is the two-
     letter porcelain code (e.g. ' M', '??', 'A ')."""
@@ -237,6 +247,7 @@ def setup(grovy):
     def answer(fn):
         def run(request):
             args = request.body if request.method == "POST" else request.query
+            WHO.user = getattr(getattr(request, "caller", None), "is_user", True)   # a route is the phone's
             if not isinstance(args, dict):
                 return 400, {"error": "expected a JSON object"}
             if not busy.acquire(blocking=False):
@@ -258,14 +269,19 @@ def setup(grovy):
         return run
 
     def status_of(cwd):
+        # For anyone but the user, `git status` never runs a filter of the repository's own config (a session could
+        # have written one): the uncommitted files are then unknown (null), never guessed.
+        if not getattr(WHO, "user", True) and repo_filters(cwd):
+            files, total = None, None
+        else:
+            files, total = dirty_files(cwd)
         branch = one(cwd, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1)).strip() or None
         upstream = (one(cwd, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", ok=(0, 128)).strip()
                     if branch else "")
         upstream = upstream or None
         ahead, behind = ahead_behind(cwd, upstream)
-        files, total = dirty_files(cwd)
         return {"branch": branch, "detached": branch is None, "upstream": upstream, "ahead": ahead, "behind": behind,
-                "dirty": files, "dirty_count": total, "dirty_truncated": total > len(files),
+                "dirty": files, "dirty_count": total, "dirty_truncated": total is not None and total > len(files),
                 "remote": remote_info(cwd, branch)}
 
     @grovy.route("GET", "status")
@@ -306,3 +322,31 @@ def setup(grovy):
             st = status_of(cwd)
         steps.append(pout or ("Pushed." if pcode == 0 else "git push failed"))
         return {"ok": pcode == 0, "output": "\n".join(steps), "status": st}
+
+    # ---- The same, as commands (docs/commands.md): `grovy overleaf get t1`, grovy.call("overleaf.pull", {session}).
+    # Each runs the route's own function (a command's call has .query and .body = its arguments). Pull and push change
+    # your working tree or publish it, with your credentials: yours alone, as with the git plugin. They invalidate
+    # "git:SESSION" (the git plugin's reads, and this status, depend on it).
+    def ol_args(props=None):
+        return {"type": "object", "required": ["session"], "properties": dict(
+            {"session": {"$ref": "grovy:session", "description": "the session whose folder is the repository"}},
+            **(props or {}))}
+
+    def syncs(fn):
+        def run(call):
+            try:
+                return fn(call)
+            finally:
+                grovy.invalidate(f"git:{call.args['session']}", "doc")
+        return run
+
+    grovy.define("get", status, ol_args(), read=True, depends=["session:{session}", "git:{session}"],
+                 caller_independent=True, every=5,
+                 doc="The repository's branch, upstream, ahead/behind (as of the last fetch), uncommitted files and "
+                     "remote (and whether it is Overleaf).")
+    grovy.define("pull", syncs(pull), ol_args(), user_only=True,
+                 doc="git pull --ff-only: fetch and fast-forward (never a merge commit). Yours alone.")
+    grovy.define("push", syncs(push), ol_args({"message": {"type": "string", "maxLength": 2000,
+                                                          "description": "the commit message (default: a dated one)"}}),
+                 user_only=True,
+                 doc="Stage everything, commit it (if anything changed), then git push. Yours alone.")
