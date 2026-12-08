@@ -1648,6 +1648,20 @@ class TestConfig(unittest.TestCase):
         os.chmod(d, 0o700)
 
 
+class TestProxyHandles(unittest.TestCase):
+    def test_one_peers_flood_never_evicts_anothers(self):
+        """Review: the cap on hub handles is per peer, so one machine's result full of handles can't evict the
+        handles every other caller holds for another machine."""
+        h = peercmds.Handles()
+        with mock.patch.object(peercmds, "PROXY_MAX", 50):
+            keep = [h.new("good", "stream", f"{i:032x}", {"caller": {"principal": "user"}}) for i in range(10)]
+            for i in range(200):
+                h.new("evil", "stream", f"{i:032x}", {"caller": {"principal": "user"}})
+            self.assertTrue(all(h.get(x) is not None for x in keep))
+            self.assertEqual(sum(1 for x in h.by_id.values() if x.peer == "evil"), 50)
+            self.assertEqual(h.count, {"good": 10, "evil": 50})
+
+
 class TestRewrite(unittest.TestCase):
     def test_detail(self):
         hx = "a" * 32

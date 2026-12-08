@@ -37,7 +37,7 @@ HEADER = "X-Grovy-Principal"
 ROUTED = frozenset({"grovy:session", "grovy:page", "grovy:prompt"})   # domain types whose values say their machine
 HUB_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}")
 PRINCIPAL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}(@[A-Za-z][A-Za-z0-9_.:-]{0,159})?")
-PROXY_MAX = 10000          # hub handles standing for peers' handles, at most (the oldest go first)
+PROXY_MAX = 10000          # hub handles standing for one peer's handles, at most (that peer's oldest go first)
 WATCH_LINE_MAX = 16 << 20  # one watch message from a peer, at most
 OLDER = "its grovy is older: it doesn't take commands from another machine (update grovy there)"
 
@@ -95,7 +95,7 @@ class Handles:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.by_id, self.by_key = {}, {}
+        self.by_id, self.by_key, self.count = {}, {}, {}   # count: how many each peer has
 
     def new(self, peer, kind, rid, origin):
         key = (peer, kind, rid, json.dumps(origin.get("caller"), sort_keys=True))
@@ -105,17 +105,20 @@ class Handles:
             if hid and hid in self.by_id:
                 self.by_id[hid].expires = now + objects.TTL
                 return hid
-            if len(self.by_id) >= PROXY_MAX:
-                for old in sorted(self.by_id.values(), key=lambda x: x.expires)[:len(self.by_id) - PROXY_MAX + 1]:
+            if self.count.get(peer, 0) >= PROXY_MAX:   # per peer: one machine's flood never evicts another's
+                mine = [x for x in self.by_id.values() if x.peer == peer]
+                for old in sorted(mine, key=lambda x: x.expires)[:len(mine) - PROXY_MAX + 1]:
                     self._drop(old)
             px = Proxy()
             px.id, px.peer, px.kind, px.rid, px.expires = secrets.token_hex(16), peer, kind, rid, now + objects.TTL
             px.origin = dict(origin, remote={"machine": peer, "id": rid})
             self.by_id[px.id], self.by_key[key] = px, px.id
+            self.count[peer] = self.count.get(peer, 0) + 1
             return px.id
 
     def _drop(self, px):
-        self.by_id.pop(px.id, None)
+        if self.by_id.pop(px.id, None) is not None:
+            self.count[px.peer] -= 1
         for k in [k for k, v in self.by_key.items() if v == px.id]:
             del self.by_key[k]
 

@@ -2107,7 +2107,7 @@ multiplexer.
   (caller, command, resources) plus `remote: {machine, id}`. Using it (`stream.get {stream}`, `/api/watch?handle=`,
   `GET /api/stream/ID`) checks that origin on the hub, then goes to the peer with the remote id (the bytes are relayed
   from the peer's `/api/stream`, re-served with the hub's download headers). In memory only, `objects.TTL` after
-  their last use, at most 10 000. A writer (`stream.new`'s `writer`) is a secret, not a handle: it is passed back as
+  their last use, at most 10 000 per machine (its oldest go first: one machine's results never evict another's). A writer (`stream.new`'s `writer`) is a secret, not a handle: it is passed back as
   is, and `stream.send/finish` reach it with `machine`.
 * **Registries are per machine**: `GET /api/cmd?machine=pc`, `/api/cmd/NAME?machine=pc` (the peer's own description),
   `command.list` with `machine`, `grovy help --machine pc`. Completion with `machine` (or a `pc:` prefix) asks the
