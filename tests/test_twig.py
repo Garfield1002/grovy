@@ -339,6 +339,79 @@ class TwigUnit(unittest.TestCase):
             self.assertEqual(out["$err"]["code"], "limit")
             self.assertLess(peak, 8 * 1024 * 1024, src[-40:])
 
+    def test_check_is_bounded_when_types_grow(self):
+        """Types built by applications grow exponentially (f(x) = [x, x], applied 2^n times): the checker caps a
+        built type's size and charges comparisons by size, so check stays fast (it took 15 s at n = 12)."""
+        from grovylib import fns
+        for f0 in ("[x, x]", "{a: x, b: x}", "zip(x, x)", "[x].map(y => {a: y, b: [y]})"):
+            src = f"let f0 = x => {f0}; " + "".join(f"let f{i} = x => f{i - 1}(f{i - 1}(x)); "
+                                                    for i in range(1, 13)) + "f12([1])"
+            t = time.monotonic()
+            core, pos = twig.parse(src)
+            twig.check(core, positions=pos)
+            fns.compile_fn("x0 => " + src)   # where, sort_by, watches, rules, grants' `when` all check this way
+            self.assertLess(time.monotonic() - t, 3, f0)
+        # precision is kept below the cap
+        core, pos = twig.parse('let f = x => {a: x, b: [x]}; f(f("s")).b.0.a - 1')
+        self.assertEqual([e["message"] for e in twig.check(core, positions=pos)], ["-: expected a number, got string"])
+
+    def test_bindings_and_lookups_are_charged(self):
+        """N parameters made every lookup walk N names for 1 fuel, and binding them was free: a 63 KB source ran
+        6.5 s on FUEL_WHERE. Now binding costs 1 per BIND_CHUNK pattern nodes, a lookup 1 per ENV_CHUNK names
+        passed (exact accounting: the conformance cases)."""
+        from grovylib import fns
+        n = 8000
+        src = ("s => ((" + ",".join(f"a{i}" for i in range(n)) + ") => range(30000).map(i => s))("
+               + ",".join(["0"] * n) + ")")
+        core = fns.compile_fn(src)
+        t = time.monotonic()
+        self.assertEqual(twig.run(core, input=1, fuel=fns.FUEL_WHERE), {"$err": {"code": "fuel", "message": "out of fuel"}})
+        self.assertLess(time.monotonic() - t, 2)
+        # a function holding thousands of bound arguments, applied over and over
+        core = ["twig", 1, ["let", "g", ["call", "bind", ["fn", [f"a{i}" for i in range(n)], "a0"], *([0] * (n - 1))],
+                            ["call", "map", ["call", "range", 30000], ["fn", ["i"], ["apply", "g", "i"]]]]]
+        t = time.monotonic()
+        self.assertEqual(twig.run(core, fuel=fns.FUEL_WHERE), {"$err": {"code": "fuel", "message": "out of fuel"}})
+        self.assertLess(time.monotonic() - t, 2)
+        # names bound twice by one binder are refused, as the parser does
+        dup = ["twig", 1, ["fn", ["it"], ["apply", ["fn", ["a"] * 3, "it"], 0, 0, 0]]]
+        with self.assertRaises(twig.CoreError):
+            twig.validate(dup)
+        with self.assertRaises(fns.FnError):
+            fns.compile_fn(dup)
+
+    def test_deep_source_is_a_parse_error(self):
+        """Nesting the parser didn't count (?. chains, patterns) raised a bare RecursionError."""
+        from grovylib import fns
+        for src in ("a" + "?.b" * 2000, "(" + "[" * 5000 + "a" + "]" * 5000 + ") => a",
+                    "({" + "a: {" * 3000 + "b" + "}" * 3000 + "}) => b", "(" * 5000 + "1" + ")" * 5000):
+            with self.subTest(src=src[:20]):
+                with self.assertRaises(twig.TwigError) as cm:
+                    twig.compile(src)
+                self.assertIn("nested too deeply", cm.exception.message)
+                with self.assertRaises(fns.FnError):
+                    fns.compile_fn(src)
+
+    def test_largest_integers(self):
+        """Integers in [2**1024 - 2**970, 2**1024) passed as numbers, but have no float (OverflowError)."""
+        edge = 2 ** 1024 - 2 ** 970
+        for n in (edge, 2 ** 1024 - 1):
+            with self.subTest(n=n):
+                with self.assertRaises(twig.TwigError) as cm:
+                    twig.compile(f"1 + {n}")
+                self.assertIn("number too large", cm.exception.message)
+                self.assertEqual(twig.run(["twig", 1, n]), {"$err": {"code": "bad_core",
+                                                                     "message": "bad core: number too large"}})
+                self.assertEqual(twig.check(["twig", 1, ["+", 1, n]]),
+                                 [{"message": "bad core: number too large", "line": None, "col": None}])
+                with self.assertRaises(twig.DecodeError):
+                    twig.decode(n)
+        self.assertEqual(twig.compile(str(edge - 1)), ["twig", 1, float(edge - 1)])
+        buf = io.StringIO()
+        with mock.patch("sys.stderr", buf), self.assertRaises(SystemExit):
+            cli.main(["twig", f"1 + {edge}"])
+        self.assertIn("number too large", buf.getvalue())
+
     def test_dumps_is_canonical(self):
         self.assertEqual(twig.dumps({"b": [1, 2.5, 9007199254740992.0, 1e-7, 1e21], "a": "é\n\u2028", "10": None}),
                          '{"10":null,"a":"é\\n\u2028","b":[1,2.5,9007199254740992,1e-7,1e+21]}')

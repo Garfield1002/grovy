@@ -39,6 +39,16 @@ class TestRules(GrantsCase):
     def rules(self, **kw):
         return [grants.parse(kw, "test")[0]]
 
+    def test_a_bad_condition_is_a_grants_error(self):
+        """A condition that broke twig itself (an integer with no float raised OverflowError) escaped the loader
+        as a traceback; any failure to compile a condition refuses the rule."""
+        with self.assertRaises(grants.GrantsError):
+            grants.Rule({"rule": "session.*", "when": "_.now < " + str(2 ** 1024 - 1)})
+        with self.assertRaises(grants.GrantsError):
+            grants.Rule({"rule": "session.*", "when": "a" + "?.b" * 2000})
+        with self.assertRaises(grants.GrantsError):
+            grants.Rule({"rule": "session.*", "when": ["twig", 1, ["fn", ["x", "x"], True]]})
+
     def test_syntax_and_globs(self):
         for bad in ("", "Session.stop", "session.stop()", "a(b", 3, "session stop"):
             with self.assertRaises(grants.GrantsError, msg=bad):
