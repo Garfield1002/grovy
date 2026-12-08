@@ -1,6 +1,7 @@
 # Everything is a command: design
 
-Status: **design agreed** (grill of 2026-12-08); **phase 1 implemented** (see `DESIGN.md` → "Commands"). Each phase moves its part into `DESIGN.md` as it
+Status: **design agreed** (grill of 2026-12-08); **phase 1 implemented** (see `DESIGN.md` → "Commands"); **phase 3
+(objects) implemented** except the migrations of live cards and downloads (see `DESIGN.md` → "Objects"). Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
 ## Why
@@ -478,7 +479,9 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    phone (bound to the versions shown); every socket operation from a session goes through the dispatcher; tups
    launcher mounts only the session's socket.
 3. **Objects**: Watch/Cell (with versions), Stream/Writer, Promise/Resolver, handle encoding, persistence rules;
-   live cards and downloads moved onto them.
+   live cards and downloads moved onto them. *(Done, but for that move: live cards need the page's widget frame to
+   follow a watch, and `grovy.download` is plugin API; both go with phases 4 and 5, on their old paths meanwhile.
+   Watching is a transport (`/api/watch`, socket `watch`, `grovy watch`), not a command.)*
 4. **Page**: palette and menus as bindings from the registry, `grovy.define`/`interactive`, pins to the daemon.
 5. **Plugins**: `define`/`type`/`cell`/`stream`/`invalidate` in `Api`; migrate git, github, worktrees, doc, overleaf;
    extensions switch to `grovy.call`.
@@ -499,5 +502,6 @@ fail-closed grant conditions, `rule(stream, fn)` and at-most-once rules, twig ve
 
 ## Open
 
-* Exact fuel costs, retention sizes, rate-limit defaults, causation depth.
+* Exact fuel costs, rate-limit defaults, causation depth. (Retention, phase 3: TTL 24 h after the last change, at
+  most 30 days; open window 16 MB; 100 MB a stream, 1 GB in all; recomputation at most every 0.1 s.)
 * Live pages through a read-only watch: needs the user's agreement (page sandbox).

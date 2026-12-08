@@ -1582,9 +1582,81 @@ the transports, and a first slice of commands. The older routes and CLI verbs st
   grovyd down, only grovy's own nouns (`cmdcli.CORE_NOUNS`) say grovyd isn't reachable; any other word (a typo, an
   older subcommand's operation, a plugin's noun) gets argparse's usage error.
 
-**Limitations (phase 1).** No grants, identities, watches, streams or twig yet; commands only on this machine; the
+**Limitations (phase 1).** No grants, identities or twig yet; commands only on this machine; the
 older routes and CLI verbs are not yet aliases of the commands (they call the same Store methods); `page.new` over
 HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
+
+### Objects: watches, streams, promises (phase 3)
+
+`grovylib/objects.py`, owned by Store as `store.objects`. State is watched, history is streamed, actions are called.
+
+* **Handles.** A stream, promise or cell is named by an unguessable id (32 hex digits), written in JSON as
+  `{"$stream": id}`, `{"$promise": id}`, `{"$watch": id}` (`objects.handle_id` reads either form). Each records its
+  **origin** (the caller, the command, the resources that made it): every access (a read, a watch message, a write)
+  asks `registry.authorize` again whether that origin is still allowed; if not, `denied`, for every holder. Its write
+  side (a stream's **writer**, a promise's **resolver**, a cell's id) goes only to the creator and is stored only
+  as a SHA-256. A handle lives until its TTL (default 24 h after its last change, at most 30 days; a persistent cell
+  has none), or until it is removed (`stream.remove` with the writer, `objects.revoke`); the daemon's loop sweeps.
+* **Versions** are `EPOCH:N`: the epoch is new at every daemon start, so a version from before a restart never
+  matches; N is one counter for everything in the daemon. `objects.touch(key)` bumps a key's version and is called
+  **under `Store.lock`, in the critical section that makes the change** (today: `page:ID`, by `publish_page`,
+  `share_page`, `_drop_page`). `check_version(v, key)` is then checked in the critical section of the next change,
+  so `if_version` is atomic with respect to grovy's state. **`page.new` takes `if_version`** (the `at` that
+  `page.get`/`page.list`/`page.new` return, or a watch's version): a conflict when the page changed since, or doesn't
+  exist. Keys only invalidated (below) are bumped outside the lock: they are not usable for `if_version`.
+* **Derived watches** over read commands. A command declares `depends` (invalidation keys formatted with its
+  resolved arguments: `session.get` → `session:{session}`, `session.list` → `session`, `page.*` → `page`,
+  `stream.get` → `stream:{stream}`), `caller_independent` and `volatile` (result fields that aren't state, like
+  `session.get`'s `now`, left out of the change hash). `Store.publish(name)` invalidates `session`, `session:NAME`
+  and `page` (`publish(None)`: everything). A watcher subscribes by calling the command once (so arguments, existence
+  and authorization are checked then; a failure refuses the watch); watchers with the same command, resolved
+  arguments and **principal** (caller principal, session, cwd) share one computation, across principals only for a
+  `caller_independent` command. One worker thread recomputes dirty watches, at most every 0.1 s each, outside every
+  lock; a watcher hears only when the value's hash changed, the first message at once, changes it didn't read
+  coalesced into one, at most one per its chosen `min` interval. Every message re-checks the watcher's authorization;
+  `objects.grants_changed()` (for phase 2) wakes every watcher to do so: one no longer allowed gets a last message
+  whose reading is `denied`, then the end. A read command without `depends` only recomputes on `publish(None)`.
+  The version of a derived value is the counter taken when its computation began, so a change racing the
+  computation gives a spurious conflict, never a lost one.
+* **Cells and promises** (Python API for now: `cell_new/cell_set`, `promise_new/promise_settle`; plugins get them in
+  phase 5). A promise settles once (a second time: `conflict`); its watch value is `{state, value|error}`.
+* **Streams.** Offset-addressed bytes, `open` → `closed` | `failed(error)`. From bytes (`stream.new` with
+  `data` base64 or `text`, then closed unless `open: true`), appended with `stream.send {writer, data|text, at?}`
+  (`at`: the size the writer believes, a mismatch is `conflict` with the real size: how a writer resumes), ended
+  with `stream.finish {writer, error?}`. On disk under `$STATE/objects/streams/` as `ID.json` (meta, rewritten
+  atomically) and 1 MB segments `ID.NNNNNN`; the size is what the segments hold, so a torn append is kept, never
+  lost track of. An open stream keeps at least its last 16 MB, dropping whole segments; reading before what is kept is
+  **`gone`** (a new error code: HTTP 410, exit 7) with `data.earliest`. 100 MB per stream, 1 GB for all, 10 000
+  streams: past those, `invalid` / `unavailable`, never silent loss. **From a path** (`stream.new {path}`,
+  `grovy:path`: made absolute against the caller's cwd and canonical before any grant sees it): served from disk,
+  not copied; device, inode, size and mtime are recorded and checked before and during every read, so it is the
+  original bytes or a `conflict` (a download that changes midway is cut short of its Content-Length). Watching a
+  stream gives `{state, size, earliest, name, type, error?}`: follow it by watching, then reading from your offset.
+* **Persistence** (`$STATE/objects/`): closed streams survive until their TTL; an open stream whose writer is
+  outside (a CLI pipe, a script) stays open and its writer continues; one whose writer was the daemon's own
+  (`inside`, a plugin's) is marked failed `interrupted`, its bytes kept. Promises are kept in `promises.json`:
+  pending ones are rejected `interrupted` at start (never resurrected); persistent cells in `cells.json`; other
+  cells and all derived watches are memory only (watchers reconnect and get "changed" first).
+* **Transports.** `stream.new/get/send/finish/remove` are commands (HTTP, socket, `grovy call`). HTTP:
+  `GET /api/stream/ID?from=N` sends the bytes from N to what the stream holds now as a download, with
+  `_send_file`'s headers (attachment, octet-stream whatever its type, nosniff, CSP none) and `X-Grovy-Stream-State`
+  / `-Size` / `-Next`; `GET /api/watch?cmd=NAME&args=JSON&min=S` or `?handle=ID` is server-sent events, one `data:`
+  per change (`{version, result|error}` for a command, `{version, value|error}` for a handle), `{"end": true}` last;
+  16 per client address (older ones ended). Socket: `{"type": "watch", "cmd", "args" | "handle", "min"}` streams
+  JSON lines, `{"ping": 1}` every 15 s. Watching is a transport, not a command (there is no `watch` noun). Python:
+  `grovy.watch(name, **args)` / `grovy.watch(handle=h)`, `grovy.read(h, follow=)`, `grovy.stream_new(data | path=)`,
+  `grovy.stream_open(name)` → `Writer` (`write`, `close`, `fail`, a context manager). CLI: `grovy watch NOUN VERB
+  [args] [--min S] [--count N]` / `grovy watch --handle ID` (JSON lines), `grovy stream new [FILE | --path FILE]`
+  (from stdin: `make | grovy stream new --name build.log`, the id printed at once, open until the pipe ends),
+  `grovy stream get ID [--from N] [--follow] > out`.
+
+**Limitations (phase 3).** Not yet on these objects (kept working on their older paths, for phases 4–5): live cards
+(`grovy.show`/`Live`/`liveNode`; a widget whose data is a watch), `grovy.download`'s `/xfile/` offers, uploads,
+`grovy tail` and notifications as a stream of records, jobs (`--detach`), Callables, watch combinators
+(`map`/`filter`/`zip`), and the read-only watch for sandboxed pages (needs the user's agreement). Cells and promises
+have no commands yet (no core noun for them), only the Python API. Only `page.new` takes `if_version`: `session.*`
+state is invalidated from `publish()`, outside the lock, so it has no lock-held version yet. Derived watches are
+local only (no `pc:`). The worker is one thread: a slow read command delays the others' recomputation.
 
 ## Other machines (peers)
 

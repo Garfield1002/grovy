@@ -164,9 +164,11 @@ Everything else grovy can do is a command too, listed by `grovy help`:
 grovy help                     # what grovy can do, by topic
 grovy session list --json      # any command; --json for scripts
 grovy call session.get '{"session": "api"}'
+grovy watch session get api    # a line each time it changes
+make | grovy stream new --name build.log   # prints an id: grovy stream get ID shows the output so far
 ```
 
-Scripts can do the same in Python with `grovy.call("session.list")`.
+Scripts can do the same in Python with `grovy.call("session.list")`, `grovy.watch(...)` and `grovy.read(...)`.
 
 In a terminal, `grovy ls` is a coloured table (sessions waiting on you stand out). Piped into another command, or
 with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.

@@ -22,7 +22,8 @@ Claude sessions (used by the CLI and the daemon):
 Commands (docs/commands.md: every action named, typed, documented, called the same way from everywhere):
   registry.py    the registry and dispatcher: define/call, domain types, error codes, who may call
   schema.py      the JSON Schema subset arguments are checked against
-  corecmds.py    grovy's own commands (session.*, page.*, command.*) and domain types
+  corecmds.py    grovy's own commands (session.*, page.*, stream.*, command.*) and domain types
+  objects.py     watches (cells, and read commands recomputed on invalidation), streams, promises: handles, versions
   cmdclient.py   grovy.call for scripts and the CLI, over the socket
   cmdcli.py      `grovy NOUN VERB`, `grovy call`, `grovy help`: arguments from the schema, results formatted
 
