@@ -1,8 +1,10 @@
 # Everything is a command: design
 
-Status: **design agreed** (grill of 2026-12-08); **phases 1, 2, 3 and 6a implemented** (see `DESIGN.md` →
-"Commands", "Objects" and "twig"; phase 2 without the tups part, which lives on its own branch; consent bound to versions
-and the live-card and download migrations still to do; twig is not yet wired into rules, watches or grants: phase 6b).
+Status: **design agreed** (grill of 2026-12-08); **phases 1, 2, 3, 6a and 6b implemented** (see `DESIGN.md` →
+"Commands", "Objects", "twig" and "twig in grovy"; phase 2 without the tups part, which lives on its own branch; the
+live-card and download migrations still to do. 6b: function arguments (`where`), derived watches with
+map/filter/zip/every, grant conditions, notifications as records, rules, consent bound to versions; decided there: a
+rule never runs a user-only command even when you made it, and Callables are `{cmd, args}` records, not twig values).
 Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
@@ -508,6 +510,7 @@ fail-closed grant conditions, `rule(stream, fn)` and at-most-once rules, twig ve
 
 ## Open
 
-* Exact fuel costs, rate-limit defaults, causation depth. (Retention, phase 3: TTL 24 h after the last change, at
+* Exact fuel costs, rate-limit defaults, causation depth (as built in 6b: where 200k, watch map 100k, rule 100k,
+  condition 10k fuel; a rule's burst 5 then one per 12 s, 60 acting runs a minute for all, chain 8; tune with use). (Retention, phase 3: TTL 24 h after the last change, at
   most 30 days; open window 16 MB; 100 MB a stream, 1 GB in all; recomputation at most every 0.1 s.)
 * Live pages through a read-only watch: needs the user's agreement (page sandbox).

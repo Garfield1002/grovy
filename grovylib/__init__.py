@@ -22,13 +22,18 @@ Claude sessions (used by the CLI and the daemon):
 Commands (docs/commands.md: every action named, typed, documented, called the same way from everywhere):
   registry.py    the registry and dispatcher: define/call, domain types, error codes, who may call
   schema.py      the JSON Schema subset arguments are checked against
-  corecmds.py    grovy's own commands (session.*, page.*, stream.*, ask.*, command.*) and domain types
+  corecmds.py    grovy's own commands (session.*, page.*, stream.*, ask.*, command.*, notification.*; rule.* are in
+                 rules.py) and domain types
   objects.py     watches (cells, and read commands recomputed on invalidation), streams, promises: handles, versions
   grants.py      grants: allow/ask/deny rules over command(resource), grants.json, never-grantable commands
   identity.py    who is on the shared socket: a session's pane process, a local caller, or you
   asks.py        calls a grant holds for the user's OK on the phone (Store feature, in memory only)
   twig.py        twig, the pure expression language: parser, core, printer, type checker, evaluator (its twin for
                  the page is extensions/twig.js; tests/twig_conformance.json keeps them in step)
+  fns.py         twig at the boundary: function arguments (schema `fn`), compiled and checked; where/sort_by; fuel
+  watches.py     watch specs that compose: map, filter, zip, every (the transports and rules follow them)
+  records.py     a stream of JSON records by number (notifications: notification.list, stream rules)
+  rules.py       rules: a watch or a stream + a twig returning commands, run as rule:ID on its creator's authority
   cmdclient.py   grovy.call for scripts and the CLI, over the socket
   cmdcli.py      `grovy NOUN VERB`, `grovy call`, `grovy help`: arguments from the schema, results formatted
 
