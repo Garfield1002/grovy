@@ -947,7 +947,11 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._send(200, index, "text/html", extra)
         if path == "/api/sessions":
             if store.peers:   # other machines' sessions too, and whether each is reachable
-                return self._send(200, {"sessions": store.peers.merge_sessions(store.list_sessions()), "now": time.time(),
+                with store.lock:   # another machine's session is pinned here, where it is shown (session.set)
+                    pins = set(store.pins)
+                merged = [dict(s, pinned=s.get("name") in pins) if ":" in str(s.get("name")) else s
+                          for s in store.peers.merge_sessions(store.list_sessions())]
+                return self._send(200, {"sessions": merged, "now": time.time(),
                                         "host": socket.gethostname().split(".")[0],
                                         "peers": store.peers.status()["peers"]})
             return self._send(200, {"sessions": store.list_sessions(), "now": time.time()})

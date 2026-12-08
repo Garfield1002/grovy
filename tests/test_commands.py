@@ -344,6 +344,69 @@ class TestCoreCommands(StoreCase):
         self.assertEqual(self.store.registry.complete(self.store, "grovy:nope", "", registry.Caller.user()), [])
 
 
+class TestPins(StoreCase):
+    """Pinned sessions are the daemon's (session.set), not one browser's: every device and the CLI see them."""
+    def call(self, name, args=None, caller=None):
+        return self.store.registry.call(self.store, name, args or {}, caller or registry.Caller.user())
+
+    def pinned(self):
+        return {s["name"] for s in self.call("session.list") if s["pinned"]}
+
+    def test_set_lists_and_persists(self):
+        self.assertEqual(self.pinned(), set())
+        self.assertEqual(self.call("session.set", {"session": "b", "pinned": True}), {"session": "b", "pinned": True})
+        self.assertEqual(self.pinned(), {"b"})
+        self.assertTrue(self.call("session.get", {"session": "b"})["session"]["pinned"])
+        self.assertEqual(self.call("session.set", {"session": "b"}), {"session": "b", "pinned": True})  # nothing given
+        again = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
+        self.assertEqual(again.pins, ["b"])   # survives a daemon restart
+        self.call("session.set", {"session": "b", "pinned": False})
+        self.assertEqual(self.pinned(), set())
+        with self.assertRaises(registry.CmdError) as c:
+            self.call("session.set", {"session": "zz", "pinned": True})
+        self.assertEqual(c.exception.code, "not_found")
+
+    def test_rename_moves_and_remove_drops_the_pin(self):
+        class Fake:
+            rename = staticmethod(lambda o, n: None)
+        self.store.lifecycle = Fake()
+        self.call("session.set", {"session": "a", "pinned": True})
+        self.call("session.rename", {"session": "a", "name": "c"})
+        self.assertEqual(self.store.pins, ["c"])
+        self.assertTrue(self.call("session.get", {"session": "c"})["session"]["pinned"])
+        self.assertEqual(self.call("session.remove", {"session": "c"})["status"], "removed")
+        self.assertEqual(self.store.pins, [])
+
+    def test_remove_refuses_a_running_session(self):
+        with self.assertRaises(registry.CmdError) as c:
+            self.call("session.remove", {"session": "a"})
+        self.assertEqual(c.exception.code, "conflict")
+        self.assertTrue(self.store.registry.get("session.remove").destructive)
+
+    def test_another_machines_session_is_pinned_here(self):
+        with self.assertRaises(registry.CmdError) as c:   # no such machine
+            self.call("session.set", {"session": "pc:x", "pinned": True})
+        self.assertEqual(c.exception.code, "not_found")
+
+        class Peers:
+            peers = {"pc": object()}
+        self.store.peers = Peers()
+        try:
+            self.assertEqual(self.call("session.set", {"session": "pc:x", "pinned": True}),
+                             {"session": "pc:x", "pinned": True})
+            self.assertEqual(self.store.pins, ["pc:x"])
+            with self.assertRaises(registry.CmdError) as c:   # every other command still refuses one
+                self.call("session.stop", {"session": "pc:x"})
+            self.assertEqual(c.exception.code, "unavailable")
+        finally:
+            self.store.peers = None
+
+    def test_page_picker_completes_session_slash_name(self):
+        self.store.publish_page("a", "report", None, "<p>x</p>")
+        self.assertEqual(self.store.registry.complete(self.store, "grovy:page", "a/", registry.Caller.user()),
+                         ["a/report"])
+
+
 class TestCommandCli(unittest.TestCase):
     DESC = {"name": "x.set", "positional": ["session", "n"], "files": ["text"], "args": {"type": "object", "properties": {
         "session": {"$ref": "grovy:session"}, "n": {"type": "integer"}, "on": {"type": "boolean"},

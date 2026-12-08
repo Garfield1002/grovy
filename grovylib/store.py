@@ -88,6 +88,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.prompts_path = os.path.join(sdir, "prompts.json")
         self.pages_dir = os.path.join(sdir, "pages")
         self.pages_path = os.path.join(sdir, "pages.json")
+        self.pins_path = os.path.join(sdir, "pins.json")
+        self.pins = []          # pinned sessions' names, in the order pinned (manage.py set_pinned), persisted
         self.pages = {}         # id -> {id, session, name, title, version, updated, size}
         self.live = {}          # name -> {key -> {"rec": event record, "logged": time, "dirty": bool}}
         self.live_new = {}      # name -> deque of creation times (rate limit)
@@ -110,6 +112,9 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     # ------------------------------------------------------------ persistence
     def _load(self):
         self.aliases = self._read_aliases()
+        pins = core.read_json(self.pins_path, [])
+        self.pins = [n for n in pins if isinstance(n, str) and manage.pin_name_ok(n)][:manage.PINS_MAX] \
+            if isinstance(pins, list) else []
         pages = core.read_json(self.pages_path, {})
         self.pages = {k: v for k, v in pages.items() if core.ID_RE.match(k) and isinstance(v, dict)} \
             if isinstance(pages, dict) else {}
@@ -446,6 +451,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s.pop("injecting", None)   # which prompt is being typed right now: internal to the delivery gate
         mine = [p for p in self.prompts if p["session"] == name]
         s["pending_permissions"] = len(self._pending(name))
+        s["pinned"] = name in self.pins   # kept at the top of the list (session.set)
         s["queued_prompts"] = sum(p["status"] in ("queued", "injected") for p in mine)
         s["accepts_input"] = s["state"] in states.INPUT_STATES and not s["pending_permissions"]
         issue = self.issues.get(name)
