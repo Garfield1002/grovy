@@ -245,6 +245,12 @@ class SessionSocks:
         self.dir = folder or core.session_sock_dir()
         self.lock = threading.Lock()
         self.open = {}                     # name -> listening socket
+        try:   # left by a daemon that didn't stop cleanly (only one runs per state dir: serve() checks)
+            for f in os.listdir(self.dir):
+                if f.endswith(".sock") and stat.S_ISSOCK(os.lstat(os.path.join(self.dir, f)).st_mode):
+                    os.unlink(os.path.join(self.dir, f))
+        except OSError:
+            pass
 
     def path(self, name):
         return os.path.join(self.dir, name + ".sock")

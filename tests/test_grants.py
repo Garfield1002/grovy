@@ -380,6 +380,15 @@ class TestSessionSockets(unittest.TestCase):
     def events(self, name):
         return [r["type"] for r in self.store.events.get(name, [])]
 
+    def test_stale_sockets_are_cleared_at_start(self):
+        self.store.socks.sync({"a"})
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(self.store.socks.path("gone"))
+        stale.close()
+        self.store.socks.close_all()
+        grovyd.SessionSocks(self.main, self.store.socks.dir)
+        self.assertEqual(os.listdir(self.store.socks.dir), [])
+
     def test_sockets_follow_the_registry(self):
         self.assertEqual(set(self.store.socks.open), {"a", "old", "b"})
         for n in ("a", "old", "b"):
