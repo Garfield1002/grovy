@@ -14,13 +14,16 @@
                                         conflict, unavailable or failed
      grovy.define(name, run, {doc, label, args})   a command of the page's own: in the command palette (Ctrl/⌘+K)
                                         by name, and bindable to a key with grovy.key(combo, name); the CLI and
-                                        agents don't see it. name is noun.verb ("notes.open"); inside
+                                        agents don't see it. name is noun.verb ("notes.open"; not one of grovy's
+                                        own nouns such as session or page); inside
                                         grovy.extension("notes", …) a name is made to start with "notes.". run(args)
                                         may be async; args, a schema like grovyd's ({type: "object", properties:
                                         {...}, required: [...]}), makes the palette ask for them with a form
      grovy.interactive(name, fn)        replace the form the palette builds for a command ("session.rename" ...):
                                         fn(args, {form}) gets the arguments already known (e.g. {session}), asks in
                                         its own way, then calls grovy.call; form() opens the usual form instead
+                                        (it then does the confirming too: a destructive command isn't asked
+                                        about unless fn asks)
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the

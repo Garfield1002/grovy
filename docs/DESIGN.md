@@ -1142,10 +1142,15 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   with a small pin glyph (a muted stroked icon, in keeping with the other header icons rather than a colour emoji). A project and its indented issues move as one block keeping their order, so pinning any session in a block
   raises the whole block (pin a nested issue and its project comes up with it). Pins are grovyd's, the same on every
   device and for the CLI: the menu item is a binding to `session.set {session, pinned}`, each listed session carries
-  `pinned`, and grovyd keeps them in `$STATE/pins.json` (a list of names, at most 200). A rename moves a pin and
-  *Remove from list* (`session.remove`) drops it, both inside the daemon. Another machine's session (`pc:NAME`) is pinned
-  on this daemon, where it is listed (the hub sets `pinned` on its peers' sessions in `/api/sessions`); its rename and
-  removal go through the peer, so the page moves or drops that pin itself. Before, pins were kept per browser in
+  `pinned`, and grovyd keeps them in `$STATE/pins.json` (a list of names). At 200 a new pin is refused (`conflict`),
+  never made by dropping another. A rename moves a pin and *Remove from list* (`session.remove`) drops it, both inside
+  the daemon; so does reconcile when a session is forgotten behind its back (`grovy forget`), and at start-up and each
+  reconcile pins follow renames made while grovyd was down (old name → its alias's session) and go with sessions that
+  no longer exist (`_tidy_pins`). Another machine's session (`pc:NAME`) is pinned on this daemon, where it is listed
+  (the hub sets `pinned` on its peers' sessions in `/api/sessions`), and only one that machine lists (unpinning: any);
+  its rename and removal go through the peer, so the page moves or drops that pin itself. The page knows those pins
+  from the last list it fetched and from each `session.set` answer; opening such a session on its own fetches the list
+  (`loadPins`), so its ⋯ menu says Pin or Unpin rightly. Before, pins were kept per browser in
   `localStorage` (`grovy-pins:sessions`): at start-up the page hands those to grovyd once (`session.set` for each; a
   name that no longer exists is dropped) and removes the key, but only when grovyd has `session.set` (a page newer
   than its daemon keeps them for the next load).
@@ -1692,25 +1697,34 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   Rule, so the list doesn't flood: grovy's own items, page commands (`grovy.define`) and jumps are listed as before;
   **grovyd's commands appear only once something is typed**, matched by substring of name or doc (never the loose
   subsequence menu items get), ranked after every other match, under the section *Command*; *All commands…* lists them
-  all by noun. None is hidden: every command is the user's to run (they run as you). Picking one calls
+  all by noun (a command's section name isn't searched, or "co" would list them all). None is hidden: every command is
+  the user's to run (they run as you). Picking one calls
   `runCommand(name, args)`: a `grovy.interactive` replacement (or grovy's own, `BUILTIN_FORMS`: `session.rename` is the
   rename sheet) if there is one; else a command with no arguments runs at once; else `cmdForm` builds a form from the
-  schema: a choice for `enum`, yes/no/— for booleans (— leaves an optional one out), a number box for numbers
+  schema. `runCommand` always has `GET /api/cmd` first (if it can't be fetched, nothing runs). Fields: a choice for
+  `enum`, yes/no for booleans (both start on an empty entry, "—" for an optional one, which leaves it out, and
+  "choose…" for a required one, which the form refuses until chosen: a Run never picks a value nobody chose, so
+  `ask.answer` can't allow a call by default), a number box for numbers
   (integers checked), a text box (a textarea when `maxLength` is over 300 or absent) for strings, a text box with
   suggestion chips from `/api/cmd-complete` for domain types (narrowed as you type; a required `grovy:session` starts
   as the open session), and a JSON box for anything nested. Empty optional fields are left out (the command's
-  defaults apply). A destructive command asks first (`Run NAME?` and its doc line); No returns to the form as filled
+  defaults apply). Asked first (`mustConfirm`): a destructive command, and one only you may run that isn't a read
+  (`ask.answer`). The question lists the arguments it will run with (`session: alpha`: a picked suggestion can't swap
+  the target unseen) and, for `ask.answer`, who asks to run what (from `ask.list`); No returns to the form as filled
   in. An error stays in the form, its message and `(code)`. A result that is a scalar (or null) is a toast; a list of
   objects is a table (the command's `columns`, else the first row's keys; three or fewer columns as a table, more as
   cards); a flat object is key/value rows; anything else indented JSON.
 * **Page commands** (`grovy.define(name, run, {doc, label, args})`) are the page's own: in the palette, bindable with
-  `grovy.key(combo, "name")`, never seen by the CLI or agents. From an extension the name is forced to start with the
+  `grovy.key(combo, "name")`, never seen by the CLI or agents. From an extension the name is made to start with the
   extension's (`setup` gets a `grovy` whose `define` prefixes it, unless the name already starts with it); from
-  custom.js it is free. Names are `noun.verb` (as grovyd's); a daemon command of the same name wins in the palette.
-  `args` is a schema in the same subset, for a form; a page command with all its required arguments bound runs at once.
+  custom.js (or `window.grovy`) it is free. That naming is tidiness, not protection: page code is trusted, and could
+  call anything anyway. Names are `noun.verb`; none may use one of grovy's own nouns (`CORE_NOUNS`), and where a
+  plugin's daemon command has the same name the daemon command is the one run. `args` is a schema in the same subset,
+  for a form; a page command runs at once only with no arguments, or when it has required ones and all are bound.
 * **`grovy.interactive(name, fn)`** replaces the generated form for a command (grovyd's or a page one): `fn(args,
   {form})` gets the bound arguments and does its own asking (then `grovy.call`); `form()` opens the generated form
-  instead. The last one registered wins.
+  instead. It takes over everything the form did, confirming a destructive command included. A failure it throws (or
+  rejects with) is said like a command's error. The last one registered wins.
 * **Live cards stay as they are** (Live events in a session's history, drawn by `liveNode`), not moved onto
   watches: following each card would take one `/api/watch` stream per card, and a client keeps at most 16
   (`WATCH_PER_CLIENT`), while a session can show more cards than that; and a card is part of the conversation's

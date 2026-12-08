@@ -344,6 +344,16 @@ class TestCoreCommands(StoreCase):
         self.assertEqual(self.store.registry.complete(self.store, "grovy:nope", "", registry.Caller.user()), [])
 
 
+class FakePeers:
+    """Like peers.Peers for pins: falsy with no machines, each machine's listed() sessions."""
+    def __init__(self, listed):
+        self.peers = {m: type("P", (), {"listed": staticmethod(lambda names=names: [{"name": n} for n in names])})()
+                      for m, names in listed.items()}
+
+    def __bool__(self):
+        return bool(self.peers)
+
+
 class TestPins(StoreCase):
     """Pinned sessions are the daemon's (session.set), not one browser's: every device and the CLI see them."""
     def call(self, name, args=None, caller=None):
@@ -387,19 +397,54 @@ class TestPins(StoreCase):
         with self.assertRaises(registry.CmdError) as c:   # no such machine
             self.call("session.set", {"session": "pc:x", "pinned": True})
         self.assertEqual(c.exception.code, "not_found")
-
-        class Peers:
-            peers = {"pc": object()}
-        self.store.peers = Peers()
+        self.store.peers = FakePeers({"pc": ["pc:x"]})
         try:
             self.assertEqual(self.call("session.set", {"session": "pc:x", "pinned": True}),
                              {"session": "pc:x", "pinned": True})
             self.assertEqual(self.store.pins, ["pc:x"])
+            with self.assertRaises(registry.CmdError) as c:   # a name that machine doesn't list can't be pinned
+                self.call("session.set", {"session": "pc:nope", "pinned": True})
+            self.assertEqual(c.exception.code, "not_found")
             with self.assertRaises(registry.CmdError) as c:   # every other command still refuses one
                 self.call("session.stop", {"session": "pc:x"})
             self.assertEqual(c.exception.code, "unavailable")
+            self.store.peers = FakePeers({})   # no peers configured: falsy, like the real Peers
+            with self.assertRaises(registry.CmdError) as c:
+                self.call("session.set", {"session": "pc:x", "pinned": False})
+            self.assertEqual(c.exception.code, "not_found")
         finally:
             self.store.peers = None
+
+    def test_at_the_cap_new_pins_are_refused_not_evicting(self):
+        self.store.pins = [f"s{i}" for i in range(manage.PINS_MAX)]
+        with self.assertRaises(registry.CmdError) as c:
+            self.call("session.set", {"session": "a", "pinned": True})
+        self.assertEqual(c.exception.code, "conflict")
+        self.assertEqual(self.store.pins[0], "s0")   # nobody's pin was dropped
+        self.assertNotIn("a", self.store.pins)
+
+    def test_forget_from_the_cli_drops_the_pin(self):
+        """`grovy forget` edits sessions.json; reconcile then forgets the session: its pin must go too, or a later
+        session reusing the name starts pinned."""
+        self.call("session.set", {"session": "b", "pinned": True})
+        self.live.pop("b")
+        with mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a"}}):
+            self.store.reconcile()
+        self.assertEqual(self.store.pins, [])
+        self.assertEqual(core.read_json(self.store.pins_path, None), [])
+
+    def test_pins_follow_an_offline_rename_and_drop_gone_sessions_at_start(self):
+        self.call("session.set", {"session": "a", "pinned": True})
+        self.call("session.set", {"session": "b", "pinned": True})
+        self.store.pins.append("zz")   # a session that is gone
+        self.store._save_pins()
+        reg = {"c": {"cwd": "/a", "aliases": ["a"]}, "b": {"cwd": "/b"}}   # renamed a -> c while grovyd was down
+        with mock.patch.object(sessions, "registry", lambda: reg):
+            again = store.Store(self.dir, tmux_live=lambda: {"c": "%1", "b": "%2"}, paste=lambda *a, **k: None)
+            self.assertEqual(again.pins, ["c", "b"])
+            again.reconcile()
+            self.assertEqual(again.pins, ["c", "b"])
+            self.assertEqual({s["name"] for s in again.list_sessions() if s["pinned"]}, {"c", "b"})
 
     def test_page_picker_completes_session_slash_name(self):
         self.store.publish_page("a", "report", None, "<p>x</p>")
@@ -542,6 +587,34 @@ class TestCommandHttp(unittest.TestCase):
         self.assertEqual(self.req("/api/cmd/ask.list", {}), (200, {"result": []}))   # phase 2: the asks are yours
         code, j = self.req("/api/cmd/ask.answer", {"ask": "nope", "decision": "allow"})
         self.assertEqual((code, j["error"]["code"]), (404, "not_found"))
+
+    def test_other_machines_sessions_are_listed_with_this_daemons_pins(self):
+        listed = [{"name": "pc:x", "pinned": False}, {"name": "pc:y", "pinned": True}]   # the peer's own flags
+
+        class Peers(FakePeers):
+            def merge_sessions(self, local):
+                return local + [dict(x) for x in listed]
+
+            def status(self):
+                return {"peers": []}
+
+            def shared(self, path):
+                return None
+
+            def handle_get(self, *a, **k):
+                return None
+        self.store.peers = Peers({"pc": ["pc:x", "pc:y"]})
+        try:
+            with self.store.lock:
+                self.store.pins = ["pc:x"]
+            code, j = self.req("/api/sessions")
+            self.assertEqual(code, 200)
+            self.assertEqual({s["name"]: s["pinned"] for s in j["sessions"]}, {"a": False, "pc:x": True, "pc:y": False})
+            self.assertEqual(listed[0]["pinned"], False)   # the peer's copy isn't changed
+        finally:
+            self.store.peers = None
+            with self.store.lock:
+                self.store.pins = []
 
     def test_describe(self):
         code, j = self.req("/api/cmd")

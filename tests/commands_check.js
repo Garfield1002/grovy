@@ -18,6 +18,11 @@ const CMDS = {
                    args: {type: "object", required: ["session"], properties: {session: {$ref: "grovy:session"}}}},
   "page.remove": {name: "page.remove", doc: "Delete a published page.", destructive: true,
                   args: {type: "object", required: ["page"], properties: {page: {$ref: "grovy:page"}}}},
+  "ask.answer": {name: "ask.answer", doc: "Allow or refuse one call waiting for your OK.", destructive: false, user_only: true,
+                 read: false, args: {type: "object", required: ["ask", "decision"], properties: {ask: {type: "string", maxLength: 64},
+                 decision: {enum: ["allow", "deny"]}}}},
+  "test.flag": {name: "test.flag", doc: "A required yes/no.", destructive: false,
+                args: {type: "object", required: ["on"], properties: {on: {type: "boolean"}}}},
   "test.echo": {name: "test.echo", doc: "Says hi.", destructive: false, args: {type: "object", properties: {
                   n: {type: "integer"}, mode: {enum: ["a", "b"]}, opts: {type: "object"}}}},
 };
@@ -28,7 +33,7 @@ window.fetch = async (path, opt = {}) => {
   const u = new URL(path, "http://x"), body = opt.body ? JSON.parse(opt.body) : undefined;
   if (opt.method === "POST") posts.push([decodeURIComponent(u.pathname), body]);
   if (u.pathname === "/api/sessions") return reply(200, {sessions: [{name: "alpha", cwd: "/home/u/a", state: "idle", pinned: false},
-    {name: "beta", cwd: "/home/u/b", state: "exited", pinned: true}], now: Date.now() / 1000, peers: []});
+    {name: "beta", cwd: "/home/u/b", state: "exited", pinned: true}, {name: "pc:delta", cwd: "/d", state: "idle", pinned: true}], now: Date.now() / 1000, peers: []});
   if (u.pathname === "/api/pages") return reply(200, {pages: [{id: "p1", title: "Notes", version: 1, updated: 0, session: "alpha"}]});
   if (u.pathname === "/api/cmd") return reply(200, {commands: Object.values(CMDS), types: {"grovy:session": {doc: "a session's name"},
     "grovy:page": {doc: "a page"}}});
@@ -44,6 +49,7 @@ window.fetch = async (path, opt = {}) => {
     if (name === "session.get" && body.session !== "alpha") return reply(404, {error: {code: "not_found", message: `no session '${body.session}'`}});
     if (name === "session.set" && body.session === "gone") return reply(404, {error: {code: "not_found", message: "no session 'gone'"}});
     if (name === "test.echo") return reply(200, {result: "hi"});
+    if (name === "ask.list") return reply(200, {result: [{id: "a1", who: "session bob", command: "session.stop", args: {session: "alpha"}}]});
     if (name === "session.list") return reply(200, {result: [{name: "alpha", state: "idle", cwd: "/a", extra: 1}]});
     if (name === "session.set") return reply(200, {result: {session: body.session, pinned: !!body.pinned}});
     return reply(200, {result: {status: "ok"}});
@@ -59,6 +65,7 @@ grovy.extension("rtest", g => {
   g.key("Alt+Q", "rtest.hello");
 });
 grovy.define("my.thing", () => 42, {doc: "A thing"});
+grovy.define("opt.thing", () => { window.optRan = true; }, {args: {type: "object", properties: {x: {type: "string"}}}});
 
 addEventListener("DOMContentLoaded", async () => {
  const R = [], ok = (name, c, extra = "") => R.push((c ? "PASS " : "FAIL ") + name + (c ? "" : " " + extra));
@@ -177,6 +184,50 @@ addEventListener("DOMContentLoaded", async () => {
   ok("table", $$("#sheetbody th").map(t => t.textContent).join() === "name,state,cwd", $$("#sheetbody th").map(t => t.textContent).join());
   closeSheet();
 
+  // ---- review fixes
+  // a required choice never starts on a value: Run without one is refused (ask.answer would have allowed a call)
+  posts.length = 0;
+  await runCommand("ask.answer"); await ticks();
+  const dec = document.querySelector('#sheetbody [data-arg="decision"] select');
+  ok("required enum starts blank", dec && dec.value === "" && dec.options[0].textContent === "choose…", dec && dec.value);
+  document.querySelector('#sheetbody [data-arg="ask"] input').value = "a1";
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks();
+  ok("no choice: refused", /decision: needs a value/.test((document.querySelector("#sheetbody .errline") || {}).textContent) && !posts.length,
+     JSON.stringify(posts));
+  document.querySelector('#sheetbody [data-arg="decision"] select').value = "0";
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks();
+  const said = (document.querySelector("#sheetbody p") || {}).textContent || "";
+  ok("ask.answer confirms, naming the call", /decision: allow/.test(said) && /session bob asks to run session\.stop/.test(said), said);
+  btn("Cancel").click(); await ticks();
+  ok("ask.answer: nothing without yes", !posts.some(p => p[0] === "/api/cmd/ask.answer"), JSON.stringify(posts));
+  closeSheet();
+  await runCommand("test.flag"); await ticks();
+  const fl = document.querySelector('#sheetbody [data-arg="on"] select');
+  ok("required boolean starts blank", fl && fl.value === "" && fl.options[0].textContent === "choose…");
+  closeSheet();
+  // a destructive confirm names its target
+  await runCommand("session.stop", {session: "alpha"}); await ticks();
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks();
+  ok("confirm names the session", /session: alpha/.test((document.querySelector("#sheetbody p") || {}).textContent || ""));
+  closeSheet();
+  // a page command with only optional arguments shows its form
+  await runCommand("opt.thing"); await ticks();
+  ok("optional-only page command: form", h2() === "opt.thing" && !window.optRan, h2());
+  closeSheet();
+  let core = ""; try { grovy.define("session.mine", () => {}); } catch (e) { core = e.message; }
+  ok("core noun refused", /grovy's own noun/.test(core), core);
+  // another machine's pin: from the session.set answer, and from the list on its own
+  await runEntry(pinCmd("pc:gamma", {}));
+  ok("pc pin noted", sessionCmds("pc:gamma", {state: "idle"}).some(i => i.label === "Unpin session"));
+  pinSet = new Set();
+  await loadPins();
+  ok("pc pins loaded", sessionCmds("pc:delta", {state: "idle", pinned: false}).some(i => i.label === "Unpin session"));
+  // an interactive that fails is said
+  grovy.interactive("test.flag", async () => { throw Object.assign(new Error("nope"), {code: "denied"}); });
+  await runCommand("test.flag"); await ticks();
+  ok("interactive failure said", /nope \(denied\)/.test((document.querySelector("#sheetbody p") || {}).textContent || ""));
+  closeSheet();
+
   // ---- grovy.define, grovy.interactive, grovy.key with a name
   ok("extension's command is named after it", pageCmds.has("rtest.hello") && pageCmds.has("my.thing"), [...pageCmds.keys()].join());
   let bad = ""; try { grovy.define("Bad Name", () => {}); } catch (e) { bad = e.message; }
@@ -200,6 +251,8 @@ addEventListener("DOMContentLoaded", async () => {
   const q = document.querySelector("#sheetbody input.field");
   q.value = "session.st"; q.dispatchEvent(new Event("input"));
   ok("searched: found", rows().some(t => t.startsWith("session.stop")), rows().join(" | "));
+  q.value = "comm"; q.dispatchEvent(new Event("input"));
+  ok("section name not searched", !rows().some(t => t.includes("session.stop")), rows().join(" | "));
   q.value = "extensions"; q.dispatchEvent(new Event("input"));
   ok("grovy's items before commands", rows()[0].startsWith("Extensions"), rows().join(" | "));
   closeSheet();

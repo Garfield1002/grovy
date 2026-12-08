@@ -8,6 +8,10 @@ CONFIRM_TIMEOUT = 30     # seconds for UserPromptSubmit to confirm an injected p
 PINS_MAX = 200           # pinned sessions kept (another machine's, pinned here, can't be cleaned up when it goes)
 
 
+class PinsFull(Exception):
+    pass
+
+
 def pin_name_ok(name):
     """A name a pin may hold: this machine's session, or another machine's as MACHINE:NAME (peers.py)."""
     machine, _, local = name.rpartition(":")
@@ -213,6 +217,17 @@ class SessionLifecycle:
         self._sync_socks()
         return 200, "removed"
 
+    def _tidy_pins(self, known):
+        """This machine's pins follow renames (an old name becomes the new one) and go with sessions that no longer
+        exist (`known`: the names that do). Another machine's are left alone. Returns whether they changed."""
+        out = []
+        for n in self.pins:
+            n = n if ":" in n else self.aliases.get(n, n)
+            if (":" in n or n in known) and n not in out:
+                out.append(n)
+        changed, self.pins = out != self.pins, out
+        return changed
+
     def set_pinned(self, name, pinned):
         """Pin a session to the top of the list (or unpin it). `name` is canonical: this machine's session, or
         another machine's (MACHINE:NAME), whose pin is kept here, where it is shown. Returns whether it changed."""
@@ -220,7 +235,9 @@ class SessionLifecycle:
             if (name in self.pins) == bool(pinned):
                 return False
             if pinned:
-                self.pins = (self.pins + [name])[-PINS_MAX:]
+                if len(self.pins) >= PINS_MAX:   # never by dropping someone else's
+                    raise PinsFull(f"{PINS_MAX} sessions are pinned already: unpin one first")
+                self.pins = self.pins + [name]
             else:
                 self.pins.remove(name)
             self._save_pins()
@@ -256,6 +273,8 @@ class SessionLifecycle:
                 return
             reg = sessions.registry()
             self.aliases = {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
+            if self._tidy_pins(set(reg) | set(live) | set(self.sessions)):   # a rename grovyd didn't do (daemon down)
+                self._save_pins()
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
                 if name in reg:
@@ -281,6 +300,9 @@ class SessionLifecycle:
                 if name not in reg and name not in live:
                     del self.sessions[name]  # forgotten
                     changed.add(name)
+                    if name in self.pins:   # (grovy forget): a later session that reuses the name starts unpinned
+                        self.pins.remove(name)
+                        self._save_pins()
             for pid in [k for k, p in self.perms.items()
                         if p["status"] not in ("pending", "deciding") and core.now() - p["created"] > 3600]:
                 del self.perms[pid]

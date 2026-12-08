@@ -130,6 +130,11 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                     # The waiting hook saw EOF and exited without output, so Claude is now showing its
                     # terminal dialog: still needs_input (and therefore never typed into).
                     s["activity"] = "waiting in terminal (daemon restarted during a dialog)"
+        try:   # pins of sessions gone (or renamed) while grovyd was down
+            if self._tidy_pins(set(self.sessions) | set(sessions.registry())):
+                self._save_pins()
+        except (OSError, ValueError):
+            pass
         self.prompts = [p for p in core.read_json(self.prompts_path, []) if isinstance(p, dict) and "id" in p]
         for p in self.prompts:
             if "session" not in p and "ccs" in p:  # pre-rename record

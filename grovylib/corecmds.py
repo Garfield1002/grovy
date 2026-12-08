@@ -150,8 +150,16 @@ def session_rename(call):
 
 def session_set(call):
     a = call.args
+    if a.get("pinned") and ":" in a["session"]:   # another machine's: only a session it lists (unpinning: any)
+        machine = a["session"].partition(":")[0]
+        listed = {x.get("name") for x in call.store.peers.peers[machine].listed()}
+        if a["session"] not in listed:
+            raise CmdError("not_found", f"{machine} lists no session {a['session'].partition(':')[2]!r}")
     if "pinned" in a:
-        call.store.set_pinned(a["session"], a["pinned"])
+        try:
+            call.store.set_pinned(a["session"], a["pinned"])
+        except manage.PinsFull as e:
+            raise CmdError("conflict", str(e))
     with call.store.lock:
         return {"session": a["session"], "pinned": a["session"] in call.store.pins}
 
