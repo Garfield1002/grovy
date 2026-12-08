@@ -1615,7 +1615,9 @@ apart while both exist.
   wins. On approval the grants are checked again before it runs (a deny meanwhile refuses it). **The consent is bound to
   what was shown**: the ask records the versions (`versions`, see "Objects") of the resources it names that have one
   (a domain type's `version_key`: `session:NAME`, which moves when the session stops or starts, is renamed or
-  forgotten, not at every working/idle flip, so an OK about a busy session holds; and `page:ID`); after the OK,
+  forgotten, not at every working/idle flip, so an OK about a busy session holds; and `page:ID`), and for a session
+  its stable id too (`DomainType.ident`: its sessions.json `created`), so an OK given about one session never runs on
+  another that took its name since (`grovy forget` + `grovy new` between two looks); after the OK,
   under `Store.lock`, any that moved means the call doesn't run on it: it is asked again (the new ask's `note` says
   it changed; `extensions/asks.js` doesn't show the note yet), at most `registry.ASK_ROUNDS` (3) times in all, then
   `conflict`. The versions also go to the command (`Call.bound_version`), which checks them in its own critical
@@ -1778,7 +1780,8 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
 combinators and notifications as records came with phase 6b: "twig in grovy".) Cells and promises have no commands
 yet (no core noun for them), only the Python API. `page.new` and `page.remove` take `if_version`; a session's
 version (`session:NAME`, the `at` of `session.get`/`session.list`) moves under `Store.lock` when it stops or starts
-(`_set`, into or out of `exited`), is renamed or forgotten: not with every working/idle flip (an ask about a busy
+(`_set`, into or out of `exited`), is renamed or forgotten (by `Store.forget`, or by reconcile seeing it gone from
+sessions.json or its `created` changed), or appears anew (`_session`): not with every working/idle flip (an ask about a busy
 session would never hold). No session command takes `if_version` from callers yet. Derived watches are
 local only (no `pc:`). A recomputation can't be interrupted: a read command that hangs holds one of the 4 threads.
 Outside Linux and macOS a file stream's symlink check is the weaker one above.
@@ -1941,7 +1944,8 @@ array starting `["twig", …` (`fns.as_core`: `["a"]` and `[_.a, _.b]` are sourc
 **Budgets.** Every principal but you (a session; `local` programs together; a rule counts as its creator) has one
 fuel budget for all the twig it makes grovy run, where/sort_by, watch map/filter and rule functions alike
 (`fns.budget_key`, `BUDGET_RATE` 500,000 a second, `BUDGET_BURST` 1,000,000; `twig.run(stats=)` reports what a run
-used): each run gets at most what is left; spent, a where call is `unavailable` and a function gives Err `budget`.
+used). A session's budget is keyed by its stable id (a rename keeps it); each `local` connection has its own, under
+a ceiling of 4 budgets for all of them: each run gets at most what is left; spent, a where call is `unavailable` and a function gives Err `budget`.
 A read command called with a function argument is never computed as `grovy` for everyone (not
 `caller_independent` then): each caller's own, charged to it. **`where` and `sort_by`** on `session.list` and `page.list` are the first: one `twig.run` over the whole list
 (`map` of the function, so one budget, `fns.FUEL_WHERE` = 200,000, for every item), evaluated by the command outside
@@ -1985,7 +1989,9 @@ field, a parse error: a grants error, so everything but the user is denied, as f
 **Notifications as records** (`grovylib/records.py`). Every `Store._notify` (needs you / finished / failed, asks,
 rules' notices, peers' notifications) also appends `{n, ts, session, kind, text}` to `$STATE/notifications.jsonl`,
 numbered from 1 and never reused across restarts; the last 2,000 are kept (the file is rewritten to them past
-4,000 lines). The record is in memory at once; a writer thread appends it to the file (no file I/O under
+4,000 lines). Numbers are never reused: at start the next one is at least every stream rule's synced offset
+(`rules.read_offsets`), since records it read may not have reached the file before a crash. The record is in memory
+at once; a writer thread appends it to the file (no file I/O under
 `Store.lock`, where `_notify` is often called); grovyd flushes it when it stops. `notification.list {from?, max?}` → `{records, next, earliest}` (without `from`: the latest);
 reading before `earliest` is `gone` with `data.earliest`. A watch on it says "more came" (key `notification`).
 Another session's records come without their `text` (`limited: true`), as `session.get` limits; you and rules you
@@ -2026,7 +2032,10 @@ doesn't run it again. A
   burst of 20 and one a second) counts runs that act; per creator, `CREATOR_MAX` (60) such runs a minute (yours
   apart from everyone else's): over either, the rule is **paused** and its creator told why. All creators but you
   together: `NONUSER_MAX` (120) a minute; past it only the busiest creator's rule is paused, anyone else's run is
-  **deferred** (logged, its input marked: a session's rules can never pause yours or another's). Only your resume
+  **deferred**: logged, its input **not** marked, and tried again after `DEFER_RETRY` (5 s; a watch rule with the
+  value it was given unless a newer one came, a stream rule from that record), so a session's rules can never pause
+  yours or another's, nor make them lose an input. On a tie for busiest, the one that ran last is paused; still
+  tied, none (all deferred). A run whose function ran out of its creator's twig budget is deferred the same way. Only your resume
   refills a rule's bucket; its creator's resume keeps what it spent. `FUEL_RULE` (100,000) per evaluation. An effect leaving grovy (tmux, a file, a hook event arriving
   later) loses the chain: the rates are the backstop.
 * **One evaluation at a time per rule**: a thread each, following its source; a source that fails (not allowed,
@@ -2035,13 +2044,16 @@ doesn't run it again. A
 * **Owners.** A session creator is its name and **stable id** (its sessions.json entry's `created`, kept through
   restarts and renames). A rule a session or a `local` program makes **notifies you** (a notice you can pause it
   from, not a consent). Notices about a creator's rules (made, paused, uncertain) are non-urgent (kind `error`), say
-  the rule's id (not a name a session chose), and come at most one a minute per creator (`NOTICE_GAP`; the ones
-  between are counted in the next; every one is in the rule's log); a creator other than you makes at most
+  the rule's id (not a name a session chose), and come at most one a minute per creator (`NOTICE_GAP`); the ones in
+  between are held and sent together by a timer when the gap ends, so you hear of every one (and every one is in
+  the rule's log); a creator other than you makes at most
   `MADE_PER_HOUR` (20) rules an hour. Only you and its creator (the same session, by id; under its new name after a
   rename: `Store.rename` updates them, and the old name leads there) see, pause or remove it; a rule can't make or
   change rules. A rule whose creating session is gone is **disabled**: at once when it is forgotten
-  (`Store.forget` → `Rules.forgotten`, before a new session can take the name), and checked again before each run
-  that acts (gone from the daemon's list, or its name now another session's id); a new session of the same name
+  (`Store.forget`, or reconcile seeing `grovy forget` / a new `created` → `Rules.forgotten`, before a new session can
+  take the name), and checked again before each run that acts (gone from the daemon's list, or its name now another
+  session's id; sessions.json unreadable: the run is deferred, never a guess). `Rules.authority_ok` (every action,
+  every use of a handle the rule made) checks the stable id too; a new session of the same name
   sees nothing of it. Rules survive restarts; authority is never stored, only re-derived on every action. A rule
   that couldn't be loaded (its spec or function no longer checks) stays paused; resuming it checks it again first.
 * **Observing.** `rule.list` (yours; you see all), `rule.get {rule, from?, max?}` (watchable: key `rule:ID`):
