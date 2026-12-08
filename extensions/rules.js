@@ -23,7 +23,8 @@ grovy.extension("rules", grovy => {
 
   const when = t => t ? new Date(t * 1000).toLocaleString() : "never";
   const who = c => !c ? "?" : c.principal === "user" ? "you" : c.principal === "session" ? "session " + c.session
-    : "a program on this computer";
+    : c.principal === "local" ? "a program on this computer"
+    : String(c.principal || "?").startsWith("plugin:") ? "plugin " + c.principal.slice(7) : String(c.principal || "?");
   const source = s => s.stream ? "every " + s.stream : JSON.stringify(s.watch);
 
   async function act(fn, done) {

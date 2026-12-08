@@ -191,7 +191,8 @@ grovy rule new --name tidy --watch '{"cmd": "session.get", "args": {"session": "
 `--stream notification` instead of `--watch` runs it on every notification, in order (`{n, session, kind, text}`).
 
 ⚙ → Rules lists them: pause, resume, remove, and each one's log. You're notified when a session makes one, when one
-is paused (a loop, too many runs) and when grovy stopped in the middle of one (it is never run again on its own).
+is paused (a loop, too many runs, or grovy couldn't record a run: resumed, it picks up the change it stopped at) and
+when grovy stopped in the middle of one (it is never run again on its own).
 A rule follows changes, not every step: a state that comes and goes between two looks can be missed.
 
 ### Grants

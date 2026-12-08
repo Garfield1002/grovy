@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 
-from . import core, registry, schema
+from . import core, objects, registry, schema
 from .registry import CmdError
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
@@ -584,7 +584,8 @@ class Plugins:
         if not self.handlers[event]:
             return
         try:
-            self.q.put_nowait((event, copy.deepcopy(args)))
+            # with the causation chain of what emitted it (a rule's action): what the handler does carries it on
+            self.q.put_nowait((event, copy.deepcopy(args), objects.current_cause()))
         except queue.Full:
             self.dropped += 1
             if self.dropped in (1, 100) or self.dropped % 1000 == 0:
@@ -594,10 +595,11 @@ class Plugins:
 
     def _run(self):
         while True:
-            event, args = self.q.get()
+            event, args, cause = self.q.get()
             for name, fn in list(self.handlers[event]):
                 try:
-                    fn(*args)
+                    with objects.caused_by(cause):
+                        fn(*args)
                 except BaseException as e:   # SystemExit included: the worker must outlive any plugin
                     log(f"plugin {name} ({event}): {type(e).__name__}: {e}")
 
@@ -638,10 +640,13 @@ class Plugins:
         if why:
             return 503, why
         out = {}
+        # the causation chain (a thread-local) goes with it: what a rule's action makes a plugin do keeps the loop bound
+        cause = objects.current_cause() or (getattr(caller, "cause", None) if caller is not None else None)
 
         def run():
             try:
-                out["res"] = fn(*args)
+                with objects.caused_by(cause):
+                    out["res"] = fn(*args)
             except BaseException as e:   # SystemExit included: a plugin must never stop the daemon
                 out["exc"] = e
             finally:
