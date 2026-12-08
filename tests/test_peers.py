@@ -1240,6 +1240,38 @@ class TestPeerCommands(PeerLink):
         self.assertEqual(d["result"], ["pc:a"])
 
 
+class TestMachineCli(unittest.TestCase):
+    """`--machine pc` (grovy NOUN VERB, grovy help, grovy call) and `machine=` (grovy.call) reach the daemon."""
+
+    def run_cli(self, fn):
+        from contextlib import redirect_stdout
+        from grovylib import cmdcli, cmdclient
+        sent = []
+
+        def req(msg, timeout=30.0):
+            sent.append(msg)
+            if msg.get("name") == "command.get":
+                return {"result": {"name": "session.list", "doc": "x", "args": {"type": "object", "properties": {}},
+                                   "positional": []}}
+            return {"result": [{"name": "pc:a", "doc": "x"}] if msg.get("name") == "command.list" else []}
+        with mock.patch.object(cmdclient, "request", req), mock.patch.object(cmdcli, "request", req), \
+                redirect_stdout(io.StringIO()):
+            code = fn(cmdcli, cmdclient)
+        return code, sent
+
+    def test_machine_reaches_every_message(self):
+        code, sent = self.run_cli(lambda c, _: c.dispatch(["session", "list", "--machine", "pc"], set()))
+        self.assertEqual(code, 0)
+        self.assertEqual([(m["name"], m.get("machine")) for m in sent], [("command.get", "pc"), ("session.list", "pc")])
+        code, sent = self.run_cli(lambda c, _: c.cmd_help(types.SimpleNamespace(what=[], json=True, machine="pc")))
+        self.assertEqual([(m["name"], m.get("machine")) for m in sent], [("command.list", "pc")])
+        code, sent = self.run_cli(lambda c, _: c.cmd_call(types.SimpleNamespace(
+            name="session.list", args=None, timeout="5", compact=True, machine="pc")))
+        self.assertEqual([m.get("machine") for m in sent], ["pc"])
+        code, sent = self.run_cli(lambda _, cc: cc.call("session.list") and 0)
+        self.assertNotIn("machine", sent[0])   # none given: this machine's, the message as before
+
+
 class TestNoPeers(unittest.TestCase):
     def test_nothing_changes_without_peers_json(self):
         with mock.patch.object(sessions, "registry", lambda: {}):
