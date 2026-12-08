@@ -36,7 +36,7 @@ from .registry import CmdError
 HEADER = "X-Grovy-Principal"
 ROUTED = frozenset({"grovy:session", "grovy:page"})   # domain types whose values say their machine (MACHINE:...)
 HUB_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}")
-PRINCIPAL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}")
+PRINCIPAL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}(@[A-Za-z][A-Za-z0-9_.:-]{0,159})?")
 PROXY_MAX = 10000          # hub handles standing for peers' handles, at most (the oldest go first)
 WATCH_LINE_MAX = 16 << 20  # one watch message from a peer, at most
 OLDER = "its grovy is older: it doesn't take commands from another machine (update grovy there)"
@@ -49,10 +49,15 @@ def hub_name():
 
 
 def principal_id(caller):
+    """`user`, `session:NAME`, `local`, `plugin:NAME`; a rule `rule:ID@CREATOR` (its creator's id: the peer applies
+    the creator's grants to it too, so a rule can't hide who made it)."""
     if caller.is_user:
         return "user"
     if caller.principal == "session":
         return f"session:{caller.session}"
+    if getattr(caller, "rule", None) is not None:
+        c = caller.creator
+        return f"rule:{caller.rule}@" + (principal_id(c) if c is not None and c.rule is None else "unknown")
     return str(caller.principal)
 
 
@@ -228,17 +233,94 @@ def route(store, name, args, machine=None):
     return p, new, resources or [("grovy:machine", m)], used
 
 
+def forwarded(caller):
+    """Whether `caller` (or whoever's authority it acts on: a rule's creator, and so on) came from another machine."""
+    seen = 0
+    while caller is not None and seen < 8:
+        if str(caller.principal).startswith("peer:"):
+            return True
+        caller, seen = getattr(caller, "creator", None), seen + 1
+    return caller is not None   # (a chain that long: treat it as forwarded)
+
+
 def _not_again(caller):
-    """The link is one way: a call another machine forwarded here isn't forwarded on (only the user's could be)."""
-    if caller.principal.startswith("peer:"):
+    """The link is one way: a call another machine forwarded here isn't forwarded on (only the user's could be),
+    nor is one made on such a caller's authority (a rule it made)."""
+    if forwarded(caller):
         raise CmdError("denied", "a call from another machine isn't forwarded to a third")
 
 
 def _send(p, path, body, caller, timeout):
+    """POST to a peer as `caller`: (status, dict). Raises CmdError: `unavailable` when it couldn't be reached (nothing
+    ran there), `failed` when it was sent but no answer came in time (it may have run: never a reason to retry
+    blindly)."""
     try:
-        return p.call("POST", path, body, {HEADER: header_for(caller)}, timeout=timeout)
-    except peers.PeerError as e:
-        raise CmdError("unavailable", str(e)) from None
+        c = p.connection(timeout)
+        c.connect()
+    except (OSError, http.client.HTTPException) as e:
+        raise CmdError("unavailable", p.unreachable(e)) from None
+    try:
+        try:
+            c.request("POST", path, body=json.dumps(body).encode(),
+                      headers=p.headers({HEADER: header_for(caller), "Content-Type": "application/json"}))
+            r = c.getresponse()
+            raw = r.read(peers.ANSWER_MAX + 1)
+        except (OSError, http.client.HTTPException) as e:
+            raise CmdError("failed", f"{p.name}: sent, but no answer came ({peers.reason(e, p.name)}): it may have "
+                                     f"run on {p.name}; check before trying again") from None
+    finally:
+        c.close()
+    p.seen()
+    if len(raw) > peers.ANSWER_MAX:
+        raise CmdError("failed", f"{p.name} answered with more than {peers.ANSWER_MAX >> 20} MB")
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    if not isinstance(obj, dict):
+        raise CmdError("failed", f"{p.name} answered something that isn't grovy's API (HTTP {r.status})")
+    if r.status == 401:
+        return 502, {"error": p.login_refused()}
+    return r.status, obj
+
+
+def _hop_timeout(caller, args):
+    """How long the hop to the peer may take: what the caller said it waits (less a second, so the hub answers
+    first), else the usual; plus a `wait` the command was asked to do."""
+    w = getattr(caller, "wait", None)
+    t = float(w) if isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0 else peers.REQUEST_TIMEOUT
+    wait = (args or {}).get("wait") if isinstance(args, dict) else None
+    if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
+        t += min(float(wait), 3600.0)
+    return t
+
+
+def resolve(store, p, name, args, caller, resources):
+    """Ask the peer what the call's arguments name, canonically (a renamed session's old name, a page by id or by
+    SESSION/NAME), so the hub's grants decide on what it really is: (resources, {(type, value): grant names}).
+    The user is never subject to grants: no round trip for them."""
+    if caller.is_user or not any(ref in ROUTED for ref, _ in resources):
+        return resources, {}
+    code, obj = _send(p, f"/api/peer/resolve/{quote(name)}", args or {}, caller, _hop_timeout(caller, None))
+    got = obj.get("result") if code == 200 else None
+    if not isinstance(got, list):
+        raise _error(p, code, obj)
+    out, names = [(ref, v) for ref, v in resources if ref not in ROUTED], {}
+    for x in got:
+        if not (isinstance(x, list) and len(x) == 3 and x[0] in ROUTED and isinstance(x[1], str)
+                and isinstance(x[2], list)):
+            continue
+        v = peers.join(p.name, x[1])
+        out.append((x[0], v))
+        names[(x[0], v)] = [peers.join(p.name, n) for n in x[2] if isinstance(n, str)]
+    return out, names
+
+
+def typed_deny(reg, store, caller, name, args, resources):
+    """A grant that denies the call as the caller typed it denies it whatever that resolves to there."""
+    d, why = reg.decide(store, caller, name, resources, registry.Call(store, name, args or {}, caller))
+    if d == "deny":
+        raise CmdError("denied", f"{name}: not allowed for {caller.describe()} ({why})")
 
 
 def _error(p, code, obj):
@@ -277,15 +359,15 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
         raise CmdError("invalid", f"{name}: arguments are one JSON object of named fields")
     for px in used:
         check_origin(store, px)
+    typed_deny(reg, store, caller, name, args, resources)
+    resources, names = resolve(store, p, name, new, caller, resources)
     c = registry.Call(store, name, args or {}, caller)
-    c.resources = list(resources)
+    c.resources, c.grant_names = list(resources), names
     handles = cmd is not None and cmd.handles
     reg._clear(store, caller, name, resources, c, c.args, ask=ask and not handles,
                no_ask=("but it makes a handle that is checked again on every use: it needs a grant that allows it"
                        if handles else no_ask or "and a watch can't ask: it needs a grant that allows it"))
-    wait = (new or {}).get("wait")
-    extra = min(float(wait), 3600.0) if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0 else 0
-    code, obj = _send(p, f"/api/peer/cmd/{quote(name)}", new or {}, caller, peers.REQUEST_TIMEOUT + extra)
+    code, obj = _send(p, f"/api/peer/cmd/{quote(name)}", new or {}, caller, _hop_timeout(caller, new))
     if code != 200 or "result" not in obj:
         raise _error(p, code, obj)
     origin = objects.origin(caller, name, resources)
@@ -357,7 +439,9 @@ def describe(store, machine, name=None):
         raise CmdError("unavailable", str(e)) from None
     if code != 200:
         raise _error(p, code, obj)
-    return obj
+    if not name and obj.get("forwarding") != 1:   # a grovyd with /api/cmd but not /api/peer/...: commands can't go there
+        raise CmdError("not_found", f"{p.name}: {OLDER}", {"machine": p.name, "older": True})
+    return dict(obj, machine=machine)
 
 
 def complete(store, type_name, prefix, machine=None):
@@ -432,7 +516,10 @@ def watch(store, caller, cmd=None, args=None, handle=None, min_interval=0.0, cli
             raise CmdError("denied", f"{cmd} is yours alone: it can only be run from the phone")
         for px in used:
             check_origin(store, px)
+        typed_deny(reg, store, caller, cmd, args, resources)
+        resources, names = resolve(store, p, cmd, new, caller, resources)
         call = registry.Call(store, cmd, args or {}, caller)
+        call.grant_names = names
         reg._clear(store, caller, cmd, resources, call, call.args, ask=False,
                    no_ask="and a watch can't ask: it needs a grant that allows it")
         q = {"cmd": cmd, "args": json.dumps(new or {})}
@@ -459,6 +546,22 @@ def watch(store, caller, cmd=None, args=None, handle=None, min_interval=0.0, cli
     return sub
 
 
+def _shut(c, r=None, close=True):
+    """End a stream's connection: its socket shut down (a blocked read returns), then closed."""
+    sock = getattr(c, "raw", None) or c.sock
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    if close:
+        if r is not None:
+            r.close()
+        c.close()
+        if sock is not None:
+            sock.close()
+
+
 class RemoteSub:
     """A watch followed on a peer: the hub holds one stream from the peer (/api/peer/watch, as the caller's attested
     principal) and passes its "changed" messages on with MACHINE: put back and handles proxied. Like
@@ -477,10 +580,16 @@ class RemoteSub:
     def _open(self):
         """(connection, response) of a stream the peer accepted. Raises CmdError (refused, unreachable)."""
         p = self.peer
+        c = p.connection(peers.STREAM_TIMEOUT)
         try:
-            c, r = p.open("GET", self.path, headers={HEADER: header_for(self.caller)}, timeout=peers.STREAM_TIMEOUT)
-        except peers.PeerError as e:
-            raise CmdError("unavailable", str(e)) from None
+            c.connect()
+            c.raw = c.sock   # (http.client lets go of it once a closing response arrives: close() needs it)
+            c.request("GET", self.path, headers=p.headers({HEADER: header_for(self.caller)}))
+            r = c.getresponse()
+        except (OSError, http.client.HTTPException) as e:
+            _shut(c)
+            raise CmdError("unavailable", p.unreachable(e)) from None
+        p.seen()
         if r.status == 200:
             return c, r
         try:
@@ -529,7 +638,7 @@ class RemoteSub:
         except (OSError, http.client.HTTPException, ValueError):
             return False
         finally:
-            c.close()
+            _shut(c, r)
         return True
 
     def _rewrite(self, m):
@@ -573,6 +682,9 @@ class RemoteSub:
                     self._put({"version": None, "error": e.to_json()["error"]}, end=True)
                     return
                 self.conn = c
+                if self.closed:   # closed while reconnecting: close() couldn't reach this connection
+                    _shut(c, r)
+                    return
                 break
 
     # -- the caller's side
@@ -614,8 +726,5 @@ class RemoteSub:
         if not was:
             self.store.objects.uncount_part(self)
         c = self.conn
-        if c is not None and c.sock is not None:
-            try:
-                c.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        if c is not None:
+            _shut(c, close=False)   # (the reader thread closes it: this only ends its read at once)

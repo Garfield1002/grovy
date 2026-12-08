@@ -43,6 +43,9 @@ DEFAULTS = {"allow": ["*"]}   # defaults are permissive: grovy protects the user
 # Reserved for what later phases add: answering permissions, forcing a prompt, enabling plugins, editing grants and
 # the login link. Answering an ask is ask.answer, which is user_only.
 NEVER = frozenset({"permission.answer", "prompt.force", "plugin.enable", "grant.set", "grant.remove", "login.get"})
+# Never for a caller another machine forwards (peer:...): what would leave authority behind here, acting later on its
+# behalf (a rule's actions would run, and could be forwarded on, after the call that made it).
+NOT_FORWARDED = frozenset({"rule.new", "rule.set"})
 
 RULE_RE = re.compile(r"([a-z0-9_*?-]+(?:\.[a-z0-9_*?-]+){0,3})(?:\((.+)\))?\Z")
 
@@ -254,7 +257,9 @@ def sources(caller, own=None, names=()):
                 keep = keep and d
         if caller.principal.startswith("peer:"):   # forwarded by a hub: its section, then the caller's own
             fwd = caller.principal[len("peer:"):]
-            for n in dict.fromkeys((fwd.partition("/")[0], fwd)):
+            # HUB, then the caller's own id (a rule's: rule:ID@CREATOR, and rule:ID; its creator's section is
+            # decided as a second caller by registry.decide, the stricter of the two winning)
+            for n in dict.fromkeys((fwd.partition("/")[0], fwd, fwd.partition("@")[0])):
                 if n in f.get("peers", {}):
                     rules, d = f["peers"][n]
                     sets.append(rules)

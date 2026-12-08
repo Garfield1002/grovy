@@ -992,12 +992,13 @@ class TestPeerCommands(PeerLink):
 
     def sent(self):
         """Every request the hub sends its peers: (method, path, principal header)."""
-        seen, real = [], peers.Peer.open
+        seen, real = [], peers.UnixHTTPConnection.request
 
-        def spy(p, method, path, body=None, headers=None, timeout=peers.REQUEST_TIMEOUT):
-            seen.append((method, path.split("?")[0], (headers or {}).get(peercmds.HEADER)))
-            return real(p, method, path, body, headers, timeout)
-        m = mock.patch.object(peers.Peer, "open", spy)
+        def spy(c, method, url, body=None, headers={}, **kw):   # noqa: B006
+            if "/api/events" not in url and not url.startswith(("/api/sessions", "/api/pages")):   # (the link's own)
+                seen.append((method, url.split("?")[0], (headers or {}).get(peercmds.HEADER)))
+            return real(c, method, url, body, headers, **kw)
+        m = mock.patch.object(peers.UnixHTTPConnection, "request", spy)
         m.start()
         self.addCleanup(m.stop)
         return seen
@@ -1027,6 +1028,7 @@ class TestPeerCommands(PeerLink):
         code, d = self.get("/api/cmd?machine=pc")
         self.assertEqual(code, 200)
         self.assertIn("session.stop", {c["name"] for c in d["commands"]})
+        self.assertEqual(d["machine"], "pc")   # the page takes a list for pc's only when it says so
         code, d = self.get("/api/cmd/session.stop?machine=pc")
         self.assertEqual((code, d["name"]), (200, "session.stop"))
         self.assertEqual(self.err("session.list", machine="mac").code, "not_found")
@@ -1080,7 +1082,7 @@ class TestPeerCommands(PeerLink):
         write_grants({"sessions": {"a": {"deny": ["session.stop(pc:*)"]}}})   # the hub's own grants name pc:...
         e = self.err("session.stop", {"session": "pc:a"}, caller=S("a"))
         self.assertEqual(e.code, "denied")
-        self.assertEqual(seen, [])   # never reached the peer
+        self.assertEqual(seen, [])   # never reached the peer (denied as typed: not even asked what it names)
         self.assertEqual(self.call("ask.list", machine="pc"), [])   # the user may
 
     def test_peer_sees_the_attested_principal_never_the_user(self):
@@ -1134,29 +1136,128 @@ class TestPeerCommands(PeerLink):
         self.assertEqual(e.code, "denied")
 
     def test_older_peer_fails_closed(self):
-        with mock.patch.object(peers.Peer, "call", return_value=(404, {"error": "not found"})):
-            e = self.err("session.get", {"session": "pc:a"}, caller=S("a"))
-            self.assertEqual((e.code, e.data), ("not_found", {"machine": "pc", "older": True}))
-            e = self.err("session.stop", {"session": "pc:a"})
-            self.assertEqual(e.data["older"], True)
         # a grovyd from before this has no /api/peer/...: a call that isn't the user's can't run there as the user
-        real = grovyd.Http._route_post
-
-        def old(h, path, body):
-            if path.startswith("/api/peer/"):
-                return 404, {"error": "not found"}
-            return real(h, path, body)
+        self.older_peer()
+        e = self.err("session.get", {"session": "pc:a"})
+        self.assertEqual((e.code, e.data), ("not_found", {"machine": "pc", "older": True}))
         seen = self.sent()
-        with mock.patch.object(grovyd.Http, "_route_post", old):
-            e = self.err("session.stop", {"session": "pc:a"}, caller=S("a"))
-        self.assertEqual(e.code, "not_found")
-        self.assertEqual([x[1] for x in seen], ["/api/peer/cmd/session.stop"])   # never /api/cmd as the user
+        e = self.err("session.stop", {"session": "pc:a"}, caller=S("a"))
+        self.assertEqual((e.code, e.data), ("not_found", {"machine": "pc", "older": True}))
+        self.assertTrue(seen and all(x[1].startswith("/api/peer/") for x in seen), seen)   # never /api/cmd
+
+    def older_peer(self):
+        """pc runs a grovyd from before forwarding (today's main): /api/cmd, no /api/peer/..."""
+        real_post, real_call = grovyd.Http._route_post, peers.Peer.call
+
+        def post(h, path, body):
+            return (404, {"error": "not found"}) if path.startswith("/api/peer/") else real_post(h, path, body)
+
+        def call(p, method, path, body=None, headers=None, timeout=peers.REQUEST_TIMEOUT):
+            code, obj = real_call(p, method, path, body, headers, timeout)
+            obj.pop("forwarding", None)
+            return code, obj
+        for m in (mock.patch.object(grovyd.Http, "_route_post", post), mock.patch.object(peers.Peer, "call", call)):
+            m.start()
+            self.addCleanup(m.stop)
 
     def test_bindings_fall_back_to_routes_for_an_older_peer(self):
-        self.peer.ingest("a", ev("Stop"))
-        code, r = self.post("/api/cmd/session.stop", {"session": "pc:a"})
+        self.older_peer()
+        code, r = self.post("/api/cmd/session.stop", {"session": "pc:a"})   # what the page tries first
+        self.assertEqual((code, r["error"]["code"], r["error"]["data"]), (404, "not_found", {"machine": "pc", "older": True}))
+        code, r = self.post("/api/sessions/pc:a/kill", {})   # then the older route, which the hub forwards
         self.assertEqual(code, 200, r)
-        self.assertEqual(r["result"]["session"], "pc:a")
+        # and the palette doesn't take pc's list as one it can run commands on
+        code, d = self.get("/api/cmd?machine=pc")
+        self.assertEqual((code, d["error"]["data"]), (404, {"machine": "pc", "older": True}))
+
+    def test_hub_grants_see_what_the_peer_resolves(self):
+        code, pg = self.peer.publish_page("a", "notes", "Notes", "<p>hi</p>")
+        write_grants({"sessions": {"x": {"deny": ["page.remove(pc:a/*)", "session.get(pc:a)"]}}})
+        for args in ({"page": "pc:a/notes"}, {"page": "pc:" + pg["id"]}):   # by name and by id: both denied
+            self.assertEqual(self.err("page.remove", args, caller=S("x")).code, "denied", args)
+        self.assertEqual(len(self.peer.list_pages()), 1)
+        self.peer.aliases["old"] = "a"   # a renamed session's old name, still answered to on pc
+        for v in ("pc:a", "pc:old"):
+            self.assertEqual(self.err("session.get", {"session": v}, caller=S("x")).code, "denied", v)
+        self.assertEqual(self.call("session.get", {"session": "pc:old"}, caller=S("y"))["session"]["name"], "pc:a")
+
+    def test_forwarded_callers_leave_no_rule_behind(self):
+        e = self.err("rule.new", {"watch": {"every": 60}, "fn": "t => []"}, caller=S("x"), machine="pc")
+        self.assertEqual(e.code, "denied")
+        self.assertIn("another machine", e.message)
+        on_behalf = registry.Caller.for_rule("r1", registry.Caller("peer:hub/session:x"))
+        self.assertEqual(self.err("session.list", caller=on_behalf, machine="pc").code, "denied")
+        self.assertTrue(peercmds.forwarded(on_behalf))
+
+    def test_a_rule_is_attested_with_its_creator(self):
+        self.assertEqual(peercmds.header_for(registry.Caller.for_rule("r1", S("x"))), "hub/rule:r1@session:x")
+        self.assertEqual(peercmds.header_for(registry.Caller.for_rule("r2", USER)), "hub/rule:r2@user")
+        write_grants({"peers": {"hub/session:x": {"defaults": False}}})
+        dec = lambda h: self.peer.registry.authorize(self.peer, peercmds.caller_from_header(h), "session.list", [])  # noqa: E731
+        self.assertEqual(dec("hub/rule:r1@session:x"), "deny")   # its creator's section binds it
+        self.assertEqual(dec("hub/rule:r2@session:y"), "allow")
+        write_grants({"peers": {"hub/rule:r3": {"deny": ["session.list"]}}})
+        self.assertEqual(dec("hub/rule:r3@session:y"), "deny")   # and its own
+
+    def test_no_answer_in_time_is_not_offline(self):
+        self.peer.registry.define("test.slow", lambda c: time.sleep(3) or 1)
+        slow = S("a")
+        slow.wait = 1   # the caller waits a second: so does the hop
+        e = self.err("test.slow", caller=slow, machine="pc")
+        self.assertEqual(e.code, "failed")
+        self.assertIn("may have run", e.message)
+        self.fwd.stop()
+        self.assertEqual(self.err("test.slow", caller=slow, machine="pc").code, "unavailable")   # nothing ran
+
+    def test_watch_follows_again_after_the_link_drops(self):
+        sub = self.hub.objects.subscribe(USER, "session.get", {"session": "pc:a"})
+        self.addCleanup(sub.close)
+        self.assertEqual(sub.next(timeout=5)["result"]["session"]["name"], "pc:a")
+        self.fwd.stop()
+        m = sub.next(timeout=10)
+        self.assertEqual(m["error"]["code"], "unavailable")
+        self.fwd.start()
+        m = sub.next(timeout=15)
+        self.assertEqual(m["result"]["session"]["name"], "pc:a")   # a fresh "changed" once it is back
+
+    def test_closed_while_reconnecting_leaves_no_stream_on_the_peer(self):
+        sub = self.hub.objects.subscribe(USER, "session.get", {"session": "pc:a"})
+        sub.next(timeout=5)
+        real, got = peercmds.RemoteSub._open, []
+
+        def racing(s):
+            c, r = real(s)
+            got.append(c)
+            s.close()   # close() lands between the reconnect and the loop seeing it
+            return c, r
+        with mock.patch.object(peercmds.RemoteSub, "_open", racing):
+            self.fwd.stop()
+            self.assertEqual(sub.next(timeout=10)["error"]["code"], "unavailable")
+            self.fwd.start()
+            self.assertTrue(wait_for(lambda: got, timeout=15))
+        self.assertTrue(wait_for(lambda: got[0].raw.fileno() == -1, timeout=5))   # its socket closed, not kept
+
+    def test_hub_sessions_cant_end_the_users_remote_watches(self):
+        for k, v in (("HUB_WATCHES", 3), ("HUB_USER_RESERVE", 1)):
+            m = mock.patch.object(grovyd, k, v)
+            m.start()
+            self.addCleanup(m.stop)
+        mine = self.hub.objects.subscribe(USER, "session.get", {"session": "pc:a"})
+        self.addCleanup(mine.close)
+        mine.next(timeout=5)
+        b = self.hub.objects.subscribe(S("b"), "session.get", {"session": "pc:a"})
+        self.addCleanup(b.close)
+        with self.assertRaises(registry.CmdError) as c:   # the pool's last place is the user's
+            self.hub.objects.subscribe(S("c"), "session.get", {"session": "pc:a"})
+        self.assertEqual(c.exception.code, "unavailable")
+        self.assertIsNone(mine.next(timeout=0.5))   # the user's still runs
+        self.assertFalse(mine.closed or mine.ended)
+
+    def test_proxy_handles_after_a_hub_restart(self):
+        hid = self.call("stream.new", {"text": "x"}, machine="pc")["stream"]["$stream"]
+        self.hub.peers.handles = peercmds.Handles()   # what a restart leaves: the hub's handles are memory only
+        self.assertEqual(self.err("stream.get", {"stream": hid}).code, "not_found")
+        self.assertEqual(self.req(f"/api/stream/{hid}")[0], 404)
 
     def test_watch_across_machines(self):
         sub = self.hub.objects.subscribe(S("b"), "session.get", {"session": "pc:a"})

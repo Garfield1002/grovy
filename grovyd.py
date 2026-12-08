@@ -40,7 +40,9 @@ MAX_BODY = 256 * 1024
 
 SSE_PER_CLIENT = 4  # live-update streams kept per client IP (older ones are closed)
 WATCH_PER_CLIENT = 16   # /api/watch streams kept per client IP (older ones are ended)
-HUB_WATCHES = 256       # /api/peer/watch streams a hub keeps here (it caps each of its callers itself)
+HUB_WATCHES = 256       # /api/peer/watch streams hubs may hold here in all (each caps its own callers itself)
+HUB_USER_RESERVE = 32   # ... of which this many only for the user's (a hub's sessions can't take them all)
+HUB_PER_CALLER = 64     # ... and one forwarded caller at most this many (its oldest end first)
 
 
 RECONCILE_EVERY = 10
@@ -292,6 +294,10 @@ class SockHandler(socketserver.StreamRequestHandler):
             store.complete_permission(p, delivered=True)
         except OSError as e:
             store.complete_permission(p, delivered=False, error=str(e))
+
+
+def sub_caller_is_user(caller):
+    return caller is None or caller.is_user
 
 
 def complete(store, type_name, prefix, caller, machine=None):
@@ -721,9 +727,22 @@ class Http(http.server.BaseHTTPRequestHandler):
                                     machine=None if hub else one("machine") or None)
         except registry.CmdError as e:
             return self._send(e.http_status, e.to_json())
-        mine = sorted((s for s in list(self.server.watchers) if s.client == sub.client), key=lambda s: s.opened)
-        for old in mine[:max(0, len(mine) - ((HUB_WATCHES if hub else WATCH_PER_CLIENT) - 1))]:
-            old.close()
+        if hub:   # a hub's: its callers never end each other's; when the pool is full a new one is refused
+            pool = [s for s in list(self.server.watchers) if getattr(s, "hub_key", None) is not None]
+            room = HUB_WATCHES - (0 if sub_caller_is_user(caller) else HUB_USER_RESERVE)
+            if len(pool) >= room:
+                sub.close()
+                return self._send(503, registry.CmdError("unavailable", "too many watches from other machines "
+                                                                        "here: close some").to_json())
+            sub.hub_key = caller.principal
+            mine = sorted((s for s in pool if s.hub_key == sub.hub_key), key=lambda s: s.opened)
+            for old in mine[:max(0, len(mine) - (HUB_PER_CALLER - 1))]:
+                old.close()
+        else:
+            mine = sorted((s for s in list(self.server.watchers) if s.client == sub.client
+                           and getattr(s, "hub_key", None) is None), key=lambda s: s.opened)
+            for old in mine[:max(0, len(mine) - (WATCH_PER_CLIENT - 1))]:
+                old.close()
         self.server.watchers.add(sub)
         try:
             self.send_response(200)
@@ -1054,7 +1073,9 @@ class Http(http.server.BaseHTTPRequestHandler):
                     return self._send(200, peercmds.describe(store, machine))
                 except registry.CmdError as e:
                     return self._send(e.http_status, e.to_json())
-            return self._send(200, store.registry.describe())
+            # forwarding: this grovyd takes commands a hub forwards (/api/peer/...): what a hub checks before
+            # running commands here (grovylib/peercmds.py; a grovyd without it would run them as the user)
+            return self._send(200, dict(store.registry.describe(), forwarding=1))
         if path == "/api/cmd-complete":   # candidates for a domain type's picker: ?type=grovy:session&prefix=
             qs = parse_qs(url.query)
             return self._send(200, {"result": complete(store, qs.get("type", [""])[0], qs.get("prefix", [""])[0],
@@ -1355,13 +1376,15 @@ class Http(http.server.BaseHTTPRequestHandler):
                                                            machine=machine)}
             except registry.CmdError as e:
                 return e.http_status, e.to_json()
-        m = re.fullmatch(r"/api/peer/cmd/([a-z0-9_.-]{1,140})", path)
-        if m:   # a command a hub forwards, as the caller it attests (grovylib/peercmds.py)
-            fwd = self._forwarded()
+        m = re.fullmatch(r"/api/peer/(cmd|resolve)/([a-z0-9_.-]{1,140})", path)
+        if m:   # a command a hub forwards, as the caller it attests (grovylib/peercmds.py); resolve: what its
+            fwd = self._forwarded()   # arguments name here, canonically, for the hub's grants (nothing runs)
             if fwd is None:
                 return 400, self._bad_principal()
             try:
-                return 200, {"result": store.registry.call(store, m.group(1), body, fwd)}
+                if m.group(1) == "resolve":
+                    return 200, {"result": store.registry.resolve(store, m.group(2), body, fwd)}
+                return 200, {"result": store.registry.call(store, m.group(2), body, fwd)}
             except registry.CmdError as e:
                 return e.http_status, e.to_json()
         m = re.fullmatch(r"/api/sessions/([^/]+)/prompts", path)

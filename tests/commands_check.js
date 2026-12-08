@@ -26,7 +26,7 @@ const CMDS = {
   "test.echo": {name: "test.echo", doc: "Says hi.", destructive: false, args: {type: "object", properties: {
                   n: {type: "integer"}, mode: {enum: ["a", "b"]}, opts: {type: "object"}}}},
 };
-let haveSetCmd = true, askListFails = false, peerIsOld = false;   // peerIsOld: pc's grovy has no forwarded commands   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
+let haveSetCmd = true, askListFails = false, peerIsOld = false, hubIsOld = false;   // hubIsOld: ignores ?machine=   // peerIsOld: pc's grovy has no forwarded commands   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
 const reply = (code, d) => ({ok: code < 400, status: code, statusText: "x", headers: new Headers({"content-type": "application/json"}),
   json: async () => d, text: async () => JSON.stringify(d)});
 window.fetch = async (path, opt = {}) => {
@@ -36,8 +36,12 @@ window.fetch = async (path, opt = {}) => {
   if (u.pathname === "/api/sessions") return reply(200, {sessions: [{name: "alpha", cwd: "/home/u/a", state: "idle", pinned: false},
     {name: "beta", cwd: "/home/u/b", state: "exited", pinned: true}, {name: "pc:delta", cwd: "/d", state: "idle", pinned: true}], now: Date.now() / 1000, peers: []});
   if (u.pathname === "/api/pages") return reply(200, {pages: [{id: "p1", title: "Notes", version: 1, updated: 0, session: "alpha"}]});
-  if (u.pathname === "/api/cmd") return reply(200, {commands: Object.values(CMDS), types: {"grovy:session": {doc: "a session's name"},
-    "grovy:page": {doc: "a page"}}});
+  if (u.pathname === "/api/cmd") {
+    const m = hubIsOld ? null : u.searchParams.get("machine");
+    if (m && peerIsOld) return reply(404, {error: {code: "not_found", message: "pc: its grovy is older", data: {machine: m, older: true}}});
+    return reply(200, {commands: Object.values(CMDS), types: {"grovy:session": {doc: "a session's name"},
+      "grovy:page": {doc: "a page"}}, ...(m ? {machine: m} : {})});
+  }
   if (u.pathname === "/api/cmd-complete") {
     const all = u.searchParams.get("type") === "grovy:session" ? ["alpha", "beta"] : ["alpha/notes"];
     return reply(200, {result: all.filter(x => x.startsWith(u.searchParams.get("prefix") || ""))});
@@ -242,13 +246,34 @@ addEventListener("DOMContentLoaded", async () => {
   ok("pc pins loaded", sessionCmds("pc:delta", {state: "idle", pinned: false}).some(i => i.label === "Unpin session"));
   // the palette lists and runs the open session's machine's commands (registries per machine)
   const wasView = view; view = "pc:gamma"; gets.length = 0;
-  await runCommand("test.echo"); await ticks();
+  await runCommand("test.echo", {}, {machine: "pc"}); await ticks();
   ok("palette asks pc's registry", gets.includes("/api/cmd?machine=pc"), JSON.stringify(gets));
   document.querySelector("#sheetbody form").requestSubmit(); await ticks();
   ok("runs on pc", last()[0] === "/api/cmd/test.echo" && queries[queries.length - 1] === "?machine=pc", queries.join());
-  await runCommand("session.set"); await ticks();
+  await runCommand("session.set", {}, {machine: "pc"}); await ticks();
   ok("pc's picker", gets.some(g => g.startsWith("/api/cmd-complete?") && g.endsWith("&machine=pc")), JSON.stringify(gets));
   ok("pc's session preset", (document.querySelector('#sheetbody [data-arg="session"] input') || {}).value === "pc:gamma");
+  closeSheet();
+  // a key runs on this machine even with pc's session open (only the palette follows the open session)
+  await runCommand("test.echo"); await ticks();
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks();
+  ok("a key: this machine", cmdOn === null && queries[queries.length - 1] === "", queries.join());
+  // pc's grovy can't take forwarded commands (it has /api/cmd but no /api/peer/...): this machine's list, and a
+  // Stop picked in the palette still reaches pc's session through the older route
+  peerIsOld = true;
+  await loadCmdList("pc");
+  ok("older peer: this machine's list", cmdOn === null);
+  p = runCommand("session.stop", {session: "pc:gamma"}, {machine: "pc"}); await ticks();
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks(); btn("Run").click(); await p; await ticks();
+  ok("older peer: palette stop via the route", same(last(), ["/api/sessions/pc:gamma/kill", {}]), JSON.stringify(last()));
+  await callCmd("session.stop", {session: "pc:gamma"}, "pc").catch(() => {});
+  ok("machine set: the route all the same", same(last(), ["/api/sessions/pc:gamma/kill", {}]), JSON.stringify(last()));
+  peerIsOld = false;
+  // a hub older than this page sends its own list for ?machine=: not taken for pc's
+  hubIsOld = true;
+  await loadCmdList("pc");
+  ok("older hub: not called pc's", cmdOn === null);
+  hubIsOld = false;
   closeSheet();
   view = wasView; await loadCmdList();
   ok("back to this machine's", cmdOn === null);

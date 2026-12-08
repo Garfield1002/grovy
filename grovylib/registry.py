@@ -122,6 +122,7 @@ class Call:
         self.store, self.name, self.args, self.caller = store, name, args, caller
         self.resources = []   # (domain type, value) pairs the arguments named, once resolved
         self.bound = {}       # version key -> the version an approved ask showed: the call runs only on that
+        self.grant_names = {}   # (type, value) -> the names a grant may match it by, when resolved on another machine
 
     def bound_version(self, key):
         """The version of `key` the user's OK was given on (an ask), or None: pass it as if_version to check it in
@@ -272,6 +273,23 @@ class Registry:
         cmd = self.get(name)
         if (cmd is not None and cmd.user_only) or name in grants.NEVER:
             return "deny", f"{name} is yours alone: it can only be run from the phone"
+        if caller.principal.startswith("peer:"):   # forwarded by another machine (grovylib/peercmds.py)
+            if name in grants.NOT_FORWARDED:
+                return "deny", f"{name} can't be called from another machine (it would act here later on its behalf)"
+            fwd = caller.principal[len("peer:"):]
+            if "@" in fwd and not getattr(caller, "peer_view", False):   # a rule: its own grants and its creator's
+                hub, _, rest = fwd.partition("/")
+                as_rule = Caller(caller.principal, via="peer")
+                as_rule.peer_view = True
+                as_creator = Caller(f"peer:{hub}/{rest.partition('@')[2]}", via="peer")
+                as_creator.peer_view = True
+                worst = ("allow", "")
+                rank = {"allow": 0, "ask": 1, "deny": 2}
+                for c, who in ((as_rule, "the rule"), (as_creator, "its creator")):
+                    d, why = self.decide(store, c, name, resources, call)
+                    if rank[d] > rank[worst[0]]:
+                        worst = (d, f"{who}: {why}")
+                return worst if worst[0] != "allow" else ("allow", why)
         if caller.rule is not None:   # a rule: its creator's current authority, never more (and never user-only)
             c = caller.creator
             if c is None or c.rule is not None:
@@ -293,10 +311,13 @@ class Registry:
         except grants.GrantsError as e:
             return "deny", f"the grants can't be read, so nothing is allowed until they are fixed: {e}"
         named = []
+        pre = getattr(call, "grant_names", None) or {}   # resolved elsewhere: another machine's (peercmds.resolve)
         for ref, value in resources:
             t = self.types.get(ref)
             names = [value]
-            if t is not None and t.grant_names is not None and call is not None:
+            if (ref, value) in pre:
+                names = [value] + list(pre[(ref, value)])
+            elif t is not None and t.grant_names is not None and call is not None:
                 try:
                     names = [value] + [x for x in t.grant_names(value, call) if isinstance(x, str)]
                 except Exception:
@@ -498,6 +519,25 @@ class Registry:
                 data["errors"] = e.errors
             raise CmdError("invalid", f"{name}: {e}", data)
         return c, resources
+
+    def resolve(self, store, name, args, caller):
+        """What a call's domain-type arguments name, without running it: [[type, canonical value, [the names a
+        grant may match it by]]]. A hub asks a peer this before deciding a call it forwards (peercmds.py)."""
+        cmd = self.get(name) if isinstance(name, str) else None
+        if cmd is None:
+            raise CmdError("not_found", f"no command {name!r}")
+        c, resources = self._prepare(store, cmd, {} if args is None else args, caller)
+        out = []
+        for ref, value in resources:
+            t = self.types.get(ref)
+            names = []
+            if t is not None and t.grant_names is not None:
+                try:
+                    names = [x for x in t.grant_names(value, c) if isinstance(x, str)]
+                except Exception:
+                    names = []
+            out.append([ref, value, names])
+        return out
 
     def describe(self, name=None):
         if name is None:

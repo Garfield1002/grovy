@@ -2602,7 +2602,7 @@ function palette() {
     let extra = [];
     try {
       const [{sessions}, {pages: ps}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
-      await loadCmdList().catch(() => {});
+      await loadCmdList(machineOf(view)).catch(() => {});
       // every opening rebuilds the command entries from the fresh list: plugins loaded (or gone) since the last one,
       // and a page command a newly loaded daemon command of the same name now hides
       extra = [...commandEntries(),
@@ -2641,7 +2641,7 @@ const olderPeer = e => e && ((e.code === "not_found" && e.data && e.data.older) 
   (e.code === "unavailable" && /aren't supported yet/.test(e.message)));
 function callCmd(name, args = {}, machine = null) {
   const got = api("/api/cmd/" + encodeURIComponent(name) + (machine ? "?machine=" + enc(machine) : ""), args).then(j => j.result);
-  if (!PEER_ROUTES[name] || machine || ![args.session, args.page].some(v => typeof v === "string" && machineOf(v))) return got;
+  if (!PEER_ROUTES[name] || ![args.session, args.page].some(v => typeof v === "string" && machineOf(v))) return got;
   return got.catch(e => {
     if (!olderPeer(e)) throw e;
     const [path, body] = PEER_ROUTES[name](args);
@@ -2676,14 +2676,18 @@ const pageCmds = new Map();       // grovy.define: name -> {name, run, doc, args
 const interactives = new Map();   // grovy.interactive: command name -> fn(args, {form}) replacing its generated form
 let cmdList = null;               // GET /api/cmd: {commands: [describe…], types: {name: {doc, schema}}}
 let cmdOn = null;                 // whose list that is: null this machine's, else the open session's machine (pc)
-// The palette lists (and runs) the commands of the open session's machine: registries are per machine, never merged.
-// A machine that can't list them (offline, or a grovy from before commands crossed machines): this machine's.
-async function loadCmdList() {
-  const m = machineOf(view);
+// The palette (only: keys and menus run on this machine unless their binding names another) lists and runs the
+// commands of the open session's machine: registries are per machine, never merged. Only a reply that says it is
+// that machine's counts (a hub older than this page ignores ?machine= and sends its own); a machine that can't list
+// them (offline, or a grovy whose commands can't be forwarded to): this machine's.
+async function loadCmdList(m = null) {
   if (m) {
-    try { cmdList = await api("/api/cmd?machine=" + enc(m)); cmdOn = m; return cmdList; } catch (e) { /* this machine's */ }
+    try {
+      const l = await api("/api/cmd?machine=" + enc(m));
+      if (l && l.machine === m) { cmdList = l; cmdOn = m; return cmdList; }
+    } catch (e) { /* this machine's */ }
   }
-  try { const l = await api("/api/cmd"); cmdList = l; cmdOn = null; } catch (e) { if (!cmdList) throw e; }
+  try { const l = await api("/api/cmd"); cmdList = l; cmdOn = null; } catch (e) { if (!cmdList || cmdOn) throw e; }
   return cmdList;
 }
 const daemonCmd = name => ((cmdList && cmdList.commands) || []).find(c => c.name === name) || null;
@@ -2704,8 +2708,9 @@ function definePage(owner, name, run, opts) {
 // The palette's entries for commands: page commands always (they are few, and someone chose to add each), grovyd's
 // only when searched for (strict: by name or doc text, never a loose subsequence), so they never flood the list.
 function commandEntries() {
+  const on = cmdOn;   // the machine the list came from: its commands run there
   const daemon = ((cmdList && cmdList.commands) || []).map(c => ({label: c.name, sub: firstLine(c.doc), section: "Command",
-    strict: true, cmdOnly: true, cmdEntry: true, danger: c.destructive, run: () => runCommand(c.name)}));
+    strict: true, cmdOnly: true, cmdEntry: true, danger: c.destructive, run: () => runCommand(c.name, {}, {machine: on})}));
   const taken = new Set(daemon.map(c => c.label));   // a daemon command of the same name wins
   const own = [...pageCmds.values()].filter(c => !taken.has(c.name)).map(c => ({label: c.label || c.name,
     sub: c.label ? c.name : firstLine(c.doc), section: "Command", cmdEntry: true, run: () => runCommand(c.name)}));
@@ -2718,14 +2723,14 @@ function commandsSheet() {   // palette → All commands…: every command, by n
     ...grouped([], "Page", all.map(c => ({section: c.section, node: cmdRow({...c, section: ""}, false, runEntry)}))));
 }
 const allCmdsEntry = () => ({label: "All commands…", section: "grovy", sub: "Everything grovyd can do, by name",
-  run: async () => { try { await loadCmdList(); } catch (e) { return say(e.message); } commandsSheet(); }});
+  run: async () => { try { await loadCmdList(machineOf(view)); } catch (e) { return say(e.message); } commandsSheet(); }});
 
 // Run a command the way a person does: its own form (grovy.interactive), else one built from its schema, ready with
 // the bound args; with nothing to ask, a command runs at once (a destructive one asks first).
-async function runCommand(name, args = {}) {
+async function runCommand(name, args = {}, {machine = null} = {}) {   // machine: the palette's, for the open session's
   const fn = interactives.get(name) || BUILTIN_FORMS[name];
   // grovyd's list first, always: without it a page command could stand in for a daemon command of the same name
-  try { await loadCmdList(); } catch (e) { if (!cmdList) return say("Can't list grovy's commands: " + e.message); }
+  try { await loadCmdList(machine); } catch (e) { if (!cmdList) return say("Can't list grovy's commands: " + e.message); }
   const desc = daemonCmd(name) || pageCmds.get(name);
   const form = () => desc ? cmdForm(desc, args) : say(`No command ${name}.`);
   if (fn) {   // (the palette it was picked in goes); its failure is said like any command's
