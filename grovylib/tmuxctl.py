@@ -1,5 +1,6 @@
 """tmux: run commands on the session panes, and type into Claude safely."""
 import os
+import re
 import subprocess
 import time
 
@@ -55,6 +56,23 @@ def pane_pids():
         if len(parts) == 4 and parts[1] and parts[0] == tmux_name(parts[1]) and parts[2].isdigit() and \
                 os.path.realpath(parts[3] or core.default_state_dir()) == mine:
             out.setdefault(parts[1], int(parts[2]))
+    return out
+
+
+def pane_owners(state=None):
+    """{pid of every pane's process: grovy name} for every pane of this state dir's grovy sessions (all their windows,
+    not only the first), to tell which session a local process belongs to. {} when no tmux server is running; raises
+    RuntimeError when tmux can't answer (never read as "no sessions")."""
+    r = tmux("list-panes", "-a", "-F", "#{@grovy}\t#{pane_pid}\t#{@grovy_state}", check=False, timeout=3)
+    if r.returncode != 0:
+        if re.search(r"no server running|error connecting|No such file", r.stderr or ""):
+            return {}
+        raise RuntimeError(f"tmux list-panes failed: {(r.stderr or '').strip()}")
+    mine, out = os.path.realpath(state or core.state_dir()), {}
+    for parts in (line.split("\t") for line in r.stdout.splitlines()):
+        if len(parts) == 3 and core.valid_name(parts[0]) and parts[1].isdigit() and \
+                os.path.realpath(parts[2] or core.default_state_dir()) == mine:
+            out[int(parts[1])] = parts[0]
     return out
 
 

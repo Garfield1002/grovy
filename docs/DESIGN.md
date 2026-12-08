@@ -1531,15 +1531,16 @@ session can publish pages but can't make one public.
 ## Commands
 
 Everything grovy can do is becoming a **command**: a named, typed, documented action that every surface calls the
-same way (the plan and its reasoning: [`commands.md`](commands.md)). Phase 1 is in: the registry, the dispatcher,
-the transports, and a first slice of commands. The older routes and CLI verbs stay; each command wraps the very
-`Store` method its older route calls, so the two can't drift apart while both exist.
+same way (the plan and its reasoning: [`commands.md`](commands.md)). Phases 1 and 2 are in: the registry, the
+dispatcher, the transports, a first slice of commands, and who may call what (identity, grants, asks). The older
+routes and CLI verbs stay; each command wraps the very `Store` method its older route calls, so the two can't drift
+apart while both exist.
 
 * **Registry** (`grovylib/registry.py`, built by `corecmds.build` into `Store.registry`). A command is `noun.verb`
   (lowercase, 2–4 dotted parts), defined once with a doc line and a JSON Schema for its arguments, plus `read`,
   `destructive`, `user_only`, CLI `positional` arguments and table `columns`. Core verbs come from a fixed list
   (`registry.VERBS`; a test checks every core command). Commands so far: `session.list/get/stop/resume/rename`,
-  `page.list/get/new/remove`, `command.list/get`.
+  `page.list/get/new/remove`, `command.list/get`, `ask.list/answer` (user-only).
 * **Arguments** are one JSON object, checked by a small validator of a JSON Schema subset (`grovylib/schema.py`:
   types, enum/const, properties/required/additionalProperties, items/prefixItems, lengths, bounds, default, and only
   tagged `oneOf`; no `pattern`, no `$ref` except to domain types). `check_schema` refuses anything outside the subset
@@ -1554,15 +1555,92 @@ the transports, and a first slice of commands. The older routes and CLI verbs st
   (`registry.unwrap`). An exception inside a command or a domain type's resolver, or a result that isn't JSON, is
   `failed` for that call only. A command defined without arguments refuses any (a typo never passes silently).
   `invalid` carries the argument schema (and the failing part), `not_found` near names: errors that teach.
-* **Who may call.** No grants yet. `user_only` commands need the user, and only an HTTP request with the login
-  cookie (or bearer token) counts as the user. **A socket caller never does**: until sessions have sockets of their
-  own (phase 2), a session's Bash and the user's terminal can't be told apart there. `GROVY_SESSION` in a socket
-  request only says what `self` means. No core command is `user_only` yet (a test checks), so nothing a session
-  couldn't already do through the older CLI is exposed. Page sharing stays phone-only: neither `page.*` nor the older
-  socket `page ls`/`publish` returns a share link's secret, only `shared: true/false`. `session.get` from any socket
-  caller (whatever its `GROVY_SESSION` says: that is its own claim) returns only the summary and pages, marked
-  `limited`, as the older `status` message did: events (tool inputs, prompts), pending permissions, queued prompts and
-  side questions are the phone's until phase 2 can tell sessions apart. Your own terminal gets the limited view too.
+* **Who is calling** is decided by the credential, never by what a request says (`registry.Caller`). **The user is
+  HTTP with the login cookie (or bearer token), and nothing else**: what only you may do (answering an ask) is on
+  the phone. **A session's own socket** (`core.session_sock_path(NAME)`: `$STATE/s/NAME.sock`, mode 0600, or, when
+  that path would pass AF_UNIX's ~100 bytes, `$XDG_RUNTIME_DIR/grovy-HASH-s`; never a guessable folder in /tmp; with
+  neither, no session sockets): **that session**, whatever its messages say. The folder must be a real folder of ours
+  with mode 0700 (`core.private_dir_ok`, checked by the daemon before opening sockets and by the client before using
+  one); otherwise there are no session sockets (said once in the log) and everything uses the shared socket. grovyd
+  opens one per registered session and per old name a renamed session still answers to (`grovyd.SessionSocks`,
+  synced from sessions.json at every reconcile, rename and forget; a thread blocked in `accept()` each, woken by
+  `shutdown` on close; stale ones cleared at start), and closes them when the session is forgotten (all of them when
+  grovyd stops). Each takes at most 32 connections at once, the shared socket 128 (one over the cap waits for a
+  slot, up to 60 s, queued in a 128-deep backlog: a hook is never dropped for load), and every connection gets 10 s to
+  send its request line (only that: a PermissionRequest hook then waits as long as you take). A session started now gets `GROVY_SOCK` in its environment; `core.client_sock_path()` uses it when it is in
+  this state dir's socket folder, else the socket of the `GROVY_SESSION` it runs in if one is open (sessions started
+  before this, hooks included: hooks run the code on disk; so `SESSION_ENV_VERSION` wasn't bumped and they aren't
+  shown as outdated), else the shared socket; a session socket that isn't open yet falls back to the shared one.
+  **The shared socket is never the user**: a session's command can easily end up outside every pane with a clean
+  environment (`tmux new -d`, `systemd-run --user`, cron), so nothing there proves it is you. `identity.
+  main_socket_caller` looks at the calling process (`SO_PEERCRED`, read before the request; another UID is refused):
+  a process whose ancestry (`/proc/PID/stat`) holds a pane of one of this daemon's grovy sessions
+  (`tmuxctl.pane_owners`: every pane, every window) is that session; anything else (your terminal included) is
+  `local`: a session's permissive defaults and grants.json's top-level rules, never a user-only or `NEVER` command,
+  the limited `session.get` view. Its `GROVY_SESSION` is only what `self` means for it, for convenience
+  (`Caller.claimed`): grants and plugins never read it, and a `self` rule never matches it. The pane list is cached
+  2 s for "it is session X"; "in no pane" always takes a fresh list.
+* **Hooks** are attributed the same way: on a session's socket a hook or status line event is that session's (a
+  renamed session's old name counts as its own); naming another session drops it, so a session can't send events for
+  another. On the shared socket, the same holds for a session found by its process. A caller that couldn't be
+  identified (`local`: tmux not answering, a hook that sent with `wait_reply=False` and exited before its process was
+  looked up, no `SO_PEERCRED`, a session whose socket isn't open yet) is taken at its word, as before sessions had
+  sockets: dropping those would blind the phone, and a same-UID process spoofing one is the honest limit below.
+* **Grants** (`grovylib/grants.py`, decided by `Registry.decide`): the user may run every command. Anyone else never
+  a `user_only` command or one in `grants.NEVER` (reserved: `permission.answer`, `prompt.force`, `plugin.enable`,
+  `grant.*`, `login.get`), whatever the files say; the rest as rules in Claude Code's permission syntax decide:
+  `command` or `command(resource)`, command globs (`session.*`, `*`), resources from the call's domain-type arguments
+  (`grovy:session` by its canonical name; `grovy:page` by id and `SESSION/NAME`), `*` not crossing `/`, `**`
+  crossing it, `?`, and a leading `self` = the caller's own session (made for paths, when a path type comes).
+  Sources: built-in defaults (`allow: ["*"]`, permissive) → `~/.config/grovy/grants.json` (`allow`/`ask`/`deny`,
+  plus `"sessions": {NAME: {...}}`, where a section under a session's old name keeps applying after a rename) → the
+  session's own, given at `grovy new --allow/--ask/--deny/--strict` (before or after NAME PATH, up to the first `--`
+  as typed, read from the raw command line since argparse drops a `--` right after PATH; everything after `--` is
+  claude's, so a claude option whose value is "--deny" belongs there) and kept in sessions.json for its resumes. Any source with `"defaults": false` (`--strict`) drops the
+  allow-all, so what no rule matches is denied. Per resource deny > ask > allow > unmatched (deny); a call naming
+  several: any deny denies, any ask asks once listing them all; a call naming none is matched by rules without a
+  resource only. grants.json binds every caller but the user, your terminal's `local` included. A grants.json that
+  can't be read, or holds a bad rule, denies every call but the user's, saying why
+  (fail closed); it is re-read when it changes (mtime, size, inode).
+* **Ask** (`grovylib/asks.py`, `Store.grant_asks`, in memory only): the call is held and the phone is told (an SSE
+  message carrying `ask`, and a push notification, with no session link for a caller outside one); the built-in extension `extensions/asks.js` (on `grovy.on("event")`, `grovy.sheetOpen` and
+  `grovy.call("ask.list")`) shows who asks, the command, what it names, its arguments and the rule, with Allow once /
+  Deny (`ask.answer`, user-only: only the phone answers). A new ask never replaces an open sheet (it waits, counted
+  until no sheet is open; a dismissed one stays counted in a badge, hidden while any sheet is open and drawn under
+  the sheet layer), and Allow works only a second after its card appears. At most 5 asks wait at once per caller, and
+  one push per caller every 30 s: a caller is its principal and identified session, so every `local` caller shares one
+  bucket whatever session it claims. More are refused at once without bothering the phone. The answer covers that one call; first answer
+  wins. On approval the grants are checked again before it runs (a deny meanwhile refuses it). Binding the consent to
+  the versions of what was shown comes with versions (phase 3, a TODO in `Registry._clear`). The caller waits as long
+  as it said (`timeout` in a socket `cmd`, less a second so the answer arrives before it gives up; at most
+  `PERMISSION_TIMEOUT`; 30 s when it didn't say); then, or when its connection closes, the call is refused
+  (`denied`). When grovyd stops, every waiting ask is refused (`refuse_asks`; killed outright, the callers' connections
+  close and their calls fail unrun), and none is ever restored.
+* **Older socket messages** (`grovyd.SESSION_MESSAGES`; no socket caller is the user, so this is every socket
+  caller): `cmd` (the dispatcher), `hook` and `statusline` (see Hooks), `status` (always the daemon's pid, URL,
+  certificate and claude path, which cleanup, update, setup, doctor and `grovy url` rely on; the session list only
+  when `session.list` is allowed, else an `error` beside them), `rename`
+  (`session.rename`), `page` (`page.new`/`page.list`/`page.remove`; no session given means the caller's own), `live`
+  (a session's cards go to its own view, whatever the message names), `plugin` (the plugin is told the identified
+  session, None for `local`, never what the message says), `refresh`, `peers`. Any other type is refused, so nothing
+  new becomes reachable without being added to that list. The checks go through `Registry.gate`: the command's own
+  argument checks first (arguments it would refuse are refused with its error; the older handler never sees them),
+  then the grants. Their clients wait a second or two, so a grant's `ask` refuses them at once ("use the command
+  form"), never an unanswerable push; `{type: cmd}` calls do ask. HTTP routes need the login cookie, so for sessions
+  the sockets are the boundary.
+* **What a session sees.** `session.get` returns the full view (events, pending permissions, queued prompts, side
+  questions) to the user and to the session itself; another session or a `local` caller gets only the summary and
+  pages, marked `limited`, as the older `status` message gave. Page sharing stays phone-only: neither `page.*` nor
+  the older socket `page ls`/`publish` returns a share link's secret, only `shared: true/false`.
+* **Honest limit.** Outside a container a session runs as your UID: it can connect to any session's socket, read
+  `$STATE/token` and log in over HTTP, edit sessions.json or grants.json, or spoof another session's hooks from a
+  process it starts outside its pane. A process that escapes its pane (`tmux new -d`, `systemd-run --user`, cron)
+  counts as `local`, not as its session, so that session's own deny rules don't bind it (grants.json's top-level ones
+  do). The older CLI verbs `grovy new/kill/resume/forget` act on tmux and sessions.json directly and skip grants
+  (they become commands in phase 7), and `grovy new` run inside a `--strict` session starts an unrestricted one. These
+  rules stop accidents and prompt injection going through grovy's commands, not code running as you (Claude Code's
+  own permission prompts are that boundary). A container that mounts only the session's own socket (tups, later)
+  enforces them.
 * **Transports.** HTTP: `GET /api/cmd` (every command and domain type, with schemas), `GET /api/cmd/NAME`,
   `POST /api/cmd/NAME` (body = the arguments; `{"result": ...}`), `GET /api/cmd-complete?type=&prefix=`. Socket:
   `{"type": "cmd", "name", "args", "session", "cwd"}` → `{"result"}` or `{"error"}`. Page: `grovy.call(name, args)`
@@ -1582,9 +1660,11 @@ the transports, and a first slice of commands. The older routes and CLI verbs st
   grovyd down, only grovy's own nouns (`cmdcli.CORE_NOUNS`) say grovyd isn't reachable; any other word (a typo, an
   older subcommand's operation, a plugin's noun) gets argparse's usage error.
 
-**Limitations (phase 1).** No grants, identities or twig yet; commands only on this machine; the
-older routes and CLI verbs are not yet aliases of the commands (they call the same Store methods); `page.new` over
-HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
+**Limitations (phases 1–3).** No twig yet; commands only on this machine; the older routes and CLI verbs are not yet
+aliases of the commands (they call the same Store methods); `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the
+socket takes up to the page limit. Plugin routes (`grovy x`) and live cards aren't commands yet, so grants can't name
+them. An ask's consent isn't yet bound to the versions shown (the versions exist now, see "Objects": wiring them into
+asks is the next step). No UI for grants yet (the file, or `grovy new` flags); the New session sheet gives none.
 
 ### Objects: watches, streams, promises (phase 3)
 

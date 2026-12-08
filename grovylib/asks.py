@@ -1,0 +1,122 @@
+"""Asks: a command call a grant marked `ask`, held until the user decides on the phone (docs/commands.md, "Authority").
+
+The answer covers that one call only, is checked against the grants again before the call runs (registry._clear),
+and never outlives the daemon: asks live in memory only, and the ones still waiting are refused when grovyd stops.
+The caller waits as long as it said it would (its own timeout, at most PERMISSION_TIMEOUT); a caller that hangs up
+takes its ask with it.
+"""
+import json
+import select
+import socket
+import threading
+import uuid
+
+from . import core
+
+KEEP = 3600   # seconds a decided ask stays listed (as decided), for the phone to see what became of it
+MAX_PENDING = 5      # asks waiting at once per caller; more are refused, without bothering the phone
+NOTIFY_GAP = 30      # seconds between push notifications for one caller's asks (the sheet still shows each)
+
+
+def _public(a):
+    return {k: v for k, v in a.items() if not k.startswith("_")}
+
+
+class Asks:
+    def ask_open(self, caller, name, args, resources, why=""):
+        """Hold one call for the user's decision. Returns the ask (pass it to ask_wait), or None when this caller
+        already has MAX_PENDING waiting."""
+        wait = caller.wait if isinstance(caller.wait, (int, float)) and caller.wait > 0 else 30.0
+        wait = min(float(wait), float(core.PERMISSION_TIMEOUT))
+        try:
+            shown = json.loads(json.dumps(args))
+        except (TypeError, ValueError):
+            shown = {}
+        a = {"id": uuid.uuid4().hex, "session": caller.session, "who": caller.describe(), "command": name,
+             "args": core.clip(shown), "resources": [[t, v] for t, v in resources], "why": str(why)[:500],
+             "created": core.now(), "expires": core.now() + wait, "status": "pending",
+             "_ev": threading.Event(), "_conn": caller.conn,
+             # whose bucket (cap, pushes): the identified principal, never what a local caller claims to be
+             "_key": (caller.principal, caller.session)}
+        with self.lock:
+            for k in [k for k, x in self.grant_asks.items()
+                      if x["status"] != "pending" and core.now() - x["created"] > KEEP]:
+                del self.grant_asks[k]
+            if sum(x["status"] == "pending" and x["_key"] == a["_key"] for x in self.grant_asks.values()) >= MAX_PENDING:
+                return None
+            self.grant_asks[a["id"]] = a
+            push = core.now() - self.ask_pushed.get(a["_key"], 0) >= NOTIFY_GAP
+            if push:
+                self.ask_pushed[a["_key"]] = core.now()
+        self.publish(caller.session, ask=a["id"])
+        if push:
+            target = ", ".join(str(v) for _, v in resources)
+            self._notify(caller.session or "", "input",   # "": a caller outside any session (no session's link)
+                         f"{a['who']} asks to run {name}" + (f" ({target})" if target else ""))
+        return a
+
+    def ask_wait(self, a):
+        """Block until the user answers, the wait is over, or the caller hangs up. "allow", "deny", "timeout",
+        "gone" or "restart"."""
+        conn = a.get("_conn")
+        while not a["_ev"].wait(0.25):
+            if core.now() > a["expires"]:
+                self._ask_end(a, "timeout")
+                break
+            if conn is not None and _hung_up(conn):
+                self._ask_end(a, "gone")
+                break
+        with self.lock:
+            return {"allowed": "allow", "denied": "deny"}.get(a["status"], a["status"])
+
+    def _ask_end(self, a, status):
+        with self.lock:
+            if a["status"] != "pending":
+                return
+            a["status"], a["decided"] = status, core.now()
+            a["_ev"].set()
+        self.publish(a["session"], ask=a["id"])
+
+    def ask_answer(self, aid, decision):
+        """The user's decision on one ask. First answer wins."""
+        if decision not in ("allow", "deny"):
+            return 400, "decision: allow or deny"
+        with self.lock:
+            a = self.grant_asks.get(aid)
+            if a is None:
+                return 404, "no such request (it may have ended: grovyd restarted, or the caller gave up)"
+            if a["status"] != "pending":
+                return 409, f"already {a['status']}"
+            if core.now() > a["expires"]:
+                return 409, "too late: the caller stopped waiting"
+            a["status"], a["decided"] = ("allowed" if decision == "allow" else "denied"), core.now()
+            a["_ev"].set()
+        self.publish(a["session"], ask=aid)
+        return 200, a["status"]
+
+    def asks(self, pending_only=True):
+        with self.lock:
+            return [_public(a) for a in sorted(self.grant_asks.values(), key=lambda x: x["created"])
+                    if not pending_only or a["status"] == "pending"]
+
+    def refuse_asks(self, status="restart"):
+        """grovyd is stopping: every ask still waiting is refused (consent never survives a restart)."""
+        with self.lock:
+            open_ = [a for a in self.grant_asks.values() if a["status"] == "pending"]
+            for a in open_:
+                a["status"], a["decided"] = status, core.now()
+                a["_ev"].set()
+        for a in open_:
+            self.publish(a["session"], ask=a["id"])
+
+
+def _hung_up(conn):
+    try:
+        r, _, _ = select.select([conn], [], [], 0)
+        if not r:
+            return False
+        return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except (OSError, ValueError):
+        return True

@@ -37,8 +37,10 @@ def registry():
     return reg if isinstance(reg, dict) else {}
 
 
-def start_session(name, cwd, extra_args=()):
-    """Create the tmux session running claude. Returns pane id. Never touches other sessions."""
+def start_session(name, cwd, extra_args=(), grants=None):
+    """Create the tmux session running claude. Returns pane id. Never touches other sessions. `grants`: this
+    session's own rules ({"allow", "ask", "deny", "defaults"}, grovylib/grants.py), kept for its resumes; None keeps
+    what it had."""
     if not core.valid_name(name):
         raise ValueError(f"invalid session name {name!r} (use letters, digits, - and _, max 32)")
     cwd = os.path.realpath(os.path.expanduser(cwd))
@@ -58,6 +60,9 @@ def start_session(name, cwd, extra_args=()):
     # Multiple trailing args => tmux execs them directly, no shell, so paths/names are never interpolated.
     r = tmuxctl.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxctl.tmux_name(name), "-c", cwd,
                      "-x", "200", "-y", "50", "-e", f"GROVY_SESSION={name}",
+                     # its own socket (the daemon opens it at the next reconcile, see the refresh below; until then
+                     # the client falls back to the shared one, where its process still identifies it)
+                     *(["-e", f"GROVY_SOCK={core.session_sock_path(name)}"] if core.session_sock_path(name) else []),
                      "-e", f"GROVY_STATE_DIR={core.state_dir()}",
                      "-e", f"GROVY_PERMISSION_TIMEOUT={core.PERMISSION_TIMEOUT}",
                      "-e", f"PYTHONPATH={claude.session_pythonpath()}",
@@ -87,6 +92,9 @@ def start_session(name, cwd, extra_args=()):
                      "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
                      "config": claude.session_fingerprint(name),
                      "args": args if args or "args" not in prev else prev["args"]}
+        g = grants if grants is not None else prev.get("grants")
+        if g:
+            reg[name]["grants"] = g
     client.notify_daemon({"type": "refresh"})
     return pane
 
@@ -142,6 +150,8 @@ def rename_session(old, new):
             tmuxctl.tmux("rename-session", "-t", "=" + tmuxctl.tmux_name(old), tmuxctl.tmux_name(new))
             tmuxctl.tmux("set-option", "-t", "=" + tmuxctl.tmux_name(new) + ":", "@grovy", new)
             tmuxctl.tmux("set-environment", "-t", "=" + tmuxctl.tmux_name(new), "GROVY_SESSION", new)
+            if core.session_sock_path(new):
+                tmuxctl.tmux("set-environment", "-t", "=" + tmuxctl.tmux_name(new), "GROVY_SOCK", core.session_sock_path(new))
         entry = reg.pop(old)
         entry["name"] = new
         entry["aliases"] = sorted((set(entry.get("aliases") or []) | {old}) - {new})

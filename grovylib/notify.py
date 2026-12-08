@@ -20,7 +20,9 @@ class Notifier:
         if core.now() - self.last.get(key, 0) < self.min_gap:
             return
         self.last[key] = core.now()
-        msg = f"[{name}] {text}" + (f"\n{self.url}#/s/{name}" if self.url else "")
+        name = name or ""   # "": grovy-wide (an ask from a caller outside any session)
+        msg = (f"[{name}] {text}" if name else str(text)) + (f"\n{self.url}" + (f"#/s/{name}" if name else "")
+                                                              if self.url else "")
         threading.Thread(target=self._run, args=(msg, kind, name), daemon=True).start()
 
     def _run(self, msg, kind, name):

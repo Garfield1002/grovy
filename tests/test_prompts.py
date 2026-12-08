@@ -449,7 +449,7 @@ class TestSteering(StoreCase):
         replies = []
         def ask(payload):
             h = grovyd.SockHandler.__new__(grovyd.SockHandler)
-            h.server = type("S", (), {"store": self.store})()
+            h.server = type("S", (), {"store": self.store, "session_name": "a"})()   # a's own socket
             h.rfile = io.BytesIO(json.dumps({"type": "hook", "session": "a", "event": payload,
                                              "want_steer": True}).encode() + b"\n")
             h.wfile = io.BytesIO()

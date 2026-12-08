@@ -5,7 +5,8 @@ import os
 import threading
 from collections import deque
 
-from . import core, corecmds, manage, objects, perms, projects, sessions, states, tasks, tmuxctl
+from . import core, corecmds, identity, manage, objects, perms, projects, sessions, states, tasks, tmuxctl
+from .asks import Asks
 from .tasks import Tasks
 from .perms import Permissions
 from .prompts import Prompts
@@ -60,7 +61,7 @@ def _owner(r):
 
 
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
-            Steps, SideQueries):
+            Steps, SideQueries, Asks):
     def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=tmuxctl.paste_prompt, notifier=None,
                  key=tmuxctl.send_key, lifecycle=None, oom=None, side_run=sidequery.run,
                  resubmit=tmuxctl.resubmit):
@@ -95,6 +96,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.peers = None       # peers.Peers in grovyd: other machines' sessions (empty without peers.json)
         self.registry = corecmds.new_registry()   # every command grovy offers (registry.py, docs/commands.md)
         self.objects = objects.Objects(self, os.path.join(sdir, "objects"))   # watches, streams, promises (objects.py)
+        self.grant_asks = {}    # id -> a call held for the user's OK (asks.py): in memory only, never across a restart
+        self.ask_pushed = {}    # (principal, session) -> when an ask of theirs last sent a push (asks.NOTIFY_GAP)
+        self.panes = identity.Panes(sdir)   # which session a process on the shared socket belongs to (identity.py)
+        self.socks = None       # grovyd's per-session sockets (grovyd.SessionSocks): sync(names) after reconcile
         self.issues_path = os.path.join(sdir, "issues.json")
         self.issues = {}        # session name -> {root, base, branch, worktree, created} (issues.py)
         self.issue_lock = threading.Lock()
@@ -223,11 +228,11 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s["injecting"] = None   # a state change means this is no longer the prompt-delivery we set; try_deliver re-sets it
         s["last_event"] = core.now()
 
-    def publish(self, name=None):
+    def publish(self, name=None, **extra):
         # Watches over read commands depending on what changed are recomputed (objects.py): a session's change can
         # show in its pages' list too (a rename moves them), so "page" goes with it. None: anything may have changed.
         self.objects.invalidate(*(("*",) if name is None else ("session", "session:" + name, "page")))
-        msg = json.dumps({"session": name, "ts": core.now()})
+        msg = json.dumps({"session": name, "ts": core.now(), **extra})
         for q in list(self.subscribers):
             q.append(msg)
             q.wake.set()

@@ -116,6 +116,55 @@ def sock_path():
     return os.path.join(rt, "grovy-" + hashlib.sha256(state_dir().encode()).hexdigest()[:12] + ".sock")
 
 
+def session_sock_dir():
+    """Where the daemon puts each session's own socket (DESIGN.md, "Commands"): $STATE/s, or, when a session's
+    socket there would be too long for AF_UNIX (~100 bytes), a folder in the private $XDG_RUNTIME_DIR named after the
+    state dir. None when neither fits: then there are no session sockets (everything uses the shared one). Never a
+    folder anyone else could have made first, such as one in /tmp."""
+    for d in [os.path.join(state_dir(), "s")] + ([os.path.join(
+            os.environ["XDG_RUNTIME_DIR"], "grovy-" + hashlib.sha256(state_dir().encode()).hexdigest()[:12] + "-s")]
+            if os.environ.get("XDG_RUNTIME_DIR", "").startswith("/") else []):
+        if len(os.path.join(d, "x" * 32 + ".sock").encode()) < 100:
+            return d
+    return None
+
+
+def private_dir_ok(d):
+    """Whether `d` is a real folder (not a symlink) owned by us with mode 0700: one nobody else could have planted
+    sockets in."""
+    import stat
+    try:
+        st = os.lstat(d)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700
+
+
+def session_sock_path(name):
+    """A session's own socket (None: no session sockets here). Connections on it are that session (renamed: its old
+    names keep theirs)."""
+    d = session_sock_dir()
+    return os.path.join(d, name + ".sock") if d else None
+
+
+def client_sock_path():
+    """The socket a client in this environment talks to: its session's own if it is in one of this state dir's
+    sessions (GROVY_SOCK, set when the session started; for a session started before that, the socket of the
+    GROVY_SESSION it runs in, if the daemon has opened one), else the shared one. Only in a private folder of ours.
+    This is only which door to knock on: who is calling is decided by the daemon, from the socket (and on the shared
+    one, from the process; never the user there)."""
+    d = session_sock_dir()
+    p = os.environ.get("GROVY_SOCK")
+    if d and p and os.path.dirname(p) == d:
+        return p if private_dir_ok(d) else sock_path()
+    name = env("SESSION")
+    if d and valid_name(name) and not p:
+        p = os.path.join(d, name + ".sock")
+        if os.path.exists(p) and private_dir_ok(d):
+            return p
+    return sock_path()
+
+
 def die(msg, code=1):
     from . import tui   # only when it's needed: hooks import this module
     print(tui.paint("grovy:", "red", "bold", stream=sys.stderr) + f" {msg}", file=sys.stderr)

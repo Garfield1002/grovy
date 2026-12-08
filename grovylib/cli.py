@@ -134,10 +134,58 @@ def cmd_ls(a):
     return 0
 
 
+def take_grant_flags(a, argv):
+    """`grovy new NAME PATH --ask RULE ...`: argparse hands everything after PATH to claude, so grovy's own grant
+    flags written there are taken back out here, up to the first `--` of the command line as typed (`argv`: argparse
+    drops a `--` right after PATH). After `--` everything is claude's; write claude's own arguments there, so one
+    whose value happens to be "--deny" stays claude's."""
+    for k in ("allow", "ask", "deny"):   # our own lists: argparse's append shares its default between parses
+        setattr(a, k, list(getattr(a, k, None) or []))
+    rest = list(a.claude_args)
+    theirs = len(argv) - argv.index("--") - 1 if "--" in argv else 0   # typed after the first `--`: claude's
+    mine, tail = rest[:len(rest) - theirs], rest[len(rest) - theirs:]
+    out, i = [], 0
+    while i < len(mine):
+        x = mine[i]
+        if x == "--":
+            out += mine[i:]
+            break
+        k, eq, v = x.partition("=")
+        if k in ("--allow", "--ask", "--deny"):
+            if not eq:
+                if i + 1 >= len(mine) or mine[i + 1] == "--":
+                    core.die(f"{k} needs a rule, e.g. {k} 'session.stop(self)'")
+                v, i = mine[i + 1], i + 1
+            getattr(a, k[2:]).append(v)
+        elif x == "--strict":
+            a.strict = True
+        else:
+            out.append(x)
+        i += 1
+    a.claude_args = out + tail
+
+
+def new_grants(a):
+    """--allow/--ask/--deny/--strict as a session's own grants, checked now; None when none was given."""
+    from . import grants
+    g = {k: getattr(a, k, None) or [] for k in ("allow", "ask", "deny")}
+    g = {k: v for k, v in g.items() if v}
+    if getattr(a, "strict", False):
+        g["defaults"] = False
+    if not g:
+        return None
+    try:
+        grants.parse(g, "grants")
+    except grants.GrantsError as e:
+        core.die(str(e))
+    return g
+
+
 def cmd_new(a):
+    g = new_grants(a)
     try:
         extra = [x for x in a.claude_args if x != "--"][:20]
-        sessions.start_session(a.name, a.path, extra)
+        sessions.start_session(a.name, a.path, extra, grants=g)
         sessions.check_started(a.name, a.path, extra)
     except (ValueError, RuntimeError) as e:
         core.die(str(e))
@@ -389,6 +437,11 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("new", help="start Claude Code in a new tmux session")
     s.add_argument("name"), s.add_argument("path")
+    for kind in ("allow", "ask", "deny"):   # this session's own grants (grovylib/grants.py), kept for its resumes
+        s.add_argument("--" + kind, action="append", default=[], metavar="RULE",
+                       help=f"{kind} grovy commands for this session, e.g. 'session.stop(self)' (repeatable)")
+    s.add_argument("--strict", action="store_true",
+                   help="grovy commands not allowed by a rule are denied (default: all but what you deny or ask)")
     s.add_argument("claude_args", nargs=argparse.REMAINDER, help="extra claude arguments, after --")
     s.set_defaults(fn=cmd_new)
     s = sub.add_parser("ls", help="list sessions (a trunk's grafts' or a graft's trunk's too; `ls MACHINE` for one "
@@ -496,6 +549,8 @@ def main(argv=None):
     if code is not None:
         return code
     a = parser.parse_args(argv)
+    if a.cmd == "new":
+        take_grant_flags(a, argv)
     if a.cmd in remote.COMMANDS and remote.split(getattr(a, "name", None))[0]:
         return remote.run(a)   # MACHINE:NAME: another machine's session
     if a.cmd in remote.COMMANDS and a.cmd != "new" and not here(a.name):

@@ -16,6 +16,8 @@
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the
                                         conversation sits beside, rather than a modal; near-full-height on a phone)
+     grovy.sheetOpen                    whether a sheet is open right now (yours or grovy's): don't replace one the
+                                        user is reading or about to tap
      grovy.picker({items, title, …})    a searchable, sortable list for picking one item, to drop in a sheet;
                                         returns the node. title(x) is the main line, sub(x) the dimmed one (both
                                         strings); recent(x) a number (bigger = newer) adds a Recent ⇄ A–Z toggle
@@ -67,6 +69,8 @@
      grovy.on("route", session)         another session (or the home screen) was opened
      grovy.on("send", text)             return new text to send instead, or false to keep it from being sent
                                         (answer at once: an async hook stops the send)
+     grovy.on("event", m)               every live-update message from grovyd, as it arrives: {session, ts} (session
+                                        null for grovy-wide changes), plus `ask` (an id) when a call waits for your OK
      grovy.extension(name, setup, {about})   a named extension: setup(grovy) runs at start-up; about is its
                                         line in ⚙ → Extensions, where it can be switched off
      grovy.disable(name)                turn off a built-in extension, e.g. grovy.disable("context-bar") (or switch

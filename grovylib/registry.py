@@ -12,16 +12,17 @@ frontends only format what a command returns; they never own its logic.
 value or raises CmdError. Domain types (`{"$ref": "grovy:session"}`) resolve and validate references to things
 grovy knows, so every command checks a session name the same way, and later route `pc:` names and scope grants.
 
-Phase 1 (this file): no grants yet. What a caller may do is only "user_only commands need the user", and the only
-callers that count as the user are HTTP requests with the login cookie: a socket caller can't be told apart from a
-session's Bash until sessions get sockets of their own (phase 2), so it never counts as the user.
+Who may call what (phase 2): the transport works out the Caller from the credential (HTTP login cookie: the user; a
+session's own socket: that session; the shared socket: grovylib/identity.py), and `decide()` applies the grants
+(grovylib/grants.py): the user may run everything; anyone else nothing user_only or in grants.NEVER, and the rest as
+the grants say. An "ask" holds the call while the user decides on the phone (Store.ask_open, grovylib/asks.py).
 """
 import difflib
 import json
 import re
 import threading
 
-from . import schema
+from . import grants, schema
 
 NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31}){1,3}")
 # The approved verbs (docs/commands.md, "Naming"): a core command with another verb fails a test; a plugin's loads
@@ -68,12 +69,16 @@ def unwrap(code, res):
 
 
 class Caller:
-    """Who is calling. `principal` is "user" or "session" (and later "plugin:NAME", "peer:NAME"); `session` the
-    session the call came from, if any (what `self` means); `cwd` where a CLI call ran. Worked out by the
-    transport from what the caller presented, never from what it claims."""
+    """Who is calling. `principal` is "user", "session" (`session` says which), or "local" (a process on the shared
+    socket that is surely not the user but can't be tied to a session; later "plugin:NAME", "peer:NAME"). Worked
+    out by the transport from what the caller presented, never from what it claims. `claimed` is a session name
+    the caller gave about itself (GROVY_SESSION on the shared socket): only what `self` means for a caller
+    with no session of its own, never who it is (grants never read it). `cwd` where a CLI call ran; `via` the
+    transport; `wait` how long (s) the caller can wait for an ask, `conn` its socket (to notice it leaving)."""
 
-    def __init__(self, principal, session=None, cwd=None):
+    def __init__(self, principal, session=None, cwd=None, claimed=None, via=None, note=None, wait=None, conn=None):
         self.principal, self.session, self.cwd = principal, session, cwd
+        self.claimed, self.via, self.note, self.wait, self.conn = claimed, via, note, wait, conn
 
     @classmethod
     def user(cls):
@@ -82,6 +87,19 @@ class Caller:
     @property
     def is_user(self):
         return self.principal == "user"
+
+    @property
+    def self_name(self):
+        """What `self` names: the caller's session, else (an unidentified caller) the session it says it is in."""
+        return self.session or (self.claimed if self.principal == "local" else None)
+
+    def describe(self):
+        """For the phone: who is asking."""
+        if self.principal == "session":
+            return f"session {self.session}"
+        if self.principal == "local":
+            return "a program on this computer" + (f" (it says it is in session {self.claimed})" if self.claimed else "")
+        return self.principal
 
 
 class Call:
@@ -137,10 +155,25 @@ class DomainType:
     the canonical value or raising CmdError (not_found for a name that doesn't exist). complete(prefix, call)
     lists candidates for pickers and tab completion."""
 
-    def __init__(self, name, schema_=None, resolve=None, complete=None, doc=""):
+    def __init__(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None):
         self.name, self.doc = name, doc
         self.schema = schema_ or {"type": "string"}
         self.resolve, self.complete = resolve, complete
+        # grant_names(value, call) -> the strings a grant rule's resource may match (default: the canonical value)
+        self.grant_names = grant_names
+
+
+def _own_grants(session):
+    """(a session's own grants from sessions.json or None, [its name and the old names it had]): grants.json
+    sections under an old name keep applying after a rename."""
+    from . import sessions   # here: the registry is imported by the hook chain's modules' tests, not by hooks
+    try:
+        reg = sessions.registry()
+        name = sessions.canonical_name(reg, session)
+        e = reg.get(name) or {}
+    except (OSError, ValueError):
+        return {"defaults": False}, [session]   # can't tell: nothing beyond what the other sources allow
+    return e.get("grants"), [name, session] + [a for a in (e.get("aliases") or []) if isinstance(a, str)]
 
 
 class Registry:
@@ -173,7 +206,7 @@ class Registry:
             self.commands[name] = cmd
         return cmd
 
-    def type(self, name, schema_=None, resolve=None, complete=None, doc=""):
+    def type(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None):
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*", name):
             raise ValueError(f"domain type {name!r}: owner:name, e.g. grovy:session")
         if schema_ is not None:
@@ -181,18 +214,88 @@ class Registry:
         with self.lock:
             if name in self.types:
                 raise ValueError(f"{name}: already defined")
-            self.types[name] = DomainType(name, schema_, resolve, complete, doc)
+            self.types[name] = DomainType(name, schema_, resolve, complete, doc, grant_names)
 
     def get(self, name):
         with self.lock:
             return self.commands.get(name)
 
-    # ------------------------------------------------------------ authorization (phase 2 fills this in)
-    def authorize(self, store, caller, name, resources):
-        """Whether `caller` may run command `name` on `resources` (a list of (domain type, canonical value) pairs,
-        from the call's domain-type arguments): "allow", "ask" or "deny". The one place grants are decided, for calls
-        and (phase 3) for a handle's origin on every access. Phase 1: only user_only matters, checked in call()."""
-        return "allow"
+    # ------------------------------------------------------------ authorization
+    def decide(self, store, caller, name, resources, call=None):
+        """(decision, why): whether `caller` may run command `name` on `resources` (a list of (domain type,
+        canonical value) pairs, from the call's domain-type arguments): "allow", "ask" or "deny"."""
+        if caller.is_user:
+            return "allow", "you"
+        cmd = self.get(name)
+        if (cmd is not None and cmd.user_only) or name in grants.NEVER:
+            return "deny", f"{name} is yours alone: it can only be run from the phone"
+        own, names = None, [caller.session] if caller.principal == "session" and caller.session else []
+        if names and store is not None:
+            own, names = _own_grants(caller.session)
+        try:
+            sets = grants.sources(caller, own, names)
+        except grants.GrantsError as e:
+            return "deny", f"the grants can't be read, so nothing is allowed until they are fixed: {e}"
+        named = []
+        for ref, value in resources:
+            t = self.types.get(ref)
+            names = [value]
+            if t is not None and t.grant_names is not None and call is not None:
+                try:
+                    names = [value] + [x for x in t.grant_names(value, call) if isinstance(x, str)]
+                except Exception:
+                    names = [value]
+            named.append((ref, names))
+        return grants.decide(sets, name, named, caller)
+
+    def authorize(self, store, caller, name, resources, call=None):
+        """"allow", "ask" or "deny" (see decide). The one place grants are decided, for calls and (phase 3) for a
+        handle's origin on every access."""
+        return self.decide(store, caller, name, resources, call)[0]
+
+    def _clear(self, store, caller, name, resources, call, args, ask=True):
+        """Raise unless `caller` may run this call now: deny refuses, ask holds it until the user decides on the
+        phone (that one call only), and an approval is checked against the grants again before it runs. ask=False
+        (an older socket message, whose client waits a second or two): an ask refuses at once instead."""
+        decision, why = self.decide(store, caller, name, resources, call)
+        if decision == "allow":
+            return
+        if decision == "deny":
+            raise CmdError("denied", f"{name}: not allowed for {caller.describe()} ({why})")
+        if not ask or store is None or not hasattr(store, "ask_open"):
+            raise CmdError("denied", f"{name}: needs your OK on the phone ({why}), which this older form can't wait "
+                                     f"for: use the command (grovy call {name} ..., or grovy.call) instead")
+        # TODO(phase 3): bind the consent to the versions of the resources the phone showed (if_version), and
+        # answer `conflict` (asking again) when one changed before the call runs.
+        a = store.ask_open(caller, name, args, resources, why)
+        if a is None:
+            raise CmdError("denied", f"{name}: needs your OK on the phone, but too many of this caller's calls are "
+                                     "already waiting for it")
+        answer = store.ask_wait(a)
+        if answer != "allow":
+            raise CmdError("denied", {"deny": f"{name}: you said no on the phone",
+                                      "gone": f"{name}: the caller stopped waiting before you answered",
+                                      "restart": f"{name}: grovyd stopped before you answered"}.get(
+                answer, f"{name}: not answered on the phone in time (it asked for your OK; wait longer with "
+                        "--timeout, or timeout= in grovy.call)"))
+        decision, why = self.decide(store, caller, name, resources, call)
+        if decision == "deny":
+            raise CmdError("denied", f"{name}: the grants changed while you were asked: not allowed now ({why})")
+
+    def gate(self, store, caller, name, args, ask=False):
+        """Grants for an older socket message that does what command `name` does (docs/commands.md: legacy paths
+        are not a bypass): resolve and check `args` exactly as `name` would, then the grants. Raises CmdError: the
+        command's own error for arguments it would refuse (the older handler never runs on them), denied when the
+        grants say no (and, with ask=False, when they say ask)."""
+        if caller.is_user:
+            return
+        cmd = self.get(name)
+        if cmd is None:
+            raise CmdError("denied", f"{name}: unknown command")
+        if (cmd.user_only or name in grants.NEVER):
+            raise CmdError("denied", f"{name} is yours alone: it can only be run from the phone")
+        c, resources = self._prepare(store, cmd, {} if args is None else args, caller)
+        self._clear(store, caller, name, resources, c, c.args, ask=ask)
 
     def names(self):
         with self.lock:
@@ -211,10 +314,30 @@ class Registry:
             raise CmdError("not_found", f"no command {name!r}" + (": did you mean " + ", ".join(near) + "?"
                                                                   if near else " (grovy help lists them)"),
                            {"near": near} if near else None)
-        if cmd.user_only and not caller.is_user:
+        if (cmd.user_only or name in grants.NEVER) and not caller.is_user:
             raise CmdError("denied", f"{name} is yours alone: it can only be run from the phone")
         if args is None:
             args = {}
+        c, resources = self._prepare(store, cmd, args, caller)
+        c.resources = list(resources)   # what a handle the command makes records as its origin (objects.py)
+        if info is not None:
+            info["args"], info["resources"] = c.args, list(resources)
+        self._clear(store, caller, name, resources, c, c.args)
+        try:
+            res = cmd.fn(c)
+        except CmdError:
+            raise
+        except Exception as e:   # a bug in a command is a failure of that call, never of the transport
+            raise CmdError("failed", f"{name} failed: {type(e).__name__}: {e}")
+        try:
+            json.dumps(res, sort_keys=True)   # (keys that can't be sorted together, 1 and "1", aren't JSON objects)
+        except (TypeError, ValueError):
+            raise CmdError("failed", f"{name} returned something that isn't JSON")
+        return res
+
+    def _prepare(self, store, cmd, args, caller):
+        """Validate `args` for `cmd`: (Call with the arguments filled in, [(domain type, canonical value)])."""
+        name = cmd.name
         if not isinstance(args, dict):
             raise CmdError("invalid", f"{name}: arguments are one JSON object of named fields",
                            {"args": cmd.args})
@@ -243,23 +366,7 @@ class Registry:
             if e.schema is not None:
                 data["expected"] = e.schema
             raise CmdError("invalid", f"{name}: {e}", data)
-        c.resources = list(resources)   # what a handle the command makes records as its origin (objects.py)
-        if info is not None:
-            info["args"], info["resources"] = c.args, list(resources)
-        decision = self.authorize(store, caller, name, resources)
-        if decision != "allow":   # phase 2 turns "ask" into a question on the phone
-            raise CmdError("denied", f"{name}: not allowed for this caller" + (" without asking" if decision == "ask" else ""))
-        try:
-            res = cmd.fn(c)
-        except CmdError:
-            raise
-        except Exception as e:   # a bug in a command is a failure of that call, never of the transport
-            raise CmdError("failed", f"{name} failed: {type(e).__name__}: {e}")
-        try:
-            json.dumps(res, sort_keys=True)   # (keys that can't be sorted together, 1 and "1", aren't JSON objects)
-        except (TypeError, ValueError):
-            raise CmdError("failed", f"{name} returned something that isn't JSON")
-        return res
+        return c, resources
 
     def describe(self, name=None):
         if name is None:

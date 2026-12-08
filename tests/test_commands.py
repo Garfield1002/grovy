@@ -1,6 +1,7 @@
 """Commands (docs/commands.md, phase 1): the schema subset, the registry and dispatcher, grovy's first commands, and
 the transports (HTTP, the socket, the CLI, grovy.call in Python and the page)."""
 from _base import *  # noqa: F401,F403
+import inspect
 from grovylib import cmdcli, cmdclient, corecmds, registry, schema
 
 
@@ -167,11 +168,12 @@ class TestReviewFixes(unittest.TestCase):
 
 class TestReviewFixesStore(StoreCase):
     def test_the_socket_gets_no_more_than_the_older_socket_gave(self):
-        """GROVY_SESSION is the caller's own claim: no socket caller, whatever it says it is, sees a session's events,
-        pending permissions or queued prompts (only the summary the older `status` message gave)."""
+        """Another session, or a caller that can't be tied to one (whatever it claims), sees no session's events,
+        pending permissions or queued prompts (only the summary the older `status` message gave). Phase 2: the
+        session itself, on its own socket, gets the full view (tests/test_grants.py)."""
         self.store.ingest("b", ev("UserPromptSubmit", prompt="delivered secret"))
         self.store.enqueue("b", "queued secret")
-        for caller in (registry.Caller("session", "a"), registry.Caller("session", "b"), registry.Caller("local")):
+        for caller in (registry.Caller("session", "a"), registry.Caller("local", claimed="b"), registry.Caller("local")):
             got = self.store.registry.call(self.store, "session.get", {"session": "b"}, caller)
             older = {x["name"]: x for x in self.store.list_sessions()}["b"]   # what `status` has always sent
             self.assertEqual(set(got), {"session", "now", "pages", "limited"})
@@ -264,14 +266,15 @@ class TestCoreCommands(StoreCase):
 
     def test_core_names_use_approved_verbs(self):
         nouns = {"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
-                 "theme", "model", "rule", "stream", "grovy", "command"}
+                 "theme", "model", "rule", "stream", "grovy", "command", "ask"}
         for name in self.store.registry.names():
             noun, verb = name.split(".", 1)[0], name.rsplit(".", 1)[1]
             self.assertIn(verb, registry.VERBS, name)
             self.assertIn(noun, nouns, name)
             c = self.store.registry.get(name)
             self.assertTrue(c.doc, name)
-            self.assertFalse(c.user_only, f"{name}: nothing user-only before sessions have their own sockets")
+            # user-only: answering what only you may answer (a session never answers its own ask)
+            self.assertEqual(c.user_only, noun == "ask", name)
 
     def test_session_list_and_get(self):
         self.assertEqual(sorted(s["name"] for s in self.call("session.list")), ["a", "b"])
@@ -473,6 +476,9 @@ class TestCommandHttp(unittest.TestCase):
 
     def test_the_phone_is_the_user(self):
         self.assertEqual(self.req("/api/cmd/test.answer", {}), (200, {"result": "mine"}))
+        self.assertEqual(self.req("/api/cmd/ask.list", {}), (200, {"result": []}))   # phase 2: the asks are yours
+        code, j = self.req("/api/cmd/ask.answer", {"ask": "nope", "decision": "allow"})
+        self.assertEqual((code, j["error"]["code"]), (404, "not_found"))
 
     def test_describe(self):
         code, j = self.req("/api/cmd")
@@ -565,14 +571,30 @@ class TestCommandSocket(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", script], env=self.env, capture_output=True, text=True, timeout=20)
         self.assertEqual(r.stdout.strip(), "['a']", r.stderr)
 
-    def test_the_socket_is_never_the_user(self):
-        """A session's Bash and your terminal can't be told apart on the shared socket yet: neither is the user."""
-        r = self.cli("call", "test.answer")
-        self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (4, "denied"))
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "grovy.py"), "call", "test.answer"],
-                           env={k: v for k, v in self.env.items() if k != "GROVY_SESSION"},
-                           capture_output=True, text=True, timeout=20)
-        self.assertEqual(r.returncode, 4)
+    def test_the_shared_socket_is_never_the_user(self):
+        """Phase 2: whatever its environment, nothing on the shared socket is the user (the phone is)."""
+        for env in (self.env, {k: v for k, v in self.env.items() if k != "GROVY_SESSION"}):
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "grovy.py"), "call", "test.answer"],
+                               env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (4, "denied"))
+
+    def test_a_watch_is_who_the_socket_says_not_what_the_message_claims(self):
+        """Merging phases 2 and 3: a static SockHandler._caller(msg) (phase 3's) shadowed phase 2's _caller(store),
+        so watches (and every message) took the claimed session as identity. A caller on the shared socket outside
+        every pane, claiming session a, is `local`: its watch of session a gets the limited view, never a's own."""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
+            s.connect(core.sock_path())
+        try:
+            s.sendall(json.dumps({"type": "watch", "cmd": "session.get", "args": {"session": "a"},
+                                  "session": "a"}).encode() + b"\n")
+            first = json.loads(s.makefile().readline())
+        finally:
+            s.close()
+        self.assertTrue(first["result"]["limited"], first)
+        self.assertNotIn("events", first["result"])
+        self.assertFalse(isinstance(inspect.getattr_static(grovyd.SockHandler, "_caller"), staticmethod))
 
 
 class TestPageCall(unittest.TestCase):

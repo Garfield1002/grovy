@@ -1,7 +1,8 @@
 # Everything is a command: design
 
-Status: **design agreed** (grill of 2026-12-08); **phase 1 implemented** (see `DESIGN.md` → "Commands"); **phase 3
-(objects) implemented** except the migrations of live cards and downloads (see `DESIGN.md` → "Objects"). Each phase moves its part into `DESIGN.md` as it
+Status: **design agreed** (grill of 2026-12-08); **phases 1, 2 and 3 implemented** (see `DESIGN.md` → "Commands" and
+"Objects"; phase 2 without the tups part, which lives on its own branch; consent bound to versions and the live-card and
+download migrations still to do). Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
 ## Why
@@ -120,8 +121,9 @@ covers everything that is persisted or shared: schemas, plugin contracts, persis
 
 ## 2. Authority
 
-* **Principals**, identified by the credential presented, never by what they claim: `user` (phone/browser cookie,
-  or the main socket from outside any grovy pane), `session:<id>` (**its own socket**, `$STATE/s/<id>.sock`; the
+* **Principals**, identified by the credential presented, never by what they claim: `user` (phone/browser cookie
+  only; decided in phase 2: the main socket is never the user, since a session's command easily runs outside every
+  pane via `tmux new -d`, `systemd-run` or cron; there it is the session found by pane ancestry, else `local`), `session:<id>` (**its own socket**, `$STATE/s/<id>.sock`; the
   session's hooks move to it too, so a session can no longer send hook events for another), `plugin:<name>`
   (in-process), `peer:<name>`. Sessions started before per-session sockets are recognised on the shared socket by
   `SO_PEERCRED` + pane ancestry, **never as `user`**, until ⋯ → Update session.

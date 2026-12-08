@@ -111,15 +111,17 @@ class TestWatch(StoreCase):
 
     def test_sharing_never_crosses_principals_unless_caller_independent(self):
         o = self.store.objects
+        B = registry.Caller("session", "b")
         subs = [o.watch_command(U, "session.get", {"session": "a"}),
                 o.watch_command(U, "session.get", {"session": "a"}),
-                o.watch_command(S, "session.get", {"session": "a"}),
+                o.watch_command(B, "session.get", {"session": "a"}),
                 o.watch_command(S, "session.get", {"session": "self"})]   # self = a, for this caller
-        self.assertEqual(len(o.derived), 2)
+        self.assertEqual(len(o.derived), 3)   # you; b looking at a; a looking at itself: never shared
         self.assertTrue(subs[0].next(1)["result"].get("events") is not None)
         self.assertTrue(subs[2].next(1)["result"]["limited"])   # each principal gets its own view
+        self.assertIsNotNone(subs[3].next(1)["result"].get("events"))   # a session sees itself in full
         subs += [o.watch_command(U, "page.list", {}), o.watch_command(S, "page.list", {})]
-        self.assertEqual(len(o.derived), 3)
+        self.assertEqual(len(o.derived), 4)
         for s in subs:
             s.close()
 
