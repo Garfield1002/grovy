@@ -470,9 +470,23 @@ def describe(store, machine, name=None):
     return dict(obj, machine=machine)
 
 
-def complete(store, type_name, prefix, machine=None):
+# Completion lists names, so a caller other than the user gets a type's candidates only where it may run the command
+# that lists them (on the hub and, as the caller the hub attests, on the peer); other types complete for the user only.
+COMPLETE_AS = {"grovy:session": "session.list", "grovy:page": "page.list"}
+
+
+def may_complete(store, caller, type_name, resources=()):
+    """Whether `caller` may have `type_name`'s candidates here: the user, or one its listing command is allowed to."""
+    if caller is None or caller.is_user:
+        return True
+    cmd = COMPLETE_AS.get(type_name)
+    return cmd is not None and store.registry.decide(store, caller, cmd, list(resources))[0] == "allow"
+
+
+def complete(store, type_name, prefix, machine=None, caller=None):
     """Candidates on another machine (machine given, or a MACHINE: prefix), MACHINE: put back on them; None when
-    this machine's own completion applies."""
+    this machine's own completion applies. A caller other than the user: only where its grants here allow the
+    listing command (COMPLETE_AS), asked of the peer as that caller (/api/peer/complete: its grants there too)."""
     ps = _peers(store)
     if not ps:
         return None
@@ -483,8 +497,15 @@ def complete(store, type_name, prefix, machine=None):
     p = ps.get(m)
     if p is None:
         return []
+    user = caller is None or caller.is_user
+    if not user and (forwarded(caller) or not may_complete(store, caller, type_name, [("grovy:machine", m)])):
+        return []
+    q = urlencode({"type": type_name, "prefix": rest})
     try:
-        code, obj = p.call("GET", "/api/cmd-complete?" + urlencode({"type": type_name, "prefix": rest}), timeout=3)
+        if user:
+            code, obj = p.call("GET", "/api/cmd-complete?" + q, timeout=3)
+        else:   # (an older peer has no such route: 404, nothing)
+            code, obj = p.call("GET", "/api/peer/complete?" + q, headers={HEADER: header_for(caller)}, timeout=3)
     except peers.PeerError:
         return []
     res = obj.get("result") if code == 200 else None
@@ -495,10 +516,11 @@ def complete(store, type_name, prefix, machine=None):
             if isinstance(x, str) and (not routed or (x != "self" and not x.startswith("self/")))]
 
 
-def listed_names(store, prefix):
-    """Other machines' session names (pc:NAME) from the lists the hub already holds (no request): for completion."""
+def listed_names(store, prefix, caller=None):
+    """Other machines' session names (pc:NAME) from the lists the hub already holds (no request): for completion, the
+    user's only (they are the user's view of those machines; anyone else gets a machine's names by asking it, pc:)."""
     ps = _peers(store)
-    if not ps:
+    if not ps or not (caller is None or caller.is_user):
         return []
     out = []
     for p in list(ps.peers.values()):

@@ -70,7 +70,7 @@ def _complete_session(prefix, call):
     with call.store.lock:
         names = sorted(call.store.sessions)
     return ["self"] * bool(call.caller.self_name and "self".startswith(prefix)) + [n for n in names if n.startswith(prefix)] \
-        + peercmds.listed_names(call.store, prefix)   # other machines' (pc:NAME), from the lists the hub holds
+        + peercmds.listed_names(call.store, prefix, call.caller)   # other machines' (pc:NAME): the user's lists
 
 
 def _complete_page(prefix, call):

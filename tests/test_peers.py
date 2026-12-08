@@ -1379,6 +1379,38 @@ class TestPeerCommands(PeerLink):
         code, d = self.get("/api/cmd-complete?type=grovy:session&prefix=&machine=pc")
         self.assertEqual(d["result"], ["pc:a"])
 
+    def test_completion_for_a_caller_is_what_it_may_list(self):
+        """Review: a peer completes for a hub caller as that caller (never as the user), only what its listing
+        command is allowed on both machines; the hub's lists of other machines' sessions are the user's."""
+        code, pg = self.peer.publish_page("a", "secret-notes", "S", "<p>x</p>")
+        self.assertEqual(code, 200)
+        seen = self.sent()
+        self.assertEqual(grovyd.complete(self.hub, "grovy:page", "pc:", S("a")), ["pc:a/secret-notes"])
+        self.assertEqual(seen[-1], ("GET", "/api/peer/complete", "hub/session:a"))
+        self.assertEqual(grovyd.complete(self.hub, "grovy:page", "pc:", USER), ["pc:a/secret-notes"])
+        for g in ({"sessions": {"b": {"deny": ["page.list"]}}},            # the hub's grants
+                  {"peers": {"hub/session:b": {"deny": ["page.list"]}}}):   # the peer's
+            write_grants(g)
+            self.assertEqual(grovyd.complete(self.hub, "grovy:page", "pc:", S("b")), [], g)
+            self.assertEqual(grovyd.complete(self.hub, "grovy:page", "", S("b"), "pc"), [], g)
+            self.assertEqual(grovyd.complete(self.hub, "grovy:page", "pc:", S("a")), ["pc:a/secret-notes"], g)
+        write_grants({"sessions": {"b": {"deny": ["session.list"]}}})
+        self.assertEqual(grovyd.complete(self.hub, "grovy:session", "pc:", S("b")), [])
+        self.assertEqual(grovyd.complete(self.hub, "grovy:session", "", S("b")), [])   # this machine's too
+        drop_grants()
+        self.assertNotIn("pc:a", self.hub.registry.complete(self.hub, "grovy:session", "", S("b")))   # not the hub's lists
+        self.assertIn("pc:a", self.hub.registry.complete(self.hub, "grovy:session", "", USER))
+        self.assertEqual(grovyd.complete(self.hub, "grovy:session", "pc:", S("b")), ["pc:a"])   # asked of pc, as b
+        self.assertEqual(grovyd.complete(self.hub, "grovy:rule", "", S("b"), "pc"), [])   # no listing command: the user's
+        self.assertEqual(grovyd.complete(self.hub, "grovy:session", "", registry.Caller("peer:hub/session:a"), "pc"), [])
+        # straight to the peer's route, as a hub caller its grants deny
+        write_grants({"peers": {"hub/session:b": {"deny": ["page.list"]}}})
+        r = urllib.request.Request(f"http://127.0.0.1:{self.phttpd.server_address[1]}/api/peer/complete?type=grovy:page"
+                                   "&prefix=", headers={"Authorization": "Bearer " + PEER_TOKEN,
+                                                        peercmds.HEADER: "hub/session:b"})
+        with urllib.request.urlopen(r, timeout=5) as f:
+            self.assertEqual(json.load(f)["result"], [])
+
 
 class TestMachineCli(unittest.TestCase):
     """`--machine pc` (grovy NOUN VERB, grovy help, grovy call) and `machine=` (grovy.call) reach the daemon."""

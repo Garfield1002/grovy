@@ -307,11 +307,14 @@ def sub_caller_is_user(caller):
 
 def complete(store, type_name, prefix, caller, machine=None):
     """Candidates for a domain type: this machine's, or (machine given, or a MACHINE: prefix) another's."""
-    got = peercmds.complete(store, type_name, prefix, machine)
+    got = peercmds.complete(store, type_name, prefix, machine, caller)
     if got is not None:
         return got
     if machine is not None:
         return []
+    if caller is not None and not caller.is_user and type_name in peercmds.COMPLETE_AS \
+            and not peercmds.may_complete(store, caller, type_name):
+        return []   # names it may not list
     return store.registry.complete(store, type_name, prefix, caller)
 
 
@@ -1104,6 +1107,14 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._sse()
         if path == "/api/watch":   # follow a watch (grovylib/objects.py)
             return self._watch_sse(url.query)
+        if path == "/api/peer/complete":   # completion a hub forwards, as the caller it attests (peercmds.complete)
+            fwd = self._forwarded()
+            if fwd is None:
+                return self._send(400, self._bad_principal())
+            qs = parse_qs(url.query)
+            t, prefix = qs.get("type", [""])[0], qs.get("prefix", [""])[0]
+            ok = peercmds.may_complete(store, fwd, t)
+            return self._send(200, {"result": store.registry.complete(store, t, prefix, fwd) if ok else []})
         if path == "/api/peer/watch":   # a watch a hub forwards, as the caller it attests (grovylib/peercmds.py)
             fwd = self._forwarded()
             if fwd is None:

@@ -1634,8 +1634,9 @@ apart while both exist.
   `grovy:page` accepts an id, `SESSION/NAME`, or a bare name inside a session (and completes as `SESSION/NAME`). A
   `pc:` value of either is another machine's: the call runs there and is resolved there (see "Commands on other
   machines"); with no such machine it is `unavailable`. Each can list candidates (`/api/cmd-complete`, socket
-  `complete`; a session's include other machines' `pc:NAME` from the lists the hub holds, and a `pc:` prefix asks
-  that machine). `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
+  `complete`; for you, a session's include other machines' `pc:NAME` from the lists the hub holds, and a `pc:` prefix
+  asks that machine). Completion lists names, so anyone else gets a session's or page's candidates only where its
+  grants allow `session.list` / `page.list` (`peercmds.COMPLETE_AS`), and other types' none. `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
   the daemon that lists it), for a machine in peers.json.
 * **Results and errors.** A result is JSON; the frontends format it. Errors are
   `{"error": {"code", "message", "data"?}}` with `invalid` (400, exit 2), `not_found` (404, 3), `denied` (403, 4),
@@ -2106,7 +2107,9 @@ multiplexer.
   is, and `stream.send/finish` reach it with `machine`.
 * **Registries are per machine**: `GET /api/cmd?machine=pc`, `/api/cmd/NAME?machine=pc` (the peer's own description),
   `command.list` with `machine`, `grovy help --machine pc`. Completion with `machine` (or a `pc:` prefix) asks the
-  peer (3 s), prefixing what names a session or page.
+  peer (3 s), prefixing what names a session or page: for you `/api/cmd-complete`; for anyone else, only when the
+  hub's grants allow it the listing command on that machine, `/api/peer/complete` as the attested caller (the peer
+  completes only what its grants let that caller list: never as the user). A forwarded caller gets none.
 
 **Since 7c is merged:** the session and prompt commands that start or drive a Claude (`session.new/resume/restart/rename`, `prompt.send`, `prompt.side.send`) are in `grants.NOT_FORWARDED`, and refused on the hub already (before any ask: the peer would always refuse them); `project.*` and `issue.*` are `user_only`. Prompt ids (`grovy:prompt`) route by their `MACHINE:` prefix like sessions and pages.
 
