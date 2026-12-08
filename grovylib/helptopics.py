@@ -26,7 +26,7 @@ terminal shows the raw JSON, so the key facts belong in the text too. A widget i
 reply is usually plenty. choices and form only fill the user's message box: they review it and send it. A block that
 doesn't match its type's schema is shown on the phone as "Widget not shown" with the reason.
 Images and files come from a command that prints the block to paste: `grovy image FILE [--caption T]`,
-`grovy share new FILE [--caption T]`. Scripts can show widgets live as they run: `grovy help live`.
+`grovy x share FILE [--caption T]`. Scripts can show widgets live as they run: `grovy help live`.
 """
 
 

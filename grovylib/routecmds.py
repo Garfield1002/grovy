@@ -62,13 +62,26 @@ def prompt_side_send(call):
 CLAUDE_ARGS_OK = {"--model": claude.MODEL_RE, "--effort": re.compile(r"[a-z]{1,16}")}
 
 
-def _claude_args_ok(args):
+# How a terminal (a local caller: not you) gets what session.new/resume refused it, said with the refusal.
+TERMINAL_ARGS = (" (from a terminal: start it on the phone — \"Ask before running tools\" is --permission-mode "
+                 "default — or stop grovyd first: grovy new and grovy resume then start the session themselves)")
+TERMINAL_FOLDER = (" (from a terminal: cd into that folder and run grovy new NAME . there, as where you run grovy counts "
+                   "as yours; or run claude there once and accept its trust question)")
+
+
+def terminal_how(caller, how):
+    """`how` when `caller` is a terminal (a local process on the shared socket), else ""."""
+    return how if caller is not None and caller.principal == "local" and caller.rule is None else ""
+
+
+def _claude_args_ok(args, caller=None):
     i = 0
     while i < len(args):
         k, eq, v = args[i].partition("=")
         if k not in CLAUDE_ARGS_OK:
             raise CmdError("denied", f"session.new: claude's {k!r} is yours alone (from the phone); a session or a "
-                                     f"terminal may give only {', '.join(CLAUDE_ARGS_OK)}")
+                                     f"terminal may give only {', '.join(CLAUDE_ARGS_OK)}"
+                                     + terminal_how(caller, TERMINAL_ARGS))
         if not eq:
             i += 1
             v = args[i] if i < len(args) else ""
@@ -101,7 +114,7 @@ def section_free(name, what):
     try:
         taken = grants.raw_sections()
     except grants.GrantsError as e:
-        raise CmdError("denied", f"{what}: grants.json can't be read, so no new name is given out: {e}")
+        raise CmdError("denied", f"{what}: no new name is given out: " + grants.unreadable(e))
     if name in taken:
         raise CmdError("denied", f"{what}: grants.json has rules of their own for {name!r}: only you give that name")
 
@@ -142,7 +155,7 @@ def session_new(call):
     if not you:   # a session, a rule, a program on this computer: never more than it has itself
         if a.get("resume") is not None or a.get("fork"):
             raise CmdError("denied", "session.new: resuming a past conversation is yours alone (from the phone)")
-        _claude_args_ok(a.get("args") or [])
+        _claude_args_ok(a.get("args") or [], call.caller)
         if g is not None and (g.get("defaults") is True or (g.get("allow") and g.get("defaults") is not False)):
             raise CmdError("denied", "session.new grants: only ask and deny (and allow with \"defaults\": false): "
                                      "a session's own grants only narrow, they never allow more")
@@ -152,7 +165,8 @@ def session_new(call):
             real_base = None   # a session started at / or in your home folder: "inside it" would be anything
         if not trusted and not (real_base and (path == real_base or path.startswith(real_base + "/"))):
             raise CmdError("denied", f"session.new: {path} is neither a folder Claude trusts nor inside the starter's "
-                                     "own folder (the one it was started in, never / or your home folder)")
+                                     "own folder (the one it was started in, never / or your home folder)"
+                                     + terminal_how(call.caller, TERMINAL_FOLDER))
         section_free(a["name"], "session.new")
         from . import sessions
         reg = sessions.registry()
@@ -160,7 +174,8 @@ def session_new(call):
         if old is not None:   # a stopped session's name: only one nothing else hangs on, and with flags anyone may give
             if not stored_args_ok(old.get("args")):
                 raise CmdError("denied", f"session.new: {a['name']} was started with claude flags only you give: "
-                                         "only you reuse its name")
+                                         "only you reuse its name" + terminal_how(
+                                             call.caller, f" (from a terminal: pick another name, or grovy forget {a['name']} first)"))
             with st.lock:
                 held = [w for w, on in (("an issue", a["name"] in st.issues), ("a pin", a["name"] in st.pins)) if on]
             if st.rules is not None and any(r.get("creator", {}).get("session") == a["name"]
@@ -177,7 +192,7 @@ def session_new(call):
             try:
                 per = grants.raw_sections()
             except grants.GrantsError as e:
-                raise CmdError("denied", f"session.new: grants.json can't be read: {e}")
+                raise CmdError("denied", "session.new: " + grants.unreadable(e))
             section = [per[n] for n in dict.fromkeys(names) if n in per]
         g = grants.layers(mine, section, prev, g)
         reuse = True

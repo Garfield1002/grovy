@@ -592,6 +592,25 @@ class TestCliFallbackHardening(unittest.TestCase):
             json.dump({"pid": os.getpid()}, f)   # alive, but not a grovyd
         self.assertFalse(cli.grovyd_running())
 
+    def test_a_stopping_daemon_leaves_a_new_ones_socket_alone(self):
+        """Review: grovyd removed the socket path and grovyd.pid on the way out whatever they were by then: an old
+        daemon slow to stop took away a new one's socket (it had found it refusing, cleared it and bound its own)."""
+        d = tempfile.mkdtemp(dir=TMP)
+        sp, pid = os.path.join(d, "s.sock"), os.path.join(d, "grovyd.pid")
+        srv = socket.socket(socket.AF_UNIX)   # the new daemon's, at the same paths
+        srv.bind(sp)
+        srv.listen(1)
+        with open(pid, "w") as f:
+            json.dump({"pid": os.getpid() + 1}, f)
+        grovyd.unlink_own(sp, pid)
+        self.assertTrue(os.path.exists(sp))
+        self.assertTrue(os.path.exists(pid))
+        srv.close()   # its own: a closed socket, its pid
+        with open(pid, "w") as f:
+            json.dump({"pid": os.getpid()}, f)
+        grovyd.unlink_own(sp, pid)
+        self.assertFalse(os.path.exists(sp) or os.path.exists(pid))
+
     def test_kill_passes_a_wedged_grovyd_by(self):
         def sock_request(msg, timeout=2.0, wait_reply=True):
             raise TimeoutError("timed out")
@@ -619,6 +638,80 @@ class TestCliFallbackHardening(unittest.TestCase):
             start.assert_not_called()
         self.assertIn("GROVY_HOME", err.getvalue())
         self.assertFalse([m for m in sent if m["type"] == "cmd"])
+
+
+class TestStartEnvNotes(unittest.TestCase):
+    def test_pythonpath_and_timeout_are_noted_never_passed(self):
+        """Review: a shell's PYTHONPATH and GROVY_PERMISSION_TIMEOUT silently stopped reaching new sessions (grovyd
+        starts them with its own). They stay grovyd's (a PYTHONPATH picks the code the hooks run), but it's said."""
+        from grovylib import claude
+        mine = {"claude": shutil.which(claude.claude_cmd()), "widgets": core.env("WIDGETS"), "home": core.home_env()}
+        sent = []
+
+        def sock_request(msg, timeout=2.0, wait_reply=True):
+            sent.append(msg)
+            return ({"start_env": dict(mine, pythonpath=None, permission_timeout=core.PERMISSION_TIMEOUT + 1)}
+                    if msg["type"] == "status" else {"result": {}})
+        err = io.StringIO()
+        with mock.patch.object(client, "sock_request", sock_request), mock.patch("sys.stderr", err), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch.dict(os.environ, {"PYTHONPATH": "/my/libs"}), \
+                mock.patch.object(projects, "folder_trusted", lambda p: True):
+            self.assertEqual(cli.main(["new", "t1", "/tmp"]), 0)
+        self.assertIn("PYTHONPATH", err.getvalue())
+        self.assertIn("GROVY_PERMISSION_TIMEOUT", err.getvalue())
+        self.assertNotIn("/my/libs", json.dumps([m for m in sent if m["type"] == "cmd"]))
+
+
+class TestPreCommandDaemon(unittest.TestCase):
+    """Review: after `git pull`, before grovyd is restarted, the daemon still runs the older code, which closes on a
+    {"type": "cmd"} without a word: kill/new/resume/rename/forget died "closed the connection without answering",
+    having done nothing. Such a daemon's status has no start_env: the verbs then act as they always did."""
+
+    def fake(self, start_env):
+        sent = []
+
+        def sock_request(msg, timeout=2.0, wait_reply=True):
+            sent.append(msg["type"])
+            if msg["type"] == "status":
+                return dict({"sessions": {}, "pid": 1}, **({"start_env": {}} if start_env else {}))
+            if msg["type"] == "rename":
+                return {"ok": "renamed"}
+            return None   # the older daemon: closes on "cmd"
+        return sent, sock_request
+
+    def run_cli(self, argv, start_env=False):
+        sent, sr = self.fake(start_env)
+        err = io.StringIO()
+        with mock.patch.object(client, "sock_request", sr), mock.patch.object(cli, "here", lambda n: True), \
+                mock.patch.object(sessions, "kill_session") as k, mock.patch.object(sessions, "start_session") as st, \
+                mock.patch.object(sessions, "check_started"), mock.patch.object(sessions, "resume_session",
+                                                                                return_value="resumed") as rs, \
+                mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()):
+            try:
+                code = cli.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, sent, {"kill": k, "new": st, "resume": rs}, err.getvalue()
+
+    def test_an_older_daemon_doesnt_stop_the_verbs(self):
+        code, sent, m, err = self.run_cli(["kill", "t1"])
+        self.assertEqual(code, 0, err)
+        m["kill"].assert_called_once_with("t1")
+        code, sent, m, err = self.run_cli(["new", "t1", "/tmp"])
+        self.assertEqual(code, 0, err)
+        m["new"].assert_called_once()
+        code, sent, m, err = self.run_cli(["resume", "t1"])
+        self.assertEqual(code, 0, err)
+        m["resume"].assert_called_once()
+        code, sent, m, err = self.run_cli(["rename", "t1", "t2"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("rename", sent)   # its own older message
+
+    def test_a_current_daemon_that_closes_is_never_done_twice(self):
+        code, sent, m, err = self.run_cli(["kill", "t1"], start_env=True)
+        self.assertNotEqual(code, 0)
+        m["kill"].assert_not_called()
+        self.assertIn("without answering", err)
 
 
 class TestSecondReview(RouteCmdCase):
@@ -695,6 +788,33 @@ class TestSecondReview(RouteCmdCase):
             self.reg_["a"]["cwd"] = os.path.dirname(d)
             self.call("session.new", {"name": "ok", "path": d}, S("a"))
         self.assertEqual([x[0] for x in self.life.started], ["ok"])
+
+
+class TestTerminalRefusalsSayHow(RouteCmdCase):
+    """Review: the terminal isn't you, so `grovy new` in an untrusted folder, with `-- --permission-mode plan`, or
+    `grovy resume` of a session with other flags are refused; the refusal now says how to do it instead (and only to
+    a terminal: a session is told nothing it could act on)."""
+
+    def setUp(self):
+        super().setUp()
+        self.reg_ = {"a": {"cwd": "/a"}, "b": {"cwd": "/b"}}
+        p = mock.patch.object(sessions, "registry", lambda: self.reg_)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_each_refusal_says_how(self):
+        with mock.patch.object(projects, "folder_trusted", lambda p: False):
+            e = self.err("session.new", {"name": "n1", "path": "/elsewhere"}, LOCAL)
+        self.assertEqual(e.code, "denied")
+        self.assertIn("cd into that folder", e.message)
+        e = self.err("session.new", {"name": "n1", "path": "/t", "args": ["--permission-mode", "plan"]}, LOCAL)
+        self.assertIn("stop grovyd first", e.message)
+        self.assertNotIn("stop grovyd", self.err("session.new", {"name": "n1", "path": "/t", "args": ["--add-dir", "/"]},
+                                                 S("a")).message)
+        self.reg_["b"]["args"] = ["--add-dir", "/x"]
+        self.live.pop("b", None)
+        self.assertIn("stop grovyd first", self.err("session.resume", {"session": "b"}, LOCAL).message)
+        self.assertIn("grovy forget b first", self.err("session.new", {"name": "b", "path": "/t"}, LOCAL).message)
 
 
 class TestCliSecondReview(unittest.TestCase):

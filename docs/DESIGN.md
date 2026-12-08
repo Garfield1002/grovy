@@ -1538,7 +1538,7 @@ as an image with `default-src 'none'`), so a widget can only show images grovy c
 
 **File sharing.** The built-in plugin `plugins/share.py` lets a session's Claude hand the user *any* file to download
 on the phone: `grovy x share FILE [--caption T]` (the CLI `x` verb forwards to the plugin's `command`, see
-"Plugins"), or the command `share.new {path, caption}` (`grovy share new FILE`), which answers the widget itself. Unlike the image widget, the file is **not** copied — `grovy.download(path)` registers the file's path
+"Plugins"), or the command `share.new {path, caption}` (`grovy share new FILE`), which answers the widget's JSON itself (not a block: what Claude is told, `grovy help widget`, names `grovy x share`, whose output is the block to paste). Unlike the image widget, the file is **not** copied — `grovy.download(path)` registers the file's path
 and returns a `/xfile/TOKEN` URL (token = 16 random bytes), and the plugin prints a ` ```widget ` block
 `{"type":"file","name":..,"size":..,"url":..}` for Claude's reply; the phone draws it as a card with a Download
 button (the `file` widget in `extensions/widgets.js`). Tapping it is a top-level navigation, so the `SameSite=Lax`
@@ -1714,7 +1714,10 @@ apart while both exist.
   several: any deny denies, any ask asks once listing them all; a call naming none is matched by rules without a
   resource only. grants.json binds every caller but the user, your terminal's `local` included. A grants.json that
   can't be read, or holds a bad rule, denies every call but the user's, saying why
-  (fail closed); it is re-read when it changes (mtime, size, inode). A rule may be `{"rule": "...", "when": TWIG}`:
+  (fail closed; `grants.unreadable`: the error, a JSON one with its line and column, then "Fix ~/.config/grovy/
+  grants.json; the phone still works, and as a last resort tmux kill-session -t =grovy-NAME stops a session", since
+  the terminal's `grovy kill` is refused too; the phone's session list shows the same line, `/api/sessions`
+  `grants_error`); it is re-read when it changes (mtime, size, inode). A rule may be `{"rule": "...", "when": TWIG}`:
   a **condition** (see "twig in grovy"), compiled and checked when the file is read (a bad one is a bad rule).
 * **Ask** (`grovylib/asks.py`, `Store.grant_asks`, in memory only): the call is held and the phone is told (an SSE
   message carrying `ask`, and a push notification, with no session link for a caller outside one); the built-in extension `extensions/asks.js` (on `grovy.on("event")`, `grovy.sheetOpen` and
@@ -2014,20 +2017,45 @@ Store method (or helper) its route calls; the routes stay. **Yours alone** (`use
 new` over the socket (the session's own inside a session), so grants and who is calling apply as for `grovy session
 stop`. They act directly (tmux, sessions.json, as before) only when nothing listens on grovyd's socket
 (`FileNotFoundError`/`ConnectionRefusedError`) **and** no grovyd runs (`$STATE/grovyd.pid`, written by `serve` and
-removed when it stops, names no live `serve` process: found through the state folder itself, so another spelling of
+removed when it stops, as its socket is, only while each is still its own: `grovyd.unlink_own` checks the pid in the
+file and that nothing listens on the socket, so a daemon slow to stop never removes a new one's, names no live `serve` process: found through the state folder itself, so another spelling of
 its path, which moves a long path's socket, can't pass for "down"), or when grovyd is older than the command
 (`not_found` "no command", or an answer from before commands; a grovyd from before the pidfile can't be told apart
-from none). A refusal, a timeout, a connection closed without an answer (it may have run: never twice) or any other
+from none). A grovyd still running code from before commands (after an update, before its restart) closes on a
+`cmd` without a word, having done nothing: when a connection closes unanswered, the verb asks `status` once, and a
+reply without `start_env` (which such a grovyd doesn't send) means that older daemon, so the verb acts as it always
+did (`rename` through the older socket message). A refusal, a timeout, a connection closed without an answer (it may have run: never twice) or any other
 error is said and nothing is done, but for `grovy kill`: when grovyd gives no answer in 30 s and then none to a
 quick `status` either (wedged, not merely slow: an ask on the phone keeps `status` answering), it kills directly,
 with a note. `grovy new/resume` through grovyd start Claude with
 grovyd's environment, so they first compare which `claude` (GROVY_CLAUDE, PATH), GROVY_WIDGETS and GROVY_HOME with
 grovyd's (`status` → `start_env`; paths compared as the files they name, so a symlinked claude or `~` is the same)
-and refuse, saying which, when they differ. Their output is
+and refuse, saying which, when they differ. A different `PYTHONPATH` (grovy's own folder aside) or
+`GROVY_PERMISSION_TIMEOUT` is only noted: neither is ever taken from the caller (a `PYTHONPATH` chooses the code the
+new session's hooks run, and those answer its permissions), so set them where grovyd starts, or start the session
+with grovyd stopped. Their output is
 as before (`killed NAME`, `resumed ...`, `renamed A -> B`, `forget` silent off a terminal, `started NAME ...`);
 `grovy ls` is unchanged (it reads `status`, plain columns byte for byte). `grovy new` sends the folder made absolute
 where it ran; `grovy forget` now refuses an issue's session, as the phone does. With grovyd up, `grovy new` from a
 terminal gives claude only `--model`/`--effort` (other flags: start it from the phone, or with grovyd stopped).
+Each refusal of `session.new`/`resume` to a terminal (a `local` caller, not a session or a rule) ends with how to do
+it instead (`routecmds.terminal_how`): an untrusted folder, cd into it and run `grovy new NAME .` there (or accept
+Claude's trust once); flags only you give, the phone or grovyd stopped; a stopped name with such flags, another name
+or `grovy forget` first. `grovy ls` whose `status` grovyd refuses (grants) shows tmux's view (`running?`), says why,
+and exits 1.
+
+`grovy kill/forget/resume/rename/new MACHINE:NAME` (and a plain name only another machine has) go the same way when
+grovyd answers: `session.stop/remove/resume/rename {"session": "pc:NAME"}` and `session.new` with `machine`, so the
+hub's grants and `NOT_FORWARDED` apply (from a terminal `resume`, `rename` and `new` there are refused: the phone, or
+`grovy shell pc` and the verb in that machine's own terminal). Only with grovyd down does the CLI go to the peer
+itself with the key in peers.json (it can read that file anyway). `attach` and `logs` have no command: they always
+go straight there, and are refused inside a grovy session (`$GROVY_SESSION`), as is any `trunk:NAME` verb (over ssh
+it would run on the trunk as your terminal there, past this machine's grants).
+
+**Rolling back to a grovy from before commands** (main before v2): its `sessions.start_session` writes a session's
+registry entry anew without `grants`, so resuming a session there drops the session's own `--allow/--ask/--deny/
+--strict` (and the layers a session-started session carries), and it keeps none after coming back. Check
+`sessions.json` (or start such sessions again) after a rollback.
 
 A session named `self`: from the phone (no session of its own) `self` names it literally when it exists.
 
@@ -2584,7 +2612,10 @@ asking as `ls`): on one machine it runs there (`(NAME is pc:NAME)` on stderr), o
 session always wins and costs no lookup. `new` always means here. Tab completion offers the other machines' names
 alone too when they're unambiguous, from `$STATE/completion-names.json`, written by `grovy ls` and by a detached
 `grovy __complete --refresh` started when it's over 30s old (a tab never waits for the network; the file is marked
-fresh before the refresh starts, so a burst of tabs starts one). `logs` reads `GET /api/sessions/NAME/screen?lines=N` (X-Grovy).
+fresh before the refresh starts, so a burst of tabs starts one). grovy's commands complete too (`grovy session
+<TAB>`, `grovy session stop <TAB>` its sessions, `grovy call ses<TAB>`, `grovy help <TAB>`), from the names grovyd
+writes to `$STATE/hint.json` beside the hint's nouns once its plugins load (`completion.command_names`): never asked
+of the daemon, and nothing before grovyd has run once. `logs` reads `GET /api/sessions/NAME/screen?lines=N` (X-Grovy).
 **attach** (`grovylib/terminal.py`): `POST /api/sessions/NAME/terminal` with the token, `X-Grovy: 1` and `Upgrade:
 grovy-terminal` (a browser can't send Upgrade) gets `101`, then the graft's grovyd runs `tmux attach-session -t
 =grovy-NAME` in a pseudo-terminal (TERM and size from `X-Term`/`X-Rows`/`X-Cols`) and relays it: its output as
@@ -2924,8 +2955,9 @@ that runs the remote script locally and the forwarder for `-R`). Drive hooks on 
 
 ### Manual end-to-end procedure (real Claude Code)
 
-1. `grovy serve` in one terminal; `grovy new demo /tmp/demo -- --permission-mode default`. If it stays
-   `starting`, `grovy attach demo` and accept the trust dialog.
+1. `grovy new demo /tmp/demo -- --permission-mode default` *before* `grovy serve` (with grovyd stopped, `grovy new`
+   starts the session itself; through grovyd a terminal may give claude only `--model`/`--effort`), then `grovy serve`
+   in another terminal. If it stays `starting`, `grovy attach demo` and accept the trust dialog.
 2. Open the page and check that `demo` becomes `idle`.
 3. Send `Reply with exactly: pong` plus a second line containing `"quotes"` and `$HOME`. Expect a `queued`/typed
    bubble, then the user bubble from `UserPromptSubmit`, then `pong`.

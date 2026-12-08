@@ -213,7 +213,8 @@ def session_resume(call):
         reg = sessions.registry()
         if not routecmds.stored_args_ok((reg.get(call.args["session"]) or {}).get("args")):
             raise CmdError("denied", f"session.resume: {call.args['session']} starts with claude flags only you give: "
-                                     "resume it from the phone")
+                                     "resume it from the phone"
+                                     + routecmds.terminal_how(call.caller, routecmds.TERMINAL_ARGS))
     fresh = call.args.get("fresh") is True
     return {"session": call.args["session"], "status": unwrap(*(call.store.resume(call.args["session"], fresh=True)
                                                                 if fresh else call.store.resume(call.args["session"])))}

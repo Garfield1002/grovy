@@ -1,4 +1,5 @@
 """Split out of the old test_grovy.py: the CLI, setup, cleanup and update. Shared bootstrap/fixtures are in tests/_base.py."""
+import types
 from _base import *  # noqa: F401,F403  (bootstrap env + grovy/grovylib modules + StoreCase, ev, slow, ...)
 from _base import StoreCase, ev, slow  # noqa: F401  explicit for readability
 
@@ -236,6 +237,7 @@ class TestCleanup(unittest.TestCase):
 class TestCompletion(unittest.TestCase):
     """bash's tab: `grovy __complete LINE` answers from the CLI's own parser."""
     real_other_names = staticmethod(completion.other_names)   # setUp replaces it
+    real_command_names = staticmethod(completion.command_names)
 
     def complete(self, line, wordbreaks=":"):
         out = io.StringIO()
@@ -249,9 +251,35 @@ class TestCompletion(unittest.TestCase):
                   mock.patch.object(remote, "peer_lines", lambda only=None: ([("pc:build", "idle", "/x")], [])),
                   mock.patch.object(remote, "trunk_host", lambda: "me@hub"),
                   mock.patch.object(remote, "trunk_lines", lambda host: ([("trunk:Tups", "idle", "/y")], [])),
-                  mock.patch.object(completion, "other_names", lambda: [])):
+                  mock.patch.object(completion, "other_names", lambda: []),
+                  mock.patch.object(completion, "command_names", lambda: [])):
             p.start()
             self.addCleanup(p.stop)
+
+    def test_grovys_commands_too(self):
+        """Review: tab knew nothing of `grovy NOUN VERB`. It reads the names grovyd writes to hint.json (never the
+        daemon itself, so a tab stays instant)."""
+        names = ["page.get", "page.list", "session.get", "session.history.get", "session.list", "session.new",
+                 "session.stop", "share.new"]
+        with mock.patch.object(completion, "command_names", lambda: names):
+            self.assertIn("session", self.complete("grovy "))
+            self.assertIn("attach", self.complete("grovy "))
+            self.assertEqual(self.complete("grovy session "), ["get", "history", "list", "new", "stop"])
+            self.assertEqual(self.complete("grovy session history "), ["get"])
+            self.assertEqual(self.complete("grovy session stop "), ["Grovy", "Tups", "pc:", "trunk:"])
+            self.assertEqual(self.complete("grovy session new "), [])
+            self.assertEqual(self.complete("grovy page "), ["publish", "rm", "ls", "get", "list"])
+            self.assertEqual(self.complete("grovy call ses"), ["session.get", "session.history.get", "session.list",
+                                                               "session.new", "session.stop"])
+            self.assertIn("widget", self.complete("grovy help "))
+            self.assertIn("share", self.complete("grovy help "))
+            self.assertEqual(self.complete("grovy help share."), ["share.new"])
+        hint = os.path.join(core.state_dir(), "hint.json")
+        from grovylib import claude
+        with mock.patch.object(claude, "hint_path", lambda: hint):
+            claude.save_hint_nouns(names)
+        self.addCleanup(os.unlink, hint)
+        self.assertEqual(self.real_command_names(), names)
 
     def test_commands_options_and_choices(self):
         cmds = self.complete("grovy ")
@@ -356,6 +384,17 @@ class TestTrunkFromAGraft(unittest.TestCase):
         self.assertIn("ls --here", seen[0][-1])
         self.assertEqual(seen[0][-2:-1], ["me@hub"])
 
+    def test_not_from_inside_a_session(self):
+        """Review: `grovy kill trunk:x` from a graft's session ran on the trunk as the terminal there, past the
+        graft's grants (no command routes to the trunk): refused inside a grovy session."""
+        err = io.StringIO()
+        with mock.patch.object(remote, "trunk_host", lambda: "me@hub"), mock.patch.object(os, "execvp") as ex, \
+                mock.patch.dict(os.environ, {"GROVY_SESSION": "me"}), mock.patch("sys.stderr", err):
+            with self.assertRaises(SystemExit):
+                remote.run(types.SimpleNamespace(cmd="kill", name="trunk:Grovy"))
+        ex.assert_not_called()
+        self.assertIn("not from inside a grovy session", err.getvalue())
+
     def test_a_failed_login_is_a_note(self):
         rows, notes = remote.trunk_lines("me@hub", run=lambda argv, **kw: subprocess.CompletedProcess(
             argv, 255, "", "me@hub: Permission denied (publickey,password).\n"))
@@ -397,10 +436,10 @@ class TestLsLooks(unittest.TestCase):
              "old              exited       /o\n"
              "pc:build         working      /x\n")
 
-    def ls(self, argv, out, env=None, remote_rows=(("pc:build", "working", "/x"),)):
+    def ls(self, argv, out, env=None, remote_rows=(("pc:build", "working", "/x"),), status=None):
         err = io.StringIO()
         reg = {"a": {"cwd": "/home/me/a"}, "b": {"cwd": "/w/b"}, "old": {"cwd": "/o"}}
-        status = {"sessions": {"a": {"state": "idle"}, "b": {"state": "needs_input"}}}
+        status = status or {"sessions": {"a": {"state": "idle"}, "b": {"state": "needs_input"}}}
         with mock.patch.object(sessions, "registry", lambda: reg), \
                 mock.patch.object(tmuxctl, "tmux_managed", lambda: {"a": "%1", "b": "%2"}), \
                 mock.patch.object(client, "sock_request", lambda msg, **kw: status), \
@@ -411,8 +450,16 @@ class TestLsLooks(unittest.TestCase):
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
             if not env or "NO_COLOR" not in env:
                 os.environ.pop("NO_COLOR", None)
-            cli.main(argv)
+            self.code = cli.main(argv)
         return out.getvalue(), err.getvalue()
+
+    def test_a_refused_list_says_so(self):
+        """Review: when grovyd refused the list (grants), its states all showed `unknown`, without a word."""
+        out, err = self.ls(["ls"], io.StringIO(), status={"error": "session.list: denied by grants.json", "pid": 1})
+        self.assertIn("denied by grants.json", err)
+        self.assertIn("running?", out)
+        self.assertNotIn("unknown", out)
+        self.assertEqual(self.code, 1)
 
     def test_plain_when_not_a_terminal_byte_for_byte(self):
         out, err = self.ls(["ls"], io.StringIO())

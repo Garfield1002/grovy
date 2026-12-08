@@ -1,10 +1,13 @@
 """The CLI on sessions of another machine: `grovy attach pc:NAME`, `grovy ls`, `grovy kill pc:NAME`, ...
 
 `MACHINE:NAME` (a session name never holds a colon) picks the machine:
-  * on a trunk, MACHINE is one of its grafts (peers.json): the command goes straight to that graft's grovy through
-    its tunnel socket, with the token from peers.json (the daemon isn't involved). attach is relayed by the graft's
-    grovy (grovylib/terminal.py), when it allows it.
-  * on a graft, MACHINE is `trunk`: the command runs on the trunk over your usual ssh (`ssh -t TRUNK grovy ...`).
+  * on a trunk, MACHINE is one of its grafts (peers.json). kill/forget/resume/rename/new go through grovyd as its
+    commands (session.stop {"session": "pc:NAME"}, ...), so this machine's grants apply as for any command; only
+    when grovyd isn't running do they go straight to that graft's grovy through its tunnel socket, with the token
+    from peers.json. attach and logs (no command) always go straight there, never from inside a grovy session;
+    attach is relayed by the graft's grovy (grovylib/terminal.py), when it allows it.
+  * on a graft, MACHINE is `trunk`: the command runs on the trunk over your usual ssh (`ssh -t TRUNK grovy ...`),
+    never from inside a grovy session (it would run there as your terminal).
 `grovy ls` on a trunk lists its grafts' sessions after its own; `grovy ls trunk` on a graft lists the trunk's.
 """
 import http.client
@@ -113,6 +116,9 @@ def _run(a):
     if a.cmd == "new" and not a.path.startswith("/"):
         core.die(f"give the folder on {machine} as an absolute path (it is resolved there, not here)")
     if kind == "trunk":
+        if core.env("SESSION"):   # it would run there as the trunk's terminal, past this machine's grants
+            core.die(f"grovy {a.cmd} trunk:{name}: not from inside a grovy session (it would act on the trunk as your "
+                     "terminal there); run it in your own terminal")
         argv = {"attach": ["attach", name], "logs": ["logs", name, "-n", str(getattr(a, "lines", 200))],
                 "kill": ["kill", name], "forget": ["forget", name],
                 "resume": ["resume", name, *(["--fresh"] if getattr(a, "fresh", False) else [])],
@@ -121,6 +127,13 @@ def _run(a):
         return on_trunk(where, argv, tty=a.cmd == "attach")
     peer = where
     q = f"/api/sessions/{name}"
+    if a.cmd in ("attach", "logs") and core.env("SESSION"):   # no command for these: only straight there, as you
+        core.die(f"grovy {a.cmd} {machine}:{name}: not from inside a grovy session (it would reach {machine}'s session "
+                 "with this machine's key to it, past the grants); run it in your own terminal")
+    done = _through_grovyd(a, machine, name)
+    if done is not None:
+        return done
+    # grovyd isn't running (or predates commands): straight to the peer, with the key the CLI holds anyway
     if a.cmd == "attach":
         try:
             return terminal.attach(peer, name)
@@ -155,6 +168,43 @@ def _run(a):
         tui.done(f"started {machine}:{name} in {a.path} on {machine}", f"  (grovy attach {machine}:{name})")
         return 0
     core.die(f"{a.cmd} doesn't work on another machine")
+
+
+def _through_grovyd(a, machine, name):
+    """kill/forget/resume/rename/new MACHINE:NAME as grovyd's command (session.stop, ...), so this machine's grants
+    and what never goes to another machine apply as for `grovy session stop pc:NAME`: 0 when done, None when grovyd
+    isn't running (or predates commands) and the verb goes to the peer itself. attach and logs have no command."""
+    from . import cli   # (cli imports this module)
+    full = f"{machine}:{name}"
+    call = {"kill": ("session.stop", {"session": full}),
+            "forget": ("session.remove", {"session": full}),
+            "resume": ("session.resume", {"session": full, **({"fresh": True} if getattr(a, "fresh", False) else {})}),
+            "rename": ("session.rename", {"session": full, "name": getattr(a, "new", "")}),
+            "new": ("session.new", {"name": name, "path": getattr(a, "path", "")})}.get(a.cmd)
+    if call is None:
+        return None
+    if a.cmd == "new":
+        if [x for x in a.claude_args if x != "--"]:
+            core.die("extra claude arguments work on the machine itself only")
+        if any(getattr(a, k, None) for k in ("allow", "ask", "deny", "strict")):
+            core.die("a session's own grants (--allow/--ask/--deny/--strict) work on the machine itself only")
+    got = cli._command(*call, **({"timeout": 30.0, "direct_on_timeout": True} if a.cmd == "kill" else {}),
+                       **({"machine": machine} if a.cmd == "new" else {}),
+                       hint=f" (or there, in its own terminal: grovy shell {machine})")
+    if got is cli.DOWN:
+        return None
+    if a.cmd == "kill":
+        tui.done(f"killed {full}")
+    elif a.cmd == "forget":
+        tui.done(f"forgot {full}")
+    elif a.cmd == "resume":
+        st = got.get("status") if isinstance(got, dict) else None
+        tui.done(terminal.clean(st, line=True) if isinstance(st, str) and st else f"resumed {full}")
+    elif a.cmd == "rename":
+        tui.done(f"renamed {full} -> {machine}:{a.new}")
+    else:
+        tui.done(f"started {full} in {a.path} on {machine}", f"  (grovy attach {full})")
+    return 0
 
 
 LS_TIMEOUT = 4   # seconds a graft gets to answer `grovy ls` (one that's asleep must not stall it)

@@ -218,6 +218,23 @@ def _changed(old_key):
             pass
 
 
+def unreadable(e):
+    """What a refusal says when grants.json can't be read: the error (a JSON one has its line and column) and the
+    way out, since every caller but you (the terminal included) is refused until it is fixed."""
+    shown = path().replace(os.path.expanduser("~"), "~", 1)
+    return (f"the grants can't be read, so nothing but the phone may act until they are fixed: {e}. Fix {shown}; "
+            "the phone still works, and as a last resort tmux kill-session -t =grovy-NAME stops a session")
+
+
+def problem():
+    """Why grants.json can't be read, as unreadable() says it; None when it can (or there is none). For the phone."""
+    try:
+        load_file()
+    except GrantsError as e:
+        return unreadable(e)
+    return None
+
+
 def load_file():
     """grants.json as {"all": (rules, defaults), "sessions": {name: (rules, defaults)}}; None when there is none.
     Raises GrantsError when it can't be read or holds a bad rule (the caller fails closed)."""

@@ -317,7 +317,7 @@ class Registry:
         try:
             sets = grants.sources(caller, own, names)
         except grants.GrantsError as e:
-            return "deny", f"the grants can't be read, so nothing is allowed until they are fixed: {e}"
+            return "deny", grants.unreadable(e)
         named = []
         pre = getattr(call, "grant_names", None) or {}   # resolved elsewhere: another machine's (peercmds.resolve)
         for ref, value in resources:

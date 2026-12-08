@@ -31,7 +31,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peercmds, peers, plugins, projects, corecmds, registry, routecmds, rules, terminal, tls, tmuxctl, update, watches, widgets
+from grovylib import appearance, claude, client, commands, core, grants, identity, newproject, notify, oom, pages, peercmds, peers, plugins, projects, corecmds, registry, routecmds, rules, terminal, tls, tmuxctl, update, watches, widgets
 from grovylib.store import Store
 
 
@@ -1075,8 +1075,8 @@ class Http(http.server.BaseHTTPRequestHandler):
                           for s in store.peers.merge_sessions(store.list_sessions())]
                 return self._send(200, {"sessions": merged, "now": time.time(),
                                         "host": socket.gethostname().split(".")[0],
-                                        "peers": store.peers.status()["peers"]})
-            return self._send(200, {"sessions": store.list_sessions(), "now": time.time()})
+                                        "peers": store.peers.status()["peers"], **grants_problem()})
+            return self._send(200, {"sessions": store.list_sessions(), "now": time.time(), **grants_problem()})
         if path == "/api/permissions":
             return self._send(200, {"permissions": store.permissions()})
         machine = parse_qs(url.query).get("machine", [""])[0] or None   # another machine's registry (peercmds.py)
@@ -1591,10 +1591,19 @@ def code_loads():
     return lines[-1] if lines else f"exit {r.returncode}"
 
 
+def grants_problem():
+    """{"grants_error": why} while grants.json can't be read (everyone but the phone is refused: the list says so),
+    else {}."""
+    why = grants.problem()
+    return {"grants_error": why} if why else {}
+
+
 def start_env():
     """What a session grovyd starts gets from grovyd's own environment (claude's path, GROVY_WIDGETS, GROVY_HOME): the
     CLI compares its own before `grovy new/resume` go through session.new/resume (cli.check_start_env)."""
-    return {"claude": shutil.which(claude.claude_cmd()), "widgets": core.env("WIDGETS"), "home": core.home_env()}
+    return {"claude": shutil.which(claude.claude_cmd()), "widgets": core.env("WIDGETS"), "home": core.home_env(),
+            # never taken from the caller (a PYTHONPATH chooses the code the new session's hooks run): only noted
+            "pythonpath": os.environ.get("PYTHONPATH"), "permission_timeout": core.PERMISSION_TIMEOUT}
 
 
 def pid_path():
@@ -1879,9 +1888,32 @@ def serve(bind, port):
         st.notifications.flush(2)
         st.socks.close_all()
         sock.server_close()
-        for f in (sp, pid_path()):
-            try:
-                os.unlink(f)
-            except OSError:
-                pass
+        unlink_own(sp, pid_path())
     return 0
+
+
+def unlink_own(sp, pidfile):
+    """Remove this daemon's socket and pid file as it stops (its socket server already closed), but only while they
+    are still its own: a daemon slow to stop must never take away a new one's, which found the socket refusing,
+    cleared it and bound its own at the same path (the inode can be the same number again: it is no proof)."""
+    try:
+        with open(pidfile) as f:
+            if json.load(f).get("pid") == os.getpid():
+                os.unlink(pidfile)
+    except (OSError, ValueError, AttributeError):
+        pass
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(1)
+    try:
+        probe.connect(sp)
+        return   # someone listens there: not ours any more (ours is closed)
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass   # refused: the file is still our closed socket's
+    finally:
+        probe.close()
+    try:
+        os.unlink(sp)
+    except OSError:
+        pass

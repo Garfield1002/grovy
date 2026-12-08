@@ -53,6 +53,22 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(h["X-Frame-Options"], "DENY")
         self.assertNotIn("Access-Control-Allow-Origin", h)
 
+    def test_the_list_says_when_grants_json_cant_be_read(self):
+        """Review: with a typo in grants.json everyone but the phone is refused; the phone's list now says why."""
+        from grovylib import grants
+        p = grants.path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + ".tmp", "w") as f:
+            f.write("{oops")
+        os.replace(p + ".tmp", p)
+        self.addCleanup(lambda: os.path.exists(p) and os.unlink(p))
+        code, body, _ = self.req("/api/sessions")
+        self.assertEqual(code, 200)
+        self.assertIn("line 1 column 2", json.loads(body)["grants_error"])
+        os.unlink(p)
+        code, body, _ = self.req("/api/sessions")
+        self.assertNotIn("grants_error", json.loads(body))
+
     def test_login_cookie_is_lax_not_strict(self):
         """Regression: scanning the setup QR (or opening the link from any other app) is an externally-initiated
         navigation, and a SameSite=Strict cookie is withheld on it. The browser followed the /?token= redirect to

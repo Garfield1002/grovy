@@ -463,6 +463,19 @@ class TestSessionSockets(unittest.TestCase):
     def events(self, name):
         return [r["type"] for r in self.store.events.get(name, [])]
 
+    def test_a_typo_in_grants_json_says_where_and_the_way_out(self):
+        """Review: a typo locked the terminal out (kill included) with a bare error. Still fail-closed, but the
+        refusal names the file, line and column, and says the phone still works and tmux kill-session is there."""
+        write_grants('{"deny": ["session.stop"],\n  "ask": [}\n')
+        r = self.send(None, {"type": "cmd", "name": "session.stop", "args": {"session": "a"}, "timeout": 5})
+        msg = r["error"]["message"]
+        self.assertEqual(r["error"]["code"], "denied")
+        for want in ("grants.json", "line 2 column", "the phone still works", "tmux kill-session"):
+            self.assertIn(want, msg)
+        self.assertIn("line 2 column", grants.problem())
+        drop_grants()
+        self.assertIsNone(grants.problem())
+
     def test_stale_sockets_are_cleared_at_start(self):
         self.store.socks.sync({"a"})
         stale = socket.socket(socket.AF_UNIX)
