@@ -2782,7 +2782,9 @@ const enc = encodeURIComponent;
 // A command naming another machine's session or page (pc:NAME, pc:<hex>) runs there: the hub forwards it
 // (grovylib/peercmds.py), as it does a call with `machine` (?machine=pc). A peer whose grovy is older than that
 // answers not_found with data.older (a hub older than this page refuses pc: names as unavailable): then a binding
-// goes through the older route that does the same, which the hub forwards too.
+// goes through the older route that does the same, which the hub forwards too. So does one on this machine when
+// grovyd is older than the page (it reloads at once, grovyd only when restarted: its /api/cmd/NAME is "not found");
+// a command with no older route then says to restart grovy.
 const PEER_ROUTES = {
   "session.stop": a => [`/api/sessions/${enc(a.session)}/kill`],
   "session.resume": a => [`/api/sessions/${enc(a.session)}/resume`],
@@ -2792,11 +2794,15 @@ const PEER_ROUTES = {
 };
 const olderPeer = e => e && ((e.code === "not_found" && e.data && e.data.older) ||
   (e.code === "unavailable" && /aren't supported yet/.test(e.message)));
+const restartToUse = name => Object.assign(new Error(`This needs a newer grovyd than the one running: restart grovy to use it (${name}).`),
+  {code: "unavailable"});
 function callCmd(name, args = {}, machine = null) {
   const got = api("/api/cmd/" + encodeURIComponent(name) + (machine ? "?machine=" + enc(machine) : ""), args).then(j => j.result);
-  if (!PEER_ROUTES[name] || ![args.session, args.page].some(v => typeof v === "string" && machineOf(v))) return got;
+  const remote = [args.session, args.page].some(v => typeof v === "string" && machineOf(v));
   return got.catch(e => {
-    if (!olderPeer(e)) throw e;
+    const older = cmdUnknown(e) || (remote && olderPeer(e));
+    if (!older) throw e;
+    if (!PEER_ROUTES[name]) throw e.code || remote || machine ? e : restartToUse(name);   // (bare: an older grovyd)
     const [path, body] = PEER_ROUTES[name](args);
     return api(path, body || {});
   });
@@ -2842,6 +2848,13 @@ async function loadCmdList(m = null) {
   }
   try { const l = await api("/api/cmd"); cmdList = l; cmdOn = null; } catch (e) { if (!cmdList || cmdOn) throw e; }
   return cmdList;
+}
+// grovy.key bound to a command's name: once this machine's list is in (at start-up), a name that is neither grovyd's
+// nor a page command is warned about in the console (a typo would otherwise only show when the key is pressed)
+const keyCmdNames = new Set();
+function warnKeyCmds() {
+  const known = new Set(((cmdList && cmdList.commands) || []).map(c => c.name));
+  for (const n of keyCmdNames) if (!known.has(n) && !pageCmds.has(n)) console.warn(`grovy.key: no command ${n} (grovy help lists them)`);
 }
 const daemonCmd = name => ((cmdList && cmdList.commands) || []).find(c => c.name === name) || null;
 const firstLine = t => String(t || "").split("\n")[0];
@@ -2903,12 +2916,17 @@ const errText = e => (e && e.message || String(e)) + (e && e.code ? ` (${e.code}
 // Asked before it runs: a destructive command, and one only you may run that isn't a read (ask.answer: it decides
 // another caller's call). The question names what it acts on, so a picked suggestion can't change it unseen.
 const mustConfirm = d => !d.page && (d.destructive || (d.user_only && !d.read));
-const short = v => { const t = typeof v === "string" ? v : JSON.stringify(v); return t.length > 160 ? t.slice(0, 160) + "…" : t; };
-// One line per top-level argument, each value cut on its own (a long first one can't push the target out of sight),
-// those that name something (domain types: the target) first, in a block that scrolls.
-function argLines(args, first = []) {
-  const keys = Object.keys(args || {}), lead = keys.filter(k => first.includes(k));
-  return [...lead, ...keys.filter(k => !lead.includes(k))].map(k => `${k}: ${short(args[k])}`);
+const short = (v, max = 160) => { const t = typeof v === "string" ? v : JSON.stringify(v); return t.length > max ? t.slice(0, max) + "…" : t; };
+// Text from a caller shown for a consent: invisible and bidi characters as visible markers, as on approval cards
+// (vis, INVIS above), so "<img…>\u202Eevil" can't read as something else.
+const bidiSafe = t => vis(String(t));
+// One line per top-level argument, each value cut on its own (to max), so a long one can't push the target out of
+// sight: those that name something (domain types: the target) first, then the short ones, the long or many-line ones
+// (a rule's function as twig) last, in a block that scrolls.
+function argLines(args, first = [], max = 160) {
+  const keys = Object.keys(args || {}), lead = keys.filter(k => first.includes(k)), rest = keys.filter(k => !lead.includes(k));
+  const long = k => { const t = short(args[k], max); return t.length > 60 || t.includes("\n"); };
+  return [...lead, ...rest.filter(k => !long(k)), ...rest.filter(long)].map(k => bidiSafe(`${k}: ${short(args[k], max)}`));
 }
 const argBlock = lines => lines.length ? h("pre", {class: "cmdjson cmdargs"}, lines.join("\n")) : null;
 async function confirmText(desc, args, machine = null) {   // -> nodes for ask(): the question, the arguments, the call it decides
@@ -2921,12 +2939,12 @@ async function confirmText(desc, args, machine = null) {   // -> nodes for ask()
     if (failed) out.push("Couldn't look up this call: grovy didn't say which one it is.");
     else if (!a) out.push("That call isn't waiting any more.");
     else {
-      const targets = (a.resources || []).map(r => `${r[0]}: ${short(r[1])}`);
+      const targets = (a.resources || []).map(r => bidiSafe(`${r[0]}: ${short(r[1])}`));
       const named = (a.resources || []).length ? Object.keys(a.args || {}).filter(k =>
         (a.resources || []).some(r => r[1] === (a.args || {})[k])) : [];
-      out.push(`${a.who || "?"} asks to run ${a.command}` + (targets.length ? ", on:" : ":"),
-        argBlock([...targets, ...(targets.length ? [""] : []), ...argLines(a.args, named)]));
-      if (a.note) out.push(String(a.note));   // asked again: what changed since the last OK
+      out.push(bidiSafe(`${a.who || "?"} asks to run ${a.command}`) + (targets.length ? ", on:" : ":"),
+        argBlock([...targets, ...(targets.length ? [""] : []), ...argLines(a.args, named, 4000)]));
+      if (a.note) out.push(bidiSafe(a.note));   // asked again: what changed since the last OK
     }
   }
   out.push(firstLine(desc.doc));
@@ -2939,7 +2957,8 @@ async function submitCmd(desc, args, again = null, machine = null) {   // again:
     return;
   }
   let r;
-  try { r = desc.page ? await desc.run(structuredClone(args)) : await callCmd(desc.name, args, machine); }
+  // a page command's arguments are checked against its schema here, as grovyd checks its own (defaults filled in)
+  try { r = desc.page ? await desc.run(structuredClone(wcheck(desc.args, args))) : await callCmd(desc.name, args, machine); }
   catch (e) {
     if (again) return again(errText(e));
     return say(errText(e));
@@ -3074,7 +3093,13 @@ const BUILTIN_FORMS = {
 
 // Pins are grovyd's (session.set; each session in the list says `pinned`), so every device shows the same ones.
 let pinSet = new Set();   // from the last session list: another machine's session is pinned on this daemon
-const pinnedSessions = sessions => sessions ? new Set(sessions.filter(s => s.pinned).map(s => s.name)) : pinSet;
+// A grovyd older than this page (until it is restarted) says nothing of pins: this browser's old ones show meanwhile
+// (they are handed over once it can take them, see migratePins), and pinning says to restart grovy.
+const OLD_PINS = "grovy-pins:sessions";
+const oldPins = () => { try { const v = JSON.parse(localStorage.getItem(OLD_PINS) || "[]"); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
+const pinnedSessions = sessions => !sessions ? pinSet
+  : sessions.length && !sessions.some(s => s && "pinned" in s) ? new Set(oldPins().filter(n => typeof n === "string"))
+  : new Set(sessions.filter(s => s.pinned).map(s => s.name));
 const notePins = sessions => { pinSet = pinnedSessions(sessions); };
 const notePin = r => { if (r && typeof r.session === "string") { if (r.pinned) pinSet.add(r.session); else pinSet.delete(r.session); } };
 // Another machine's session open on its own (a phone, no list fetched): its pin is only in the list grovyd sends
@@ -3087,7 +3112,9 @@ function pinCmd(name, s) {
 }
 // Before pins were grovyd's, each browser kept its own (localStorage). Once, at start-up, they are handed over, and
 // the old key goes; only when this grovyd has session.set (a page newer than its daemon tries again next time).
-const OLD_PINS = "grovy-pins:sessions";
+// Kept for next time: every name not handed over, unless it is definitely gone (this machine's grovyd says it has no
+// such session). Another machine's is kept on any refusal: its hub answers not_found while that machine is offline
+// or not listing it, which says nothing about the session.
 async function migratePins() {
   let old;
   try { old = localStorage.getItem(OLD_PINS); } catch (e) { return; }
@@ -3095,11 +3122,17 @@ async function migratePins() {
   try { await api("/api/cmd/session.set"); } catch (e) { return; }
   let names = [];
   try { names = JSON.parse(old); } catch (e) {}
-  for (const n of (Array.isArray(names) ? names : []).filter(x => typeof x === "string").slice(0, 200)) {
+  names = (Array.isArray(names) ? names : []).filter(x => typeof x === "string").slice(0, 200);
+  const keep = [];
+  for (let i = 0; i < names.length; i++) {
+    const n = names[i];
     try { await callCmd("session.set", {session: n, pinned: true}); }
-    catch (e) { if (!e.code) return; }   // unreachable: try again next time; a session that's gone is dropped
+    catch (e) {
+      if (!e.code) { keep.push(...names.slice(i)); break; }   // grovyd unreachable: this one and the rest next time
+      if (machineOf(n) || e.code !== "not_found") keep.push(n);
+    }
   }
-  try { localStorage.removeItem(OLD_PINS); } catch (e) {}
+  try { keep.length ? localStorage.setItem(OLD_PINS, JSON.stringify(keep)) : localStorage.removeItem(OLD_PINS); } catch (e) {}
   refresh(); refreshSide(true);
 }
 
@@ -3800,6 +3833,7 @@ window.grovy = Object.freeze({
       if (!CMD_NAME.test(name)) throw new Error(`grovy.key: "${name}" isn't a command name`);
       run = () => { if (!sheetOpen()) runCommand(name); };
       label = label || name;
+      keyCmdNames.add(name);
     }
     ext.keys.push({combo: normCombo(combo), run: fnArg(run, "grovy.key"), label: String(label)});
   },
@@ -3881,6 +3915,7 @@ document.addEventListener("DOMContentLoaded", () => {
     value: (t, render) => { window.grovy.widget(t, render); WIDGET_BY[t] = name; }}}));
   for (const x of ext.named) if (extRuns(x.name)) runExt("extension " + x.name, x.setup, own(x.name));
   booted = true; route(); connect(); migratePins();
+  if (keyCmdNames.size) loadCmdList().then(warnKeyCmds, () => {});
 });
 </script>
 </body>

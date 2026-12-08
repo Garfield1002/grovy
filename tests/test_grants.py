@@ -2,7 +2,7 @@
 (allow / ask / deny), asks on the phone, and the older socket messages a session may still send."""
 from _base import *  # noqa: F401,F403
 import stat
-from grovylib import asks, grants, identity, registry
+from grovylib import asks, fns, grants, identity, registry
 from grovylib import install, setupflow, update
 
 
@@ -231,6 +231,37 @@ class TestAsks(StoreCase):
         self.assertEqual(len(self.store.asks()), 1)
         self.store.ask_answer(self.store.asks()[0]["id"], "deny")
         t.join(5)
+
+    def test_a_function_argument_is_shown_as_twig_text(self):
+        """Review fix: the ask kept the validated args, where a function (rule.new's fn) is compiled core: the phone
+        showed hundreds of lines of AST (cut to 50 items a list by clip), not what the call would run."""
+        self.store.registry.define("x.watch", lambda c: "ok",
+                                   {"type": "object", "required": ["session", "fn"],
+                                    "properties": {"session": {"$ref": "grovy:session"}, "name": {"type": "string"},
+                                                   "fn": {"fn": {}}}})
+        write_grants({"ask": ["x.watch(b)"]})
+        src = "x => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(i => i * 2 + 1).filter(i => i > 3)"
+        out = {}
+
+        def run():
+            try:
+                out["result"] = self.store.registry.call(self.store, "x.watch", {"session": "b", "name": "n", "fn": src},
+                                                         registry.Caller("session", "a", wait=5))
+            except registry.CmdError as e:
+                out["error"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        for _ in range(200):
+            if self.store.asks():
+                break
+            time.sleep(0.01)
+        (a,) = self.store.asks()
+        self.assertIsInstance(a["args"]["fn"], str)
+        self.assertEqual(fns.compile_fn(a["args"]["fn"]), fns.compile_fn(src))   # the very function that will run
+        self.assertEqual((a["args"]["session"], a["args"]["name"]), ("b", "n"))
+        self.store.ask_answer(a["id"], "allow")
+        t.join(5)
+        self.assertEqual(out.get("result"), "ok")
 
     def test_deny(self):
         t, out = self.start()
@@ -799,6 +830,45 @@ const grovy = {h: el, css() {}, menu() {}, on(n, f) { handlers[n] = f; }, say() 
                                                              "hiddenUnderOther": True,
                                                              "count": "2 calls wait for your OK"}, out.stderr)
         self.assertIn("z-index:39", src)   # under grovy's sheet (40), never over it
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_the_card_shows_what_it_runs_readably(self):
+        """Review fixes: the card printed the args as indented JSON, so a rule's long function (hundreds of lines when it
+        was core) pushed its name and target out of view; and a bidi override in an argument ("<img…>\u202Eevil")
+        reordered the text the user approves."""
+        with open(os.path.join(ROOT, "extensions", "asks.js")) as f:
+            src = f.read()
+        harness = """
+globalThis.setTimeout = () => {}; globalThis.setInterval = () => {};
+const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids, append() {}, set textContent(t) {}});
+globalThis.document = {body: {append() {}}};
+let card = null;
+const text = n => n == null ? "" : typeof n === "string" ? n : (n.kids || []).flat(Infinity).map(text).join("");
+const grovy = {h: el, css() {}, menu() {}, on() {}, say() {}, closeSheet() {}, get sheetOpen() { return false; },
+  sheet(n) { card = n; },
+  call: async (name) => name === "ask.list" ? [{id: "1", who: "session a\u202Eb", command: "rule.new",
+    resources: [["grovy:session", "prod"]], why: "x", note: null,
+    args: {fn: "x => [\\n  1,\\n  2\\n]", name: "<img>\u202Eevil", session: "prod", rate: {burst: 3}}}] : "ok",
+  extension: (n, setup) => setup(grovy)};
+""" + src + """
+(async () => {
+  await new Promise(r => globalThis.setImmediate(r));
+  const pre = card.kids.find(k => k && k.tag === "pre");
+  console.log(JSON.stringify({args: pre.kids.join(""), all: text(card)}));
+})();
+"""
+        out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=20)
+        got = json.loads(out.stdout or "null")
+        self.assertIsNotNone(got, out.stderr)
+        lines = got["args"].split("\n")
+        self.assertEqual(lines[:3], ["session: prod", "name: <img>⟨U+202E⟩evil", 'rate: {"burst":3}'])
+        self.assertEqual(lines[3:], ["fn: x => [", "  1,", "  2", "]"])   # the function, as written, last
+        self.assertNotIn("\u202e", got["all"])
+        self.assertIn("session a⟨U+202E⟩b", got["all"])
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:   # the same set as the approval cards'
+            cards = re.search(r"const INVIS = /\[(.*?)\]/g", f.read()).group(1)
+        mine = re.search(r"const INVIS = /\[(.*?)\]/g", src).group(1)
+        self.assertEqual(json.loads('"' + mine + '"'), cards)
 
     def test_the_page_asks(self):
         html = grovyd.load_index()[0]
