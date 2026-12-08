@@ -1147,8 +1147,11 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   the daemon; so does reconcile when a session is forgotten behind its back (`grovy forget`), and at start-up and each
   reconcile pins follow renames made while grovyd was down (old name → its alias's session) and go with sessions that
   no longer exist (`_tidy_pins`). Another machine's session (`pc:NAME`) is pinned on this daemon, where it is listed
-  (the hub sets `pinned` on its peers' sessions in `/api/sessions`), and only one that machine lists (unpinning: any);
-  its rename and removal go through the peer, so the page moves or drops that pin itself. The page knows those pins
+  (the hub sets `pinned` on its peers' sessions in `/api/sessions`), and only one that machine lists; a name already
+  pinned is always accepted, so a pin whose machine has gone can still be unpinned. Its pins go when that machine is
+  no longer in peers.json (only when the file was read without problems). When the hub forwards a rename of such a
+  session it moves the pin itself (`peers.py` → `Store.move_pin`: the peer's list, refreshed later, doesn't know the
+  new name yet); removing one goes through the peer, and the page then unpins it. The page knows those pins
   from the last list it fetched and from each `session.set` answer; opening such a session on its own fetches the list
   (`loadPins`), so its ⋯ menu says Pin or Unpin rightly. Before, pins were kept per browser in
   `localStorage` (`grovy-pins:sessions`): at start-up the page hands those to grovyd once (`session.set` for each; a
@@ -1709,9 +1712,11 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   suggestion chips from `/api/cmd-complete` for domain types (narrowed as you type; a required `grovy:session` starts
   as the open session), and a JSON box for anything nested. Empty optional fields are left out (the command's
   defaults apply). Asked first (`mustConfirm`): a destructive command, and one only you may run that isn't a read
-  (`ask.answer`). The question lists the arguments it will run with (`session: alpha`: a picked suggestion can't swap
-  the target unseen) and, for `ask.answer`, who asks to run what (from `ask.list`); No returns to the form as filled
-  in. An error stays in the form, its message and `(code)`. A result that is a scalar (or null) is a toast; a list of
+  (`ask.answer`). The question lists the arguments it will run with, one per line, domain-typed ones first
+  (`session: alpha`: a picked suggestion can't swap the target unseen), and, for `ask.answer`, who asks to run what
+  (from `ask.list`): the resources it names first, then each argument on its own line, each value cut on its own (the
+  asker chooses the key order, so a long first value can't push the target out of view), in a block that scrolls; if
+  `ask.list` can't be read it says it couldn't look the call up. No returns to the form as filled in. An error stays in the form, its message and `(code)`. A result that is a scalar (or null) is a toast; a list of
   objects is a table (the command's `columns`, else the first row's keys; three or fewer columns as a table, more as
   cards); a flat object is key/value rows; anything else indented JSON.
 * **Page commands** (`grovy.define(name, run, {doc, label, args})`) are the page's own: in the palette, bindable with

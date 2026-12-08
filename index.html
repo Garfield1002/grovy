@@ -313,6 +313,8 @@ mark { background:color-mix(in srgb, var(--warn) 35%, transparent); color:inheri
 .cmdchips:empty { display:none; }
 .cmdchips .chip { min-height:32px; padding:4px 12px; font-weight:500; font-size:14px; }
 .cmddoc { color:var(--mut); font-size:14px; margin:-6px 2px 14px; white-space:pre-line; }
+.cmdjson.cmdargs { max-height:30vh; margin:6px 0 10px; }
+.cmdq { margin:0 0 6px; }
 .cmdjson { font:12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--code); border-radius:10px;
   padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:60vh; overflow:auto; margin:0; }
 #toast { position:fixed; left:50%; bottom:calc(96px + env(safe-area-inset-bottom)); transform:translateX(-50%); z-index:70;
@@ -2455,11 +2457,7 @@ function renameSheet(old) {
         const at = localStorage.getItem("grovy-att:" + old);
         if (at) { localStorage.setItem("grovy-att:" + nw, at); localStorage.removeItem("grovy-att:" + old); }
       } catch (e) {}
-      if (mach) await loadPins();   // (fresh: this page may not have heard of a pin made elsewhere)
-      if (mach && pinSet.has(old)) {   // another machine's session is pinned here, by name: keep it on the new one
-        await callCmd("session.set", {session: old, pinned: false}).then(notePin, () => {});
-        await callCmd("session.set", {session: nw, pinned: true}).then(notePin, () => {});
-      }
+      if (mach && pinSet.has(old)) { pinSet.delete(old); pinSet.add(nw); }   // the hub moved its pin (peers.py)
       closeSheet();
       go("#/s/" + nw);
     } catch (e) { msg.className = "errline"; msg.textContent = e.message; save.disabled = !ok(); }
@@ -2728,17 +2726,32 @@ const errText = e => (e && e.message || String(e)) + (e && e.code ? ` (${e.code}
 // another caller's call). The question names what it acts on, so a picked suggestion can't change it unseen.
 const mustConfirm = d => !d.page && (d.destructive || (d.user_only && !d.read));
 const short = v => { const t = typeof v === "string" ? v : JSON.stringify(v); return t.length > 160 ? t.slice(0, 160) + "…" : t; };
-async function confirmText(desc, args) {
-  const lines = Object.entries(args).slice(0, 8).map(([k, v]) => `${k}: ${short(v)}`);
-  let about = "";
+// One line per top-level argument, each value cut on its own (a long first one can't push the target out of sight),
+// those that name something (domain types: the target) first, in a block that scrolls.
+function argLines(args, first = []) {
+  const keys = Object.keys(args || {}), lead = keys.filter(k => first.includes(k));
+  return [...lead, ...keys.filter(k => !lead.includes(k))].map(k => `${k}: ${short(args[k])}`);
+}
+const argBlock = lines => lines.length ? h("pre", {class: "cmdjson cmdargs"}, lines.join("\n")) : null;
+async function confirmText(desc, args) {   // -> nodes for ask(): the question, the arguments, the call it decides
+  const props = desc.args.properties || {};
+  const refs = Object.keys(props).filter(k => props[k] && props[k].$ref);
+  const out = [`Run ${desc.name}?`, argBlock(argLines(args, refs))];
   if (desc.name === "ask.answer") {   // the call this decides, as the asks card shows it
-    try {
-      const a = ((await callCmd("ask.list")) || []).find(x => x.id === args.ask);
-      about = a ? `\n\n${a.who || "?"} asks to run ${a.command}${a.args ? " " + short(a.args) : ""}`
-        : "\n\nThat call isn't waiting any more.";
-    } catch (e) {}
+    let a, failed = false;
+    try { a = ((await callCmd("ask.list")) || []).find(x => x.id === args.ask); } catch (e) { failed = true; }
+    if (failed) out.push("Couldn't look up this call: grovy didn't say which one it is.");
+    else if (!a) out.push("That call isn't waiting any more.");
+    else {
+      const targets = (a.resources || []).map(r => `${r[0]}: ${short(r[1])}`);
+      const named = (a.resources || []).length ? Object.keys(a.args || {}).filter(k =>
+        (a.resources || []).some(r => r[1] === (a.args || {})[k])) : [];
+      out.push(`${a.who || "?"} asks to run ${a.command}` + (targets.length ? ", on:" : ":"),
+        argBlock([...targets, ...(targets.length ? [""] : []), ...argLines(a.args, named)]));
+    }
   }
-  return `Run ${desc.name}?\n\n${lines.join("\n")}${about}\n\n${firstLine(desc.doc)}`;
+  out.push(firstLine(desc.doc));
+  return h("div", {}, ...out.filter(Boolean).map(x => typeof x === "string" ? h("div", {class: "cmdq"}, x) : x));
 }
 async function submitCmd(desc, args, again = null) {   // again: reopens the form (after a cancelled confirm, an error)
   if (mustConfirm(desc) && !await ask(await confirmText(desc, args), "Run", {danger: true})) {

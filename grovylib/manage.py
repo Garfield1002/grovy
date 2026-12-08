@@ -219,14 +219,27 @@ class SessionLifecycle:
 
     def _tidy_pins(self, known):
         """This machine's pins follow renames (an old name becomes the new one) and go with sessions that no longer
-        exist (`known`: the names that do). Another machine's are left alone. Returns whether they changed."""
+        exist (`known`: the names that do). Another machine's go once that machine is no longer in peers.json (only
+        when peers.json was read without a problem: a broken file must not wipe them). Returns whether they changed."""
+        p = getattr(self, "peers", None)
+        machines = None if p is None or getattr(p, "problems", None) else set(p.peers)
         out = []
         for n in self.pins:
             n = n if ":" in n else self.aliases.get(n, n)
-            if (":" in n or n in known) and n not in out:
+            ok = (machines is None or n.partition(":")[0] in machines) if ":" in n else n in known
+            if ok and n not in out:
                 out.append(n)
         changed, self.pins = out != self.pins, out
         return changed
+
+    def move_pin(self, old, new):
+        """Another machine's session was renamed through this hub (peers.py): its pin, kept here, follows it."""
+        with self.lock:
+            if old not in self.pins or old == new:
+                return
+            self.pins = [new if n == old else n for n in self.pins if n != new]
+            self._save_pins()
+        self.publish(new)
 
     def set_pinned(self, name, pinned):
         """Pin a session to the top of the list (or unpin it). `name` is canonical: this machine's session, or

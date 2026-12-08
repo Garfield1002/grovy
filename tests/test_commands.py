@@ -409,9 +409,57 @@ class TestPins(StoreCase):
                 self.call("session.stop", {"session": "pc:x"})
             self.assertEqual(c.exception.code, "unavailable")
             self.store.peers = FakePeers({})   # no peers configured: falsy, like the real Peers
-            with self.assertRaises(registry.CmdError) as c:
-                self.call("session.set", {"session": "pc:x", "pinned": False})
+            with self.assertRaises(registry.CmdError) as c:   # (a name not pinned: pc:x itself stays unpinnable)
+                self.call("session.set", {"session": "pc:y", "pinned": False})
             self.assertEqual(c.exception.code, "not_found")
+        finally:
+            self.store.peers = None
+
+    def test_renaming_another_machines_session_through_the_hub_moves_its_pin(self):
+        """The page used to unpin the old name and pin the new one; the new one wasn't in the peer's list yet (the hub
+        refreshes it later), so the pin was lost. The hub moves it when it forwards the rename."""
+        hub = peers.Peers(self.store, path=os.path.join(self.dir, "nope.json"), start=False)
+
+        class Peer:
+            name = "pc"
+            conf = {}
+
+            def call(self, method, path, body, headers=None):
+                return 200, {"status": body["name"]}
+
+            def listed(self):
+                return [{"name": "pc:old"}]   # stale: doesn't know the new name yet
+        hub.peers = {"pc": Peer()}
+        self.store.peers = hub
+        try:
+            self.call("session.set", {"session": "pc:old", "pinned": True})
+            code, obj = hub.handle_post("/api/sessions/pc:old/rename", {"name": "new"})
+            self.assertEqual((code, obj["status"]), (200, "pc:new"))
+            self.assertEqual(self.store.pins, ["pc:new"])
+            self.assertEqual(core.read_json(self.store.pins_path, None), ["pc:new"])
+        finally:
+            self.store.peers = None
+
+    def test_a_removed_machines_pins_can_be_unpinned_and_are_tidied(self):
+        self.store.peers = FakePeers({"pc": ["pc:x"]})
+        try:
+            self.call("session.set", {"session": "pc:x", "pinned": True})
+            self.store.peers = FakePeers({})   # pc taken out of peers.json
+            self.assertEqual(self.call("session.set", {"session": "pc:x", "pinned": False}),
+                             {"session": "pc:x", "pinned": False})
+            self.assertEqual(self.store.pins, [])
+            self.store.peers = FakePeers({"pc": ["pc:x"]})
+            self.call("session.set", {"session": "pc:x", "pinned": True})
+            self.store.peers = FakePeers({"other": []})
+            self.store.reconcile()   # peers.json read fine, without pc: its pins go
+            self.assertEqual(self.store.pins, [])
+            self.store.peers = FakePeers({"pc": ["pc:x"]})
+            self.call("session.set", {"session": "pc:x", "pinned": True})
+            broken = FakePeers({})
+            broken.problems = ["peers.json: not JSON"]
+            self.store.peers = broken
+            self.store.reconcile()   # a broken peers.json wipes nothing
+            self.assertEqual(self.store.pins, ["pc:x"])
         finally:
             self.store.peers = None
 

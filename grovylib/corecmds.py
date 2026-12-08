@@ -28,6 +28,9 @@ def _resolve_session(value, call, path):
         value = call.caller.self_name
     if ":" in value and call.name in PEER_OK:
         machine = value.partition(":")[0]
+        with call.store.lock:
+            if value in call.store.pins:   # pinned already: always reachable (to unpin one whose machine has gone)
+                return value
         if not manage.pin_name_ok(value):
             raise CmdError("invalid", f"{path or 'session'}: {value!r} isn't a session name")
         if machine not in ((call.store.peers.peers if call.store.peers else None) or {}):
@@ -150,7 +153,9 @@ def session_rename(call):
 
 def session_set(call):
     a = call.args
-    if a.get("pinned") and ":" in a["session"]:   # another machine's: only a session it lists (unpinning: any)
+    with call.store.lock:
+        already = a["session"] in call.store.pins
+    if a.get("pinned") and ":" in a["session"] and not already:   # another machine's: one it lists (unpinning: any)
         machine = a["session"].partition(":")[0]
         listed = {x.get("name") for x in call.store.peers.peers[machine].listed()}
         if a["session"] not in listed:

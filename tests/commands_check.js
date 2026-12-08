@@ -26,7 +26,7 @@ const CMDS = {
   "test.echo": {name: "test.echo", doc: "Says hi.", destructive: false, args: {type: "object", properties: {
                   n: {type: "integer"}, mode: {enum: ["a", "b"]}, opts: {type: "object"}}}},
 };
-let haveSetCmd = true;   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
+let haveSetCmd = true, askListFails = false;   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
 const reply = (code, d) => ({ok: code < 400, status: code, statusText: "x", headers: new Headers({"content-type": "application/json"}),
   json: async () => d, text: async () => JSON.stringify(d)});
 window.fetch = async (path, opt = {}) => {
@@ -49,7 +49,9 @@ window.fetch = async (path, opt = {}) => {
     if (name === "session.get" && body.session !== "alpha") return reply(404, {error: {code: "not_found", message: `no session '${body.session}'`}});
     if (name === "session.set" && body.session === "gone") return reply(404, {error: {code: "not_found", message: "no session 'gone'"}});
     if (name === "test.echo") return reply(200, {result: "hi"});
-    if (name === "ask.list") return reply(200, {result: [{id: "a1", who: "session bob", command: "session.stop", args: {session: "alpha"}}]});
+    if (name === "ask.list") return askListFails ? reply(500, {error: {code: "failed", message: "boom"}})
+      : reply(200, {result: [{id: "a1", who: "session bob", command: "session.stop",   // the asker orders the keys
+        args: {text: "x".repeat(150), session: "prod"}, resources: [["grovy:session", "prod"]]}]});
     if (name === "session.list") return reply(200, {result: [{name: "alpha", state: "idle", cwd: "/a", extra: 1}]});
     if (name === "session.set") return reply(200, {result: {session: body.session, pinned: !!body.pinned}});
     return reply(200, {result: {status: "ok"}});
@@ -198,7 +200,15 @@ addEventListener("DOMContentLoaded", async () => {
   document.querySelector("#sheetbody form").requestSubmit(); await ticks();
   const said = (document.querySelector("#sheetbody p") || {}).textContent || "";
   ok("ask.answer confirms, naming the call", /decision: allow/.test(said) && /session bob asks to run session\.stop/.test(said), said);
+  const blocks = $$("#sheetbody pre.cmdargs").map(p => p.textContent.split("\n"));
+  const call = blocks[1] || [];
+  ok("decided call: target first, each argument on its own line", call[0] === "grovy:session: prod" &&
+     call.includes("session: prod") && call.indexOf("session: prod") < call.findIndex(l => l.startsWith("text: ")), JSON.stringify(call));
   btn("Cancel").click(); await ticks();
+  askListFails = true;
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks();
+  ok("lookup failed: said", /Couldn't look up this call/.test((document.querySelector("#sheetbody p") || {}).textContent || ""));
+  btn("Cancel").click(); await ticks(); askListFails = false;
   ok("ask.answer: nothing without yes", !posts.some(p => p[0] === "/api/cmd/ask.answer"), JSON.stringify(posts));
   closeSheet();
   await runCommand("test.flag"); await ticks();
