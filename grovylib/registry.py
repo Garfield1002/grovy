@@ -176,6 +176,13 @@ class Registry:
         with self.lock:
             return self.commands.get(name)
 
+    # ------------------------------------------------------------ authorization (phase 2 fills this in)
+    def authorize(self, store, caller, name, resources):
+        """Whether `caller` may run command `name` on `resources` (a list of (domain type, canonical value) pairs,
+        from the call's domain-type arguments): "allow", "ask" or "deny". The one place grants are decided, for calls
+        and (phase 3) for a handle's origin on every access. Phase 1: only user_only matters, checked in call()."""
+        return "allow"
+
     def names(self):
         with self.lock:
             return sorted(self.commands)
@@ -200,6 +207,7 @@ class Registry:
             raise CmdError("invalid", f"{name}: arguments are one JSON object of named fields",
                            {"args": cmd.args})
         c = Call(store, name, None, caller)
+        resources = []
 
         def resolve(ref, value, path):
             t = self.types.get(ref)
@@ -209,7 +217,9 @@ class Registry:
             if not t.resolve:
                 return value
             try:
-                return t.resolve(value, c, path)
+                value = t.resolve(value, c, path)
+                resources.append((ref, value))
+                return value
             except (CmdError, schema.SchemaError):
                 raise
             except Exception as e:   # a bug in a resolver (a plugin's, later) fails this call, never the transport
@@ -221,6 +231,9 @@ class Registry:
             if e.schema is not None:
                 data["expected"] = e.schema
             raise CmdError("invalid", f"{name}: {e}", data)
+        decision = self.authorize(store, caller, name, resources)
+        if decision != "allow":   # phase 2 turns "ask" into a question on the phone
+            raise CmdError("denied", f"{name}: not allowed for this caller" + (" without asking" if decision == "ask" else ""))
         try:
             res = cmd.fn(c)
         except CmdError:
