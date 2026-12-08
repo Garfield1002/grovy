@@ -28,7 +28,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, newproject, notify, oom, pages, peers, plugins, projects, terminal, tls, tmuxctl, update
+from grovylib import appearance, claude, client, commands, core, newproject, notify, oom, pages, peers, plugins, projects, registry, terminal, tls, tmuxctl, update
 from grovylib.store import Store
 
 
@@ -103,6 +103,8 @@ class SockHandler(socketserver.StreamRequestHandler):
             else:
                 code, res = 400, "unknown page op"
             self._reply({"ok": res} if code == 200 else {"error": res})
+        elif t == "cmd":   # a command (grovylib/registry.py): `grovy call`, `grovy NOUN VERB`, grovy.call in scripts
+            self._cmd(store, msg)
         elif t == "plugin":   # `grovy x PLUGIN ...` run inside a session; the plugin answers with text to print
             plugin = str(msg.get("plugin") or "")
             if store.plugins is None:
@@ -118,6 +120,25 @@ class SockHandler(socketserver.StreamRequestHandler):
     def _reply(self, obj):
         self.wfile.write(json.dumps(obj).encode() + b"\n")
         self.wfile.flush()
+
+    def _cmd(self, store, msg):
+        """One command over the socket. A socket caller is never the user (until sessions have sockets of their
+        own, a session's Bash can't be told apart from your terminal): `session` is only what `self` means."""
+        session = msg.get("session")
+        caller = registry.Caller("session" if core.valid_name(session) else "local",
+                                 session if core.valid_name(session) else None,
+                                 msg.get("cwd") if isinstance(msg.get("cwd"), str) else None)
+        if msg.get("complete") is not None:   # tab completion / pickers for a domain type
+            res = {"result": store.registry.complete(store, str(msg["complete"]), str(msg.get("prefix") or ""), caller)}
+        else:
+            try:
+                res = {"result": store.registry.call(store, msg.get("name"), msg.get("args"), caller)}
+            except registry.CmdError as e:
+                res = e.to_json()
+        try:
+            self._reply(res)
+        except OSError:
+            pass   # the caller stopped waiting (its own timeout)
 
     def _permission(self, store, name, payload):
         p = store.open_permission(name, payload)
@@ -564,6 +585,17 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._send(200, {"sessions": store.list_sessions(), "now": time.time()})
         if path == "/api/permissions":
             return self._send(200, {"permissions": store.permissions()})
+        if path == "/api/cmd":   # every command and domain type, with their schemas (grovylib/registry.py)
+            return self._send(200, store.registry.describe())
+        if path == "/api/cmd-complete":   # candidates for a domain type's picker: ?type=grovy:session&prefix=
+            qs = parse_qs(url.query)
+            return self._send(200, {"result": store.registry.complete(
+                store, qs.get("type", [""])[0], qs.get("prefix", [""])[0], registry.Caller.user())})
+        m = re.fullmatch(r"/api/cmd/([a-z0-9_.-]{1,140})", path)
+        if m:
+            d = store.registry.describe(m.group(1))
+            return self._send(200, d) if d else self._send(404, registry.CmdError(
+                "not_found", f"no command {m.group(1)!r}").to_json())
         if path == "/api/events":
             return self._sse()
         if path == "/api/model":   # ⚙ → Model
@@ -829,6 +861,12 @@ class Http(http.server.BaseHTTPRequestHandler):
             if got:
                 return got
         wrap = lambda code, res: (code, {"status": res} if code == 200 else {"error": res})  # noqa: E731
+        m = re.fullmatch(r"/api/cmd/([a-z0-9_.-]{1,140})", path)
+        if m:   # a command, as the user (the login cookie got us here): {"result": ...} or {"error": {code, message}}
+            try:
+                return 200, {"result": store.registry.call(store, m.group(1), body, registry.Caller.user())}
+            except registry.CmdError as e:
+                return e.http_status, e.to_json()
         m = re.fullmatch(r"/api/sessions/([^/]+)/prompts", path)
         if m and core.valid_name(m.group(1)):
             code, res = store.enqueue(m.group(1), body.get("text"), body.get("force") is True)

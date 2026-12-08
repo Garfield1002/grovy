@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import cleanup, client, completion, core, hook, install, projects, remote, scriptlib, sessions, setupflow, tmuxctl, tui, update
+from . import cleanup, client, cmdcli, completion, core, hook, install, projects, remote, scriptlib, sessions, setupflow, tmuxctl, tui, update
 
 
 # The STATE column on a terminal: what it means for you, at a glance. Ready (green), busy (cyan), wants you (bold
@@ -438,6 +438,16 @@ def build_parser():
     for x in (pp, pr, pl):
         x.add_argument("--session", help="default: $GROVY_SESSION")
         x.set_defaults(fn=cmd_page)
+    s = sub.add_parser("call", help="run one of grovy's commands with JSON arguments: grovy call session.get "
+                                    "'{\"session\": \"t1\"}' (prints JSON; grovy help lists the commands)")
+    s.add_argument("name"), s.add_argument("args", nargs="?", help="a JSON object (or @FILE, @- for stdin)")
+    s.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for the answer (default 30)")
+    s.add_argument("--compact", action="store_true", help="print the JSON on one line")
+    s.set_defaults(fn=cmdcli.cmd_call)
+    s = sub.add_parser("help", help="grovy's commands: grovy help, grovy help NOUN, grovy help NOUN.VERB")
+    s.add_argument("what", nargs="*")
+    s.add_argument("--json", action="store_true", help="the description as JSON (argument schemas included)")
+    s.set_defaults(fn=cmdcli.cmd_help)
     s = sub.add_parser("x", help="run a plugin command: grovy x PLUGIN [args...] (e.g. grovy x share FILE)")
     s.add_argument("plugin"), s.add_argument("args", nargs=argparse.REMAINDER, help="arguments passed to the plugin")
     s.set_defaults(fn=cmd_x)
@@ -480,7 +490,12 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["__complete"]:   # bash's tab (grovy completion bash)
         return completion.complete(argv[1:])
-    a = build_parser().parse_args(argv)
+    parser = build_parser()
+    legacy = set(next(x for x in parser._actions if isinstance(x, argparse._SubParsersAction)).choices)
+    code = cmdcli.dispatch(argv, legacy)   # `grovy NOUN VERB ...`: one of grovy's commands (grovylib/cmdcli.py)
+    if code is not None:
+        return code
+    a = parser.parse_args(argv)
     if a.cmd in remote.COMMANDS and remote.split(getattr(a, "name", None))[0]:
         return remote.run(a)   # MACHINE:NAME: another machine's session
     if a.cmd in remote.COMMANDS and a.cmd != "new" and not here(a.name):

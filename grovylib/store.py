@@ -5,7 +5,7 @@ import os
 import threading
 from collections import deque
 
-from . import core, manage, perms, projects, sessions, states, tasks, tmuxctl
+from . import core, corecmds, manage, perms, projects, sessions, states, tasks, tmuxctl
 from .tasks import Tasks
 from .perms import Permissions
 from .prompts import Prompts
@@ -93,6 +93,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self._pub_at, self._pub_timer = {}, {}
         self.plugins = None     # plugins.Plugins once grovyd has loaded the user's plugins
         self.peers = None       # peers.Peers in grovyd: other machines' sessions (empty without peers.json)
+        self.registry = corecmds.new_registry()   # every command grovy offers (registry.py, docs/commands.md)
         self.issues_path = os.path.join(sdir, "issues.json")
         self.issues = {}        # session name -> {root, base, branch, worktree, created} (issues.py)
         self.issue_lock = threading.Lock()

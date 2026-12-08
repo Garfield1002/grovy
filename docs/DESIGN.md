@@ -1528,6 +1528,56 @@ shows. **Stop sharing** (`grovy page unshare NAME`) revokes it; sharing again is
 revokes it too. Sharing exists **only on the phone**: there is no CLI or socket command for it, so a Claude
 session can publish pages but can't make one public.
 
+## Commands
+
+Everything grovy can do is becoming a **command**: a named, typed, documented action that every surface calls the
+same way (the plan and its reasoning: [`commands.md`](commands.md)). Phase 1 is in: the registry, the dispatcher,
+the transports, and a first slice of commands. The older routes and CLI verbs stay; each command wraps the very
+`Store` method its older route calls, so the two can't drift apart while both exist.
+
+* **Registry** (`grovylib/registry.py`, built by `corecmds.build` into `Store.registry`). A command is `noun.verb`
+  (lowercase, 2–4 dotted parts), defined once with a doc line and a JSON Schema for its arguments, plus `read`,
+  `destructive`, `user_only`, CLI `positional` arguments and table `columns`. Core verbs come from a fixed list
+  (`registry.VERBS`; a test checks every core command). Commands so far: `session.list/get/stop/resume/rename`,
+  `page.list/get/new/remove`, `command.list/get`.
+* **Arguments** are one JSON object, checked by a small validator of a JSON Schema subset (`grovylib/schema.py`:
+  types, enum/const, properties/required/additionalProperties, items/prefixItems, lengths, bounds, default, and only
+  tagged `oneOf`; no `pattern`, no `$ref` except to domain types). `check_schema` refuses anything outside the subset
+  when a command is defined. Unknown fields are refused, with the nearest name suggested. Defaults are deep-copied.
+* **Domain types** (`{"$ref": "grovy:session"}`) resolve references once for every command: `grovy:session` accepts a
+  name, an old name a renamed session still reports, or `self` (the calling session; invalid from the phone), and
+  refuses `pc:` names (`unavailable`: other machines come in a later phase); `grovy:page` accepts an id, `SESSION/NAME`,
+  or a bare name inside a session. Each can list candidates (`/api/cmd-complete`, socket `complete`).
+* **Results and errors.** A result is JSON; the frontends format it. Errors are
+  `{"error": {"code", "message", "data"?}}` with `invalid` (400, exit 2), `not_found` (404, 3), `denied` (403, 4),
+  `conflict` (409, 5), `unavailable` (503, 6), `failed` (500, 1). A Store method's `(status, result)` maps onto them
+  (`registry.unwrap`). An exception inside a command, or a result that isn't JSON, is `failed` for that call only.
+  `invalid` carries the argument schema (and the failing part), `not_found` near names: errors that teach.
+* **Who may call.** No grants yet. `user_only` commands need the user, and only an HTTP request with the login
+  cookie (or bearer token) counts as the user. **A socket caller never does**: until sessions have sockets of their
+  own (phase 2), a session's Bash and the user's terminal can't be told apart there. `GROVY_SESSION` in a socket
+  request only says what `self` means. No core command is `user_only` yet (a test checks), so nothing a session
+  couldn't already do through the older CLI is exposed. Page sharing stays phone-only (`page.*` never returns a share
+  link's secret, only `shared: true/false`).
+* **Transports.** HTTP: `GET /api/cmd` (every command and domain type, with schemas), `GET /api/cmd/NAME`,
+  `POST /api/cmd/NAME` (body = the arguments; `{"result": ...}`), `GET /api/cmd-complete?type=&prefix=`. Socket:
+  `{"type": "cmd", "name", "args", "session", "cwd"}` → `{"result"}` or `{"error"}`. Page: `grovy.call(name, args)`
+  (via `api()`, so it has the same request id and retry; a rejected call's Error has `.code` and `.data`). Python:
+  `grovy.call(name, args, /, *, timeout=30, **args)` (`grovylib/cmdclient.py`, re-exported by `grovy.py`; raises
+  `grovy.CommandError`; its own parameters are positional-only so a command's `name` argument still works). A
+  socket timeout is reported as "no answer within Ns", not as a dead daemon.
+* **CLI** (`grovylib/cmdcli.py`). `grovy NOUN VERB [args]` runs a command: positional arguments in the command's
+  order, `--field VALUE` (typed by the schema: numbers, booleans with `--flag`/`--no-flag`, JSON for lists and
+  objects, text for strings and domain types), `--field @FILE` (`@-` stdin, `@@` a literal @), `--timeout`, `--json`
+  (raw result on one line; an error as JSON on stdout too). `grovy call NAME '{json}'` and `grovy help [NOUN |
+  NAME]`. `cli.main` asks the daemon (`command.get`, one round trip) only when the first word isn't one of the older
+  subcommands, or for `page` with an operation other than `publish`/`rm`/`ls`; the older subcommands always win. With
+  grovyd down, an older subcommand's word falls back to its own usage error, anything else says grovyd isn't reachable.
+
+**Limitations (phase 1).** No grants, identities, watches, streams or twig yet; commands only on this machine; the
+older routes and CLI verbs are not yet aliases of the commands (they call the same Store methods); `page.new` over
+HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
+
 ## Other machines (peers)
 
 **How the CLI looks (`grovylib/tui.py`).** Commands people read (`ls`, `peer ls`, `page ls`, `doctor`, `url`, the

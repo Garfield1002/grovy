@@ -703,7 +703,10 @@ async function api(path, body) {
     catch (e2) { throw new Error("Network error: couldn't reach grovy (" + e2.message + ")"); }
   }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  if (!r.ok) {   // a command's error is {code, message, data} (grovy.call); the older routes' is a string
+    const e = j.error && typeof j.error === "object" ? j.error : null;
+    throw Object.assign(new Error(e ? String(e.message || e.code) : (j.error || r.statusText)), e ? {code: e.code, data: e.data} : {});
+  }
   return j;
 }
 
@@ -3193,6 +3196,13 @@ window.grovy = Object.freeze({
   version: 1,
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
   h, md, api,
+  // one of grovy's commands (grovy help lists them): resolves to its result, rejects with an Error carrying .code
+  // (invalid, not_found, denied, conflict, unavailable, failed) and .data; runs as you, like a tap
+  call(name, args) {
+    if (typeof name !== "string") throw new Error("grovy.call: name must be a string, e.g. \"session.list\"");
+    if (args != null && (typeof args !== "object" || Array.isArray(args))) throw new Error("grovy.call: args must be an object");
+    return api("/api/cmd/" + encodeURIComponent(name), args || {}).then(j => j.result);
+  },
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
   sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead

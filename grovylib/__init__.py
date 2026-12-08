@@ -19,6 +19,13 @@ Claude sessions (used by the CLI and the daemon):
   oom.py         keeping sessions out of the out-of-memory killer's way
   hook.py        the hook adapter Claude Code runs for every event (`grovy hook NAME`, `grovy statusline NAME`)
 
+Commands (docs/commands.md: every action named, typed, documented, called the same way from everywhere):
+  registry.py    the registry and dispatcher: define/call, domain types, error codes, who may call
+  schema.py      the JSON Schema subset arguments are checked against
+  corecmds.py    grovy's own commands (session.*, page.*, command.*) and domain types
+  cmdclient.py   grovy.call for scripts and the CLI, over the socket
+  cmdcli.py      `grovy NOUN VERB`, `grovy call`, `grovy help`: arguments from the schema, results formatted
+
 Command line:
   cli.py         the `grovy` subcommands
   setupflow.py   `grovy setup`: the guided install (questions, one review, then apply)

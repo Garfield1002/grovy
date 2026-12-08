@@ -8,6 +8,10 @@
      grovy.h(tag, attrs, ...children)   build DOM safely (text is never parsed as HTML)
      grovy.md(text)                     markdown -> DOM, the way replies are drawn
      grovy.api(path, body?)             call grovy's API (GET, or POST with a JSON body), plugins' routes included
+     grovy.call(name, args?)            run one of grovy's commands ("session.list", "page.remove" ...; `grovy help`
+                                        lists them, with their arguments) as you: -> Promise of its result; a
+                                        failure rejects with an Error whose .code is invalid, not_found, denied,
+                                        conflict, unavailable or failed
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the

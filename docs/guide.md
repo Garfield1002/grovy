@@ -158,6 +158,16 @@ grovy update                   # update grovy itself
 grovy doctor                   # check that everything is in order
 ```
 
+Everything else grovy can do is a command too, listed by `grovy help`:
+
+```sh
+grovy help                     # what grovy can do, by topic
+grovy session list --json      # any command; --json for scripts
+grovy call session.get '{"session": "api"}'
+```
+
+Scripts can do the same in Python with `grovy.call("session.list")`.
+
 In a terminal, `grovy ls` is a coloured table (sessions waiting on you stand out). Piped into another command, or
 with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.
 
