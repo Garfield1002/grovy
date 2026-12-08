@@ -289,7 +289,7 @@ def build(reg):
     reg.type("grovy:stream", {"type": "string", "maxLength": 32}, _resolve_stream,
              doc="a stream's id (the $stream of a handle)")
     reg.type("grovy:path", {"type": "string", "maxLength": 4096}, _resolve_path,
-             doc="a file's path (relative to where the command runs; made canonical)")
+             doc="a file's path: absolute (from the phone), or relative to where a CLI call runs; made canonical")
     one = lambda extra=None, req=("session",): {  # noqa: E731
         "type": "object", "required": list(req),
         "properties": {"session": dict(SESSION, description="the session"), **(extra or {})}}

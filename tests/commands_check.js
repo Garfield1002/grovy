@@ -266,6 +266,25 @@ addEventListener("DOMContentLoaded", async () => {
   q.value = "extensions"; q.dispatchEvent(new Event("input"));
   ok("grovy's items before commands", rows()[0].startsWith("Extensions"), rows().join(" | "));
   closeSheet();
+
+  // ---- merge of phases 4 and 5: the palette follows a command list that changed since the last opening
+  grovy.define("late.thing", () => 1, {doc: "A page command a plugin later takes over"});
+  palette(); await ticks(); closeSheet();
+  CMDS["git.pull"] = {name: "git.pull", doc: "Pull (a plugin loaded after the first opening).", destructive: false,
+                      user_only: true, args: {type: "object", properties: {}}};
+  CMDS["late.thing"] = {name: "late.thing", doc: "grovyd's own late.thing", destructive: false, args: {type: "object", properties: {}}};
+  palette(); await ticks();
+  const q2 = document.querySelector("#sheetbody input.field");
+  q2.value = "git.pull"; q2.dispatchEvent(new Event("input"));
+  ok("a command loaded since the last opening is listed", rows().some(t => t.startsWith("git.pull")), rows().join(" | "));
+  q2.value = "late.thing"; q2.dispatchEvent(new Event("input"));
+  ok("a daemon command hides a page command of the same name at once",
+     rows().filter(t => t.startsWith("late.thing")).length === 1 && rows().some(t => t.includes("grovyd's own")), rows().join(" | "));
+  closeSheet();
+  delete CMDS["git.pull"]; delete CMDS["late.thing"];
+  const f = cmdField("number", {type: ["integer", "string"]}, true);
+  ok("a type list with string is a text box, not a JSON one",
+     !!f.node.querySelector("input:not([type=number]), textarea:not(.json)") && !f.node.querySelector("textarea.json"));
  } catch (e) { ok("threw", false, e && e.stack || e); }
 
  const fails = R.filter(r => !r.startsWith("PASS"));

@@ -731,5 +731,14 @@ def object_literals(text):
         i = i + 1   # nested literals are found too (their keys belong to a field's value: none here)
 
 
+class TestOwnNouns(unittest.TestCase):
+    def test_the_page_and_the_daemon_refuse_the_same_nouns(self):
+        """Merge of phases 4 and 5: index.html's CORE_NOUNS (page commands) lacked cell, promise, watch."""
+        with open(os.path.join(ROOT, "index.html")) as f:
+            m = re.search(r"const CORE_NOUNS = new Set\(\[(.*?)\]\)", f.read(), re.S)
+        page = set(re.findall(r'"([a-z]+)"', m.group(1)))
+        self.assertEqual(page, set(plugins.CORE_NOUNS))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -70,7 +70,7 @@ def setup(grovy):
             raise grovy.Error("invalid", f"share: not a regular file: {call.args['path']}")
 
     grovy.define("new", new, {"type": "object", "required": ["path"], "properties": {
-        "path": {"$ref": "grovy:path", "description": "the file (relative to where the command runs)"},
+        "path": {"$ref": "grovy:path", "description": "the file: an absolute path (from the CLI, relative to where it runs)"},
         "caption": {"type": "string", "maxLength": CAPTION_MAX, "description": "a line under it"}}},
         doc="Offer a file to download on the phone: the file widget to put in a ```widget block of a reply. Served "
             "from its path (not copied), so it must still be there when the user taps.")

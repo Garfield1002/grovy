@@ -1849,6 +1849,15 @@ user's UID and can do much of it with its own tools, but then under Claude Code'
 command would skip those, so it doesn't offer them to anyone but the phone. A `doc` note or reply is the user's when
 the phone adds it and Claude's when anyone else does (`author` from the caller, never from the arguments).
 
+**Phases 4 and 5 together.** The palette rebuilds its command entries from a fresh `GET /api/cmd` at every opening,
+so plugin commands loaded (or gone) since the last one show at once, and a daemon command hides a page command of the
+same name immediately. A schema type list that allows text (`["integer", "string"]`) is a text field. The page and the
+daemon refuse the same nouns for page and plugin commands (`CORE_NOUNS`, kept equal by a test). Limitation: some
+user-only plugin commands need values only their own pane shows (a head SHA, a draft `version`, a `confirm` token:
+`git.push/pull`, `github.pr.merge`, `github.draft.send`, `github.review.start`, `worktrees.remove`); their generated
+palette forms can be filled in by hand but aren't useful yet. The fix, the plugins registering `grovy.interactive`
+forms that open their own sheets, is left for phase 7.
+
 ### Objects: watches, streams, promises (phase 3)
 
 **Objects and grants together.** A watch never asks: a grant saying `ask` for its read command refuses the watch at
