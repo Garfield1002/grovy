@@ -181,14 +181,51 @@ def new_grants(a):
     return g
 
 
+DOWN = object()   # _command's answer when grovyd isn't there (or predates the command): act directly instead
+
+
+def _command(name, args, timeout=60.0):
+    """Run one of grovyd's commands for an older verb (`grovy kill` is session.stop), so grants and who is calling
+    apply as for `grovy session stop`. Returns its result; dies with its error; DOWN only when grovyd isn't running
+    (nothing listens on its socket) or is older than the command: then the verb does it directly, as it always did.
+    A refusal is never a reason to do it anyway."""
+    msg = {"type": "cmd", "name": name, "args": args, "session": core.env("SESSION"), "timeout": timeout}
+    try:
+        msg["cwd"] = os.getcwd()
+    except OSError:
+        pass
+    try:
+        reply = client.sock_request(msg, timeout=timeout)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return DOWN
+    except TimeoutError:
+        core.die(f"grovyd gave no answer within {timeout:g}s (it may still finish: see grovy ls)")
+    except OSError as e:
+        core.die(f"grovyd: {e}")
+    except ValueError:
+        core.die("grovyd sent an answer that isn't JSON")
+    err = reply.get("error") if isinstance(reply, dict) else None
+    if reply is None or isinstance(err, str):   # a grovyd from before commands
+        return DOWN
+    if isinstance(err, dict):
+        if err.get("code") == "not_found" and str(err.get("message", "")).startswith("no command"):
+            return DOWN   # a grovyd from before this command (not restarted since an update)
+        core.die(str(err.get("message") or err.get("code") or "failed"))
+    return reply.get("result")
+
+
 def cmd_new(a):
     g = new_grants(a)
-    try:
-        extra = [x for x in a.claude_args if x != "--"][:20]
-        sessions.start_session(a.name, a.path, extra, grants=g)
-        sessions.check_started(a.name, a.path, extra)
-    except (ValueError, RuntimeError) as e:
-        core.die(str(e))
+    extra = [x for x in a.claude_args if x != "--"][:20]
+    path = os.path.realpath(os.path.expanduser(a.path))
+    got = _command("session.new", dict({"name": a.name, "path": path, "args": extra},
+                                       **({"grants": g} if g is not None else {})))
+    if got is DOWN:   # grovyd isn't running: start it ourselves (it picks the session up when it starts)
+        try:
+            sessions.start_session(a.name, a.path, extra, grants=g)
+            sessions.check_started(a.name, a.path, extra)
+        except (ValueError, RuntimeError) as e:
+            core.die(str(e))
     tui.done(f"started {a.name} in tmux session {tmuxctl.tmux_name(a.name)}", f"  (grovy attach {a.name})")
     if not projects.folder_trusted(a.path):
         tui.caution(f"note: Claude hasn't been trusted in this folder yet, so it is showing the workspace-trust dialog\n"
@@ -197,6 +234,10 @@ def cmd_new(a):
 
 
 def cmd_resume(a):
+    got = _command("session.resume", dict({"session": a.name}, **({"fresh": True} if a.fresh else {})))
+    if got is not DOWN:
+        tui.done((got or {}).get("status") or f"resumed {a.name}")
+        return 0
     try:
         tui.done(sessions.resume_session(a.name, a.fresh))
     except (ValueError, RuntimeError) as e:
@@ -213,29 +254,35 @@ def cmd_attach(a):
 
 
 def cmd_kill(a):
-    try:
-        sessions.kill_session(a.name)
-    except (ValueError, RuntimeError) as e:
-        core.die(str(e))
+    if _command("session.stop", {"session": a.name}) is DOWN:
+        try:
+            sessions.kill_session(a.name)
+        except (ValueError, RuntimeError) as e:
+            core.die(str(e))
     tui.done(f"killed {a.name}")
     return 0
 
 
 def cmd_rename(a):
-    try:
-        reply = client.sock_request({"type": "rename", "old": a.name, "new": a.new})
-        if reply and reply.get("error"):
-            core.die(reply["error"])
-    except (OSError, ValueError):  # daemon not running: rename on our own
-        try:
-            sessions.rename_session(a.name, a.new)
-        except (ValueError, RuntimeError) as e:
-            core.die(str(e))
+    if _command("session.rename", {"session": a.name, "name": a.new}) is DOWN:
+        try:   # a grovyd from before commands: its older message (checked as session.rename)
+            reply = client.sock_request({"type": "rename", "old": a.name, "new": a.new})
+            if reply and reply.get("error"):
+                core.die(reply["error"])
+        except (OSError, ValueError):  # daemon not running: rename on our own
+            try:
+                sessions.rename_session(a.name, a.new)
+            except (ValueError, RuntimeError) as e:
+                core.die(str(e))
     tui.done(f"renamed {a.name} -> {a.new}")
     return 0
 
 
 def cmd_forget(a):
+    if _command("session.remove", {"session": a.name}) is not DOWN:
+        if tui.color_on(sys.stdout):   # silent elsewhere, as it always was
+            tui.done(f"forgot {a.name}")
+        return 0
     if tmuxctl.tmux_alive(a.name):
         core.die(f"{a.name} is running; kill it first")
     with sessions.registry_locked() as reg:

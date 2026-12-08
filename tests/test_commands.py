@@ -266,15 +266,19 @@ class TestCoreCommands(StoreCase):
 
     def test_core_names_use_approved_verbs(self):
         nouns = {"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
-                 "theme", "model", "rule", "stream", "grovy", "command", "ask", "notification"}
+                 "theme", "model", "rule", "stream", "grovy", "command", "ask", "notification", "login"}
+        # user-only: answering what only you may answer (a session never answers its own ask or permission), your
+        # consents (trusting a folder, merging into your branch), the phone's own settings, grovy itself
+        yours = {"ask.list", "ask.answer", "permission.answer", "model.set", "theme.set", "extension.set",
+                 "project.conversation.list", "project.new", "project.start", "project.remove", "issue.new",
+                 "issue.finish", "issue.set", "issue.remove", "grovy.report.new", "grovy.restart", "login.get"}
         for name in self.store.registry.names():
             noun, verb = name.split(".", 1)[0], name.rsplit(".", 1)[1]
             self.assertIn(verb, registry.VERBS, name)
             self.assertIn(noun, nouns, name)
             c = self.store.registry.get(name)
             self.assertTrue(c.doc, name)
-            # user-only: answering what only you may answer (a session never answers its own ask)
-            self.assertEqual(c.user_only, noun == "ask", name)
+            self.assertEqual(c.user_only, name in yours, name)
 
     def test_session_list_and_get(self):
         self.assertEqual(sorted(s["name"] for s in self.call("session.list")), ["a", "b"])

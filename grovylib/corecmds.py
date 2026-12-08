@@ -199,7 +199,9 @@ def session_stop(call):
 
 
 def session_resume(call):
-    return {"session": call.args["session"], "status": unwrap(*call.store.resume(call.args["session"]))}
+    fresh = call.args.get("fresh") is True
+    return {"session": call.args["session"], "status": unwrap(*(call.store.resume(call.args["session"], fresh=True)
+                                                                if fresh else call.store.resume(call.args["session"])))}
 
 
 def session_rename(call):
@@ -390,8 +392,9 @@ def build(reg):
                    "permissions, queued prompts and side questions.")
     reg.define("session.stop", session_stop, one(), destructive=True,
                doc="Stop a session: Claude exits; the conversation can be resumed later (session.resume).")
-    reg.define("session.resume", session_resume, one(),
-               doc="Start a stopped session's Claude again, in the same conversation.")
+    reg.define("session.resume", session_resume, one({"fresh": {"type": "boolean", "default": False,
+                                                             "description": "a new conversation instead"}}),
+               doc="Start a stopped session's Claude again, in the same conversation (or, with fresh, a new one).")
     reg.define("session.rename", session_rename,
                one({"name": {"type": "string", "maxLength": 64, "description": "the new name"}}, ("session", "name")),
                doc="Rename a session (live or stopped); everything grovy keeps for it follows.")
@@ -485,6 +488,8 @@ def build(reg):
                    "list), and the ones that failed to load, with why.")
     from . import rules   # (rule.*: grovylib/rules.py)
     rules.define(reg)
+    from . import routecmds   # (phase 7: what the older routes do: prompt.*, permission.*, session.new, ...)
+    routecmds.define(reg)
     return reg
 
 

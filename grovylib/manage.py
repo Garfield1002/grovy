@@ -26,8 +26,8 @@ class Lifecycle:
         return projects.trusted_projects()
 
     @staticmethod
-    def start(name, path, extra):
-        sessions.start_session(name, path, extra)
+    def start(name, path, extra, grants=None):
+        sessions.start_session(name, path, extra, grants=grants)
         sessions.check_started(name, path, extra)
 
     @staticmethod
@@ -35,8 +35,8 @@ class Lifecycle:
         newproject.accept_trust(name, path)
 
     @staticmethod
-    def resume(name):
-        return sessions.resume_session(name)
+    def resume(name, fresh=False):
+        return sessions.resume_session(name, fresh)
 
     @staticmethod
     def conversations(path):
@@ -77,13 +77,15 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, extra_args=None, grants=None, any_folder=False):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
-        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's."""
+        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
+        session.new (corecmds) from a terminal (`grovy new`) also passes claude's own arguments (`extra_args`), the
+        session's own grants, and any_folder: any existing folder (Claude asks its trust question in the terminal)."""
         if not core.valid_name(name):
             return 400, "name: letters, digits, - and _ (max 32)"
-        if not isinstance(path, str) or path not in self.lifecycle.trusted_projects():
+        if not isinstance(path, str) or not (path in self.lifecycle.trusted_projects() or (any_folder and resume is None)):
             return 400, "pick one of the listed folders"
         if sessions.name_in_use(sessions.registry(), name):
             return 409, f"the name {name} is taken (by a session or a renamed session's old name)"
@@ -101,16 +103,20 @@ class SessionLifecycle:
             if resume in self.lifecycle.live_conversations() and fork is not True:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
+        extra += list(extra_args or [])
         try:
-            self.lifecycle.start(name, path, extra)
+            if grants is None:
+                self.lifecycle.start(name, path, extra)
+            else:
+                self.lifecycle.start(name, path, extra, grants=grants)
         except (ValueError, RuntimeError) as e:
             return 409, str(e)
         self.reconcile()
         return 200, "started"
 
-    def resume(self, name):
+    def resume(self, name, fresh=False):
         try:
-            msg = self.lifecycle.resume(name)
+            msg = self.lifecycle.resume(name, fresh=True) if fresh else self.lifecycle.resume(name)
         except (ValueError, RuntimeError) as e:
             return 409, str(e)
         self.reconcile()

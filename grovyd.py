@@ -31,7 +31,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, rules, terminal, tls, tmuxctl, update, watches
+from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, corecmds, registry, routecmds, rules, terminal, tls, tmuxctl, update, watches
 from grovylib.store import Store
 
 
@@ -992,13 +992,9 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/projects":
             # each folder with a rough "last worked on" time, so the picker can offer a most-recent sort
             # ?main=1 (asked by a page whose Worktrees extension chooses a worktree after its repo): main checkouts only
+            # (the same as project.list: grovylib/routecmds.py)
             only_main = parse_qs(url.query).get("main") == ["1"]
-            trusted = store.lifecycle.trusted_projects()
-            have = {os.path.realpath(p) for p in trusted}
-            # a worktree is hidden only when its main checkout is listed too (else it is the only way in)
-            return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p)}
-                                                 for p in trusted
-                                                 if not (only_main and projects.main_of_worktree(p) in have)]})
+            return self._send(200, {"projects": routecmds.projects_listing(store, only_main)})
         if path == "/api/projects/new":   # where ⋯ → New project makes them
             return self._send(200, {"dir": newproject.projects_dir()})
         if path == "/api/update":   # is grovy up to date? (extensions/update.js) — from the daily cached check, no network
@@ -1299,11 +1295,7 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/issues":
             return _res(*store.create_issue(body.get("path"), body.get("text"), body.get("ask")))
         if path == "/api/restart":   # the command palette's "Restart grovy": the daemon, from the code on disk
-            why = code_loads()
-            if why:
-                return 409, {"error": "not restarted: the code on disk doesn't load: " + why}
-            restart_in_place(self.server)
-            return 200, {"status": "restarting"}
+            return restart_daemon(self.server)   # (and grovy.restart)
         if path == "/api/report":   # the "report" paint overlay (extensions/report.js): an issue in grovy's own repo
             return _res(*store.report_grovy_issue(body.get("note"), body.get("context"), body.get("ask")))
         m = re.fullmatch(r"/api/issues/([^/]+)/(finish|rebase|discard)", path)
@@ -1443,6 +1435,16 @@ def code_loads():
         return None
     lines = (r.stderr or r.stdout or "").strip().splitlines()
     return lines[-1] if lines else f"exit {r.returncode}"
+
+
+def restart_daemon(httpd):
+    """Restart grovyd from the code on disk, if it loads: /api/restart and the command grovy.restart (user-only).
+    Returns (status, JSON body)."""
+    why = code_loads()
+    if why:
+        return 409, {"error": "not restarted: the code on disk doesn't load: " + why}
+    restart_in_place(httpd)
+    return 200, {"status": "restarting"}
 
 
 def restart_in_place(httpd, delay=0.5, execv=os.execv):
@@ -1624,6 +1626,8 @@ def serve(bind, port):
         h.strip().lower() for h in core.env("HOSTS", "").split(",") if h.strip()}
     httpd.enforce = core.env("AUTH", "on") != "off"
     httpd.refresh_index()
+    st.restart_daemon = lambda: restart_daemon(httpd)   # grovy.restart and login.get (grovylib/routecmds.py)
+    st.login_token = lambda: httpd.token or ""
     url = f"{'https' if httpd.ssl_ctx else 'http'}://{bind}:{port}/"
     sock.url = url
     sock.tls_cert = tls_paths[0] if tls_paths else None
