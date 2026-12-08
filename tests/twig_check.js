@@ -7,7 +7,8 @@ vm.runInThisContext(fs.readFileSync(path.join(__dirname, "..", "extensions", "tw
 const cases = JSON.parse(fs.readFileSync(0, "utf8"));
 const out = cases.map(c => {
   try {
-    return {ok: window.grovyTwig.run(c.core, c)};
+    const ok = window.grovyTwig.run(c.core, c);
+    return {ok, text: window.grovyTwig.dumps(ok)};
   } catch (e) {
     return {threw: String(e && e.stack || e)};
   }

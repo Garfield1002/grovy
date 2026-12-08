@@ -86,7 +86,7 @@ def check_schema(s, path="schema", refs=None):
         raise ValueError(f"{path}: not in grovy's schema subset: {', '.join(sorted(extra))}")
     t = s.get("type")
     for one in (t if isinstance(t, list) else [t] if t is not None else []):
-        if one not in TYPES:
+        if not isinstance(one, str) or one not in TYPES:
             raise ValueError(f"{path}.type: unknown type {one!r}")
     if "$ref" in s:
         if not isinstance(s["$ref"], str) or ":" not in s["$ref"]:

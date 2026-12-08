@@ -21,7 +21,10 @@ from . import schema
 VERSION = 1
 SAFE = 2 ** 53 - 1            # numbers are IEEE doubles (as in JS); an integer is one that's integral and within this
 DEFAULT_FUEL = 1_000_000
-MAX_SIZE = 1_000_000          # elements, fields or characters in any one value
+MAX_SIZE = 1_000_000          # a value's total size: 1 per value, list or record node, plus characters of strings and
+                              # keys, nested, a part shared n times counted n times (what encoding it would write)
+MAX_FLOAT_INT = 2 ** 1024     # an integer this large has no float: "number too large"
+STR_CHUNK = 64                # string work (compare, search, hash) costs 1 fuel per this many characters
 MAX_EVAL_DEPTH = 200          # nested evaluation (function calls included): (x => x(x))(x => x(x)) stops here
 MAX_CORE_DEPTH = 100          # nesting of the core itself
 MAX_VALUE_DEPTH = 64          # nesting of values compared, passed in or returned
@@ -42,6 +45,9 @@ ARITY = {
     "round": (1, 1), "floor": (1, 1), "ceil": (1, 1), "abs": (1, 1), "clamp": (3, 3), "duration": (1, 1),
     "bind": (2, None),
 }
+# The parameters of built-ins that take a function: `_` boundaries (by position, the receiver or piped value is 0).
+FN_PARAMS = {"map": (1,), "filter": (1,), "sort_by": (1,), "flat_map": (1,), "any": (1,), "all": (1,),
+             "count": (1,), "group_by": (1,), "reduce": (2,), "bind": (0,)}
 BINOPS = ("+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=")
 KINDS = ("ok", "err", "unknown", "none")
 
@@ -121,7 +127,11 @@ def _int(v):
 def _norm(x):
     """One representation per number, the one JS has: integral and safe -> int, else float; no -0, inf or NaN."""
     if isinstance(x, int):
-        return x if -SAFE <= x <= SAFE else float(x)
+        if -SAFE <= x <= SAFE:
+            return x
+        if -MAX_FLOAT_INT < x < MAX_FLOAT_INT:
+            return float(x)
+        raise _Fail(Err("overflow", "number overflow"))
     if not math.isfinite(x):
         raise _Fail(Err("overflow", "number overflow"))
     if x.is_integer() and -SAFE <= x <= SAFE:
@@ -192,8 +202,10 @@ def decode(j, _depth=0):
     if j is None or isinstance(j, bool):
         return j
     if isinstance(j, (int, float)):
-        if isinstance(j, float) and not math.isfinite(j):
+        if isinstance(j, float) and math.isnan(j):
             raise DecodeError("not a finite number")
+        if (isinstance(j, float) and not math.isfinite(j)) or (isinstance(j, int) and not -MAX_FLOAT_INT < j < MAX_FLOAT_INT):
+            raise DecodeError("number too large")
         return _norm(j)
     if isinstance(j, str):
         return _well_formed(j)
@@ -223,7 +235,9 @@ def encode(v, _depth=0):
     if isinstance(v, list):
         return [encode(x, _depth + 1) for x in v]
     if isinstance(v, dict):
-        return {k: encode(x, _depth + 1) for k, x in v.items()}
+        return {k: encode(v[k], _depth + 1) for k in sorted(v)}
+    if isinstance(v, float) and v.is_integer() and abs(v) < 1e21:
+        return int(v)   # 9007199254740992, not 9007199254740992.0: the digits JS writes (from 1e21 on, both use e+)
     if isinstance(v, Err):
         return {"$err": {"code": v.code, "message": v.message}}
     if isinstance(v, Unknown):
@@ -234,6 +248,21 @@ def encode(v, _depth=0):
     if isinstance(v, Fn):
         return {"$fn": len(v.params) - len(v.bound)}
     return v
+
+
+def dumps(j):
+    """Canonical JSON text of an encoded value, byte for byte what extensions/twig.js's dumps() writes: keys sorted in
+    code point order, no spaces, numbers as JS writes them, strings as JSON.stringify escapes them (results can be
+    hashed or compared as text)."""
+    if j is None or isinstance(j, bool):
+        return json.dumps(j)
+    if isinstance(j, (int, float)):
+        return numstr(_norm(j))
+    if isinstance(j, str):
+        return json.dumps(j, ensure_ascii=False)
+    if isinstance(j, list):
+        return "[" + ",".join(dumps(x) for x in j) + "]"
+    return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + dumps(j[k]) for k in sorted(j)) + "}"
 
 
 # ------------------------------------------------------------------------------------------------------- the lexer
@@ -303,7 +332,11 @@ def lex(src):
         if c.isascii() and c.isdigit():
             while i < n and src[i].isascii() and src[i].isdigit():
                 i += 1
+            if i - start > 400:
+                err("number too large", start)
             if member:   # after a member '.', only an integer: t.0.1 is two fields
+                if int(src[start:i]) > SAFE:
+                    err("number too large", start)
                 toks.append(_Tok("num", int(src[start:i]), line, col))
                 continue
             isfloat = False
@@ -322,12 +355,16 @@ def lex(src):
                     while i < n and src[i].isascii() and src[i].isdigit():
                         i += 1
             text = src[start:i]
+            if len(text) > 400:
+                err("number too large", start)
             if isfloat:
                 v = float(text)
                 if not math.isfinite(v):
                     err("number too large", start)
                 toks.append(_Tok("num", _norm(v), line, col))
             else:
+                if int(text) >= MAX_FLOAT_INT:
+                    err("number too large", start)
                 toks.append(_Tok("num", _norm(int(text)), line, col))
             continue
         if _ident_start(c):
@@ -468,25 +505,52 @@ class _Parser:
     def leave(self):
         self.depth -= 1
 
-    # the `_` rule: it expands at the innermost enclosing boundary (a call argument, or a pipe's right side, which is
-    # one too), or over the whole expression. A bare `_` as the argument itself belongs to the boundary outside.
-    def boundary(self, parse):
-        self.frames.append([False])
+    # The `_` rule (DESIGN.md → "twig"): `_` expands at the innermost enclosing boundary, a place that takes a
+    # function: a built-in's function parameter (FN_PARAMS), an argument of an applied function, the right side of
+    # `|>` when it's applied; or over the whole expression. A built-in's value arguments and a method's receiver are
+    # transparent. `_` inside an explicit lambda's body or a let's value (outside any inner boundary) is an error:
+    # it would silently mean something else than it reads.
+    def boundary(self, parse, bare):
+        """bare: what a bare `_` as the whole thing means: "error" (a function was expected: `xs.all(_)`) or
+        "propagate" (it belongs to the boundary outside: `f(_)` is `x => f(x)`)."""
+        self.frames.append(["boundary", None])
         e = parse()
-        used = self.frames.pop()[0]
+        used = self.frames.pop()[1]
         if not used:
             return e
-        if e == "_" and self.frames:
-            self.frames[-1][0] = True
-            return e
+        if e == "_":
+            if bare == "error":
+                self.fail("_ alone isn't a function here: write x => x (or name what you mean)", used)
+            if self.frames:
+                self.underscore(used)
+                return e
+        n = ["fn", ["_"], e]
         n = ["fn", ["_"], e]
         if isinstance(e, list) and id(e) in self.pos:
             self.pos[id(n)] = self.pos[id(e)]
             self.keep.append(n)
         return n
 
+    def underscore(self, tok):
+        """A `_` at tok belongs to the innermost frame."""
+        fr = self.frames[-1]
+        if fr[0] == "lambda":
+            self.fail("inside `x => …`, name the outer value instead of `_` (or write `_` where a function is "
+                      "expected)", tok)
+        if fr[0] == "let":
+            self.fail("`_` in a let's value: name the value (x => let …) or write the function out", tok)
+        if fr[1] is None:
+            fr[1] = tok
+
+    def forbid(self, kind, parse):
+        self.frames.append([kind, None])
+        try:
+            return parse()
+        finally:
+            self.frames.pop()
+
     def top(self):
-        e = self.boundary(self.expr)
+        e = self.boundary(self.expr, "propagate")
         if self.peek().kind != "eof":
             self.fail("unexpected " + repr(self.peek().value) if self.peek().kind != "str" else "unexpected string")
         return e
@@ -536,7 +600,7 @@ class _Parser:
             self.next()
         self.expect("=>")
         self.scopes.append(set(names))
-        body = self.expr()
+        body = self.forbid("lambda", self.expr)
         self.scopes.pop()
         return self.node(start, "fn", params, body)
 
@@ -585,7 +649,7 @@ class _Parser:
         names = []
         p = self.pattern(names)
         self.expect("=")
-        v = self.expr()
+        v = self.forbid("let", self.expr)
         self.expect(";")
         self.scopes.append(set(names))
         body = self.expr()
@@ -599,13 +663,12 @@ class _Parser:
             t = self.peek()
             if t.kind == "name" and t.value in ARITY and not self.local(t.value):
                 self.next()   # `x |> take(5)` is take(x, 5); `x |> len` is len(x)
-                args = self.args() if self.at("(") else []
-                if "_" in args:
-                    self.fail("_ can't be an argument of a piped function: write x => ...", t)
+                args = self.args(t.value, 1) if self.at("(") else []
                 self.arity(t, len(args) + 1)
                 e = self.node(tok, "call", t.value, e, *args)
             else:
-                f = self.boundary(lambda: self.lambda_() if self.lambda_ahead() else self.postfix(self.primary()))
+                f = self.boundary(lambda: self.lambda_() if self.lambda_ahead() else self.postfix(self.primary()),
+                                  "error")
                 e = self.node(tok, "apply", f, e)
         return e
 
@@ -705,16 +768,24 @@ class _Parser:
             if n.value not in ARITY:
                 self.fail(f'no function "{n.value}"' + _near_msg(n.value, ARITY)
                           + f": to call a function in a field, write (x.{n.value})(...)", n)
-            args = self.args()
+            args = self.args(n.value, 1)
             self.arity(n, len(args) + 1)
             return self.node(n, "call", n.value, e, *args)
         return self.node(n, ".", e, n.value)
 
-    def args(self):
+    def args(self, builtin=None, offset=0):
+        """Arguments: of a built-in (its function parameters are boundaries, the rest transparent; offset is the
+        position of the first, after a receiver or a piped value), or of an applied function (all boundaries)."""
         self.expect("(")
         args = []
+        fns = FN_PARAMS.get(builtin, ())
         while not self.at(")"):
-            args.append(self.boundary(self.expr))
+            if builtin is None:
+                args.append(self.boundary(self.expr, "propagate"))
+            elif offset + len(args) in fns:
+                args.append(self.boundary(self.expr, "error"))
+            else:
+                args.append(self.expr())
             if not self.at(")"):
                 self.expect(",")
         self.next()
@@ -735,7 +806,7 @@ class _Parser:
         if t.kind == "under":
             if not self.frames:
                 self.fail("_ isn't allowed here", t)
-            self.frames[-1][0] = True
+            self.underscore(t)
             return "_"
         if t.kind == "op":
             if t.value == "(":
@@ -771,7 +842,7 @@ class _Parser:
                     args = self.args()
                     return self.node(t, "apply", v, *args)
                 if v in ARITY:
-                    args = self.args()
+                    args = self.args(v, 0)
                     self.arity(t, len(args))
                     return self.node(t, "call", v, *args)
                 self.fail(f'unknown function "{v}"' + _near_msg(v, ARITY), t)
@@ -885,8 +956,10 @@ def _val(e, d):
     if d > MAX_CORE_DEPTH:
         raise CoreError(f"bad core: nested too deeply (over {MAX_CORE_DEPTH} levels)")
     if e is None or isinstance(e, (bool, int, float)):
-        if isinstance(e, float) and not math.isfinite(e):
+        if isinstance(e, float) and math.isnan(e):
             raise CoreError("bad core: not a finite number")
+        if (isinstance(e, float) and not math.isfinite(e)) or (_int(e) and not -MAX_FLOAT_INT < e < MAX_FLOAT_INT):
+            raise CoreError("bad core: number too large")
         return
     if isinstance(e, str):
         return
@@ -930,7 +1003,7 @@ def _val(e, d):
             _val(x, d + 1)
     elif h == ".":
         f = e[2]
-        if not (isinstance(f, str) or (_int(f) and f >= 0)):
+        if not (isinstance(f, str) or (_int(f) and 0 <= f <= SAFE)):
             raise CoreError("bad core: a field is a name or a non-negative integer")
         _val(e[1], d + 1)
     elif h == "?.":
@@ -986,10 +1059,45 @@ def _valpat(p, d):
 # ------------------------------------------------------------------------------------------------- the evaluator
 
 class _Ctx:
-    __slots__ = ("fuel", "depth", "globals")
+    __slots__ = ("fuel", "depth", "globals", "sizes", "keep")
 
     def __init__(self, fuel, globals_):
         self.fuel, self.depth, self.globals = fuel, 0, globals_
+        self.sizes = {}   # id(list or dict) -> its total size (see MAX_SIZE); keep holds them so no id is reused
+        self.keep = []
+
+    def size(self, v):
+        """A value's total size: what encoding it would write, shared parts counted each time (memoised, so a
+        shared part is measured once). Over MAX_SIZE is fatal."""
+        if isinstance(v, str):
+            return 1 + len(v)
+        if isinstance(v, (list, dict)):
+            n = self.sizes.get(id(v))
+            return n if n is not None else self.made(v, True)
+        if isinstance(v, Unknown):
+            return 1 + (self.size(v.since) if v.since is not None else 0)
+        return 1
+
+    def made(self, v, measure=False):
+        """Measure a list or record just built (its parts already are): fatal if too large. Returns v."""
+        n = 1
+        if isinstance(v, list):
+            for x in v:
+                n += self.size(x)
+                if n > MAX_SIZE:
+                    raise _Fatal(Err("limit", "value too large"))
+        else:
+            for k, x in v.items():
+                n += 1 + len(k) + self.size(x)
+                if n > MAX_SIZE:
+                    raise _Fatal(Err("limit", "value too large"))
+        self.sizes[id(v)] = n
+        self.keep.append(v)
+        return n if measure else v
+
+    def strwork(self, *strs):
+        """Charge for work linear in strings' length (comparing, searching, hashing)."""
+        self.step(sum(len(x) for x in strs) // STR_CHUNK)
 
     def step(self, n=1):
         self.fuel -= n
@@ -1040,13 +1148,13 @@ def _ev1(e, env, cx):
     if h == "list":
         out = [_ev(x, env, cx) for x in e[1:]]
         cx.alloc(len(out))
-        return out
+        return cx.made(out)
     if h == "record":
         out = {}
         for k, x in e[1:]:
             out[k] = _ev(x, env, cx)
         cx.alloc(len(out))
-        return _mkrec(out)
+        return _mkrec(cx, out)
     if h == "fn":
         return Fn(e[1], e[2], env)
     if h == "call":
@@ -1118,14 +1226,15 @@ def _ev1(e, env, cx):
             return b
         if h == "+" and ((isinstance(a, str) and isinstance(b, str)) or (isinstance(a, list) and isinstance(b, list))):
             cx.alloc(len(a) + len(b))
-            return a + b
+            return a + b if isinstance(a, str) else cx.made(a + b)
         try:
-            if h == "==":
-                return _eq(cx, a, b, 0)
-            if h == "!=":
-                return not _eq(cx, a, b, 0)
+            if h in ("==", "!="):   # an Err or Unknown anywhere inside is the result: errors aren't data
+                sp = _scan(cx, a, 0) or _scan(cx, b, 0)
+                if sp is not None:
+                    return sp
+                return _eq(cx, a, b, 0) == (h == "==")
             if h in ("<", "<=", ">", ">="):
-                return _compare(h, a, b)
+                return _compare(cx, h, a, b)
             return _arith(h, a, b)
         except _Fail as f:
             return f.err
@@ -1217,12 +1326,12 @@ def _apply(cx, f, args):
     return _ev(f.body, env, cx)
 
 
-def _mkrec(d):
+def _mkrec(cx, d):
     if len(d) == 1:
         k = next(iter(d))
         if k in RESERVED:
             return Err("arg", f'a record can\'t have only the key "{k}"')
-    return d
+    return cx.made(d)
 
 
 def _field(v, f):
@@ -1257,12 +1366,35 @@ def _keys(d):
     return sorted(d)
 
 
+def _scan(cx, v, d):
+    """The first Err or Unknown inside v (lists in order, records by key), or None. One step per node."""
+    cx.step()
+    if d > MAX_VALUE_DEPTH:
+        raise _Fatal(Err("limit", "nested too deeply"))
+    if _special(v):
+        return v
+    if isinstance(v, list):
+        for x in v:
+            sp = _scan(cx, x, d + 1)
+            if sp is not None:
+                return sp
+    elif isinstance(v, dict):
+        for k in _keys(v):
+            sp = _scan(cx, v[k], d + 1)
+            if sp is not None:
+                return sp
+    return None
+
+
 def _eq(cx, a, b, d):
     cx.step()
     if d > MAX_VALUE_DEPTH:
         raise _Fatal(Err("limit", "nested too deeply"))
     if isinstance(a, Fn) or isinstance(b, Fn):
         raise _Fail(Err("type", "==: can't compare functions"))
+    if isinstance(a, str) and isinstance(b, str):
+        cx.strwork(a, b)
+        return a == b
     if a is None or isinstance(a, bool) or isinstance(a, str):
         return type(a) is type(b) and a == b
     if _num(a):
@@ -1287,9 +1419,11 @@ def _eq(cx, a, b, d):
     return False
 
 
-def _compare(op, a, b):
+def _compare(cx, op, a, b):
     if not ((_num(a) and _num(b)) or (isinstance(a, str) and isinstance(b, str))):
         return Err("type", f"{op}: expected two numbers or two strings, got {typename(a)} and {typename(b)}")
+    if isinstance(a, str):
+        cx.strwork(a, b)
     return a < b if op == "<" else a <= b if op == "<=" else a > b if op == ">" else a >= b
 
 
@@ -1301,6 +1435,7 @@ def _arith(op, a, b):
     if op in ("/", "%") and b == 0:
         return Err("div_zero", "division by zero")
     both = _int(a) and _int(b)
+    r = 0
     try:
         if op == "+":
             r = a + b
@@ -1317,7 +1452,7 @@ def _arith(op, a, b):
             r = math.fmod(a, b)
     except OverflowError:
         return Err("overflow", "number overflow")
-    if both and _int(r) and not -SAFE <= r <= SAFE:
+    if not -SAFE <= r <= SAFE:   # every result stays where integers are exact (no silent rounding, no Infinity)
         return Err("overflow", "number overflow")
     return _norm(r)
 
@@ -1379,23 +1514,30 @@ def _sort_keys(name, keys):
 
 
 def _canon(cx, v, d):
-    """A string equal for equal values (for unique): charged one step per node, like _eq."""
+    """A string equal for equal values (for unique): one step per node and string work, like _eq. An Err or Unknown
+    inside is the result (raised as _Fail), as for ==."""
     cx.step()
     if d > MAX_VALUE_DEPTH:
         raise _Fatal(Err("limit", "nested too deeply"))
     if isinstance(v, Fn):
         raise _Fail(Err("type", "unique: can't compare functions"))
+    if _special(v):
+        raise _Fail(v)
     if isinstance(v, list):
         return "[" + ",".join(_canon(cx, x, d + 1) for x in v) + "]"
     if isinstance(v, dict):
         return "{" + ",".join(json.dumps(k) + ":" + _canon(cx, v[k], d + 1) for k in _keys(v)) + "}"
-    if isinstance(v, Err):
-        return "E" + json.dumps([v.code, v.message])
-    if isinstance(v, Unknown):
-        return "U" + json.dumps(v.reason) + (_canon(cx, v.since, d + 1) if v.since is not None else "")
     if _num(v):
         return "n" + repr(v)
+    if isinstance(v, str):
+        cx.strwork(v)
     return json.dumps(v)
+
+
+def _sort_work(cx, keys, times):
+    """String keys cost their length each time they're compared (about `times` times each)."""
+    if keys and isinstance(keys[0], str):
+        cx.step(sum(len(k) // STR_CHUNK for k in keys) * max(1, times))
 
 
 # the built-ins, each (cx, *args) with no Err/Unknown among the args (the call returns those first)
@@ -1404,7 +1546,7 @@ def b_map(cx, xs, f):
     _list("map", xs)
     _fn("map", f)
     cx.alloc(len(xs))
-    return [_apply(cx, f, [x]) for x in xs]
+    return cx.made([_apply(cx, f, [x]) for x in xs])
 
 
 def b_filter(cx, xs, f):
@@ -1412,7 +1554,7 @@ def b_filter(cx, xs, f):
     _fn("filter", f)
     out = [x for x in xs if _bool_result("filter", _apply(cx, f, [x]))]
     cx.alloc(len(out))
-    return out
+    return cx.made(out)
 
 
 def b_reduce(cx, xs, init, f):
@@ -1442,8 +1584,9 @@ def _sort(cx, xs, f, name):
     n = len(xs)
     cx.alloc(n)
     cx.step(n * _log2ceil(n))
+    _sort_work(cx, keys, _log2ceil(n))
     order = sorted(range(n), key=lambda i: keys[i])
-    return [xs[i] for i in order]
+    return cx.made([xs[i] for i in order])
 
 
 def b_sort(cx, xs):
@@ -1453,7 +1596,7 @@ def b_sort(cx, xs):
 def b_reverse(cx, xs):
     _list("reverse", xs)
     cx.alloc(len(xs))
-    return xs[::-1]
+    return cx.made(xs[::-1])
 
 
 def b_take(cx, xs, n):
@@ -1461,7 +1604,7 @@ def b_take(cx, xs, n):
     _count_arg("take", n)
     out = xs[:n]
     cx.alloc(len(out))
-    return out
+    return cx.made(out)
 
 
 def b_drop(cx, xs, n):
@@ -1469,7 +1612,7 @@ def b_drop(cx, xs, n):
     _count_arg("drop", n)
     out = xs[n:]
     cx.alloc(len(out))
-    return out
+    return cx.made(out)
 
 
 def b_zip(cx, a, b):
@@ -1477,7 +1620,7 @@ def b_zip(cx, a, b):
     _list("zip", b)
     n = min(len(a), len(b))
     cx.alloc(3 * n)
-    return [[a[i], b[i]] for i in range(n)]
+    return cx.made([cx.made([a[i], b[i]]) for i in range(n)])
 
 
 def b_flat_map(cx, xs, f):
@@ -1493,25 +1636,33 @@ def b_flat_map(cx, xs, f):
         out.extend(r)
         if len(out) > MAX_SIZE:
             raise _Fatal(Err("limit", "value too large"))
-    return out
+    return cx.made(out)
+
+
+def _decide(name, cx, xs, f, wins):
+    """any (wins=True) / all (wins=False), as CEL's exists/all: a deciding value wins wherever it is, even after an
+    Err or Unknown; otherwise the first Err or Unknown (a non-bool result counts as an Err); otherwise not wins."""
+    _list(name, xs)
+    _fn(name, f)
+    first = None
+    for x in xs:
+        r = _apply(cx, f, [x])
+        if r is wins:
+            return wins
+        if r is (not wins):
+            continue
+        if first is None:
+            first = r if _special(r) else Err("type", f"{name}: expected the function to return a bool, "
+                                                      f"got {typename(r)}")
+    return first if first is not None else (not wins)
 
 
 def b_any(cx, xs, f):
-    _list("any", xs)
-    _fn("any", f)
-    for x in xs:
-        if _bool_result("any", _apply(cx, f, [x])):
-            return True
-    return False
+    return _decide("any", cx, xs, f, True)
 
 
 def b_all(cx, xs, f):
-    _list("all", xs)
-    _fn("all", f)
-    for x in xs:
-        if not _bool_result("all", _apply(cx, f, [x])):
-            return False
-    return True
+    return _decide("all", cx, xs, f, False)
 
 
 def b_count(cx, xs, f=_NO):
@@ -1544,6 +1695,7 @@ def _minmax(cx, name, xs):
     if not xs:
         return None
     _sort_keys(name, xs)
+    _sort_work(cx, xs, 1)
     best = xs[0]
     for x in xs[1:]:
         if (x < best) if name == "min" else (x > best):
@@ -1568,9 +1720,12 @@ def b_group_by(cx, xs, f):
         if _special(k):
             return k
         _need("group_by", isinstance(k, str), "the function to return a string", k)
+        cx.strwork(k)
         out.setdefault(k, []).append(x)
     cx.alloc(len(xs) + len(out))
-    return _mkrec(out)
+    for v in out.values():
+        cx.made(v)
+    return _mkrec(cx, out)
 
 
 def b_unique(cx, xs):
@@ -1582,7 +1737,7 @@ def b_unique(cx, xs):
             seen.add(k)
             out.append(x)
     cx.alloc(len(out))
-    return out
+    return cx.made(out)
 
 
 def b_range(cx, a, b=_NO):
@@ -1592,7 +1747,7 @@ def b_range(cx, a, b=_NO):
     _need("range", _int(b), "an integer", b)
     n = max(0, b - a)
     cx.alloc(n)
-    return list(range(a, b))
+    return cx.made(list(range(a, b)))
 
 
 def b_len(cx, v):
@@ -1606,19 +1761,19 @@ def b_len(cx, v):
 def b_keys(cx, r):
     _rec("keys", r)
     cx.alloc(len(r))
-    return _keys(r)
+    return cx.made(_keys(r))
 
 
 def b_values(cx, r):
     _rec("values", r)
     cx.alloc(len(r))
-    return [r[k] for k in _keys(r)]
+    return cx.made([r[k] for k in _keys(r)])
 
 
 def b_entries(cx, r):
     _rec("entries", r)
     cx.alloc(3 * len(r))
-    return [[k, r[k]] for k in _keys(r)]
+    return cx.made([cx.made([k, r[k]]) for k in _keys(r)])
 
 
 def b_merge(cx, a, b):
@@ -1627,7 +1782,7 @@ def b_merge(cx, a, b):
     out = dict(a)
     out.update(b)
     cx.alloc(len(out))
-    return _mkrec(out)
+    return _mkrec(cx, out)
 
 
 def _names(name, ks):
@@ -1642,7 +1797,7 @@ def b_pick(cx, r, ks):
     _names("pick", ks)
     out = {k: r[k] for k in ks if k in r}
     cx.alloc(len(out))
-    return _mkrec(out)
+    return _mkrec(cx, out)
 
 
 def b_omit(cx, r, ks):
@@ -1651,7 +1806,7 @@ def b_omit(cx, r, ks):
     drop = set(ks)
     out = {k: v for k, v in r.items() if k not in drop}
     cx.alloc(len(out))
-    return _mkrec(out)
+    return _mkrec(cx, out)
 
 
 def b_has(cx, r, k):
@@ -1689,37 +1844,60 @@ def b_split(cx, s, sep):
     _str("split", sep)
     if sep == "":
         return Err("arg", "split: the separator is empty")
+    cx.strwork(s)
     out = s.split(sep)
     cx.alloc(len(out) + _cplen(s))
-    return out
+    return cx.made(out)
+
+
+def _grow(cx, total, n):
+    """Add n to a result's length being computed before it's built: fatal over MAX_SIZE."""
+    total += n
+    if total > MAX_SIZE:
+        raise _Fatal(Err("limit", "value too large"))
+    return total
 
 
 def b_join(cx, xs, sep):
     _names("join", xs)
     _str("join", sep)
-    out = sep.join(xs)
-    cx.alloc(_cplen(out))
-    return out
+    total = 0
+    for i, x in enumerate(xs):   # the length first: nothing is built that would be too large
+        total = _grow(cx, total, _cplen(x) + (_cplen(sep) if i else 0))
+    cx.alloc(total)
+    return sep.join(xs)
 
 
 def b_contains(cx, a, b):
     if isinstance(a, str):
         _need("contains", isinstance(b, str), "a string to look for", b)
+        cx.strwork(a, b)
         return b in a
     if isinstance(a, list):
-        return any(_eq(cx, x, b, 0) for x in a)
+        sp = _scan(cx, b, 0)
+        if sp is not None:
+            raise _Fail(sp)
+        for x in a:
+            sp = _scan(cx, x, 0)
+            if sp is not None:
+                raise _Fail(sp)
+            if _eq(cx, x, b, 0):
+                return True
+        return False
     raise _Fail(Err("type", f"contains: expected a string or a list, got {typename(a)}"))
 
 
 def b_starts_with(cx, s, p):
     _str("starts_with", s)
     _str("starts_with", p)
+    cx.strwork(p)
     return s.startswith(p)
 
 
 def b_ends_with(cx, s, p):
     _str("ends_with", s)
     _str("ends_with", p)
+    cx.strwork(p)
     return s.endswith(p)
 
 
@@ -1729,9 +1907,11 @@ def b_replace(cx, s, old, new):
     _str("replace", new)
     if old == "":
         return Err("arg", "replace: the text to replace is empty")
-    out = new.join(s.split(old))
-    cx.alloc(_cplen(out))
-    return out
+    cx.strwork(s)
+    count = s.count(old)   # the length first: nothing is built that would be too large
+    total = _grow(cx, 0, max(0, _cplen(s) + count * (_cplen(new) - _cplen(old))))
+    cx.alloc(total)
+    return new.join(s.split(old))
 
 
 def b_matches(cx, s, p):
@@ -2068,7 +2248,16 @@ def _re_search(prog, s):
 
 def run(core, input=_NO, env=None, fuel=DEFAULT_FUEL):   # noqa: A002
     """Evaluate a core and, given an input, apply the result to it. Returns JSON: the value, or an
-    {"$err": {code, message}} (bad_core, bad_input, fuel, limit, or any runtime failure)."""
+    {"$err": {code, message}} (bad_core, bad_input, fuel, limit, internal, or any runtime failure). Never raises."""
+    try:
+        return _run(core, input, env, fuel)
+    except RecursionError:
+        return encode(Err("limit", "nested too deeply"))
+    except Exception:
+        return {"$err": {"code": "internal", "message": "internal error"}}
+
+
+def _run(core, input, env, fuel):   # noqa: A002
     try:
         e = validate(core)
     except CoreError as err:
@@ -2085,11 +2274,18 @@ def run(core, input=_NO, env=None, fuel=DEFAULT_FUEL):   # noqa: A002
         v = _ev(e, _EMPTY, cx)
         if arg is not _NO and not _special(v):
             v = _apply(cx, v, [arg])
+        cx.size(v)   # every value built was measured; this bounds what encoding writes whatever it is
         return encode(v)
     except _Fatal as f:
         return encode(f.err)
+    except _Fail as f:   # not expected outside a call; never a crash
+        return encode(f.err)
     except RecursionError:
         return encode(Err("limit", "nested too deeply"))
+    except MemoryError:
+        return encode(Err("limit", "value too large"))
+    except Exception:   # a bug in twig itself: a clean error, never a crash in the daemon
+        return encode(Err("internal", "internal error"))
 
 
 def evaluate(src_or_core, input=_NO, env=None, fuel=DEFAULT_FUEL):   # noqa: A002
@@ -2179,38 +2375,45 @@ def _subst(e, old, new):
     return [h, *[_subst(x, old, new) for x in e[1:]]]
 
 
-def _captured(e):
-    """Would printing e as the body of a `_` placeholder let an inner boundary capture one of its `_`s?"""
-    if isinstance(e, str) or not isinstance(e, list) or not e or e[0] == "lit":
+def _bad_under(e):
+    """Is a free `_` of e somewhere the parser wouldn't read it as the enclosing placeholder's argument: inside an
+    explicit lambda's body, a let's value, a built-in's function parameter, or an applied function's argument (except
+    a bare one, which belongs outside)? Mirrors the parser's `_` rule."""
+    if not isinstance(e, list) or not e or e[0] == "lit":
         return False
     h = e[0]
     if h == "fn":
-        return False if "_" in _pat_names(e[1]) else _captured(e[2])
-    kids = []   # (child, is_boundary)
+        return "_" not in _pat_names(e[1]) and _free_in(e[2], "_")
+    if h == "let":
+        return _free_in(e[2], "_") or ("_" not in _pat_names([e[1]]) and _bad_under(e[3]))
     if h == "call":
-        kids = [(e[2], False)] + [(x, True) for x in e[3:]] if len(e) > 2 else []
-    elif h == "let":
-        kids = [(e[2], False), (e[3], False)]
-    elif h == "apply" and len(e) == 3 and _is_under_fn(e[1]):
-        kids = [(e[2], False)]
-    elif h == "record":
-        kids = [(f[1], False) for f in e[1:]]
-    elif h in (".", "is"):
-        kids = [(e[1], False)]
-    elif h == "match":
-        kids = [(e[1], False)] + [(a[2], False) for a in e[2:]]
-    else:
-        kids = [(x, False) for x in e[1:]]
-    for k, boundary in kids:
-        if boundary and k != "_" and _free_in(k, "_"):
-            return True
-        if _captured(k):
-            return True
-    return False
+        fns = FN_PARAMS.get(e[1], ())
+        return any(_free_in(x, "_") if i in fns else _bad_under(x) for i, x in enumerate(e[2:]))
+    if h == "apply":
+        if len(e) == 3 and isinstance(e[1], list) and e[1] and e[1][0] == "fn":   # printed as `x |> (f)`
+            return _bad_under(e[1]) or _bad_under(e[2])
+        return _bad_under(e[1]) or any(x != "_" and _free_in(x, "_") for x in e[2:])
+    if h == "?.":
+        return _bad_under(e[1]) or (e[2] != "_" and _bad_under(e[3]))
+    if h == "record":
+        return any(_bad_under(f[1]) for f in e[1:])
+    if h in (".", "is"):
+        return _bad_under(e[1])
+    if h == "match":
+        return _bad_under(e[1]) or any((a[1] is None or "_" not in _pat_names([a[1]])) and _bad_under(a[2])
+                                       for a in e[2:])
+    return any(_bad_under(x) for x in e[1:])
 
 
-def _is_under_fn(e):
-    return isinstance(e, list) and len(e) == 3 and e[0] == "fn" and e[1] == ["_"]
+def _all_names(e, out=None):
+    """Every string in a core (variables, parameters, fields...): a fresh name avoids them all."""
+    out = set() if out is None else out
+    if isinstance(e, str):
+        out.add(e)
+    elif isinstance(e, list):
+        for x in e:
+            _all_names(x, out)
+    return out
 
 
 class _Printer:
@@ -2276,10 +2479,12 @@ class _Printer:
             return "{" + ", ".join(f"{self.key(k)}: {self.pr(x, 0)}" for k, x in e[1:]) + "}", 12
         if h == "fn":
             params, body = e[1], e[2]
-            if params == ["_"] and boundary and body != "_" and not _captured(body):
+            if params == ["_"] and boundary and body != "_" and _free_in(body, "_") and not _bad_under(body):
                 return self.fmt(body)
             if "_" in _pat_names(params):
-                fresh = next(n for n in (f"it{i}" if i else "it" for i in range(1000)) if not _free_in(body, n))
+                taken = _all_names(body)
+                fresh = next(n for n in (f"it{i}" if i else "it" for i in range(10000))
+                             if n not in taken and not self.is_bound(n))
                 params = [fresh if p == "_" else p for p in params]
                 body = _subst(body, "_", fresh)
             ps = params[0] if len(params) == 1 and isinstance(params[0], str) else \
@@ -2287,14 +2492,15 @@ class _Printer:
             return f"{ps} => " + self.scoped(_pat_names(params), lambda: self.pr(body, 0)), 0
         if h == "call":
             name, args = e[1], e[2:]
-            if args and not _is_under_fn(args[0]) and not (isinstance(args[0], list) and args[0][0] == "fn"):
+            fns = FN_PARAMS.get(name, ())
+            if args and not (isinstance(args[0], list) and args[0] and args[0][0] == "fn"):
                 recv = self.recv(args[0])
-                rest = ", ".join(self.pr(x, 0, True) for x in args[1:])
+                rest = ", ".join(self.pr(x, 0, i in fns) for i, x in enumerate(args[1:], 1))
                 return f"{recv}.{name}({rest})", 11
-            return f"{name}(" + ", ".join(self.pr(x, 0, True) for x in args) + ")", 11
+            return f"{name}(" + ", ".join(self.pr(x, 0, i in fns) for i, x in enumerate(args)) + ")", 11
         if h == "apply":
             f, args = e[1], e[2:]
-            if len(args) == 1 and _is_under_fn(f):
+            if len(args) == 1 and isinstance(f, list) and f and f[0] == "fn":
                 return f"{self.pr(args[0], 2)} |> ({self.fmt(f, True)[0]})", 1
             if isinstance(f, str) and f != "_" and self.is_bound(f):
                 ftext = f
@@ -2356,10 +2562,24 @@ class _Printer:
         return self.pr(e, 11)
 
 
-def to_text(core):
-    """Core -> source text that compiles back to the same core (for what the parser produces)."""
+def to_text(core, exact=False):
+    """Core -> source text. What the parser produced compiles back to the very same core; a hand-written core may
+    come back different but equivalent (e.g. a `_` parameter named `it`). exact=True raises ValueError unless the
+    text compiles back to the same core: use it before showing a core to a person as what will run."""
     e = validate(core)
-    return "_" if e == ["fn", ["_"], "_"] else _Printer().pr(e, 0, True)
+    text = "_" if e == ["fn", ["_"], "_"] else _Printer().pr(e, 0, True)
+    if exact and not round_trips(core, text):
+        raise ValueError("this core doesn't print back to itself: " + text)
+    return text
+
+
+def round_trips(core, text=None):
+    """Does the core print to text that compiles back to the very same core?"""
+    try:
+        text = to_text(core) if text is None else text
+        return compile(text) == core
+    except (ValueError, TwigError):
+        return False
 
 
 # ----------------------------------------------------------------------------------------------- the type checker
@@ -2446,11 +2666,41 @@ class _Checker:
         self.env = env
         self.errors = []
         self.work = 0
+        self.guarded = set()   # ids of field accesses under ?? or ?.: a missing field there is expected
+        self.has = []          # (receiver, field) proven present by has(receiver, "field") && ...
 
-    def error(self, at, msg):
+    def error(self, at, msg, warning=False):
         e = {"message": msg, "line": at[0] if at else None, "col": at[1] if at else None}
+        if warning:
+            e["severity"] = "warning"
         if e not in self.errors:
             self.errors.append(e)
+
+    def guard(self, e):
+        """Mark the field accesses along e's chain (a.b.c, a?.b, a.b.len()) as allowed to miss."""
+        while isinstance(e, list) and e:
+            if e[0] in (".", "index"):
+                self.guarded.add(id(e))
+                e = e[1]
+            elif e[0] == "?.":
+                self.guard(e[3])
+                e = e[1]
+            elif e[0] == "call" and len(e) > 2:
+                e = e[2]
+            else:
+                return
+
+    def lenient(self, e):
+        f = e[2][1] if e[0] == "index" and isinstance(e[2], list) and e[2][:1] == ["lit"] else e[2]
+        return id(e) in self.guarded or (json.dumps(e[1]), f) in self.has
+
+    @staticmethod
+    def has_test(c):
+        """has(x, "f") as a condition: (x, "f"), else None."""
+        if isinstance(c, list) and len(c) == 4 and c[:2] == ["call", "has"] and isinstance(c[3], list) \
+                and c[3][:1] == ["lit"] and isinstance(c[3][1], str):
+            return (json.dumps(c[2]), c[3][1])
+        return None
 
     def where(self, e, at):
         return self.pos.get(id(e), at) if isinstance(e, list) else at
@@ -2461,7 +2711,7 @@ class _Checker:
         if ks is not None and not (ks & allowed):
             self.error(at, f"{name}: expected {want}, got {_label(t)}")
 
-    def field(self, t, name, at, prefix=None):
+    def field(self, t, name, at, prefix=None, lenient=False):
         ks = _kinds(t)
         if ks is None:
             return ANY
@@ -2488,18 +2738,19 @@ class _Checker:
                 if not found:
                     names = sorted({k for b in t["oneOf"] for k in (b.get("properties") or {})})
                     near = _near_msg(key, names)
-                    self.error(at, f'unknown field "{key}"' + (near or ": expected " + ", ".join(names)))
+                    self.error(at, f'unknown field "{key}"' + (near or ": expected " + ", ".join(names)),
+                               warning=lenient)
                     return ANY
                 return found[0] if all(_same(found[0], f) for f in found) else ANY
             props = t.get("properties") or {}
             if key in props:
                 return props[key]
             ap = t.get("additionalProperties", not props)
-            if ap is False:
+            if ap is False:   # under ?? / ?. / has() a missing field is expected: only a warning there
                 what = prefix or "field"
                 near = _near_msg(key, props)
                 self.error(at, f'unknown {what} "{key}"' + (near or (": expected " + ", ".join(sorted(props))
-                                                                     if props else "")))
+                                                                     if props else "")), warning=lenient)
                 return ANY
             return ANY if ap is True else ap
         if not (ks & {"object", "array"}):
@@ -2564,8 +2815,9 @@ class _Checker:
             items = ts[0] if ts and all(_same(ts[0], t) for t in ts) else ANY
             return {"type": "array", "items": items} if items is not True else {"type": "array"}
         if h == "record":
-            props = {k: _schema_of(self.typ(x, sc, at)) for k, x in e[1:]}
-            return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+            props = {k: _schema_of(self.typ(x, sc, at)) for k, x in e[1:]}   # open: the same function may well be
+            return {"type": "object", "properties": props, "required": list(props),   # given other shapes
+                    "additionalProperties": True}
         if h == "fn":
             return ("fn", e, sc)
         if h == "call":
@@ -2574,8 +2826,9 @@ class _Checker:
             ft = self.typ(e[1], sc, at)
             return self.apply(ft, [self.typ(x, sc, at) for x in e[2:]], at)
         if h == ".":
-            return self.field(self.typ(e[1], sc, at), e[2], at)
+            return self.field(self.typ(e[1], sc, at), e[2], at, lenient=self.lenient(e))
         if h == "?.":
+            self.guard(e[3])
             t = self.typ(e[1], sc, at)
             sc2 = dict(sc)
             sc2[e[2]] = _non_null(t)
@@ -2585,18 +2838,26 @@ class _Checker:
             i = e[2]
             self.typ(i, sc, at)
             if isinstance(i, list) and i[0] == "lit" and isinstance(i[1], str):
-                return self.field(t, i[1], at)
+                return self.field(t, i[1], at, lenient=self.lenient(e))
             if _int(i) and i >= 0:
                 return self.field(t, i, at)
             return t.get("items", ANY) if _kinds(t) == {"array"} else ANY
         if h == "??":
+            self.guard(e[1])
             a = self.typ(e[1], sc, at)
             b = self.typ(e[2], sc, at)
             a = _non_null(a)
             return a if _same(a, b) else ANY
         if h in ("and", "or", "not"):
-            for x in e[1:]:
-                t = self.typ(x, sc, at)
+            proven = self.has_test(e[1]) if h == "and" else None
+            for i, x in enumerate(e[1:]):
+                if i == 1 and proven:
+                    self.has.append(proven)
+                try:
+                    t = self.typ(x, sc, at)
+                finally:
+                    if i == 1 and proven:
+                        self.has.pop()
                 ks = _kinds(t)
                 if ks is not None and "boolean" not in ks:
                     self.error(self.where(x, at), f"{_OPTEXT.get(h, '!')}: expected a bool, got {_label(t)}")
@@ -2606,8 +2867,13 @@ class _Checker:
             self.need("-", "num", t, at)
             return NUM
         if h in ("==", "!="):
-            self.typ(e[1], sc, at)
-            self.typ(e[2], sc, at)
+            ts = [self.typ(e[1], sc, at), self.typ(e[2], sc, at)]
+            for x, other in ((e[1], ts[1]), (e[2], ts[0])):   # "idel" against an enum: always false, a fail-open typo
+                if isinstance(x, list) and x[:1] == ["lit"] and isinstance(x[1], str) and isinstance(other, dict):
+                    allowed = other.get("enum") if "enum" in other else [other["const"]] if "const" in other else None
+                    if allowed is not None and all(isinstance(v, str) for v in allowed) and x[1] not in allowed:
+                        self.error(self.where(x, at), f'"{x[1]}" is not one of '
+                                   + ", ".join(json.dumps(v, ensure_ascii=False) for v in allowed))
             return BOOL
         if h in ("<", "<=", ">", ">=", "+", "-", "*", "/", "%"):
             a = self.typ(e[1], sc, at)
@@ -2655,6 +2921,12 @@ class _Checker:
             return out[0] if all(_same(out[0], x) for x in out) else ANY
         if h == "is":
             self.typ(e[1], sc, at)
+            x = e[1]
+            if "none" in e[2] and isinstance(x, list) and x[0] == "." and isinstance(x[2], str):
+                t = _non_null(self.typ(x[1], sc, at))
+                if isinstance(t, dict) and x[2] in (t.get("properties") or {}) and x[2] not in (t.get("required") or []):
+                    self.error(self.where(x, at), f'"{x[2]}" may be missing, and a missing field is an Err, not none: '
+                               f'use has(x, "{x[2]}") or ?? to test it', warning=True)
             return BOOL
         return ANY
 
@@ -2716,12 +2988,28 @@ def check(core, input=None, env=None, positions=None):   # noqa: A002
     core came without positions). Checks: field names (with a suggestion), what a built-in or an operator expects
     against what it's given when both are known, the arity of functions. Doesn't check: anything typed "any",
     nullability (`.x` on a value that may be null), the bodies of functions that are never applied."""
-    e = validate(core)
+    def fail(msg):
+        return [{"message": msg, "line": None, "col": None}]
+    try:
+        e = validate(core)
+    except CoreError as err:
+        return fail(str(err))
+    for what, sch in (("input", input), ("env", env)):
+        if sch is not None:
+            try:
+                schema.check_schema(sch, what)
+            except ValueError as err:
+                return fail(f"bad {what} schema: {err}")
+            except RecursionError:
+                return fail(f"bad {what} schema: nested too deeply")
     c = _Checker(positions, env)
-    t = c.typ(e, {}, None)
-    if input is not None:
-        if isinstance(t, tuple):
-            c.apply(t, [input], c.where(e, (1, 1) if positions is not None else None))
-        elif _kinds(t) is not None:
-            c.error(c.where(e, None), f"expected a function to apply to the input, got {_label(t)}")
+    try:
+        t = c.typ(e, {}, None)
+        if input is not None:
+            if isinstance(t, tuple):
+                c.apply(t, [input], c.where(e, (1, 1) if positions is not None else None))
+            elif _kinds(t) is not None:
+                c.error(c.where(e, None), f"expected a function to apply to the input, got {_label(t)}")
+    except RecursionError:
+        c.error(None, "too deeply nested to check")
     return c.errors

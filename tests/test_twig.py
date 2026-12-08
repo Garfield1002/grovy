@@ -60,6 +60,7 @@ class TwigConformance(unittest.TestCase):
             with self.subTest(case=_label(c)):
                 self.assertNotIn("threw", r, r.get("threw"))
                 self.assertEqual(_canon(r["ok"]), _canon(c["expect"]))
+                self.assertEqual(r["text"], twig.dumps(_python(c)), "dumps() must be byte-identical")
 
     def test_parse_errors(self):
         for c in (c for c in CASES if "error" in c):
@@ -206,7 +207,7 @@ class TwigUnit(unittest.TestCase):
         bad = []
         for c, r in zip(batch, results):
             py = twig.run(c["core"], env=c["env"], fuel=c["fuel"])
-            if "threw" in r or _canon(py) != _canon(r["ok"]):
+            if "threw" in r or _canon(py) != _canon(r["ok"]) or twig.dumps(py) != r["text"]:
                 bad.append((c, py, r))
         self.assertFalse(bad, "\n\n".join(f"{json.dumps(c['core'])} fuel={c['fuel']}\n  py: {_canon(py)}\n  js: "
                                           f"{_canon(r.get('ok')) if 'ok' in r else r['threw']}"
@@ -229,6 +230,68 @@ class TwigUnit(unittest.TestCase):
         for _ in range(5000):
             e = ["neg", e]
         self.assertEqual(twig.run(["twig", 1, e])["$err"]["code"], "bad_core")
+
+    def test_hand_written_underscore_cores_print_to_something_that_parses(self):
+        """A `_` parameter the parser would never produce prints as a named one: the text compiles and means the
+        same, but isn't the same core, which round_trips() and to_text(exact=True) say."""
+        for core, inp in ((["twig", 1, ["fn", ["_"], ["fn", ["_"], "_"]]], 1),
+                          (["twig", 1, ["fn", ["_"], 5]], 1),
+                          (["twig", 1, ["fn", ["x"], ["fn", ["_"], ["+", "x", "_"]]]], 1),
+                          (["twig", 1, ["fn", ["_"], ["call", "map", "_", ["fn", ["x"], ["+", "x", "_"]]]]], [1, 2]),
+                          (["twig", 1, ["call", "map", "xs", ["fn", ["_"], ["call", "str", ["fn", ["_"], "_"]]]]], None),
+                          (["twig", 1, ["fn", ["_", "y"], "_"]], None)):
+            with self.subTest(core=core):
+                text = twig.to_text(core)
+                back = twig.compile(text)
+                self.assertFalse(twig.round_trips(core), text)
+                with self.assertRaises(ValueError):
+                    twig.to_text(core, exact=True)
+                if inp is not None:
+                    self.assertEqual(twig.run(back, input=inp, env={"xs": [1]}), twig.run(core, input=inp, env={"xs": [1]}))
+        for src in ("_.tasks.filter(_.cpu > 50)", "xs.map(round(_.cpu))", "x |> take(_.n)", "5 |> (_ * 2)"):
+            self.assertTrue(twig.round_trips(twig.compile(src)), src)
+            self.assertEqual(twig.compile(twig.to_text(twig.compile(src), exact=True)), twig.compile(src))
+
+    def test_hostile_input_never_raises(self):
+        big = 10 ** 400
+        for call in (lambda: twig.run(["twig", 1, big]), lambda: twig.run(["twig", 1, ["lit", big]]),
+                     lambda: twig.run(["twig", 1, ["fn", ["x"], "x"]], input=big),
+                     lambda: twig.run(["twig", 1, "x"], env={"x": big}), lambda: twig.run(["twig", 1, ["lit", float("inf")]]),
+                     lambda: twig.run(["twig", 1, ["lit", float("nan")]]),
+                     lambda: twig.run(["twig", 1, [".", ["list", 1], big]])):
+            self.assertEqual(call()["$err"]["code"].split("_")[0], "bad")
+        for src in ("1" * 5000, "1" * 401, "1e999", "x." + "9" * 30):
+            with self.assertRaises(twig.TwigError):
+                twig.compile(src)
+        for bad in ({"properties": [1]}, {"enum": 5}, {"type": ["object", {}]}, [1], {"type": 5}):
+            self.assertEqual(twig.check(twig.compile("x => x.a"), input=bad)[0]["line"], None)
+        deep = {"type": "string"}
+        for _ in range(3000):
+            deep = {"type": "object", "properties": {"a": deep}}
+        self.assertIn("bad input schema", twig.check(twig.compile("x => x.a.a"), input=deep)[0]["message"])
+        self.assertTrue(twig.check(["twig", 1, big])[0]["message"].startswith("bad core"))
+        with mock.patch.object(twig, "_ev", side_effect=KeyError("boom")):
+            self.assertEqual(twig.run(["twig", 1, 1]), {"$err": {"code": "internal", "message": "internal error"}})
+
+    def test_join_and_replace_refuse_before_building(self):
+        """A join or replace whose result would be too large fails before allocating it (the old code built a
+        16-256 MB string first and only then said "value too large")."""
+        import tracemalloc
+        grow = "let s0 = 'aaaaaaaaaaaaaaaa'; " + "".join(f"let s{i} = s{i-1} + s{i-1}; " for i in range(1, 15))
+        for src in (grow + "len(join(range(1000).map(i => s14), ''))", grow + "len(replace(s10, 'a', s6))"):
+            core = twig.compile(src)
+            tracemalloc.start()
+            try:
+                out = twig.run(core)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(out["$err"]["code"], "limit")
+            self.assertLess(peak, 8 * 1024 * 1024, src[-40:])
+
+    def test_dumps_is_canonical(self):
+        self.assertEqual(twig.dumps({"b": [1, 2.5, 9007199254740992.0, 1e-7, 1e21], "a": "é\n\u2028", "10": None}),
+                         '{"10":null,"a":"é\\n\u2028","b":[1,2.5,9007199254740992,1e-7,1e+21]}')
 
     def test_check_without_positions(self):
         core = twig.compile("_.nmae")

@@ -11,7 +11,7 @@
   const VERSION = 1;
   const SAFE = Number.MAX_SAFE_INTEGER;
   const DEFAULT_FUEL = 1000000, MAX_SIZE = 1000000, MAX_EVAL_DEPTH = 200, MAX_CORE_DEPTH = 100;
-  const MAX_VALUE_DEPTH = 64, MAX_PATTERN = 1000;
+  const MAX_VALUE_DEPTH = 64, MAX_PATTERN = 1000, STR_CHUNK = 64;
   const RESERVED = ["$err", "$unknown", "$fn"];
   const ARITY = {
     map: [2, 2], filter: [2, 2], reduce: [3, 3], sort_by: [2, 2], sort: [1, 1], reverse: [1, 1],
@@ -96,7 +96,7 @@
     if (depth > MAX_VALUE_DEPTH) throw new DecodeError("nested too deeply");
     if (j === null || isBool(j)) return j;
     if (isNum(j)) {
-      if (!Number.isFinite(j)) throw new DecodeError("not a finite number");
+      if (!Number.isFinite(j)) throw new DecodeError("number too large");
       return j === 0 ? 0 : j;
     }
     if (isStr(j)) return wellFormed(j);
@@ -137,10 +137,19 @@
     if (v instanceof Fn) return {"$fn": v.params.length - v.bound.length};
     if (isRec(v)) {
       const out = {};
-      for (const k of Object.keys(v)) Object.defineProperty(out, k, {value: encode(v[k], depth + 1), enumerable: true, writable: true, configurable: true});
+      for (const k of sortedKeys(v)) Object.defineProperty(out, k, {value: encode(v[k], depth + 1), enumerable: true, writable: true, configurable: true});
       return out;
     }
     return v;
+  }
+
+  // Canonical JSON text of an encoded value: byte for byte grovylib/twig.py's dumps() (sorted keys, no spaces).
+  function dumps(j) {
+    if (j === null || isBool(j)) return JSON.stringify(j);
+    if (isNum(j)) return numstr(j);
+    if (isStr(j)) return JSON.stringify(j);
+    if (Array.isArray(j)) return "[" + j.map(dumps).join(",") + "]";
+    return "{" + sortedKeys(j).map(k => JSON.stringify(k) + ":" + dumps(j[k])).join(",") + "}";
   }
 
   // -------------------------------------------------------------------------------------- validating the core
@@ -159,6 +168,7 @@
 
   function val(e, d) {
     if (d > MAX_CORE_DEPTH) throw DEEP();
+    if (isNum(e) && !Number.isFinite(e)) throw BadCore("number too large");
     if (e === null || isBool(e) || isNum(e) || isStr(e)) return;
     if (!Array.isArray(e) || !e.length || !isStr(e[0]))
       throw BadCore(!Array.isArray(e) ? "an object" : !e.length ? "an empty form" : "a form without a name");
@@ -236,7 +246,41 @@
 
   // ------------------------------------------------------------------------------------------------ the evaluator
   class Ctx {
-    constructor(fuel, globals) { this.fuel = fuel; this.depth = 0; this.globals = globals; }
+    constructor(fuel, globals) {
+      this.fuel = fuel; this.depth = 0; this.globals = globals;
+      this.sizes = new WeakMap();   // list or record -> its total size (MAX_SIZE), as grovylib/twig.py's _Ctx
+      this.slens = new Map();       // string -> its length in code points (V8 caches a string's hash)
+    }
+    slen(s) {
+      let n = this.slens.get(s);
+      if (n === undefined) { n = cplen(s); this.slens.set(s, n); }
+      return n;
+    }
+    size(v) {
+      if (isStr(v)) return 1 + this.slen(v);
+      if (Array.isArray(v) || isRec(v)) {
+        const n = this.sizes.get(v);
+        return n !== undefined ? n : this.made(v, true);
+      }
+      if (v instanceof Unknown) return 1 + (v.since !== null ? this.size(v.since) : 0);
+      return 1;
+    }
+    made(v, measure) {
+      let n = 1;
+      const big = () => new Fatal(new Err("limit", "value too large"));
+      if (Array.isArray(v)) {
+        for (const x of v) { n += this.size(x); if (n > MAX_SIZE) throw big(); }
+      } else {
+        for (const k of Object.keys(v)) { n += 1 + this.slen(k) + this.size(v[k]); if (n > MAX_SIZE) throw big(); }
+      }
+      this.sizes.set(v, n);
+      return measure ? n : v;
+    }
+    strwork(...strs) {
+      let n = 0;
+      for (const x of strs) n += this.slen(x);
+      this.step(Math.floor(n / STR_CHUNK));
+    }
     step(n) {
       this.fuel -= n === undefined ? 1 : n;
       if (this.fuel < 0) throw new Fatal(new Err("fuel", "out of fuel"));
@@ -279,13 +323,13 @@
     if (h === "list") {
       const out = e.slice(1).map(x => ev(x, env, cx));
       cx.alloc(out.length);
-      return out;
+      return cx.made(out);
     }
     if (h === "record") {
       const out = rec();
       for (const [k, x] of e.slice(1)) out[k] = ev(x, env, cx);
       cx.alloc(Object.keys(out).length);
-      return mkrec(out);
+      return mkrec(cx, out);
     }
     if (h === "fn") return new Fn(e[1], e[2], env, []);
     if (h === "call") {
@@ -354,13 +398,17 @@
       if (special(a)) return a;
       if (special(b)) return b;
       if (h === "+" && ((isStr(a) && isStr(b)) || (Array.isArray(a) && Array.isArray(b)))) {
-        cx.alloc((isStr(a) ? cplen(a) + cplen(b) : a.length + b.length));
-        return isStr(a) ? a + b : a.concat(b);
+        cx.alloc((isStr(a) ? cx.slen(a) + cx.slen(b) : a.length + b.length));
+        return isStr(a) ? a + b : cx.made(a.concat(b));
       }
       try {
-        if (h === "==") return eq(cx, a, b, 0);
-        if (h === "!=") return !eq(cx, a, b, 0);
-        if (h === "<" || h === "<=" || h === ">" || h === ">=") return compare(h, a, b);
+        if (h === "==" || h === "!=") {
+          let sp = scan(cx, a, 0);
+          if (sp === null) sp = scan(cx, b, 0);
+          if (sp !== null) return sp;
+          return eq(cx, a, b, 0) === (h === "==");
+        }
+        if (h === "<" || h === "<=" || h === ">" || h === ">=") return compare(cx, h, a, b);
         return arith(h, a, b);
       } catch (f) {
         if (f instanceof Fail) return f.err;
@@ -454,10 +502,10 @@
     return ev(f.body, env, cx);
   }
 
-  function mkrec(d) {
+  function mkrec(cx, d) {
     const ks = Object.keys(d);
     if (ks.length === 1 && RESERVED.includes(ks[0])) return new Err("arg", 'a record can\'t have only the key "' + ks[0] + '"');
-    return d;
+    return cx.made(d);
   }
 
   function field(v, f) {
@@ -486,10 +534,23 @@
     return new Err("type", "[]: can't index a " + typename(v) + " with a " + typename(i));
   }
 
+  function scan(cx, v, d) {   // the first Err or Unknown inside v, or null (as grovylib/twig.py's _scan)
+    cx.step();
+    if (d > MAX_VALUE_DEPTH) throw new Fatal(new Err("limit", "nested too deeply"));
+    if (special(v)) return v;
+    if (Array.isArray(v)) {
+      for (const x of v) { const sp = scan(cx, x, d + 1); if (sp !== null) return sp; }
+    } else if (isRec(v)) {
+      for (const k of sortedKeys(v)) { const sp = scan(cx, v[k], d + 1); if (sp !== null) return sp; }
+    }
+    return null;
+  }
+
   function eq(cx, a, b, d) {
     cx.step();
     if (d > MAX_VALUE_DEPTH) throw new Fatal(new Err("limit", "nested too deeply"));
     if (a instanceof Fn || b instanceof Fn) throw new Fail(new Err("type", "==: can't compare functions"));
+    if (isStr(a) && isStr(b)) { cx.strwork(a, b); return a === b; }
     if (a === null || isBool(a) || isStr(a)) return a === b;
     if (isNum(a)) return isNum(b) && a === b;
     if (Array.isArray(a)) {
@@ -512,10 +573,10 @@
     return false;
   }
 
-  function compare(op, a, b) {
+  function compare(cx, op, a, b) {
     let c;
     if (isNum(a) && isNum(b)) c = a < b ? -1 : a > b ? 1 : 0;
-    else if (isStr(a) && isStr(b)) c = cmpStr(a, b);
+    else if (isStr(a) && isStr(b)) { cx.strwork(a, b); c = cmpStr(a, b); }
     else return new Err("type", op + ": expected two numbers or two strings, got " + typename(a) + " and " + typename(b));
     return op === "<" ? c < 0 : op === "<=" ? c <= 0 : op === ">" ? c > 0 : c >= 0;
   }
@@ -526,10 +587,9 @@
       return new Err("type", op + ": expected two numbers, got " + typename(a) + " and " + typename(b));
     }
     if ((op === "/" || op === "%") && b === 0) return new Err("div_zero", "division by zero");
-    const both = isInt(a) && isInt(b);
     const r = op === "+" ? a + b : op === "-" ? a - b : op === "*" ? a * b : op === "/" ? a / b : a % b;
-    if (both && op !== "/" && !isInt(r) && Number.isFinite(r)) return new Err("overflow", "number overflow");
-    if (!Number.isFinite(r)) return new Err("overflow", "number overflow");
+    // every result stays where integers are exact (no silent rounding, no Infinity)
+    if (!Number.isFinite(r) || Math.abs(r) > SAFE) return new Err("overflow", "number overflow");
     return norm(r);
   }
 
@@ -559,23 +619,31 @@
     cx.step();
     if (d > MAX_VALUE_DEPTH) throw new Fatal(new Err("limit", "nested too deeply"));
     if (v instanceof Fn) throw new Fail(new Err("type", "unique: can't compare functions"));
+    if (special(v)) throw new Fail(v);
     if (Array.isArray(v)) return "[" + v.map(x => canon(cx, x, d + 1)).join(",") + "]";
-    if (v instanceof Err) return "E" + JSON.stringify([v.code, v.message]);
-    if (v instanceof Unknown) return "U" + JSON.stringify(v.reason) + (v.since !== null ? canon(cx, v.since, d + 1) : "");
     if (isRec(v)) return "{" + sortedKeys(v).map(k => JSON.stringify(k) + ":" + canon(cx, v[k], d + 1)).join(",") + "}";
     if (isNum(v)) return "n" + String(v);
+    if (isStr(v)) cx.strwork(v);
     return JSON.stringify(v);
+  }
+
+  function sortWork(cx, keys, times) {   // string keys cost their length each time they're compared
+    if (keys.length && isStr(keys[0])) {
+      let n = 0;
+      for (const k of keys) n += Math.floor(cx.slen(k) / STR_CHUNK);
+      cx.step(n * Math.max(1, times));
+    }
   }
 
   const B = Object.create(null);
   const NO = {};   // an argument not given (null is a value)
 
-  B.map = (cx, xs, f) => { list("map", xs); fn("map", f); cx.alloc(xs.length); return xs.map(x => apply(cx, f, [x])); };
+  B.map = (cx, xs, f) => { list("map", xs); fn("map", f); cx.alloc(xs.length); return cx.made(xs.map(x => apply(cx, f, [x]))); };
   B.filter = (cx, xs, f) => {
     list("filter", xs); fn("filter", f);
     const out = xs.filter(x => boolResult("filter", apply(cx, f, [x])));
     cx.alloc(out.length);
-    return out;
+    return cx.made(out);
   };
   B.reduce = (cx, xs, init, f) => {
     list("reduce", xs); fn("reduce", f);
@@ -596,21 +664,22 @@
     const n = xs.length;
     cx.alloc(n);
     cx.step(n * log2ceil(n));
+    sortWork(cx, keys, log2ceil(n));
     const order = xs.map((_, i) => i).sort((i, j) => cmpKey(keys[i], keys[j]) || i - j);
-    return order.map(i => xs[i]);
+    return cx.made(order.map(i => xs[i]));
   }
   B.sort_by = (cx, xs, f) => sortBy(cx, xs, f, "sort_by");
   B.sort = (cx, xs) => sortBy(cx, xs, NO, "sort");
-  B.reverse = (cx, xs) => { list("reverse", xs); cx.alloc(xs.length); return xs.slice().reverse(); };
-  B.take = (cx, xs, n) => { list("take", xs); countArg("take", n); const out = xs.slice(0, n); cx.alloc(out.length); return out; };
-  B.drop = (cx, xs, n) => { list("drop", xs); countArg("drop", n); const out = xs.slice(n); cx.alloc(out.length); return out; };
+  B.reverse = (cx, xs) => { list("reverse", xs); cx.alloc(xs.length); return cx.made(xs.slice().reverse()); };
+  B.take = (cx, xs, n) => { list("take", xs); countArg("take", n); const out = xs.slice(0, n); cx.alloc(out.length); return cx.made(out); };
+  B.drop = (cx, xs, n) => { list("drop", xs); countArg("drop", n); const out = xs.slice(n); cx.alloc(out.length); return cx.made(out); };
   B.zip = (cx, a, b) => {
     list("zip", a); list("zip", b);
     const n = Math.min(a.length, b.length);
     cx.alloc(3 * n);
     const out = [];
-    for (let i = 0; i < n; i++) out.push([a[i], b[i]]);
-    return out;
+    for (let i = 0; i < n; i++) out.push(cx.made([a[i], b[i]]));
+    return cx.made(out);
   };
   B.flat_map = (cx, xs, f) => {
     list("flat_map", xs); fn("flat_map", f);
@@ -623,18 +692,21 @@
       for (const y of r) out.push(y);
       if (out.length > MAX_SIZE) throw new Fatal(new Err("limit", "value too large"));
     }
-    return out;
+    return cx.made(out);
   };
-  B.any = (cx, xs, f) => {
-    list("any", xs); fn("any", f);
-    for (const x of xs) if (boolResult("any", apply(cx, f, [x]))) return true;
-    return false;
-  };
-  B.all = (cx, xs, f) => {
-    list("all", xs); fn("all", f);
-    for (const x of xs) if (!boolResult("all", apply(cx, f, [x]))) return false;
-    return true;
-  };
+  function decide(name, cx, xs, f, wins) {   // any/all as CEL's exists/all (grovylib/twig.py's _decide)
+    list(name, xs); fn(name, f);
+    let first = null;
+    for (const x of xs) {
+      const r = apply(cx, f, [x]);
+      if (r === wins) return wins;
+      if (r === !wins) continue;
+      if (first === null) first = special(r) ? r : new Err("type", name + ": expected the function to return a bool, got " + typename(r));
+    }
+    return first !== null ? first : !wins;
+  }
+  B.any = (cx, xs, f) => decide("any", cx, xs, f, true);
+  B.all = (cx, xs, f) => decide("all", cx, xs, f, false);
   B.count = (cx, xs, f = NO) => {
     list("count", xs);
     if (f === NO) return xs.length;
@@ -659,6 +731,7 @@
     for (const x of xs) if (special(x)) return x;
     if (!xs.length) return null;
     sortKeys(name, xs);
+    sortWork(cx, xs, 1);
     let best = xs[0];
     for (const x of xs.slice(1)) if (name === "min" ? cmpKey(x, best) < 0 : cmpKey(x, best) > 0) best = x;
     return best;
@@ -672,11 +745,13 @@
       const k = apply(cx, f, [x]);
       if (special(k)) return k;
       need("group_by", isStr(k), "the function to return a string", k);
+      cx.strwork(k);
       if (!own(out, k)) out[k] = [];
       out[k].push(x);
     }
     cx.alloc(xs.length + Object.keys(out).length);
-    return mkrec(out);
+    for (const k of Object.keys(out)) cx.made(out[k]);
+    return mkrec(cx, out);
   };
   B.unique = (cx, xs) => {
     list("unique", xs);
@@ -686,7 +761,7 @@
       if (!seen.has(k)) { seen.add(k); out.push(x); }
     }
     cx.alloc(out.length);
-    return out;
+    return cx.made(out);
   };
   B.range = (cx, a, b = NO) => {
     if (b === NO) { b = a; a = 0; }
@@ -696,7 +771,7 @@
     cx.alloc(n);
     const out = [];
     for (let i = a; i < b; i++) out.push(i);
-    return out;
+    return cx.made(out);
   };
   B.len = (cx, v) => {
     if (isStr(v)) return cplen(v);
@@ -704,16 +779,16 @@
     if (isRec(v)) return Object.keys(v).length;
     throw new Fail(new Err("type", "len: expected a string, list or record, got " + typename(v)));
   };
-  B.keys = (cx, r) => { record("keys", r); const ks = sortedKeys(r); cx.alloc(ks.length); return ks; };
-  B.values = (cx, r) => { record("values", r); const ks = sortedKeys(r); cx.alloc(ks.length); return ks.map(k => r[k]); };
-  B.entries = (cx, r) => { record("entries", r); const ks = sortedKeys(r); cx.alloc(3 * ks.length); return ks.map(k => [k, r[k]]); };
+  B.keys = (cx, r) => { record("keys", r); const ks = sortedKeys(r); cx.alloc(ks.length); return cx.made(ks); };
+  B.values = (cx, r) => { record("values", r); const ks = sortedKeys(r); cx.alloc(ks.length); return cx.made(ks.map(k => r[k])); };
+  B.entries = (cx, r) => { record("entries", r); const ks = sortedKeys(r); cx.alloc(3 * ks.length); return cx.made(ks.map(k => cx.made([k, r[k]]))); };
   B.merge = (cx, a, b) => {
     record("merge", a); record("merge", b);
     const out = rec();
     for (const k of Object.keys(a)) out[k] = a[k];
     for (const k of Object.keys(b)) out[k] = b[k];
     cx.alloc(Object.keys(out).length);
-    return mkrec(out);
+    return mkrec(cx, out);
   };
   function names(name, ks) {
     list(name, ks);
@@ -724,14 +799,14 @@
     const out = rec();
     for (const k of ks) if (own(r, k)) out[k] = r[k];
     cx.alloc(Object.keys(out).length);
-    return mkrec(out);
+    return mkrec(cx, out);
   };
   B.omit = (cx, r, ks) => {
     record("omit", r); names("omit", ks);
     const drop = new Set(ks), out = rec();
     for (const k of Object.keys(r)) if (!drop.has(k)) out[k] = r[k];
     cx.alloc(Object.keys(out).length);
-    return mkrec(out);
+    return mkrec(cx, out);
   };
   B.has = (cx, r, k) => { record("has", r); str("has", k); return own(r, k); };
   B.lower = (cx, s) => { str("lower", s); const out = s.toLowerCase(); cx.alloc(cplen(out)); return out; };
@@ -749,24 +824,48 @@
   B.split = (cx, s, sep) => {
     str("split", s); str("split", sep);
     if (sep === "") return new Err("arg", "split: the separator is empty");
+    cx.strwork(s);
     const out = s.split(sep);
-    cx.alloc(out.length + cplen(s));
-    return out;
+    cx.alloc(out.length + cx.slen(s));
+    return cx.made(out);
   };
-  B.join = (cx, xs, sep) => { names("join", xs); str("join", sep); const out = xs.join(sep); cx.alloc(cplen(out)); return out; };
+  const grow = (total, n) => {   // a result's length, computed before it's built
+    total += n;
+    if (total > MAX_SIZE) throw new Fatal(new Err("limit", "value too large"));
+    return total;
+  };
+  B.join = (cx, xs, sep) => {
+    names("join", xs); str("join", sep);
+    let total = 0;
+    for (let i = 0; i < xs.length; i++) total = grow(total, cx.slen(xs[i]) + (i ? cx.slen(sep) : 0));
+    cx.alloc(total);
+    return xs.join(sep);
+  };
   B.contains = (cx, a, b) => {
-    if (isStr(a)) { need("contains", isStr(b), "a string to look for", b); return a.includes(b); }
-    if (Array.isArray(a)) { for (const x of a) if (eq(cx, x, b, 0)) return true; return false; }
+    if (isStr(a)) { need("contains", isStr(b), "a string to look for", b); cx.strwork(a, b); return a.includes(b); }
+    if (Array.isArray(a)) {
+      let sp = scan(cx, b, 0);
+      if (sp !== null) throw new Fail(sp);
+      for (const x of a) {
+        sp = scan(cx, x, 0);
+        if (sp !== null) throw new Fail(sp);
+        if (eq(cx, x, b, 0)) return true;
+      }
+      return false;
+    }
     throw new Fail(new Err("type", "contains: expected a string or a list, got " + typename(a)));
   };
-  B.starts_with = (cx, s, p) => { str("starts_with", s); str("starts_with", p); return s.startsWith(p); };
-  B.ends_with = (cx, s, p) => { str("ends_with", s); str("ends_with", p); return s.endsWith(p); };
+  B.starts_with = (cx, s, p) => { str("starts_with", s); str("starts_with", p); cx.strwork(p); return s.startsWith(p); };
+  B.ends_with = (cx, s, p) => { str("ends_with", s); str("ends_with", p); cx.strwork(p); return s.endsWith(p); };
   B.replace = (cx, s, old, nw) => {
     str("replace", s); str("replace", old); str("replace", nw);
     if (old === "") return new Err("arg", "replace: the text to replace is empty");
-    const out = s.split(old).join(nw);
-    cx.alloc(cplen(out));
-    return out;
+    cx.strwork(s);
+    let count = 0;
+    for (let i = s.indexOf(old); i !== -1; i = s.indexOf(old, i + old.length)) count++;
+    const total = grow(0, Math.max(0, cx.slen(s) + count * (cx.slen(nw) - cx.slen(old))));
+    cx.alloc(total);
+    return s.split(old).join(nw);
   };
   B.matches = (cx, s, p) => {
     str("matches", s); str("matches", p);
@@ -1014,8 +1113,16 @@
   }
 
   // ------------------------------------------------------------------------------------------------- running
-  function run(core, opts) {
-    opts = opts || {};
+  function run(core, opts) {   // never throws
+    try {
+      return run1(core, opts || {});
+    } catch (err) {
+      if (err instanceof RangeError) return encode(new Err("limit", /call stack/i.test(err.message) ? "nested too deeply" : "value too large"));
+      return {"$err": {code: "internal", message: "internal error"}};
+    }
+  }
+
+  function run1(core, opts) {
     let e;
     try { e = validate(core); } catch (err) {
       if (err instanceof Error && err.message.startsWith("bad core: ")) return encode(new Err("bad_core", err.message));
@@ -1034,14 +1141,14 @@
     try {
       let v = ev(e, EMPTY, cx);
       if (arg !== NO && !special(v)) v = apply(cx, v, [arg]);
+      cx.size(v);   // every value built was measured; this bounds what encoding writes whatever it is
       return encode(v);
     } catch (err) {
-      if (err instanceof Fatal) return encode(err.err);
-      if (err instanceof RangeError) return encode(new Err("limit", "nested too deeply"));
+      if (err instanceof Fatal || err instanceof Fail) return encode(err.err);
       throw err;
     }
   }
 
-  const api = {VERSION, DEFAULT_FUEL, ARITY, run, validate, decode, encode, numstr};
+  const api = {VERSION, DEFAULT_FUEL, ARITY, run, validate, decode, encode, dumps, numstr};
   (typeof window !== "undefined" ? window : globalThis).grovyTwig = Object.freeze(api);
 })();

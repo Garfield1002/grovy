@@ -305,9 +305,11 @@ let over = threshold.bind(50); tasks.filter(over)
 
 * Expression-only (`let … ; expr` at most): no statements, assignment or loops.
 * `_` is **syntactic** (Scala's placeholder rule, no help from the type checker): it expands at the innermost
-  enclosing **call argument**, or over the whole expression if it is in none. `_.tasks.filter(_.cpu > 50)` =
-  `s => s.tasks.filter(t => t.cpu > 50)`. To use an outer value inside, name it. Where a value was expected, the
-  resulting function is an ordinary type error.
+  enclosing place that takes a **function** (a built-in's function parameter, an applied function's argument, an
+  applied right side of `|>`), or over the whole expression. Value arguments are transparent:
+  `xs.filter(len(_.name) > 3)` filters on each element. `_.tasks.filter(_.cpu > 50)` =
+  `s => s.tasks.filter(t => t.cpu > 50)`. A `_` inside an explicit lambda's body or a `let` value is a parse error:
+  name the outer value instead. (Exact rule: `DESIGN.md` → "twig".)
 * `?.` and `??` treat **every** "no usable value" alike: `None`, `Unknown{…}`, `Err{…}`. `?.` **propagates the
   reason** (an Unknown stays Unknown, an Err keeps its error); `??` is where you deliberately collapse to a default;
   `match` / `is err|unknown|none` when you care which.
