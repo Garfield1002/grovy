@@ -201,6 +201,9 @@ Everything "pending until someone answers" is one mechanism: permission requests
 queued prompts (pending until delivered), choices widgets, issue confirmations. A Resolver can `resolve(v)` or
 `reject(error)`, once. Who holds the Resolver is who may answer.
 
+Considered and set aside for now: treating `Promise<T>` as a type alias for `Watch<Pending | Settled(Result<T>)>` with
+`Resolver` as a write-once Cell (the read side really is that). Promise stays a first-class object.
+
 A **job** (`--detach`) is composed, not primitive: `{state: Watch<JobState>, output: Stream, result: Promise<T>,
 cancel: Callable}`.
 
