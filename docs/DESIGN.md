@@ -2462,15 +2462,20 @@ doesn't run it again. A
   Each save takes its snapshot inside the save lock, so an older one is never written over a newer one. rules.json
   stays small: a rule's spec and function are in `$STATE/rules/ID.json`, written once when it is made.
   At start (`Rules.start`), an intent without a completion is **not re-run**: logged `uncertain`, its input marked
-  acted on, you notified ("may or may not have happened"). A run that returns no actions is saved lazily (every 30
+  acted on, you notified ("may or may not have happened"). If the intent can't be written (`_save` reports it: a
+  full disk), nothing is done: the intent and the mark are taken back and the rule is paused (you're told), so it
+  runs on that input once resumed; a crash meanwhile finds it unmarked on disk and runs it then, once. A run that returns no actions is saved lazily (every 30
   s): after a crash it is just evaluated again.
 * **Loop bounds.** A **causation chain** rides along: the actions run inside `objects.caused_by(chain)` (a
-  thread-local), every invalidation they make (`touch`, `publish`, a notification) records it on the watches it
+  thread-local, handed on to a plugin's own threads: a plugin command, type or route runs in its caller's chain
+  (`Plugins._bounded`) and an event handler in the chain of what emitted the event (`Plugins.emit`)), every invalidation they make (`touch`, `publish`, a notification) records it on the watches it
   dirties (the longest wins when several coalesce), and the change those watches then report carries it
   (`Subscription.cause`, through map and zip); a run whose chain would be longer than `CHAIN_MAX` (8) pauses its
   rule. Per rule, a token bucket (`burst` 5, then one per `every` 12 s; `rate` in rule.new/rule.set, at most a
   burst of 20 and one a second) counts runs that act; per creator, `CREATOR_MAX` (60) such runs a minute (yours
-  apart from everyone else's): over either, the rule is **paused** and its creator told why. All creators but you
+  apart from everyone else's): over either, the rule is **paused** and its creator told why, its input **not**
+  marked: resumed, it runs on it (a watch rule on the value then current, a stream rule from that record). A loop
+  pause marks it (resumed, the rule doesn't close the loop again on the same input). All creators but you
   together: `NONUSER_MAX` (120) a minute; past it only the busiest creator's rule is paused, anyone else's run is
   **deferred**: logged, its input **not** marked, and tried again after `DEFER_RETRY` (5 s; a watch rule with the
   value it was given unless a newer one came, a stream rule from that record), so a session's rules can never pause
@@ -2482,7 +2487,12 @@ doesn't run it again. A
   a session gone) is logged and retried every 30 s. A function that fails (an Err, not a list of `{cmd, args}`) is
   logged as an error, its input marked.
 * **Owners.** A session creator is its name and **stable id** (its sessions.json entry's `created`, kept through
-  restarts and renames). A rule a session or a `local` program makes **notifies you** (a notice you can pause it
+  restarts and renames). A session with no stable id (sessions.json unreadable, or no `created`) can't make a rule
+  (`unavailable`: it couldn't be told from a later session of that name), and a stored rule whose session creator
+  has none is disabled. **A plugin can't make rules** (`denied`): a plugin has no identity a rule could outlive (it
+  can be unloaded, and another file take its name), and its code can follow grovy itself for as long as it is
+  loaded; it can still make one on behalf of a caller it was given (that caller's rule). A rule stored with a plugin
+  creator is disabled. A rule a session or a `local` program makes **notifies you** (a notice you can pause it
   from, not a consent). Notices about a creator's rules (made, paused, uncertain) are non-urgent (kind `error`), say
   the rule's id (not a name a session chose), and come at most one a minute per creator (`NOTICE_GAP`); the ones in
   between are held and sent together by a timer when the gap ends, so you hear of every one (and every one is in

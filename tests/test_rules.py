@@ -279,6 +279,10 @@ class TestNotifications(Case):
 class RulesCase(Case):
     def setUp(self):
         super().setUp()
+        self.reg.stop()   # (as grovy writes it: every session has its stable id, `created`)
+        self.reg = mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a", "created": 1},
+                                                                    "b": {"cwd": "/b", "created": 2}})
+        self.reg.start()
         self.ran = []
         self.store.registry.define("test.send", lambda c: self.ran.append(c.args) or "ok",
                                    {"type": "object", "properties": {"session": {"$ref": "grovy:session"},
@@ -972,6 +976,134 @@ class TestSecondReview(RulesCase):
         self.assertNotEqual(self.get(r["id"])["state"], "disabled")
 
 
+# ------------------------------------------------------------------ third review (each failed on 57901c3)
+LOOPER = """
+def setup(grovy):
+    def mk(call):
+        n = call.args.get("n")
+        return grovy.call("page.new", {"session": "a", "name": "q" + str(n), "html": "<p>"}, caller=call.caller)
+    grovy.define("y.make", mk, args={"n": True})
+    grovy.define("y.mkrule", lambda call: grovy.call("rule.new", {"watch": {"every": 1}, "fn": "t => []"}))
+"""
+
+
+class TestThirdReview(RulesCase):
+    ACT = 'n => [{cmd: "test.send", args: {n: n.text}}]'
+
+    def load(self, src=LOOPER):
+        from test_plugin_cmds import write_plugin
+        folder = tempfile.mkdtemp(dir=TMP)
+        write_plugin(folder, "y.py", src)
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.store.plugins = plugins.Plugins(self.store, folder).load()
+        return self.store.plugins
+
+    def refuse_new(self, caller):
+        with self.assertRaises(registry.CmdError) as c:
+            self.rules.new(caller, watch={"every": 1}, fn="t => []")
+        return c.exception.code
+
+    def registry_is(self, reg):
+        self.reg.stop()
+        self.reg = mock.patch.object(sessions, "registry", reg if callable(reg) else lambda: reg)
+        self.reg.start()
+
+    def test_a_run_whose_intent_cant_be_saved_does_nothing(self):
+        on_idle = 's => s == "idle" ? [{cmd: "test.send", args: {session: "b", n: 1}}] : []'
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="x"))
+        r = self.new(watch={"cmd": "session.get", "args": {"session": "a"}, "map": "_.session.state"}, fn=on_idle)
+        until(lambda: self.get(r["id"])["evaluations"] >= 1)
+        real = core.atomic_write_json
+
+        def full(path, data, *a, **k):
+            if path == self.rules.path:
+                raise OSError(28, "No space left on device")
+            return real(path, data, *a, **k)
+        with mock.patch.object(core, "atomic_write_json", full), mock.patch("sys.stdout", io.StringIO()):
+            self.idle("a")
+            self.assertTrue(until(lambda: self.get(r["id"])["state"] == "paused"))
+            time.sleep(0.3)
+            self.assertEqual(self.ran, [])   # not recorded: not done (a crash would have run it again)
+            self.assertIn("rules.json", self.get(r["id"])["why"])
+        # grovyd dies now (no clean stop): the next one loads rules.json as it is on disk, and runs it, once
+        self.rules.running = False
+        for x in self.rules.rules.values():
+            x.wake.set()
+        self.start()
+        self.assertTrue(until(lambda: self.ran))
+        time.sleep(0.5)
+        self.assertEqual(len(self.ran), 1)
+
+    def test_a_resumed_rule_runs_on_the_input_that_hit_its_rate(self):
+        r = self.new(stream="notification", fn=self.ACT, rate={"burst": 1, "every": 3600})
+        for i in range(3):
+            self.store._notify("a", "done", f"t{i}")
+        self.assertTrue(until(lambda: self.get(r["id"])["state"] == "paused"))
+        self.call("rule.set", {"rule": r["id"], "rate": {"burst": 20, "every": 1}})
+        self.call("rule.set", {"rule": r["id"], "on": True})
+        self.assertTrue(until(lambda: len(self.ran) >= 3))
+        self.assertEqual([x["n"] for x in self.ran][:3], ["t0", "t1", "t2"])   # (then its own pause notice)
+
+    def test_a_resumed_watch_rule_runs_on_the_value_that_hit_its_rate(self):
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="x"))
+        r = self.new(watch={"cmd": "session.get", "args": {"session": "a"}, "map": "_.session.state"},
+                     fn='s => [{cmd: "test.send", args: {n: s}}]', rate={"burst": 1, "every": 3600})
+        self.assertTrue(until(lambda: self.ran))
+        self.idle("a")
+        self.assertTrue(until(lambda: self.get(r["id"])["state"] == "paused"))
+        self.call("rule.set", {"rule": r["id"], "on": True})   # (yours: refills its bucket)
+        self.assertTrue(until(lambda: len(self.ran) == 2, 10))   # (a resume racing the pause: the next retry)
+        self.assertEqual(self.ran[1], {"n": "idle"})
+
+    def test_a_loop_through_a_plugin_command_is_bounded(self):
+        self.load()
+        r = self.new(watch={"cmd": "page.list", "map": "len(_)"},
+                     fn='n => [{cmd: "y.make", args: {n: n}}]', rate={"burst": 20, "every": 1})
+        self.assertTrue(until(lambda: self.get(r["id"])["state"] == "paused", 15))
+        self.assertIn("loop", self.get(r["id"])["why"])
+        self.assertLessEqual(len(self.store.pages), rules.CHAIN_MAX + 1)
+
+    def test_a_plugin_cant_make_rules(self):
+        self.load()
+        with self.assertRaises(registry.CmdError) as c:
+            self.call("y.mkrule", {})
+        self.assertEqual(c.exception.code, "denied")
+        self.assertEqual(self.call("rule.list"), [])
+
+    def test_a_stored_rule_of_a_plugin_or_of_a_session_without_id_never_acts(self):
+        a = self.new(watch={"every": 1}, fn='t => [{cmd: "test.send", args: {n: "a"}}]')
+        b = self.new(watch={"every": 1}, fn='t => [{cmd: "test.send", args: {n: "b"}}]')
+        self.stop(self.rules)
+        raw = core.read_json(self.rules.path, [])
+        for d in raw:   # as an older grovy could have stored them
+            d["creator"] = ({"principal": "plugin:y", "session": None, "sid": None} if d["id"] == a["id"]
+                            else {"principal": "session", "session": "a", "sid": None})
+        core.atomic_write_json(self.rules.path, raw)
+        self.idle("a")
+        self.ran.clear()
+        self.start()
+        for rid in (a["id"], b["id"]):
+            self.assertTrue(until(lambda: self.get(rid)["state"] == "disabled"), rid)
+        self.assertIn("plugin", self.get(a["id"])["why"])
+        time.sleep(1.5)
+        self.assertEqual(self.ran, [])
+        self.assertFalse(self.rules.authority_ok(a["id"]) or self.rules.authority_ok(b["id"]))
+
+    def test_a_session_that_cant_be_identified_cant_make_a_rule(self):
+        self.idle("a")
+        self.registry_is({"a": {"cwd": "/a"}})   # no stable id
+        self.refuse("rule.new", {"watch": {"every": 1}, "fn": "t => []"}, S("a"), "unavailable")
+
+        def broken():
+            raise OSError("unreadable")
+        self.registry_is(broken)   # (refused before rule.new runs, or by it: either way, no rule)
+        with self.assertRaises(registry.CmdError):
+            self.new(S("a"), watch={"every": 1}, fn="t => []")
+        self.assertEqual(self.refuse_new(S("a")), "unavailable")   # (rule.new itself, past any grant)
+        self.registry_is({"a": {"cwd": "/a", "created": 5}})
+        self.assertEqual(self.call("rule.list"), [])
+
+
 class TestRulesPage(unittest.TestCase):
     def test_the_page_loads_it(self):
         import grovyd
@@ -1011,6 +1143,31 @@ const grovy = {h: el, css() {}, say(m) { calls.push(["say", m]); }, ask: async (
         self.assertEqual(got, {"where": "home", "label": "Rules", "shown": True,
                                "calls": [["rule.set", {"rule": "ab12cd34", "on": False}],
                                          ["rule.remove", {"rule": "ab12cd34"}]]}, out.stderr)
+
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_who_made_it(self):   # (third review: a plugin's rule said "a program on this computer")
+        with open(os.path.join(ROOT, "extensions", "rules.js")) as f:
+            src = f.read()
+        harness = """
+const el = (tag, attrs, ...kids) => ({tag, kids: kids.flat()});
+const text = n => typeof n === "string" ? n : (n.kids || []).map(text).join(" ");
+let menu = null, sheets = [];
+const mk = (id, creator) => ({id, name: null, state: "on", why: null, source: {stream: "notification"}, fn: "n => []",
+  creator, runs: 0, errors: 0, last_run: null, last_error: null});
+const list = [mk("r1", {principal: "plugin:gh", session: null}), mk("r2", {principal: "local", session: null}),
+              mk("r3", {principal: "user", session: null})];
+const grovy = {h: el, css() {}, say() {}, ask: async () => true, menu(label, run, opts) { menu = {run}; },
+  sheet(...n) { sheets.push(n); }, call: async name => name === "rule.list" ? list : {},
+  extension: (n, setup) => setup(grovy)};
+""" + src + """
+(async () => { await menu.run(); console.log(JSON.stringify(text({kids: sheets[sheets.length - 1]}))); })();
+"""
+        out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=20)
+        shown = json.loads(out.stdout or "null") or ""
+        self.assertIn("made by plugin gh", shown, out.stderr)
+        self.assertIn("made by a program on this computer", shown)
+        self.assertIn("made by you", shown)
 
 
 if __name__ == "__main__":

@@ -402,7 +402,8 @@ rule(session.get("t1") |> _.context.used ?? 0 > 90,
 * Persists the fingerprint (watch) or offset (stream) of the last input acted on, so a restart doesn't re-fire.
 * **Crashes: at-most-once, with visible uncertainty.** Exactly-once is impossible for external effects. A run
   writes an intent record before acting and a completion after; on restart, an intent without a completion is **not
-  re-run**: it is logged `uncertain` and the user is notified. (Never guess state, applied to rules.)
+  re-run**: it is logged `uncertain` and the user is notified. An intent that can't be written means no run: the
+  rule pauses, its input unmarked. (Never guess state, applied to rules.)
 * Actions run as the principal `rule:<id>`, whose authority is its creator's **current** grants; the log records
   both.
 * Loops bounded: a causation chain ("caused by rule R", carried through the invalidations a command triggers inside
@@ -413,7 +414,8 @@ rule(session.get("t1") |> _.context.used ?? 0 > 90,
 * Observable with our own primitives: `rule.get` → `Watch<RuleState>` (on/paused, last run/error, count, and
   `log`: a Stream of runs); ⚙ → Rules on the phone (pause, resume, remove, log).
 * Creation needs no permission (permissive defaults), but a rule a **session** creates **notifies the user** (a
-  notice they can pause it from, not a consent).
+  notice they can pause it from, not a consent). A plugin can't make rules of its own (nothing ties a rule to the
+  plugin's code once it is unloaded or replaced); a session only once it has a stable id.
 
 | | twig (pure) | command (effectful) |
 |---|---|---|

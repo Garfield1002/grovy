@@ -14,12 +14,15 @@ A rule is a source and a twig function. The function can't do anything: it retur
   not an event handler. A stream rule sees every record and keeps its offset (the next record's number).
 * **At most once, visibly.** Before running the actions of a run, an intent (the actions, the input's mark) is
   written to rules.json and synced; after them, its completion. At start, an intent without a completion is **not
-  re-run**: it is logged `uncertain` and you are notified.
+  re-run**: it is logged `uncertain` and you are notified. An intent that can't be written: nothing runs, the rule
+  is paused, its input not marked.
 * **Loops are bounded**: a causation chain (the rules whose actions caused this change, carried through the
-  invalidations those actions make inside grovy: objects.caused_by) longer than CHAIN_MAX pauses the rule; so does
+  invalidations those actions make inside grovy: objects.caused_by, handed on to plugins' threads) longer than
+  CHAIN_MAX pauses the rule; so does
   going over its rate (a burst of `burst` runs, then one per `every` seconds) or its creator's budget
   (CREATOR_MAX runs a minute; yours apart). All non-user creators together have NONUSER_MAX: past it the busiest
-  creator's rule is paused and the others' runs deferred. Each pause tells its creator (rate-limited notices). The function has FUEL_RULE fuel per run. An effect that leaves
+  creator's rule is paused and the others' runs deferred. A rate or budget pause leaves the input unmarked (it runs
+  on resume); a loop pause marks it. Each pause tells its creator (rate-limited notices). The function has FUEL_RULE fuel per run. An effect that leaves
   grovy (a file changing) loses the chain: the rates are the backstop.
 * **One evaluation at a time per rule** (a thread each), actions in order, each checked against the grants as it
   runs.
@@ -27,7 +30,7 @@ A rule is a source and a twig function. The function can't do anything: it retur
   records, from an offset, like notification.list); ⚙ → Rules on the phone (extensions/rules.js).
 * A rule a session (or a program on this computer) makes **notifies you**: a notice you can pause it from, not a
   consent. Rules survive a restart, re-authorized as they run; a rule whose creating session is gone (forgotten) is
-  disabled.
+  disabled. A plugin can't make rules (it has no identity a rule could outlive), nor a session without a stable id.
 """
 import collections
 import hashlib
@@ -248,18 +251,23 @@ class Rules:
 
     def _save(self, now=True):
         """rules.json, atomically and synced (now=False: at most every SAVE_EVERY, for what can safely be redone).
-        The snapshot is taken inside save_lock, so an older one can never be written over a newer one."""
+        The snapshot is taken inside save_lock, so an older one can never be written over a newer one. Returns None
+        once written (or put off, now=False), else why it couldn't be (left dirty: tried again later)."""
         with self.save_lock:
             with self.lock:
                 if not now and time.monotonic() - self.saved_at < SAVE_EVERY:
                     self.dirty = True
-                    return
+                    return None
                 self.dirty, self.saved_at = False, time.monotonic()
                 data = [r.to_json() for r in self.rules.values() if not r.removed]
             try:
                 core.atomic_write_json(self.path, data)
             except OSError as e:
+                with self.lock:
+                    self.dirty = True
                 print(f"grovyd: can't save rules: {e}", flush=True)
+                return f"can't write rules.json: {e.strerror or e}"
+        return None
 
     def flush(self):
         if self.dirty:
@@ -313,9 +321,11 @@ class Rules:
         the daemon's list), followed through renames (creator.session is updated). Can't tell (sessions.json
         unreadable): None, and the caller acts on nothing (never a guess)."""
         c = r.creator or {}
+        if str(c.get("principal")).startswith("plugin:"):   # (made before plugins were refused: never acts)
+            return False
         if c.get("principal") != "session":
             return True
-        if c.get("gone"):
+        if c.get("gone") or c.get("sid") is None:
             return False
         try:
             got = _session_ident(c.get("session"))
@@ -333,8 +343,14 @@ class Rules:
         return True
 
     def _disable_gone(self, r):
-        self._set_state(r, "disabled", f"{(r.creator or {}).get('session')}, the session that made it, is gone",
-                        tell=True)
+        c = r.creator or {}
+        if str(c.get("principal")).startswith("plugin:"):
+            why = f"made by {c['principal']}: a plugin's rules can't act (it has no identity a rule could outlive)"
+        elif c.get("principal") == "session" and c.get("sid") is None and not c.get("gone"):
+            why = f"made by session {c.get('session')} with no stable id: it can't be told from a later one"
+        else:
+            why = f"{c.get('session')}, the session that made it, is gone"
+        self._set_state(r, "disabled", why, tell=True)
 
     def forgotten(self, name, keep=None):
         """A session was forgotten (Store.forget, or grovy forget seen by reconcile): its rules are disabled now,
@@ -369,10 +385,12 @@ class Rules:
             if r is None or r.removed or r.state == "disabled":
                 return False
             c = dict(r.creator or {})
-        if c.get("gone"):
+        if c.get("gone") or str(c.get("principal")).startswith("plugin:"):
             return False
-        if c.get("principal") != "session" or c.get("sid") is None:
+        if c.get("principal") != "session":
             return True
+        if c.get("sid") is None:   # a session with no stable id: it can't be told from a later one of that name
+            return False
         try:
             got = _session_ident(c.get("session"))
         except (OSError, ValueError):
@@ -555,7 +573,8 @@ class Rules:
 
     def _run(self, r, value, cause, fp=None, offset=None):
         """One evaluation, and its actions if it returns any. Marks the input acted on before acting. Returns
-        "deferred" when it neither ran nor marked the input (its caller tries the same input again later)."""
+        "deferred" when it neither ran nor marked the input (deferred, or paused by a rate or budget or a failed save:
+        its caller tries the same input again later, if the rule is on)."""
         chain = tuple(cause or ()) + (r.id,)
         r.evals += 1
         out = fns.run(r.fn, value, {"now": time.time(), "rule": r.id}, fns.FUEL_RULE, fns.budget_key(r.caller()))
@@ -580,25 +599,32 @@ class Rules:
         if not ok:   # gone since its source last said something: it never acts for a new owner
             self._disable_gone(r)
             return
-        if len(chain) > CHAIN_MAX:
+        if len(chain) > CHAIN_MAX:   # (marked: resumed, it doesn't run on the input that closed the loop)
             self._mark(r, fp, offset)
             self._set_state(r, "paused", f"a loop: it would be the {len(chain)}th rule in one chain of causes "
                                          f"({' -> '.join(chain[-CHAIN_MAX - 1:])}), past {CHAIN_MAX}", tell=True)
             return
         got = self._take(r)
         if got:
-            if got[0] == "pause":
-                self._mark(r, fp, offset)
+            if got[0] == "pause":   # not marked: resumed, it runs on this input (a stream rule loses no record)
                 self._set_state(r, "paused", got[1], tell=True)
-                return
+                return "deferred"   # (resumed at once, its follower still holds the input: tried again)
             self._log(r, "deferred", message=got[1], input=core.clip(value, 500))
             return "deferred"   # (not marked: the same input is tried again)
         acts = [{"cmd": c, "args": a} for c, a in actions]
         with self.lock:
+            old = (r.fp, r.offset)
             self._mark(r, fp, offset)
             r.intent = {"at": core.now(), "actions": core.clip(acts, 2000), "cause": list(chain), "fp": fp,
                         "offset": offset}
-        self._save()   # the intent, synced, before anything happens
+        why = self._save()   # the intent, synced, before anything happens
+        if why:   # not on disk: a crash now would run this input again, so nothing is done (and it isn't marked)
+            with self.lock:
+                r.intent = None
+                r.fp, r.offset = old
+            self._set_state(r, "paused", f"{why}: it acts only once its run is recorded (resume it when there is "
+                                         "room)", tell=True)
+            return "deferred"
         done = []
         caller = r.caller(chain)
         for c, a in actions:
@@ -710,6 +736,9 @@ class Rules:
     def new(self, caller, watch=None, stream=None, fn=None, name=None, rate=None, from_start=False):
         if caller.rule is not None:
             raise CmdError("denied", "a rule can't make rules")
+        if caller.principal.startswith("plugin:"):
+            raise CmdError("denied", "a plugin can't make rules of its own (its code can follow grovy itself while it "
+                                     "is loaded; a rule would outlive it): make it on behalf of a caller it was given")
         if (watch is None) == (stream is None):
             raise CmdError("invalid", "a rule follows one source: watch (a watch spec) or stream (notification)")
         if stream is not None and stream not in STREAMS:
@@ -722,6 +751,9 @@ class Rules:
         except fns.FnError as e:
             raise CmdError("invalid", f"rule.new: {e}", {"errors": e.errors} if e.errors else None)
         p, sname, sid, _ = self._ident(caller)
+        if p == "session" and sid is None:   # never a rule a later session of that name could take over
+            raise CmdError("unavailable", f"can't tell which session {caller.session!r} is (sessions.json has no "
+                                          "stable id for it, or can't be read): try again")
         creator = {"principal": p, "session": sname, "sid": sid, "cwd": caller.cwd, "claimed": caller.claimed}
         probe = Rule({"creator": creator})
         key = probe.creator_key()

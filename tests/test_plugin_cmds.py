@@ -3,7 +3,7 @@ grovy.invalidate in the plugin Api, and the built-in plugins' commands (git, git
 next to their older routes."""
 from _base import *  # noqa: F401,F403
 from _base import StoreCase  # noqa: F401
-from grovylib import registry  # noqa: E402
+from grovylib import objects, registry  # noqa: E402
 
 U = registry.Caller.user()
 S = registry.Caller("session", "a")
@@ -738,6 +738,38 @@ class TestOwnNouns(unittest.TestCase):
             m = re.search(r"const CORE_NOUNS = new Set\(\[(.*?)\]\)", f.read(), re.S)
         page = set(re.findall(r'"([a-z]+)"', m.group(1)))
         self.assertEqual(page, set(plugins.CORE_NOUNS))
+
+
+CAUSE = """
+from grovylib import objects
+SEEN = []
+
+def setup(grovy):
+    grovy.define("cause.get", lambda call: list(objects.current_cause() or []))
+    grovy.on("notify", lambda *a: SEEN.append(objects.current_cause()))
+"""
+
+
+class TestCauseCrossesThreads(PluginCmdCase):
+    """(Third review) a plugin runs on threads of its own: the causation chain of a rule's action (a thread-local)
+    went no further, so a rule -> plugin command -> change -> rule loop was never bounded."""
+
+    def setUp(self):
+        super().setUp()
+        self.load({"cz.py": CAUSE})
+        self.mod = sys.modules["grovy_plugin_cz"]
+
+    def test_a_plugin_command_runs_in_its_callers_chain(self):
+        with objects.caused_by(("r1", "r2")):
+            self.assertEqual(self.call("cz.cause.get"), ["r1", "r2"])
+        self.assertEqual(self.call("cz.cause.get"), [])
+
+    def test_an_event_handler_runs_in_the_chain_of_what_emitted_it(self):
+        with objects.caused_by(("r1",)):
+            self.store._notify("a", "done", "x")
+        self.store._notify("a", "done", "y")
+        self.assertTrue(self.wait(lambda: len(self.mod.SEEN) == 2))
+        self.assertEqual(self.mod.SEEN, [("r1",), None])
 
 
 if __name__ == "__main__":
