@@ -1628,10 +1628,12 @@ apart while both exist.
   tagged `oneOf`; no `pattern`, no `$ref` except to domain types). `check_schema` refuses anything outside the subset
   when a command is defined. Unknown fields are refused, with the nearest name suggested. Defaults are deep-copied.
 * **Domain types** (`{"$ref": "grovy:session"}`) resolve references once for every command: `grovy:session` accepts a
-  name, an old name a renamed session still reports, or `self` (the calling session; invalid from the phone), and
-  refuses `pc:` names (`unavailable`: other machines come in a later phase); `grovy:page` accepts an id, `SESSION/NAME`,
-  or a bare name inside a session (and completes as `SESSION/NAME`). Each can list candidates (`/api/cmd-complete`,
-  socket `complete`). `session.set` alone accepts another machine's `pc:NAME` (`corecmds.PEER_OK`: a pin is kept on
+  name, an old name a renamed session still reports, or `self` (the calling session; invalid from the phone);
+  `grovy:page` accepts an id, `SESSION/NAME`, or a bare name inside a session (and completes as `SESSION/NAME`). A
+  `pc:` value of either is another machine's: the call runs there and is resolved there (see "Commands on other
+  machines"); with no such machine it is `unavailable`. Each can list candidates (`/api/cmd-complete`, socket
+  `complete`; a session's include other machines' `pc:NAME` from the lists the hub holds, and a `pc:` prefix asks
+  that machine). `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
   the daemon that lists it), for a machine in peers.json.
 * **Results and errors.** A result is JSON; the frontends format it. Errors are
   `{"error": {"code", "message", "data"?}}` with `invalid` (400, exit 2), `not_found` (404, 3), `denied` (403, 4),
@@ -1781,9 +1783,20 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   an ended card (`session.remove`), *Rename* (`session.rename`, through its own form, below), a page's *Delete*
   (`page.remove`). *Update session* (restart, with its "update anyway" step) and the rest stay hand-written until they
   are commands. Labels, sections and confirmations are as before.
-* **Other machines.** Commands don't reach a peer yet, so for a `pc:` session or page `callCmd` uses the older route
-  that does the same (`PEER_ROUTES`: kill, resume, rename, forget, page delete), which the hub forwards. `session.set`
-  needs none (see Domain types).
+* **Other machines.** A binding on a `pc:` session or page calls the command, which the hub forwards (see "Commands
+  on other machines"). When that machine's grovy is older (`not_found` with `data.older`), or the hub is older than
+  the page (`unavailable` "aren't supported yet"), `callCmd` uses the older route that does the same (`PEER_ROUTES`:
+  kill, resume, rename, forget, page delete), which the hub forwards too, with or without `machine`. `session.set`
+  stays here (see Domain types). **The palette (only) asks the open session's machine**: with a `pc:` session open,
+  `loadCmdList("pc")` fetches `GET /api/cmd?machine=pc` and takes it only when the reply says `machine: "pc"` (a hub
+  older than the page ignores `?machine=` and sends its own); that machine's registry, never merged with this one's
+  (the sheet says "Commands on pc"); its entries run (`?machine=pc`) and complete (`&machine=pc`) there. A machine
+  that can't list them (offline, older) gives this machine's list. A command picked from pc's list runs on pc or not
+  at all: if pc's list can't be had by then, `runCommand` says pc isn't reachable and stops (never this machine's
+  command of the same name). The machine is fixed when the form opens and passed down (`cmdForm`, `cmdField`'s
+  completions, `confirmText`, `submitCmd`, `callCmd`), never read again from the list (a reload meanwhile can't move
+  it); the form's title and the confirm say "on pc". A key bound with `grovy.key(combo, "name")`, a menu
+  and `runCommand(name)` run on this machine whatever session is open (`runCommand(name, args, {machine})` for another). `grovy.call(name, args, {machine})` runs any command on a machine.
 * **Every command in the palette.** The palette fetches `GET /api/cmd` (once per page, refreshed each time it opens).
   Rule, so the list doesn't flood: grovy's own items, page commands (`grovy.define`) and jumps are listed as before;
   **grovyd's commands appear only once something is typed**, matched by substring of name or doc (never the loose
@@ -1824,10 +1837,9 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   history (logged, replayed after a restart, scrolled back to), which a watch's value isn't. That needs a page-side
   watch multiplexer first.
 
-**Limitations (phases 1–6).** Commands only on this machine; the older routes and CLI verbs are not yet aliases of the
+**Limitations (phases 1–6).** The older routes and CLI verbs are not yet aliases of the
 commands (they call the same Store methods); `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the socket takes up
-to the page limit. Commands in the page don't reach other machines (bindings use the older routes for `pc:` names; the
-palette's forms can't). Plugins' older routes and `grovy x` aren't commands (their commands are, below), so grants can't
+to the page limit. Plugins' older routes and `grovy x` aren't commands (their commands are, below), so grants can't
 name those; live cards aren't commands yet. No UI for grants yet (the file, or `grovy new` flags); the New session
 sheet gives none.
 
@@ -1881,8 +1893,9 @@ it), and grovy's built-in plugins offer their actions this way.
   and the URL the widget checks; a plugin that wants that uses `grovy.stream(path=...)`.
 
 **The built-in plugins' commands** (the older routes stay, calling the same functions; the extensions call the command
-for a session on this machine and the route for another machine's, since commands don't cross machines yet, or when
-the daemon has no such command, e.g. a plugin of the user's own replacing the built-in). Reads are `read` and
+for a session on this machine and the route for another machine's (they were written before commands crossed
+machines; the route still works), or when the daemon has no such command, e.g. a plugin of the user's own replacing
+the built-in). Reads are `read` and
 `caller_independent`, with `depends`; writes invalidate those keys.
 
 | plugin | reads | writes | yours alone (`user_only`) |
@@ -1943,6 +1956,92 @@ user-only plugin commands need values only their own pane shows (a head SHA, a d
 `git.push/pull`, `github.pr.merge`, `github.draft.send`, `github.review.start`, `worktrees.remove`); their generated
 palette forms can be filled in by hand but aren't useful yet. The fix, the plugins registering `grovy.interactive`
 forms that open their own sheets, is left for phase 7.
+
+### Commands on other machines (phase 7a)
+
+`grovylib/peercmds.py`; the plan is `commands.md` §8. Only with peers (peers.json): without it nothing changes, and a
+`machine` is `not_found`.
+
+* **Routing.** A call whose `grovy:session` / `grovy:page` arguments (wherever the command's schema puts them:
+  properties, items, tagged `oneOf`) are `pc:...` runs on pc: the hub sends `POST /api/peer/cmd/NAME` with the prefix
+  taken off. A command without such an argument takes **`machine`**, beside its arguments, never inside them (no
+  schema can collide with it): HTTP `?machine=pc` (`/api/cmd/NAME`, `/api/cmd`, `/api/cmd-complete`, `/api/watch`),
+  socket `"machine"` (`cmd`, `watch`, `complete`), CLI `--machine pc` (`grovy NOUN VERB`, `call`, `help`, `watch`),
+  Python `grovy.call(..., machine=)` / `grovy.watch(..., machine=)` (an argument named `machine` goes in `args`), a
+  watch spec's `cmd` part `"machine"`, page `grovy.call(name, args, {machine})`. With `machine`, an unprefixed value
+  means that machine's. A call naming two machines (two prefixes, a prefix and an unprefixed name or `self`, a prefix
+  that isn't `machine`) is `invalid`, before anything is sent; a machine not in peers.json `not_found`; one that
+  doesn't answer `unavailable` (its reason). `session.set` (`PEER_OK`) is never routed by its argument (the pin is the
+  hub's). The hub needs to know a command to route by its arguments; with `machine` it forwards any name (a plugin
+  only the peer has).
+* **The result** comes back with `pc:` put back where it names something there: `session`, `was`, `page` (an id), a
+  page record's `id` (a dict with `session` and an id), `pages`' keys, a session summary's `name` (in `session`, and
+  `session.list`'s items, which also get `machine`). Nothing else is touched: a result is data, untrusted like any.
+  A peer's error keeps its code, its message gets `pc: ` in front (control characters removed), its data as sent.
+* **Authority, both sides, never amplified.** The hub decides first, as for any call: user-only and `NEVER` refused
+  for anyone but the user (`NEVER` by name, even a command the hub doesn't know), then its grants: first on the
+  values as typed (a deny there refuses at once), then on what they really name there: for anyone but the user the
+  hub first asks the peer (`POST /api/peer/resolve/NAME`, `Registry.resolve`: nothing runs) for each argument's
+  canonical value and the names a grant may match it by, so `page.remove(pc:a/*)` also covers `pc:<page id>` and
+  `session.get(pc:a)` an old name `pc:old` a renamed session still answers to (`Call.grant_names`). A `machine` call
+  names `("grovy:machine", "pc")`, so `*(pc)` matches. An ask goes to this phone (a command that makes a handle needs
+  allow). (Between the resolve and the call the name could move: the peer resolves again when it runs.) Then it sends
+  `X-Grovy-Principal`: `user`, or `HUB/PRINCIPAL` (`peercmds.header_for`: HUB is the hub's short host name;
+  `session:abc`, `local`, `plugin:git`, and a rule as `rule:ID@CREATOR`, its creator's id, so it can't hide who made
+  it). Only the hub holds the peer's token, so the peer believes it. The peer
+  (`peercmds.caller_from_header`; a missing or malformed header is 400) runs `user` as the user and anything else as
+  the principal `peer:HUB/PRINCIPAL`, never its user: grants.json's top-level rules (a session's defaults) plus its
+  `"peers"` section for `HUB` and then for `HUB/PRINCIPAL` (`"defaults": false` drops the allow-all as anywhere); a
+  rule (`rule:ID@CREATOR`) is decided twice, with its own sections and with its creator's (`HUB/CREATOR`), the
+  stricter winning; never a user-only or `NEVER` command, nor what would act later on its behalf
+  (`grants.NOT_FORWARDED`: `rule.new`, `rule.set`); never an ask (`registry._clear`: the phone the caller watches
+  isn't the peer's), so `ask` is `denied` there; no `self`; `session.get` gives it the limited view. A call a hub
+  forwarded is never forwarded on (`denied`), nor one made on such a caller's authority (`peercmds.forwarded` follows
+  a rule's creator). **Fail closed against an older peer**: every forwarded call, the user's included,
+  goes to the new `/api/peer/...` routes, never to `/api/cmd`: a grovyd from before this answers them 404, so a
+  session's call can't run there as the user (the hub's token is the user's). That 404 is `not_found` with
+  `data: {machine, older: true}`, which the page takes as "use the older route". A grovyd that takes forwarded calls
+  says so in its `GET /api/cmd` (`forwarding: 1`); the hub's `/api/cmd?machine=pc` refuses a peer's list without it
+  (an older one, with `/api/cmd` but no `/api/peer/...`) and adds `machine` to one it passes on.
+* **Waiting.** One deadline for the whole forwarded call (`peercmds.deadline`): what the caller said it waits (a
+  socket `cmd`'s timeout, less a second), else 20 s. The resolve, an ask on the phone and the call itself each get
+  what is left of it (the call plus a `wait` the command was given); with nothing left before the call is sent it is
+  `unavailable` (nothing ran). A peer that can't be reached is `unavailable` (nothing ran); one that took the
+  call but didn't answer in time is `failed`, "it may have run on pc; check before trying again" (never a retry).
+* **Watches.** A watch on another machine (its arguments, `machine`, or a hub handle of a peer's) is a
+  `peercmds.RemoteSub`: the hub checks it like a call (a read command, no `wait`, grants allowing it: a watch never
+  asks), counts it against the caller's caps here (`objects.count_part`, the same keys as a local watch: 32 per
+  session, the phone's per client address), then holds one `GET /api/peer/watch` stream from the peer per watcher
+  (as the attested principal; the peer counts a hub's streams apart from its browsers: at most `HUB_WATCHES` 256 in
+  all, the last `HUB_USER_RESERVE` 32 only for the user's, and `HUB_PER_CALLER` 64 a forwarded caller, whose own
+  oldest end first, a rule's counted as its creator's (`rule:ID@CREATOR` keys on CREATOR, so rules can't multiply a
+  session's share); when the pool is full a new one is refused, so no caller ends another's). Each
+  "changed" is passed on with the result rewritten as above, the latest only when the reader is behind, and the hub
+  re-checks the caller before every message (a grant taken away ends it with `denied`). When the link drops it says so
+  once (`{"error": unavailable}`), reconnects (1 s doubling to 30 s), and the first message after is the value as it
+  is; a peer that refuses it then, or is removed from peers.json, ends it.
+* **Handles from a peer are never passed on raw.** Every `{"$stream"|"$watch"|"$promise": ID}` in a result (and that ID
+  wherever else the result repeats it, like `stream.new`'s `id`) becomes a hub handle (`peercmds.Handles`, on
+  `Peers.handles`: 32 hex digits, the same one for the same remote handle and principal) whose origin is the hub's
+  (caller, command, resources) plus `remote: {machine, id}`. Using it (`stream.get {stream}`, `/api/watch?handle=`,
+  `GET /api/stream/ID`) checks that origin on the hub, then goes to the peer with the remote id (the bytes are relayed
+  from the peer's `/api/stream`, re-served with the hub's download headers). In memory only, `objects.TTL` after
+  their last use, at most 10 000. A writer (`stream.new`'s `writer`) is a secret, not a handle: it is passed back as
+  is, and `stream.send/finish` reach it with `machine`.
+* **Registries are per machine**: `GET /api/cmd?machine=pc`, `/api/cmd/NAME?machine=pc` (the peer's own description),
+  `command.list` with `machine`, `grovy help --machine pc`. Completion with `machine` (or a `pc:` prefix) asks the
+  peer (3 s), prefixing what names a session or page.
+
+**When 7c is merged:** any command it adds that starts a session or schedules later work (`session.new`, `project.*`,
+`issue.*`, ...) must be `user_only` or in `grants.NOT_FORWARDED`: a forwarded caller otherwise gets the peer's
+default grants for it, and what it starts acts there after the call.
+
+**Limitations (7a).** Every forwarded call waits for the peer on the caller's thread, and one that isn't the user's
+costs a second round trip (the resolve). A hub handle is lost when the hub restarts (the peer's handle isn't). Arguments are checked by the peer,
+not the hub (version skew between the two can't refuse a call the peer accepts), so the hub's grants see only what
+names a machine. A rule or derived watch over a remote watch holds a connection to the peer for as long as it runs.
+The extensions (git, github, doc, overleaf, worktrees) still use their routes for another machine's sessions. A peer
+can't call the hub (one-way link; later, with delegation).
 
 ### Objects: watches, streams, promises (phase 3)
 
@@ -2049,8 +2148,8 @@ yet (no core noun for them), only the Python API. `page.new` and `page.remove` t
 version (`session:NAME`, the `at` of `session.get`/`session.list`) moves under `Store.lock` when it stops or starts
 (`_set`, into or out of `exited`), is renamed or forgotten (by `Store.forget`, or by reconcile seeing it gone from
 sessions.json or its `created` changed), or appears anew (`_session`): not with every working/idle flip (an ask about a busy
-session would never hold). No session command takes `if_version` from callers yet. Derived watches are
-local only (no `pc:`). A recomputation can't be interrupted: a read command that hangs holds one of the 4 threads.
+session would never hold). No session command takes `if_version` from callers yet. A watch on another machine is
+followed there (see "Commands on other machines"). A recomputation can't be interrupted: a read command that hangs holds one of the 4 threads.
 Outside Linux and macOS a file stream's symlink check is the weaker one above.
 
 ## twig
@@ -2491,6 +2590,9 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   (`rewrite_detail`, `rewrite_event`, …): event ids stay numbers (history paging), and nothing inside a tool's input or
   a message is touched, so what the phone shows for approval is exactly what the peer sent. URL segments are
   percent-decoded first (`encodeURIComponent` sends `pc%3Afoo`).
+* **Commands** cross too (`grovylib/peercmds.py`, "Commands on other machines" above): `pc:` arguments or `machine`,
+  sent to the peer's `/api/peer/cmd/NAME` and `/api/peer/watch` with the caller's principal attested in
+  `X-Grovy-Principal`, so a hub session reaches the peer as that session, never as the user the token stands for.
 * **What is proxied** (`Peers.handle_get` / `handle_post`, called first in `do_GET` / `_route_post` only when peers
   exist): a session's detail, history, pages and commands; prompts, interrupt, rename (within its machine), restart,
   resume, kill, forget; permission and question answers; prompt cancel; page view/share/delete and shared pages;

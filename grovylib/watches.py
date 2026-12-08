@@ -29,7 +29,7 @@ ZIP_MAX = 8
 PARTS_MAX = 16   # leaves (commands, handles, times) in one spec, nested zips included: each is a subscription
 DEPTH_MAX = 4
 EVERY_MIN, EVERY_MAX = 1.0, 7 * 86400
-KEYS = {"cmd", "args", "handle", "every", "zip", "map", "filter"}
+KEYS = {"cmd", "args", "handle", "every", "zip", "map", "filter", "machine"}   # (machine: where cmd runs)
 _UNSET = object()
 
 
@@ -210,6 +210,8 @@ def check(store, spec, depth=0):
     out = dict(spec)
     if "args" in spec and ("cmd" not in spec or not isinstance(spec["args"], dict)):
         raise CmdError("invalid", "watch spec: args (an object) goes with cmd")
+    if "machine" in spec and ("cmd" not in spec or not isinstance(spec["machine"], str)):
+        raise CmdError("invalid", "watch spec: machine (a machine's name) goes with cmd")
     if "every" in spec:
         out["every"] = seconds(spec["every"])
     if "zip" in spec:
@@ -250,24 +252,28 @@ def open_spec(store, caller, spec, min_interval=0.0, client=None, checked=False,
     elif "handle" in spec:
         sub = objs.subscribe(caller, handle=spec["handle"], min_interval=min_interval, client=client)
     else:
-        sub = objs.subscribe(caller, spec["cmd"], spec.get("args") or {}, min_interval=min_interval, client=client)
+        sub = objs.subscribe(caller, spec["cmd"], spec.get("args") or {}, min_interval=min_interval, client=client,
+                             machine=spec.get("machine"))
     if spec.get("map") is not None or spec.get("filter") is not None:
         sub = MapSub(sub, spec.get("map"), spec.get("filter"), env, fns.budget_key(caller))
     return sub
 
 
 def subscribe(store, caller, cmd=None, args=None, handle=None, min_interval=0.0, client=None, spec=None,
-              map=None, filter=None):   # noqa: A002
-    """What the transports call: a plain watch (objects.subscribe, as before) or a spec, with map/filter."""
+              map=None, filter=None, machine=None):   # noqa: A002
+    """What the transports call: a plain watch (objects.subscribe, as before) or a spec, with map/filter.
+    `machine`: the command's machine (another machine's: grovylib/peercmds.py)."""
     if spec is None and map is None and filter is None:
-        return store.objects.subscribe(caller, cmd, args, handle, min_interval, client)
+        return store.objects.subscribe(caller, cmd, args, handle, min_interval, client, machine)
+    if machine is not None and spec is not None:
+        raise CmdError("invalid", "machine: a spec says it in its own cmd parts")
     if isinstance(min_interval, bool) or not isinstance(min_interval, (int, float)) or not 0 <= min_interval <= 3600:
         raise CmdError("invalid", "min: seconds between messages, 0 to 3600")
     if spec is None:
         if handle is not None:
             spec = {"handle": handle}
         elif isinstance(cmd, str):
-            spec = {"cmd": cmd, "args": args or {}}
+            spec = {"cmd": cmd, "args": args or {}, **({"machine": machine} if machine is not None else {})}
         else:
             raise CmdError("invalid", "watch what? a read command (cmd), a handle, or a spec")
     elif cmd is not None or handle is not None:

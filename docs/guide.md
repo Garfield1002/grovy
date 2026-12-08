@@ -219,4 +219,5 @@ with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.
 `grovy setup` also sets up tab completion in bash (commands, options, session names); for a shell without the
 bash-completion package, add `eval "$(grovy completion bash)"` to `~/.bashrc`.
 
-With [another computer](setup.md#another-computer) joined, these commands work on its sessions too.
+With [another computer](setup.md#another-computer) joined, these commands work on its sessions too (`pc:NAME`, or
+`--machine pc` for any of them), and the palette offers the commands of the open session's computer.

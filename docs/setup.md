@@ -65,7 +65,11 @@ trusted all the same: details in [`DESIGN.md`](DESIGN.md) ("Other machines").
 On the trunk, grovy's commands work on the PC's sessions too: `grovy ls` lists them, and `grovy attach pc:NAME`
 (also `logs`, `kill`, `resume`, `rename`, `new`) reaches one. On the PC, `grovy ls` lists the trunk's sessions too, as
 `trunk:NAME`, and `grovy attach trunk:NAME` reaches one. A name alone works when only one machine has it
-(`grovy attach Tups`); when several do, grovy asks which.
+(`grovy attach Tups`); when several do, grovy asks which. The `grovy NOUN VERB` commands go there by themselves
+for a `pc:` name (`grovy session stop pc:t1`); `--machine pc` runs any of them there, and `grovy help --machine pc`
+lists the PC's own. A trunk session's command there counts as that session, not as you: the PC's own
+`grants.json` can give it rules under `"peers"`, by the trunk's short host name
+(`{"peers": {"myserver/session:api": {"deny": ["session.*"]}}}`, or `"myserver"` for all of them).
 
 `grovy shell pc` (or `grovy shell trunk` on the PC) opens a shell on the other machine, in tmux: Ctrl-b d leaves it
 running, and the next `grovy shell` picks it up. Setup asks whether the trunk may open a terminal on the PC

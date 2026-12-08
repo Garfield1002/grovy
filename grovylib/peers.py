@@ -251,9 +251,9 @@ class Peer:
         self.seen()
         return c, r
 
-    def request(self, method, path, body=None, headers=None, limit=ANSWER_MAX):
+    def request(self, method, path, body=None, headers=None, limit=ANSWER_MAX, timeout=REQUEST_TIMEOUT):
         """(status, content type, body bytes). Raises PeerError."""
-        c, r = self.open(method, path, body, headers)
+        c, r = self.open(method, path, body, headers, timeout)
         try:
             data = r.read(limit + 1)
         except (OSError, http.client.HTTPException) as e:
@@ -264,7 +264,7 @@ class Peer:
             raise PeerError(f"{self.name} answered with more than {limit // (1024 * 1024)} MB")
         return r.status, (r.getheader("Content-Type") or "").split(";")[0].strip(), data
 
-    def call(self, method, path, body=None, headers=None):
+    def call(self, method, path, body=None, headers=None, timeout=REQUEST_TIMEOUT):
         """A JSON API call: (status, dict). A refused login becomes a 502 the phone can read (never a 401, which
         would look like the phone's own login failing). Raises PeerError."""
         data = None
@@ -272,7 +272,7 @@ class Peer:
         if body is not None:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
-        code, ctype, raw = self.request(method, path, data, h)
+        code, ctype, raw = self.request(method, path, data, h, timeout=timeout)
         try:
             obj = json.loads(raw)
         except ValueError:
@@ -775,6 +775,8 @@ class Peers:
         self.problems = []
         self.stamp = None
         self.lock = threading.Lock()
+        from . import peercmds   # (commands across machines: it imports this module)
+        self.handles = peercmds.Handles()   # hub handles standing for a peer's (streams, watches, promises)
 
     def __bool__(self):
         return bool(self.peers)

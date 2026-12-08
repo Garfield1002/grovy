@@ -31,7 +31,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, rules, terminal, tls, tmuxctl, update, watches, widgets
+from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peercmds, peers, plugins, projects, corecmds, registry, rules, terminal, tls, tmuxctl, update, watches, widgets
 from grovylib.store import Store
 
 
@@ -40,6 +40,9 @@ MAX_BODY = 256 * 1024
 
 SSE_PER_CLIENT = 4  # live-update streams kept per client IP (older ones are closed)
 WATCH_PER_CLIENT = 16   # /api/watch streams kept per client IP (older ones are ended)
+HUB_WATCHES = 256       # /api/peer/watch streams hubs may hold here in all (each caps its own callers itself)
+HUB_USER_RESERVE = 32   # ... of which this many only for the user's (a hub's sessions can't take them all)
+HUB_PER_CALLER = 64     # ... and one forwarded caller at most this many (its oldest end first)
 
 
 RECONCILE_EVERY = 10
@@ -243,11 +246,12 @@ class SockHandler(socketserver.StreamRequestHandler):
         if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
             caller.wait = max(1.0, min(float(t), 7 * 24 * 3600.0) - 1.0)   # answer before the caller gives up
         caller.conn = self.connection
+        machine = msg.get("machine") if isinstance(msg.get("machine"), str) else None   # another machine's (peercmds)
         if msg.get("complete") is not None:   # tab completion / pickers for a domain type
-            res = {"result": store.registry.complete(store, str(msg["complete"]), str(msg.get("prefix") or ""), caller)}
+            res = {"result": complete(store, str(msg["complete"]), str(msg.get("prefix") or ""), caller, machine)}
         else:
             try:
-                res = {"result": store.registry.call(store, msg.get("name"), msg.get("args"), caller)}
+                res = {"result": store.registry.call(store, msg.get("name"), msg.get("args"), caller, machine=machine)}
             except registry.CmdError as e:
                 res = e.to_json()
         try:
@@ -263,7 +267,8 @@ class SockHandler(socketserver.StreamRequestHandler):
         try:
             sub = watches.subscribe(store, caller, msg.get("cmd"), msg.get("args"), msg.get("handle"),
                                     msg.get("min", 0), client=("socket", id(self)),   # (counted per connection)
-                                    spec=msg.get("spec"), map=msg.get("map"), filter=msg.get("filter"))
+                                    spec=msg.get("spec"), map=msg.get("map"), filter=msg.get("filter"),
+                                    machine=msg.get("machine") if isinstance(msg.get("machine"), str) else None)
         except registry.CmdError as e:
             try:
                 self._reply(e.to_json())
@@ -289,6 +294,20 @@ class SockHandler(socketserver.StreamRequestHandler):
             store.complete_permission(p, delivered=True)
         except OSError as e:
             store.complete_permission(p, delivered=False, error=str(e))
+
+
+def sub_caller_is_user(caller):
+    return caller is None or caller.is_user
+
+
+def complete(store, type_name, prefix, caller, machine=None):
+    """Candidates for a domain type: this machine's, or (machine given, or a MACHINE: prefix) another's."""
+    got = peercmds.complete(store, type_name, prefix, machine)
+    if got is not None:
+        return got
+    if machine is not None:
+        return []
+    return store.registry.complete(store, type_name, prefix, caller)
 
 
 def _fn_param(text):
@@ -687,10 +706,11 @@ class Http(http.server.BaseHTTPRequestHandler):
         finally:
             chunks.close()
 
-    def _watch_sse(self, query):  # noqa: C901
+    def _watch_sse(self, query, caller=None):  # noqa: C901
         """GET /api/watch?cmd=NAME&args=JSON&min=SECONDS (a read command) or ?handle=ID (a cell, stream or promise):
         one `data:` event per "changed" ({"version", "result"|"value"|"error"}), the first at once; {"end": true}
-        last. As the user (the login cookie got us here)."""
+        last. As the user (the login cookie got us here), or (`caller`: GET /api/peer/watch) the caller a hub
+        forwards; &machine=pc follows it on another machine (grovylib/peercmds.py)."""
         qs = parse_qs(query)
         one = lambda k: (qs.get(k) or [None])[0]  # noqa: E731
         try:
@@ -702,14 +722,32 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._send(400, registry.CmdError("invalid", "args, spec: JSON objects; map, filter: twig; "
                                                                 "min: seconds").to_json())
         store = self.server.store
+        hub = caller is not None   # a hub's: counted apart from the browsers at its address (the tunnel's 127.0.0.1)
         try:
-            sub = watches.subscribe(store, registry.Caller.user(), one("cmd"), args, one("handle"), min_interval,
-                                    client=self.client_address[0], spec=spec, map=map_, filter=filter_)
+            sub = watches.subscribe(store, caller or registry.Caller.user(), one("cmd"), args, one("handle"),
+                                    min_interval, client=("hub", self.client_address[0]) if hub else
+                                    self.client_address[0], spec=spec, map=map_, filter=filter_,
+                                    machine=None if hub else one("machine") or None)
         except registry.CmdError as e:
             return self._send(e.http_status, e.to_json())
-        mine = sorted((s for s in list(self.server.watchers) if s.client == sub.client), key=lambda s: s.opened)
-        for old in mine[:max(0, len(mine) - (WATCH_PER_CLIENT - 1))]:
-            old.close()
+        if hub:   # a hub's: its callers never end each other's; when the pool is full a new one is refused
+            pool = [s for s in list(self.server.watchers) if getattr(s, "hub_key", None) is not None]
+            room = HUB_WATCHES - (0 if sub_caller_is_user(caller) else HUB_USER_RESERVE)
+            if len(pool) >= room:
+                sub.close()
+                return self._send(503, registry.CmdError("unavailable", "too many watches from other machines "
+                                                                        "here: close some").to_json())
+            # one forwarded caller's: a rule's count as its creator's (rule:ID@CREATOR), or rules would multiply it
+            hub_id, _, rest = caller.principal.partition("/")
+            sub.hub_key = f"{hub_id}/{rest.rpartition('@')[2]}" if "@" in rest else caller.principal
+            mine = sorted((s for s in pool if s.hub_key == sub.hub_key), key=lambda s: s.opened)
+            for old in mine[:max(0, len(mine) - (HUB_PER_CALLER - 1))]:
+                old.close()
+        else:
+            mine = sorted((s for s in list(self.server.watchers) if s.client == sub.client
+                           and getattr(s, "hub_key", None) is None), key=lambda s: s.opened)
+            for old in mine[:max(0, len(mine) - (WATCH_PER_CLIENT - 1))]:
+                old.close()
         self.server.watchers.add(sub)
         try:
             self.send_response(200)
@@ -735,6 +773,67 @@ class Http(http.server.BaseHTTPRequestHandler):
             sub.close()
             self.server.watchers.discard(sub)
             self.close_connection = True
+
+    def _forwarded(self):
+        """The caller a hub attests on /api/peer/... (X-Grovy-Principal; only a hub holds our token), or None."""
+        try:
+            return peercmds.caller_from_header(self.headers.get(peercmds.HEADER))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _bad_principal():
+        return registry.CmdError("invalid", f"{peercmds.HEADER}: user, or HUB/PRINCIPAL").to_json()
+
+    def _send_peer_stream(self, px, query):
+        """GET /api/stream/ID of a hub handle standing for a peer's stream: its bytes, relayed from the peer's own
+        /api/stream (the phone is the user there too), re-served with our download headers."""
+        store = self.server.store
+        try:
+            peercmds.check_origin(store, px)
+            start = int(parse_qs(query).get("from", ["0"])[0])
+            if start < 0:
+                raise ValueError
+        except registry.CmdError as e:
+            return self._send(e.http_status, e.to_json())
+        except ValueError:
+            return self._send(400, registry.CmdError("invalid", "from: an offset").to_json())
+        p = store.peers.get(px.peer)
+        if p is None:
+            return self._send(404, registry.CmdError("not_found", f"no machine named {px.peer!r}").to_json())
+        try:
+            c, r = p.open("GET", f"/api/stream/{px.rid}?from={start}")
+        except peers.PeerError as e:
+            return self._send(503, registry.CmdError("unavailable", str(e)).to_json())
+        try:
+            if r.status != 200:
+                try:
+                    obj = json.loads(r.read(1 << 20))
+                except (ValueError, OSError, http.client.HTTPException):
+                    obj = {}
+                e = peercmds._error(p, r.status, obj if isinstance(obj, dict) else {})
+                return self._send(e.http_status, e.to_json())
+            num = lambda k: str(int(r.getheader(k) or "0"))  # noqa: E731
+            try:
+                n = int(r.getheader("Content-Length") or "")
+                extra = [("X-Grovy-Stream-State", re.sub(r"[^a-z]", "", r.getheader("X-Grovy-Stream-State") or "")[:16]),
+                         ("X-Grovy-Stream-Size", num("X-Grovy-Stream-Size")),
+                         ("X-Grovy-Stream-Next", num("X-Grovy-Stream-Next"))]
+            except ValueError:
+                return self._send(502, registry.CmdError("unavailable", f"{p.name} answered something unexpected").to_json())
+            name = (re.search(r'filename="([^"]*)"', r.getheader("Content-Disposition") or "") or [None, "stream"])[1]
+            self._download_headers(n, name or "stream", extra)
+            left = n
+            while left > 0:
+                b = r.read(min(left, 1 << 16))
+                if not b:
+                    break
+                self.wfile.write(b)
+                left -= len(b)
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            c.close()
 
     def _authed(self):
         token = self.server.token
@@ -972,14 +1071,27 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._send(200, {"sessions": store.list_sessions(), "now": time.time()})
         if path == "/api/permissions":
             return self._send(200, {"permissions": store.permissions()})
+        machine = parse_qs(url.query).get("machine", [""])[0] or None   # another machine's registry (peercmds.py)
         if path == "/api/cmd":   # every command and domain type, with their schemas (grovylib/registry.py)
-            return self._send(200, store.registry.describe())
+            if machine:
+                try:
+                    return self._send(200, peercmds.describe(store, machine))
+                except registry.CmdError as e:
+                    return self._send(e.http_status, e.to_json())
+            # forwarding: this grovyd takes commands a hub forwards (/api/peer/...): what a hub checks before
+            # running commands here (grovylib/peercmds.py; a grovyd without it would run them as the user)
+            return self._send(200, dict(store.registry.describe(), forwarding=1))
         if path == "/api/cmd-complete":   # candidates for a domain type's picker: ?type=grovy:session&prefix=
             qs = parse_qs(url.query)
-            return self._send(200, {"result": store.registry.complete(
-                store, qs.get("type", [""])[0], qs.get("prefix", [""])[0], registry.Caller.user())})
+            return self._send(200, {"result": complete(store, qs.get("type", [""])[0], qs.get("prefix", [""])[0],
+                                                       registry.Caller.user(), machine)})
         m = re.fullmatch(r"/api/cmd/([a-z0-9_.-]{1,140})", path)
         if m:
+            if machine:
+                try:
+                    return self._send(200, peercmds.describe(store, machine, m.group(1)))
+                except registry.CmdError as e:
+                    return self._send(e.http_status, e.to_json())
             d = store.registry.describe(m.group(1))
             return self._send(200, d) if d else self._send(404, registry.CmdError(
                 "not_found", f"no command {m.group(1)!r}").to_json())
@@ -987,8 +1099,16 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._sse()
         if path == "/api/watch":   # follow a watch (grovylib/objects.py)
             return self._watch_sse(url.query)
+        if path == "/api/peer/watch":   # a watch a hub forwards, as the caller it attests (grovylib/peercmds.py)
+            fwd = self._forwarded()
+            if fwd is None:
+                return self._send(400, self._bad_principal())
+            return self._watch_sse(url.query, caller=fwd)
         m = re.fullmatch(r"/api/stream/([0-9a-f]{32})", path)
         if m:   # a stream's bytes from an offset: a download, never rendered
+            px = peercmds.proxy(store, m.group(1))
+            if px is not None:   # a hub handle standing for another machine's stream
+                return self._send_peer_stream(px, url.query)
             return self._send_stream(m.group(1), url.query)
         if path == "/api/model":   # ⚙ → Model
             return self._send(200, claude.model_info())
@@ -1255,8 +1375,21 @@ class Http(http.server.BaseHTTPRequestHandler):
         wrap = lambda code, res: (code, {"status": res} if code == 200 else {"error": res})  # noqa: E731
         m = re.fullmatch(r"/api/cmd/([a-z0-9_.-]{1,140})", path)
         if m:   # a command, as the user (the login cookie got us here): {"result": ...} or {"error": {code, message}}
+            machine = parse_qs(urlsplit(self.path).query).get("machine", [""])[0] or None
             try:
-                return 200, {"result": store.registry.call(store, m.group(1), body, registry.Caller.user())}
+                return 200, {"result": store.registry.call(store, m.group(1), body, registry.Caller.user(),
+                                                           machine=machine)}
+            except registry.CmdError as e:
+                return e.http_status, e.to_json()
+        m = re.fullmatch(r"/api/peer/(cmd|resolve)/([a-z0-9_.-]{1,140})", path)
+        if m:   # a command a hub forwards, as the caller it attests (grovylib/peercmds.py); resolve: what its
+            fwd = self._forwarded()   # arguments name here, canonically, for the hub's grants (nothing runs)
+            if fwd is None:
+                return 400, self._bad_principal()
+            try:
+                if m.group(1) == "resolve":
+                    return 200, {"result": store.registry.resolve(store, m.group(2), body, fwd)}
+                return 200, {"result": store.registry.call(store, m.group(2), body, fwd)}
             except registry.CmdError as e:
                 return e.http_status, e.to_json()
         m = re.fullmatch(r"/api/sessions/([^/]+)/prompts", path)

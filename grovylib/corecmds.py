@@ -12,7 +12,7 @@ from .registry import CmdError, unwrap
 
 SESSION = {"$ref": "grovy:session"}
 # Commands whose session may be another machine's (MACHINE:NAME): what they do happens here, on this daemon (a pin is
-# kept where the list is shown). Every other session command refuses one until calls are forwarded to peers.
+# kept where the list is shown). Any other command naming one runs on that machine (grovylib/peercmds.py).
 PEER_OK = {"session.set"}
 PAGE = {"$ref": "grovy:page"}
 STREAM = {"$ref": "grovy:stream"}
@@ -36,9 +36,9 @@ def _resolve_session(value, call, path):
         if machine not in ((call.store.peers.peers if call.store.peers else None) or {}):
             raise CmdError("not_found", f"no machine named {machine!r} (see `grovy peer ls`)")
         return value
-    if ":" in value:
-        raise CmdError("unavailable", f"{value}: commands on other machines aren't supported yet (use the older "
-                                      "command, e.g. grovy ls / grovy kill)")
+    if ":" in value:   # (a configured machine's is forwarded before it gets here: peercmds.route)
+        raise CmdError("unavailable", f"{value}: no machine named {value.partition(':')[0]!r} here (grovy peer ls), "
+                                      "or this way of asking doesn't reach other machines (use the command)")
     if not core.valid_name(value):
         raise CmdError("invalid", f"{path or 'session'}: {value!r} isn't a session name")
     store = call.store
@@ -62,9 +62,11 @@ def _session_ident(store, name):
 
 
 def _complete_session(prefix, call):
+    from . import peercmds
     with call.store.lock:
         names = sorted(call.store.sessions)
-    return ["self"] * bool(call.caller.self_name and "self".startswith(prefix)) + [n for n in names if n.startswith(prefix)]
+    return ["self"] * bool(call.caller.self_name and "self".startswith(prefix)) + [n for n in names if n.startswith(prefix)] \
+        + peercmds.listed_names(call.store, prefix)   # other machines' (pc:NAME), from the lists the hub holds
 
 
 def _complete_page(prefix, call):

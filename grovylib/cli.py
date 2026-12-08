@@ -537,10 +537,12 @@ def build_parser():
     s.add_argument("name"), s.add_argument("args", nargs="?", help="a JSON object (or @FILE, @- for stdin)")
     s.add_argument("--timeout", default="30", help="seconds to wait for the answer (default 30)")
     s.add_argument("--compact", action="store_true", help="print the JSON on one line")
+    s.add_argument("--machine", help="run it on another machine (a peer: grovy peer ls)")
     s.set_defaults(fn=cmdcli.cmd_call)
     s = sub.add_parser("help", help="grovy's commands: grovy help, grovy help NOUN, grovy help NOUN.VERB")
     s.add_argument("what", nargs="*")
     s.add_argument("--json", action="store_true", help="the description as JSON (argument schemas included)")
+    s.add_argument("--machine", help="another machine's commands (a peer: grovy peer ls)")
     s.set_defaults(fn=cmdcli.cmd_help)
     s = sub.add_parser("mcp", help="serve grovy's commands as MCP tools on stdin/stdout (for an MCP client to start; "
                                    "off unless one does)")

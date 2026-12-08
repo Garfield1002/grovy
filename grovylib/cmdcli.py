@@ -184,17 +184,18 @@ def render(desc, result):
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
-def describe(name):
-    return call("command.get", name=name, timeout=5.0)
+def describe(name, machine=None):
+    return call("command.get", name=name, timeout=5.0, machine=machine)
 
 
-def run(name, words, desc=None):
-    """`grovy NOUN VERB ...` once we know NOUN.VERB is a command (`desc`: its description, if already fetched)."""
+def run(name, words, desc=None, machine=None):
+    """`grovy NOUN VERB ...` once we know NOUN.VERB is a command (`desc`: its description, if already fetched).
+    `machine`: another machine's command (--machine pc)."""
     as_json = "--json" in words
     try:
-        desc = desc or describe(name)
+        desc = desc or describe(name, machine)
         args, opts = parse_args(desc, words)
-        res = call(name, args, timeout=opts["timeout"])
+        res = call(name, args, timeout=opts["timeout"], machine=machine)
     except CommandError as e:
         return _fail(e, as_json)
     if as_json:
@@ -214,7 +215,7 @@ def cmd_call(a):
             args = json.loads(text)
             if not isinstance(args, dict):
                 raise CommandError("invalid", "the arguments are one JSON object, e.g. '{\"session\": \"t1\"}'")
-        res = call(a.name, args, timeout=timeout_arg(a.timeout))
+        res = call(a.name, args, timeout=timeout_arg(a.timeout), machine=getattr(a, "machine", None) or None)
     except ValueError as e:
         return _fail(CommandError("invalid", f"arguments: not JSON ({e})"), as_json)
     except CommandError as e:
@@ -345,9 +346,10 @@ def cmd_help(a):
     if topic:
         print(topic)
     target = ".".join(a.what) if a.what else None
+    machine = getattr(a, "machine", None) or None   # another machine's registry: never merged with this one's
     try:
         if target and "." in target:
-            d = describe(target)
+            d = describe(target, machine)
             if getattr(a, "json", False):
                 print(json.dumps(d, ensure_ascii=False))
                 return 0
@@ -374,7 +376,8 @@ def cmd_help(a):
             print()
             print("  --json prints the result as JSON; grovy call " + d["name"] + " '{...}' takes the arguments as JSON.")
             return 0
-        got = call("command.list", noun=target, timeout=5.0) if target else call("command.list", timeout=5.0)
+        got = call("command.list", noun=target, timeout=5.0, machine=machine) if target else \
+            call("command.list", timeout=5.0, machine=machine)
     except CommandError as e:
         if topic:
             return 0
@@ -406,16 +409,17 @@ def cmd_help(a):
     return 0
 
 
-def lookup(words):
+def lookup(words, machine=None):
     """If `words` start with NOUN VERB naming a command: (name, the rest, its description); else None. One quick
     socket round trip, asked only for words that aren't one of the older subcommands. Raises CommandError
-    (unavailable) when grovyd can't be asked."""
+    (unavailable) when grovyd can't be asked. `machine`: another machine's commands."""
     if len(words) < 2 or words[0].startswith("-") or words[1].startswith("-"):
         return None
     for n in (3, 2):   # github pr list before github pr
         if len(words) >= n and all(w.replace("-", "").replace("_", "").isalnum() for w in words[:n]):
             name = ".".join(words[:n])
-            got = request({"name": "command.get", "args": {"name": name}}, timeout=5.0).get("result")
+            got = request({"name": "command.get", "args": {"name": name},
+                           **({"machine": machine} if machine else {})}, timeout=5.0).get("result")
             if isinstance(got, dict):
                 return name, words[n:], got
     return None
@@ -463,6 +467,7 @@ def cmd_watch(words):
         map_, filter_ = _opt(words, "map", fn), _opt(words, "filter", fn)
         spec = _opt(words, "spec", lambda t: json.loads(_read_at(t)[0]))
         every = _opt(words, "every", str)
+        machine = _opt(words, "machine", str)
         _flag(words, "json")
         if every is not None:
             if spec is not None or handle is not None or words:
@@ -477,13 +482,13 @@ def cmd_watch(words):
                 raise CommandError("invalid", f"unexpected {words[0]!r} (--handle watches that handle alone)")
             it = watch(handle=handle, min_interval=mi, timeout=timeout, map=map_, filter=filter_)
         else:
-            got = lookup(words)
+            got = lookup(words, machine)
             if got is None:
                 raise CommandError("invalid", "watch what? grovy watch NOUN VERB [args] (a read command), or "
                                               "grovy watch --handle ID")
             name, rest, desc = got
             args, _ = parse_args(desc, rest)
-            it = watch(name, args, min_interval=mi, timeout=timeout, map=map_, filter=filter_)
+            it = watch(name, args, min_interval=mi, timeout=timeout, map=map_, filter=filter_, machine=machine)
         n = 0
         for m in it:
             print(json.dumps(m, ensure_ascii=False), flush=True)
@@ -576,19 +581,21 @@ def dispatch(words, legacy):
     if words[0] in legacy and not (words[0] == "page" and len(words) > 1 and words[1] not in ("publish", "rm", "ls")
                                    and not words[1].startswith("-")):
         return None
+    words = list(words)
     try:
-        got = lookup(words)
+        machine = _opt(words, "machine", str)   # another machine's command: grovy session list --machine pc
+        got = lookup(words, machine)
     except CommandError as e:   # grovyd can't be asked: for one of grovy's own nouns say so; for anything else
         # (an older subcommand's word, a typo, a plugin's noun) argparse's own usage error says more
         if words[0] in CORE_NOUNS and words[0] not in legacy and len(words) >= 2 and not words[1].startswith("-"):
             return _fail(e, "--json" in words)
         return None
     if got:
-        return run(*got)
+        return run(*got, machine=machine)
     if len(words) == 1 or words[1].startswith("-"):   # `grovy session`: what can be done to one
         try:
-            if call("command.list", noun=words[0], timeout=5.0):
-                return cmd_help(type("A", (), {"what": [words[0]], "json": False})())
+            if call("command.list", noun=words[0], timeout=5.0, machine=machine):
+                return cmd_help(type("A", (), {"what": [words[0]], "json": False, "machine": machine})())
         except CommandError:
             pass
     return None

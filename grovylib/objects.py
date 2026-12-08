@@ -748,10 +748,18 @@ class Objects:
                 raise CmdError("not_found", f"no such {what} (it may have expired or been removed)")
             return o
 
-    def subscribe(self, caller, cmd=None, args=None, handle=None, min_interval=0.0, client=None):
-        """What the transports call: watch read command `cmd` (with `args`) as `caller`, or a `handle`."""
+    def subscribe(self, caller, cmd=None, args=None, handle=None, min_interval=0.0, client=None, machine=None):
+        """What the transports call: watch read command `cmd` (with `args`) as `caller`, or a `handle`. One on
+        another machine (`machine`, arguments naming one, a hub handle of a peer's) is followed there
+        (grovylib/peercmds.py)."""
         if isinstance(min_interval, bool) or not isinstance(min_interval, (int, float)) or not 0 <= min_interval <= 3600:
             raise CmdError("invalid", "min: seconds between messages, 0 to 3600")
+        if machine is not None or getattr(self.store, "peers", None):
+            from . import peercmds
+            sub = peercmds.watch(self.store, caller, cmd, args if isinstance(args, dict) else None, handle,
+                                 min_interval, client, machine)
+            if sub is not None:
+                return sub
         if handle is not None:
             return self.watch_handle(handle, min_interval, client, caller)
         if not isinstance(cmd, str):

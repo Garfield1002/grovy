@@ -458,6 +458,15 @@ rule(session.get("t1") |> _.context.used ?? 0 > 90,
 * Registries are per machine, never merged: `grovy help --machine pc`; the palette asks the open session's machine.
   Watches forward one bit per change.
 
+*Status (phase 7a, done; `DESIGN.md` → "Commands on other machines").* `machine` is beside the arguments, never in
+them (`?machine=`, socket `"machine"`, `--machine`, `machine=`), so no schema can collide with it. The principal goes
+in `X-Grovy-Principal` (`user` or `HUB/PRINCIPAL`, HUB the hub's short host name), and on the peer is
+`peer:HUB/PRINCIPAL` with grants.json's `"peers"` section (`HUB`, then `HUB/PRINCIPAL`) over the session defaults,
+never asking. Forwarded calls use new routes (`/api/peer/cmd/NAME`, `/api/peer/watch`) rather than `/api/cmd`, so an
+older peer answers 404 (`not_found`, `data.older`) instead of running a session's call as the user; the page then
+uses the older route. A watch forwards the peer's whole "changed" message (its value rewritten), not one bit, so the
+reader needs no second round trip.
+
 ## 9. Worked examples
 
 ### File explorer (plugin `files` + extension `files.js`)
@@ -505,7 +514,7 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    from ~4000), `grovy help widget [TYPE]` and the topics `widget`, `live`, `page`, `doc` for what isn't a command;
    `extensions/widgets.json` + `~/.config/grovy/widgets/*.json` with `widget.list/get`, checked on the page before the
    renderer; a minimal `grovy mcp` (tools/list, tools/call). `grovy image` and `grovy x share` still print a block
-   (no stream yet), and doc notes are `doc.comment.new`; see `DESIGN.md` → "Widgets", "Commands".)*
+   (no stream yet), and doc notes are `doc.comment.new`; see `DESIGN.md` → "Widgets", "Commands". Peer forwarding done: 7a, §8.)*
 
 Later: delegation, the TUI, peer → hub calls, stream merge, twig in grants beyond simple conditions.
 
