@@ -33,6 +33,19 @@ class TestHttp(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.read(), e.headers
 
+    def test_deeply_nested_json_is_a_bad_request(self):
+        """Review: JSON nested deeper than Python's recursion limit raised RecursionError (not ValueError) in the
+        handler thread: the request got no answer. It is a 400 like any bad JSON."""
+        deep = b"[" * 100000 + b"]" * 100000
+        code, body, _ = self.req("/api/cmd/session.list", raw=deep)
+        self.assertEqual(code, 400)
+        code, body, _ = self.req("/api/watch?cmd=session.list&args=" + "%5B" * 3000)
+        self.assertEqual(code, 400)
+        p = peers.Peer("pc", {"socket": "/nonexistent", "token": "t" * 32, "tls": False}, None)
+        with mock.patch.object(p, "request", lambda *a, **k: (200, "application/json", deep)):   # a peer's answer
+            with self.assertRaises(peers.PeerError):
+                p.call("GET", "/api/x")
+
     def test_index_headers(self):
         code, body, h = self.req("/")
         self.assertEqual(code, 200)

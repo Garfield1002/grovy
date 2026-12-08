@@ -108,7 +108,7 @@ class SockHandler(socketserver.StreamRequestHandler):
             if rt:
                 self.connection.settimeout(None)
             msg = json.loads(line)
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             return
         if not isinstance(msg, dict):
             return
@@ -726,7 +726,7 @@ class Http(http.server.BaseHTTPRequestHandler):
             spec = json.loads(one("spec")) if one("spec") else None
             map_, filter_ = _fn_param(one("map")), _fn_param(one("filter"))
             min_interval = float(one("min") or 0)
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._send(400, registry.CmdError("invalid", "args, spec: JSON objects; map, filter: twig; "
                                                                 "min: seconds").to_json())
         store = self.server.store
@@ -817,7 +817,7 @@ class Http(http.server.BaseHTTPRequestHandler):
             if r.status != 200:
                 try:
                     obj = json.loads(r.read(1 << 20))
-                except (ValueError, OSError, http.client.HTTPException):
+                except (ValueError, OSError, http.client.HTTPException, RecursionError):
                     obj = {}
                 e = peercmds._error(p, r.status, obj if isinstance(obj, dict) else {})
                 return self._send(e.http_status, e.to_json())
@@ -1246,7 +1246,7 @@ class Http(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._err(400, "invalid JSON object")
         path = urlsplit(self.path).path
         # Idempotency: the page retries an action once if the network drops it, with the same request id.

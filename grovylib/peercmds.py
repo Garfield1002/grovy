@@ -278,7 +278,7 @@ def _send(p, path, body, caller, timeout):
         raise CmdError("failed", f"{p.name} answered with more than {peers.ANSWER_MAX >> 20} MB")
     try:
         obj = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         obj = None
     if not isinstance(obj, dict):
         raise CmdError("failed", f"{p.name} answered something that isn't grovy's API (HTTP {r.status})")
@@ -687,7 +687,7 @@ class RemoteSub:
             c.close()
         try:
             obj = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             obj = None
         raise _error(p, r.status, obj if isinstance(obj, dict) else {})
 
@@ -715,7 +715,7 @@ class RemoteSub:
                     continue
                 try:
                     m = json.loads(line[5:])
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(m, dict):
                     continue
