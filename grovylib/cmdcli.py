@@ -116,8 +116,8 @@ def parse_args(desc, words):
                 raise CommandError("invalid", f"unknown option --{key}" + (": " + ", ".join("--" + k for k in props)
                                                                            if props else "") , {"name": desc["name"]})
             elif not eq and _prop(props, field).get("type") == "boolean" and \
-                    (i + 1 >= len(words) or words[i + 1].strip().lower() not in BOOL_WORDS):
-                args[field] = True   # `--force t1`: the flag, then a positional (only true/false/yes/no... is its value)
+                    (i + 1 >= len(words) or words[i + 1] not in ("true", "false")):
+                args[field] = True   # `--force t1`, `--on 1`: the flag, then a positional (only true/false is its value)
             else:
                 if not eq:
                     i += 1

@@ -79,11 +79,11 @@ def session_get(call):
     d = call.store.detail(call.args["session"])
     if d is None:
         raise CmdError("not_found", f"no session {call.args['session']!r}")
-    if not call.caller.is_user and call.args["session"] != call.caller.session:
-        # Another session's waiting permission requests (tool inputs), queued prompts and side questions: the phone
-        # shows them to you; a session asking about a sibling gets its state and events, as the older paths allowed.
-        for k in ("permissions", "prompts", "side"):
-            d.pop(k, None)
+    if not call.caller.is_user:
+        # Over the socket nobody can be told apart yet (GROVY_SESSION is the caller's own claim): a session's Bash
+        # gets what the older socket gave it, the summary, never another session's events (tool inputs, prompts),
+        # pending permissions or queued prompts. Phase 2's per-session sockets make the full view possible again.
+        d = {"session": d["session"], "now": d["now"], "pages": d["pages"], "limited": True}
     for p in (d.get("pages") or {}).values():
         p["shared"] = bool(p.pop("share", None))
     return d
@@ -159,8 +159,8 @@ def build(reg):
     reg.define("session.list", session_list, read=True, columns=["name", "state", "cwd"],
                doc="This machine's sessions: name, state, folder, and what the phone shows for each.")
     reg.define("session.get", session_get, one(), read=True,
-               doc="One session in detail: its state, recent events, pages, and (for you, or a session asking about "
-                   "itself) its pending permissions, queued prompts and side questions.")
+               doc="One session in detail: its state and pages, and from the phone its recent events, pending "
+                   "permissions, queued prompts and side questions.")
     reg.define("session.stop", session_stop, one(), destructive=True,
                doc="Stop a session: Claude exits; the conversation can be resumed later (session.resume).")
     reg.define("session.resume", session_resume, one(),

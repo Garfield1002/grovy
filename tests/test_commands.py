@@ -129,7 +129,9 @@ class TestReviewFixes(unittest.TestCase):
             fh.write('["from", "file"]')
         p = lambda *w: cmdcli.parse_args(self.DESC, list(w))[0]  # noqa: E731
         self.assertEqual(p("--force", "t1"), {"force": True, "session": "t1"})   # a flag doesn't eat a positional
-        self.assertEqual(p("--force", "no", "t1"), {"force": False, "session": "t1"})
+        self.assertEqual(p("--force", "yes"), {"force": True, "session": "yes"})  # nor one named like a boolean
+        self.assertEqual(p("--force", "false", "t1"), {"force": False, "session": "t1"})
+        self.assertEqual(p("--force=no", "t1"), {"force": False, "session": "t1"})
         self.assertEqual(p("--title", "@" + f), {"title": "@" + f})                 # text is never read from a file...
         self.assertEqual(p("--html", "@" + f)["html"], '["from", "file"]')           # ...unless the command says so
         self.assertEqual(p("--tags", "@" + f)["tags"], ["from", "file"])            # JSON fields may
@@ -163,16 +165,20 @@ class TestReviewFixes(unittest.TestCase):
 
 
 class TestReviewFixesStore(StoreCase):
-    def test_another_sessions_waiting_things_are_the_users(self):
-        self.store.enqueue("b", "secret plan")
-        inside_a = registry.Caller("session", "a")
-        other = self.store.registry.call(self.store, "session.get", {"session": "b"}, inside_a)
-        self.assertNotIn("prompts", other)
-        self.assertNotIn("secret plan", json.dumps(other))
-        mine = self.store.registry.call(self.store, "session.get", {"session": "b"}, registry.Caller("session", "b"))
-        self.assertIn("prompts", mine)
-        self.assertIn("prompts", self.store.registry.call(self.store, "session.get", {"session": "b"},
-                                                          registry.Caller.user()))
+    def test_the_socket_gets_no_more_than_the_older_socket_gave(self):
+        """GROVY_SESSION is the caller's own claim: no socket caller, whatever it says it is, sees a session's events,
+        pending permissions or queued prompts (only the summary the older `status` message gave)."""
+        self.store.ingest("b", ev("UserPromptSubmit", prompt="delivered secret"))
+        self.store.enqueue("b", "queued secret")
+        for caller in (registry.Caller("session", "a"), registry.Caller("session", "b"), registry.Caller("local")):
+            got = self.store.registry.call(self.store, "session.get", {"session": "b"}, caller)
+            older = {x["name"]: x for x in self.store.list_sessions()}["b"]   # what `status` has always sent
+            self.assertEqual(set(got), {"session", "now", "pages", "limited"})
+            self.assertEqual(set(got["session"]), set(older))
+            self.assertNotIn("queued secret", json.dumps(got))
+        full = self.store.registry.call(self.store, "session.get", {"session": "b"}, registry.Caller.user())
+        self.assertIn("delivered secret", json.dumps(full["events"]))
+        self.assertIn("prompts", full)
 
 
 class TestRegistry(unittest.TestCase):
@@ -510,6 +516,7 @@ class TestCommandSocket(unittest.TestCase):
         self.assertIn("NAME", r.stdout)
         r = self.cli("session", "get", "self", "--json")
         self.assertEqual(json.loads(r.stdout)["session"]["name"], "a")
+        self.assertNotIn("events", json.loads(r.stdout))   # the socket isn't you (yet)
         r = self.cli("session", "get", "zz", "--json")
         self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (3, "not_found"))
         r = self.cli("session", "get", "zz")

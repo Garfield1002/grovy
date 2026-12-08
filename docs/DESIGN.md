@@ -1559,9 +1559,10 @@ the transports, and a first slice of commands. The older routes and CLI verbs st
   own (phase 2), a session's Bash and the user's terminal can't be told apart there. `GROVY_SESSION` in a socket
   request only says what `self` means. No core command is `user_only` yet (a test checks), so nothing a session
   couldn't already do through the older CLI is exposed. Page sharing stays phone-only: neither `page.*` nor the older
-  socket `page ls`/`publish` returns a share link's secret, only `shared: true/false`. `session.get` of *another*
-  session from a socket caller leaves out its pending permissions (their tool inputs), queued prompts and side
-  questions: those are the phone's view; state, events and pages are what the older paths already showed.
+  socket `page ls`/`publish` returns a share link's secret, only `shared: true/false`. `session.get` from any socket
+  caller (whatever its `GROVY_SESSION` says: that is its own claim) returns only the summary and pages, marked
+  `limited`, as the older `status` message did: events (tool inputs, prompts), pending permissions, queued prompts and
+  side questions are the phone's until phase 2 can tell sessions apart. Your own terminal gets the limited view too.
 * **Transports.** HTTP: `GET /api/cmd` (every command and domain type, with schemas), `GET /api/cmd/NAME`,
   `POST /api/cmd/NAME` (body = the arguments; `{"result": ...}`), `GET /api/cmd-complete?type=&prefix=`. Socket:
   `{"type": "cmd", "name", "args", "session", "cwd"}` → `{"result"}` or `{"error"}`. Page: `grovy.call(name, args)`
@@ -1572,7 +1573,7 @@ the transports, and a first slice of commands. The older routes and CLI verbs st
 * **CLI** (`grovylib/cmdcli.py`). `grovy NOUN VERB [args]` runs a command: positional arguments in the command's
   order, `--field VALUE` (typed by the schema: numbers, booleans with `--flag`/`--no-flag`, JSON for lists and
   objects, text for strings, nullable text and domain types; a boolean `--flag` takes the next word only if it is
-  true/false/yes/no/on/off/1/0), `--field @FILE` (`@-` stdin, `@@` a literal @) for JSON-typed fields and for the
+  `true`/`false`; `--flag=no` etc. for the other spellings), `--field @FILE` (`@-` stdin, `@@` a literal @) for JSON-typed fields and for the
   text fields a command lists in `files` (`page.new --html`; a `--title @notes` stays text), `--timeout` (finite,
   0 < t ≤ a week, checked by `cmdclient.check_timeout` for every caller), `--json`
   (raw result on one line; an error as JSON on stdout too). `grovy call NAME '{json}'` and `grovy help [NOUN |
