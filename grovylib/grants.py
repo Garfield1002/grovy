@@ -281,6 +281,24 @@ def sources(caller, own=None, names=()):
     return sets
 
 
+def raw_sections():
+    """grants.json's "sessions" as written ({name: rules object}); {} without a file. Raises GrantsError when it can't
+    be read or holds a bad rule (callers fail closed)."""
+    load_file()   # (checks every rule)
+    import json
+    try:
+        with open(path()) as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise GrantsError(f"{path()}: {e}")
+    per = raw.get("sessions", {}) if isinstance(raw, dict) else None
+    if not isinstance(per, dict):
+        raise GrantsError("grants.json.sessions: an object of session name -> rules")
+    return per
+
+
 def layers(*gs):
     """Own grants (each None, a dict, or a list of them) as one value for sessions.json: None, a dict, or a list of
     layers that each narrow (grants.sources)."""

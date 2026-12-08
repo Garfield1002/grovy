@@ -176,6 +176,11 @@ class SockHandler(socketserver.StreamRequestHandler):
         elif t == "rename":
             why = None if caller.is_user else self._gate(store, caller, "session.rename",
                                                          {"session": msg.get("old"), "name": msg.get("new")})
+            if not why and not caller.is_user and isinstance(msg.get("new"), str) and msg.get("new") != msg.get("old"):
+                try:   # (as session.rename: a name grants.json has rules for is yours to give)
+                    routecmds.section_free(msg["new"], "rename")
+                except registry.CmdError as e:
+                    why = e.message
             code, res = (403, why) if why else store.rename(str(msg.get("old", "")), msg.get("new"))
             self._reply({"ok": res} if code == 200 else {"error": res})
         elif t == "live":

@@ -203,12 +203,21 @@ def session_stop(call):
 
 
 def session_resume(call):
+    if not call.caller.is_user:   # it would start Claude with flags this caller couldn't give it
+        from . import routecmds, sessions
+        reg = sessions.registry()
+        if not routecmds.stored_args_ok((reg.get(call.args["session"]) or {}).get("args")):
+            raise CmdError("denied", f"session.resume: {call.args['session']} starts with claude flags only you give: "
+                                     "resume it from the phone")
     fresh = call.args.get("fresh") is True
     return {"session": call.args["session"], "status": unwrap(*(call.store.resume(call.args["session"], fresh=True)
                                                                 if fresh else call.store.resume(call.args["session"])))}
 
 
 def session_rename(call):
+    if not call.caller.is_user and call.args["name"] != call.args["session"]:
+        from . import routecmds   # a name grants.json has rules of its own for is yours to give
+        routecmds.section_free(call.args["name"], "session.rename")
     unwrap(*call.store.rename(call.args["session"], call.args["name"],
                               if_version=call.bound_version("session:" + call.args["session"])))
     return {"session": call.args["name"], "was": call.args["session"]}

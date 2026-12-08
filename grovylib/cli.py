@@ -212,11 +212,24 @@ def check_start_env():
     from . import claude
     mine = {"claude": shutil.which(claude.claude_cmd()), "widgets": core.env("WIDGETS"), "home": core.home_env()}
     what = {"claude": "claude (GROVY_CLAUDE, PATH)", "widgets": "GROVY_WIDGETS", "home": "GROVY_HOME"}
-    diff = [k for k in mine if theirs.get(k) != mine[k] and not (k == "claude" and not (mine[k] and theirs.get(k)))]
+
+    def same(k, a, b):   # paths as the files they name: a symlinked claude, ~ against /home/you
+        if k in ("claude", "home") and isinstance(a, str) and isinstance(b, str):
+            return os.path.realpath(os.path.expanduser(a)) == os.path.realpath(os.path.expanduser(b))
+        return a == b
+    diff = [k for k in mine if not same(k, theirs.get(k), mine[k]) and not (k == "claude" and not (mine[k] and theirs.get(k)))]
     if diff:
         core.die("grovyd starts sessions with its own environment, and its " + ", ".join(
             f"{what[k]} is {theirs.get(k)!r}, not {mine[k]!r}" for k in diff)
                  + ": make them the same (or restart grovyd with yours)")
+
+
+def _answers(timeout=3.0):
+    """Whether grovyd answers a quick status message (it is busy, not wedged)."""
+    try:
+        return isinstance(client.sock_request({"type": "status"}, timeout=timeout), dict)
+    except (OSError, ValueError):
+        return False
 
 
 def _command(name, args, timeout=60.0, direct_on_timeout=False):
@@ -238,8 +251,9 @@ def _command(name, args, timeout=60.0, direct_on_timeout=False):
                      "GROVY_STATE_DIR the same as grovyd's?")
         return DOWN
     except TimeoutError:
-        if direct_on_timeout:
-            print(f"grovy: grovyd gave no answer within {timeout:g}s: doing it directly", file=sys.stderr)
+        if direct_on_timeout and not _answers():   # slow (an ask on the phone, say) is not wedged: only a dead socket
+            print(f"grovy: grovyd gave no answer within {timeout:g}s, nor to a quick status: doing it directly",
+                  file=sys.stderr)
             return DOWN
         core.die(f"grovyd gave no answer within {timeout:g}s (it may still finish: see grovy ls)")
     except OSError as e:

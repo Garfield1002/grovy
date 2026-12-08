@@ -1909,10 +1909,11 @@ Store method (or helper) its route calls; the routes stay. **Yours alone** (`use
 |---|---|---|
 | `prompt.send {session, text, force?}` | type a message (queued until a hook says idle); one a session sends carries `from` ("session t1"), shown on the phone with it while queued | anyone the grants allow (another session's: asks first by default); `force` ("type anyway") yours alone: `user_only_args` refuses it for anyone else before any grant or ask (`prompt.force` is in `grants.NEVER`), and the consent is gone once the call returns (`enqueue` resets it) |
 | `prompt.cancel {prompt}`, `prompt.side.send {session, question}` | take back a queued message (`grovy:prompt`, which names its session too: `DomainType.also`); a side question (/btw) | anyone; another session's asks first by default |
-| `session.new {name, path, ask, resume, fork, model, args, grants}` | start a session | anyone; from the phone only a folder Claude trusts (it can't answer the trust question). Anyone else never hands on more than it has: a folder Claude trusts or inside its own (a session's as grovy knows it; a rule's creator's; a local caller's cwd); of claude's `args` only `--model` and `--effort` (`CLAUDE_ARGS_OK`; a permission mode, `--settings`, `--add-dir`, `--resume`, ... are the phone's); no `resume`/`fork`; `grants` only ask/deny (allow only with `"defaults": false`), and the new session carries its starter's own grants and a reused name's as layers. The name of a stopped session is reused as `grovy new` always did (`Store.create(reuse=)`; the phone's still refuses it) |
+| `session.new {name, path, ask, resume, fork, model, args, grants}` | start a session | anyone; from the phone only a folder Claude trusts (it can't answer the trust question). Anyone else never hands on more than it has: a folder Claude trusts or inside its own (the folder grovy started the session in, sessions.json, never the cwd its hooks report since; a rule's creator's; a local caller's cwd; never `/` or your home folder as that base); of claude's `args` only `--model` and `--effort` (`CLAUDE_ARGS_OK`; a permission mode, `--settings`, `--add-dir`, `--resume`, ... are the phone's); no `resume`/`fork`; `grants` only ask/deny (allow only with `"defaults": false`); never a name grants.json has a `sessions` section for (`section_free`; refused too when grants.json can't be read); and the new session carries, as narrowing layers, its starter's own grants, grants.json's sections for the starter (under all its names), and a reused name's. The name of a stopped session is reused as `grovy new` always did (`Store.create(reuse=)`; the phone's still refuses it), but by anyone else only when its remembered claude flags are ones anyone may give (`stored_args_ok`: `CLAUDE_ARGS_OK` and `--permission-mode default`) and no issue, pin or rule hangs on it |
 | `session.restart {session, force?}` | ⋯ → Update session; `conflict` "not now: ..." while something would be cut off | anyone (another session's asks first by default); `force` is your second tap on the phone only (`user_only_args`) |
 | `session.cancel {session}` | Interrupt (Esc): `cancel` is the approved verb nearest "interrupt" (what is cancelled is the current turn; the session runs on) | anyone |
-| `session.resume {session, fresh?}` | gains `fresh` (a new conversation, `grovy resume --fresh`) | anyone |
+| `session.resume {session, fresh?}` | gains `fresh` (a new conversation, `grovy resume --fresh`) | anyone, but a session remembered with claude flags only you give (`stored_args_ok`) is resumed by you only |
+| `session.rename` | (phase 1) | anyone else never into a name grants.json has a section for (the older socket `rename` too) |
 | `session.history.get`, `permission.list` (read) | older events / search; waiting requests | the full view (you, the session itself), as `session.get`: another caller is refused the history and sees no permission of another session's |
 | `permission.answer {permission, decision, answers?}` | answer a permission or question | yours alone (and `grants.NEVER`) |
 | `model.get/set`, `theme.get/set`, `extension.list/set` | ⚙ settings | reads anyone; sets yours alone (an extension may be what shows you an ask) |
@@ -1928,10 +1929,12 @@ removed when it stops, names no live `serve` process: found through the state fo
 its path, which moves a long path's socket, can't pass for "down"), or when grovyd is older than the command
 (`not_found` "no command", or an answer from before commands; a grovyd from before the pidfile can't be told apart
 from none). A refusal, a timeout, a connection closed without an answer (it may have run: never twice) or any other
-error is said and nothing is done, but for `grovy kill`, which passes a grovyd that gives no answer in 30 s by and
-kills directly, with a note (a way out of a wedged daemon). `grovy new/resume` through grovyd start Claude with
+error is said and nothing is done, but for `grovy kill`: when grovyd gives no answer in 30 s and then none to a
+quick `status` either (wedged, not merely slow: an ask on the phone keeps `status` answering), it kills directly,
+with a note. `grovy new/resume` through grovyd start Claude with
 grovyd's environment, so they first compare which `claude` (GROVY_CLAUDE, PATH), GROVY_WIDGETS and GROVY_HOME with
-grovyd's (`status` → `start_env`) and refuse, saying which, when they differ. Their output is
+grovyd's (`status` → `start_env`; paths compared as the files they name, so a symlinked claude or `~` is the same)
+and refuse, saying which, when they differ. Their output is
 as before (`killed NAME`, `resumed ...`, `renamed A -> B`, `forget` silent off a terminal, `started NAME ...`);
 `grovy ls` is unchanged (it reads `status`, plain columns byte for byte). `grovy new` sends the folder made absolute
 where it ran; `grovy forget` now refuses an issue's session, as the phone does. With grovyd up, `grovy new` from a

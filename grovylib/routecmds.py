@@ -10,6 +10,7 @@ import os
 import re
 
 from . import appearance, claude, core, newproject, projects, update
+from . import registry
 from .registry import CmdError, unwrap
 
 SESSION = {"$ref": "grovy:session"}
@@ -76,13 +77,47 @@ def _claude_args_ok(args):
         i += 1
 
 
+def stored_args_ok(args):
+    """Whether a session's remembered claude arguments (sessions.json `args`, what resume and Update start it with)
+    are ones anyone may give (CLAUDE_ARGS_OK, and the New session sheet's `--permission-mode default`, which only
+    asks more): else starting it again is yours alone (it would run flags its caller couldn't set)."""
+    args = list(args or [])
+    while "--permission-mode" in args:
+        i = args.index("--permission-mode")
+        if args[i + 1:i + 2] != ["default"]:
+            return False
+        del args[i:i + 2]
+    try:
+        _claude_args_ok(args)
+    except CmdError:
+        return False
+    return True
+
+
+def section_free(name, what):
+    """For a caller other than you: refuse a session name grants.json has a section for (it would get what you
+    granted that name), and refuse when grants.json can't be read (fail closed)."""
+    from . import grants
+    try:
+        taken = grants.raw_sections()
+    except grants.GrantsError as e:
+        raise CmdError("denied", f"{what}: grants.json can't be read, so no new name is given out: {e}")
+    if name in taken:
+        raise CmdError("denied", f"{what}: grants.json has rules of their own for {name!r}: only you give that name")
+
+
+def _starter(call):
+    return call.caller.creator if call.caller.rule is not None else call.caller
+
+
 def _starter_folder(call):
-    """The folder a caller other than you works in: a session's own (as grovy knows it, never what it says), a
-    rule's creator's, else where the CLI ran (a local caller)."""
-    c = call.caller.creator if call.caller.rule is not None else call.caller
+    """The folder a caller other than you works in: the one grovy started a session in (sessions.json, never the cwd
+    its hooks report since, nor what it says), a rule's creator's, else where the CLI ran (a local caller)."""
+    c = _starter(call)
     if c is not None and c.principal == "session":
-        with call.store.lock:
-            return (call.store.sessions.get(c.session) or {}).get("cwd")
+        from . import sessions
+        reg = sessions.registry()
+        return (reg.get(sessions.canonical_name(reg, c.session)) or {}).get("cwd")
     return c.cwd if c is not None else None
 
 
@@ -117,18 +152,38 @@ def session_new(call):
                                      "a session's own grants only narrow, they never allow more")
         base = _starter_folder(call)
         real_base = os.path.realpath(base) if isinstance(base, str) and os.path.isabs(base) else None
-        if not trusted and not (real_base and (path == real_base or path.startswith(real_base.rstrip("/") + "/"))):
+        if real_base in ("/", os.path.realpath(os.path.expanduser("~"))):
+            real_base = None   # a session started at / or in your home folder: "inside it" would be anything
+        if not trusted and not (real_base and (path == real_base or path.startswith(real_base + "/"))):
             raise CmdError("denied", f"session.new: {path} is neither a folder Claude trusts nor inside the starter's "
-                                     "own folder")
+                                     "own folder (the one it was started in, never / or your home folder)")
+        section_free(a["name"], "session.new")
         from . import sessions
         reg = sessions.registry()
-        prev = (reg.get(a["name"]) or {}).get("grants")
-        mine = None
-        c = call.caller.creator if call.caller.rule is not None else call.caller
-        if c is not None and c.principal == "session":
+        old = reg.get(a["name"])
+        if old is not None:   # a stopped session's name: only one nothing else hangs on, and with flags anyone may give
+            if not stored_args_ok(old.get("args")):
+                raise CmdError("denied", f"session.new: {a['name']} was started with claude flags only you give: "
+                                         "only you reuse its name")
+            with st.lock:
+                held = [w for w, on in (("an issue", a["name"] in st.issues), ("a pin", a["name"] in st.pins)) if on]
+            if st.rules is not None and any(r.get("creator", {}).get("session") == a["name"]
+                                            for r in st.rules.list(registry.Caller.user())):
+                held.append("rules")
+            if held:
+                raise CmdError("denied", f"session.new: {a['name']} has {' and '.join(held)}: only you reuse its name")
+        prev = (old or {}).get("grants")
+        mine, section = None, []
+        c = _starter(call)
+        if c is not None and c.principal == "session":   # its own grants and grants.json's for it go with the child
             from .registry import _own_grants
-            mine = _own_grants(c.session)[0]
-        g = grants.layers(mine, prev, g)
+            mine, names = _own_grants(c.session)
+            try:
+                per = grants.raw_sections()
+            except grants.GrantsError as e:
+                raise CmdError("denied", f"session.new: grants.json can't be read: {e}")
+            section = [per[n] for n in dict.fromkeys(names) if n in per]
+        g = grants.layers(mine, section, prev, g)
         reuse = True
     unwrap(*st.create(a["name"], path, a.get("ask"), a.get("resume"), a.get("fork") is True, a.get("model"),
                       extra_args=a.get("args"), grants=g, any_folder=not you, reuse=reuse))

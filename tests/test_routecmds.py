@@ -500,8 +500,8 @@ class TestReviewFixes(RouteCmdCase):
             self.assertEqual(e.code, "denied")
             self.assertEqual(self.life.started, [])
             self.call("session.new", {"name": "ok1", "path": "/t", "args": ["--model", "opus", "--effort=high"]}, S("a"))
-            self.with_cwd("a", d)
-            self.call("session.new", {"name": "ok2", "path": os.path.join(d), "grants": {"deny": ["page.*"]}}, S("a"))
+            with mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": d}, "b": {"cwd": "/b"}}):   # started in d
+                self.call("session.new", {"name": "ok2", "path": d, "grants": {"deny": ["page.*"]}}, S("a"))
         self.assertEqual([x[0] for x in self.life.started], ["ok1", "ok2"])
 
     def with_cwd(self, name, cwd):
@@ -619,3 +619,105 @@ class TestCliFallbackHardening(unittest.TestCase):
             start.assert_not_called()
         self.assertIn("GROVY_HOME", err.getvalue())
         self.assertFalse([m for m in sent if m["type"] == "cmd"])
+
+
+class TestSecondReview(RouteCmdCase):
+    """Second review of phase 7c: what a session-started session could still gain."""
+
+    def setUp(self):
+        super().setUp()
+        self.reg_ = {"a": {"cwd": "/a"}, "b": {"cwd": "/b"}}
+        p = mock.patch.object(sessions, "registry", lambda: self.reg_)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_A_the_starters_grants_json_section_goes_with_the_child(self):
+        self.reg_["a"]["aliases"] = ["old-a"]
+        write_grants({"sessions": {"old-a": {"deny": ["session.stop"]}, "a": {"ask": ["page.*"]}}})
+        self.call("session.new", {"name": "kid", "path": "/t"}, S("a"))
+        self.reg_["kid"] = {"cwd": "/t", "grants": self.life.started[-1][3]}
+        dec = lambda who, n: self.store.registry.decide(self.store, who, n, [("grovy:session", "b")])[0]  # noqa
+        self.assertEqual((dec(S("a"), "session.stop"), dec(S("kid"), "session.stop")), ("deny", "deny"))
+        self.assertEqual(dec(S("kid"), "page.list"), "ask")
+        write_grants("{broken")
+        self.assertEqual(self.err("session.new", {"name": "kid2", "path": "/t"}, S("a")).code, "denied")
+
+    def test_B_no_name_you_granted_more(self):
+        write_grants({"sessions": {"orch": {"defaults": False, "allow": ["*"]}}})
+        self.assertEqual(self.err("session.new", {"name": "orch", "path": "/t"}, S("a")).code, "denied")
+        self.assertEqual(self.err("session.new", {"name": "orch", "path": "/t"}, LOCAL).code, "denied")
+        self.assertEqual(self.err("session.rename", {"session": "a", "name": "orch"}, S("a")).code, "denied")
+        self.assertEqual(self.life.started, [])
+        self.call("session.new", {"name": "orch", "path": "/t"})   # you may
+        self.assertEqual(self.life.started[-1][0], "orch")
+
+    def test_B_older_rename_message_too(self):
+        write_grants({"sessions": {"orch": {"allow": ["*"]}}})
+        handler = grovyd.SockHandler.__new__(grovyd.SockHandler)
+        out = []
+        handler._reply = out.append
+        handler._gate = lambda *a: None
+        with mock.patch.object(self.store, "rename") as rename:
+            handler._handle(self.store, S("a"), {"type": "rename", "old": "a", "new": "orch"}, "rename")
+            rename.assert_not_called()
+        self.assertIn("error", out[0])
+
+    def test_C_reuse_keeps_no_flags_only_you_give(self):
+        del self.live["b"]
+        self.reg_["b"]["args"] = ["--permission-mode", "bypassPermissions"]
+        e = self.err("session.new", {"name": "b", "path": "/t"}, S("a"))
+        self.assertEqual(e.code, "denied")
+        self.assertEqual(self.err("session.resume", {"session": "b"}, S("a")).code, "denied")
+        self.assertEqual(self.err("session.resume", {"session": "b"}, LOCAL).code, "denied")
+        self.call("session.resume", {"session": "b"})   # you may
+        self.reg_["b"]["args"] = ["--permission-mode", "default", "--model", "opus"]
+        with self.store.lock:
+            self.store.pins = ["b"]
+        self.assertIn("pin", self.err("session.new", {"name": "b", "path": "/t"}, S("a")).message)
+        with self.store.lock:
+            self.store.pins = []
+            self.store.issues["b"] = {"root": "/r"}
+        self.assertIn("issue", self.err("session.new", {"name": "b", "path": "/t"}, S("a")).message)
+        with self.store.lock:
+            self.store.issues.pop("b")
+        self.call("session.new", {"name": "b", "path": "/t"}, S("a"))   # nothing hangs on it, safe flags
+        self.assertEqual(self.life.started[-1][0], "b")
+
+    def test_D_the_starters_folder_is_where_grovy_started_it(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        with mock.patch.object(projects, "folder_trusted", lambda p: False):
+            with self.store.lock:
+                self.store.sessions["a"]["cwd"] = "/"   # what its hooks said since (a cd)
+            self.assertEqual(self.err("session.new", {"name": "ev", "path": "/etc"}, S("a")).code, "denied")
+            for base in ("/", os.path.expanduser("~")):   # started there: "inside it" would be anything
+                self.reg_["a"]["cwd"] = base
+                self.assertEqual(self.err("session.new", {"name": "ev", "path": d}, S("a")).code, "denied")
+            self.reg_["a"]["cwd"] = os.path.dirname(d)
+            self.call("session.new", {"name": "ok", "path": d}, S("a"))
+        self.assertEqual([x[0] for x in self.life.started], ["ok"])
+
+
+class TestCliSecondReview(unittest.TestCase):
+    def test_start_env_compares_the_files(self):
+        from grovylib import claude
+        real = shutil.which(claude.claude_cmd()) or "/bin/sh"
+        link = os.path.join(tempfile.mkdtemp(dir=TMP), "claude")
+        os.symlink(real, link)
+        home = os.path.expanduser("~")
+        theirs = {"claude": link, "widgets": core.env("WIDGETS"), "home": home}
+        with mock.patch.object(client, "sock_request", lambda m, **k: {"start_env": theirs}), \
+                mock.patch.object(shutil, "which", lambda c: real), \
+                mock.patch.object(core, "home_env", lambda: "~"):
+            cli.check_start_env()   # the same files: no refusal
+
+    def test_kill_waits_out_a_slow_but_live_grovyd(self):
+        def sock_request(msg, timeout=2.0, wait_reply=True):
+            if msg["type"] == "status":
+                return {"pid": 1}   # it answers: busy (an ask on the phone), not wedged
+            raise TimeoutError("timed out")
+        with mock.patch.object(client, "sock_request", sock_request), mock.patch.object(cli, "here", lambda n: True), \
+                mock.patch.object(sessions, "kill_session") as k, mock.patch("sys.stderr", io.StringIO()), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.main(["kill", "t1"])
+        k.assert_not_called()
