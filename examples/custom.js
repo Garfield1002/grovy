@@ -67,6 +67,8 @@
      grovy.on("route", session)         another session (or the home screen) was opened
      grovy.on("send", text)             return new text to send instead, or false to keep it from being sent
                                         (answer at once: an async hook stops the send)
+     grovy.on("event", m)               every live-update message from grovyd, as it arrives: {session, ts} (session
+                                        null for grovy-wide changes), plus `ask` (an id) when a call waits for your OK
      grovy.extension(name, setup, {about})   a named extension: setup(grovy) runs at start-up; about is its
                                         line in ⚙ → Extensions, where it can be switched off
      grovy.disable(name)                turn off a built-in extension, e.g. grovy.disable("context-bar") (or switch

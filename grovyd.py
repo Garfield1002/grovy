@@ -1,7 +1,9 @@
 """grovyd - the grovy daemon: session state from hooks, web UI, permission decisions, prompt queue.
 
-Two listeners:
-  * a Unix socket (state dir, mode 0600) for hook events and the CLI; never on the network
+Listeners:
+  * a Unix socket (state dir, mode 0600) for your terminal's CLI, and for sessions started before they had their own
+  * one Unix socket per session ($STATE/s/NAME.sock, SessionSocks): its hooks and CLI; whatever arrives there is that
+    session's (DESIGN.md, "Commands")
   * an HTTP server (default 127.0.0.1) for the browser: JSON API + SSE + index.html
 
 One RLock guards all in-memory state. Nothing here is the parent of a Claude process.
@@ -24,11 +26,12 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, claude, client, commands, core, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, terminal, tls, tmuxctl, update
+from grovylib import appearance, claude, client, commands, core, identity, newproject, notify, oom, pages, peers, plugins, projects, corecmds, registry, terminal, tls, tmuxctl, update
 from grovylib.store import Store
 
 
@@ -42,17 +45,72 @@ RECONCILE_EVERY = 10
 STEPS_EVERY = 1        # seconds between reads of working sessions' transcripts
 
 
+# What a caller other than the user may send on a socket: commands (`cmd`, through the dispatcher and its grants) and
+# these older messages, each checked as the command it does where there is one (SockHandler.handle). Nothing else is
+# reachable: a new message type is refused to sessions until it is added here (docs/commands.md, "Authority").
+SESSION_MESSAGES = frozenset({
+    "cmd",          # a command: registry.call, with the caller's grants
+    "hook",         # the session's own hook events (another session's are dropped)
+    "statusline",   # the session's own status line
+    "status",       # `grovy ls`: checked as session.list
+    "refresh",      # "look at tmux again": changes nothing by itself
+    "peers",        # `grovy peer ls`: the other machines' status
+    "rename",       # checked as session.rename
+    "page",         # publish / ls / rm: checked as page.new / page.list / page.remove
+    "live",         # live cards (`grovy note`, `progress`, `tail`, `show`)
+    "plugin",       # `grovy x PLUGIN ...`: the plugin is told the caller's own session
+})
+
+
 class SockHandler(socketserver.StreamRequestHandler):
+    def _caller(self, store):
+        """Who is on the other end: a session's own socket is that session, whatever its messages say; on the
+        shared socket, worked out from the calling process (grovylib/identity.py)."""
+        own = getattr(self.server, "session_name", None)
+        if own:
+            return registry.Caller("session", store._canon(own), via="session-socket")
+        return identity.main_socket_caller(self.connection, store)
+
+    def _own(self, store, caller, name):
+        """The session a hook or status line message from `caller` may be about: the caller's own (a renamed
+        session's old name counts), or for you any. None: drop it."""
+        if caller.is_user:
+            return name if core.valid_name(name) else None
+        if caller.principal != "session":
+            return None
+        if name is None or (core.valid_name(name) and store._canon(name) == caller.session):
+            return caller.session
+        return None
+
+    def _gate(self, store, caller, name, args):
+        """None if `caller` may do what command `name` does with `args` (asking you if a grant says so), else why not."""
+        try:
+            store.registry.gate(store, caller, name, args)
+        except registry.CmdError as e:
+            return e.message
+        return None
+
     def handle(self):
         store = self.server.store
+        caller = self._caller(store)   # first: the calling process is surely there before it has sent anything
         try:
             line = self.rfile.readline(8 * pages.PAGE_MAX)   # a page's HTML, JSON-escaped
             msg = json.loads(line)
         except (ValueError, OSError):
             return
-        t = msg.get("type") if isinstance(msg, dict) else None
+        if not isinstance(msg, dict):
+            return
+        t = msg.get("type")
+        if caller.principal == "local" and core.valid_name(msg.get("session")):
+            caller.claimed = msg["session"]   # what `self` means for it, never who it is
+        if not caller.is_user and t not in SESSION_MESSAGES:
+            try:
+                self._reply({"error": f"{t!r}: not something a session can send"})
+            except OSError:
+                pass
+            return
         if t == "hook":
-            name, payload = msg.get("session") or msg.get("ccs"), msg.get("event")
+            name, payload = self._own(store, caller, msg.get("session") or msg.get("ccs")), msg.get("event")
             if not core.valid_name(name) or not isinstance(payload, dict):
                 return
             if payload.get("hook_event_name") == "PermissionRequest":
@@ -68,6 +126,10 @@ class SockHandler(socketserver.StreamRequestHandler):
                     except OSError:
                         pass   # the hook gave up waiting; the message was marked steered but may not have arrived
         elif t == "status":
+            why = None if caller.is_user else self._gate(store, caller, "session.list", {})
+            if why:
+                self._reply({"error": why})
+                return
             self._reply({"sessions": {s["name"]: s for s in store.list_sessions()}, "url": self.server.url,
                          "tls": self.server.tls_cert,
                          "claude": shutil.which(claude.claude_cmd()), "pid": os.getpid()})
@@ -76,14 +138,17 @@ class SockHandler(socketserver.StreamRequestHandler):
         elif t == "peers":   # `grovy peer ls`
             self._reply(store.peers.status() if store.peers is not None else {"peers": [], "problems": []})
         elif t == "statusline":
-            name = msg.get("session")
+            name = self._own(store, caller, msg.get("session"))
             if core.valid_name(name) and isinstance(msg.get("data"), dict):
                 store.status(name, msg["data"])
         elif t == "rename":
-            code, res = store.rename(str(msg.get("old", "")), msg.get("new"))
+            why = None if caller.is_user else self._gate(store, caller, "session.rename",
+                                                         {"session": msg.get("old"), "name": msg.get("new")})
+            code, res = (403, why) if why else store.rename(str(msg.get("old", "")), msg.get("new"))
             self._reply({"ok": res} if code == 200 else {"error": res})
         elif t == "live":
-            code, res = store.live_update(str(msg.get("session") or ""), msg.get("key"), msg.get("spec"),
+            target = msg.get("session") or (None if caller.is_user else caller.self_name)   # none given: its own
+            code, res = store.live_update(str(target or ""), msg.get("key"), msg.get("spec"),
                                           msg.get("status", "running"), msg.get("message"))
             try:   # the client may not wait for the answer
                 self._reply({"ok": res} if code == 200 else {"error": res})
@@ -91,7 +156,19 @@ class SockHandler(socketserver.StreamRequestHandler):
                 pass
         elif t == "page":
             op, session = msg.get("op"), str(msg.get("session") or "")
-            if op == "publish":
+            if not session and caller.principal == "session" and op != "ls":
+                session = caller.session
+            why = None
+            if not caller.is_user:
+                why = self._gate(store, caller, *{
+                    "publish": ("page.new", {"session": session, "name": msg.get("name"), "html": msg.get("html"),
+                                             **({"title": msg["title"]} if msg.get("title") is not None else {})}),
+                    "ls": ("page.list", {"session": session} if session else {}),
+                    "rm": ("page.remove", {"page": f"{session}/{msg.get('name')}"}),
+                }.get(op, ("page.list", {})))
+            if why:
+                code, res = 403, why
+            elif op == "publish":
                 code, res = store.publish_page(session, msg.get("name"), msg.get("title"), msg.get("html"))
                 if code == 200:
                     res = corecmds.public_page(res)
@@ -105,14 +182,16 @@ class SockHandler(socketserver.StreamRequestHandler):
                 code, res = 400, "unknown page op"
             self._reply({"ok": res} if code == 200 else {"error": res})
         elif t == "cmd":   # a command (grovylib/registry.py): `grovy call`, `grovy NOUN VERB`, grovy.call in scripts
-            self._cmd(store, msg)
+            self._cmd(store, msg, caller)
         elif t == "plugin":   # `grovy x PLUGIN ...` run inside a session; the plugin answers with text to print
             plugin = str(msg.get("plugin") or "")
             if store.plugins is None:
                 self._reply({"error": "plugins are still loading; try again in a moment" if plugins_on()
                              else "plugins are off (GROVY_PLUGINS=0)"})
             else:
-                code, res = store.plugins.command(plugin, msg.get("args") or [], msg.get("session"), msg.get("cwd"))
+                # the plugin is told who called: a session's own name, never what its message says
+                session = msg.get("session") if caller.is_user else caller.self_name
+                code, res = store.plugins.command(plugin, msg.get("args") or [], session, msg.get("cwd"))
                 try:
                     self._reply(dict(res, code=code))
                 except OSError:
@@ -122,13 +201,13 @@ class SockHandler(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps(obj).encode() + b"\n")
         self.wfile.flush()
 
-    def _cmd(self, store, msg):
-        """One command over the socket. A socket caller is never the user (until sessions have sockets of their
-        own, a session's Bash can't be told apart from your terminal): `session` is only what `self` means."""
-        session = msg.get("session")
-        caller = registry.Caller("session" if core.valid_name(session) else "local",
-                                 session if core.valid_name(session) else None,
-                                 msg.get("cwd") if isinstance(msg.get("cwd"), str) else None)
+    def _cmd(self, store, msg, caller):
+        """One command over a socket, as `caller` (worked out from the socket, never from the message)."""
+        caller.cwd = msg.get("cwd") if isinstance(msg.get("cwd"), str) else None
+        t = msg.get("timeout")
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+            caller.wait = max(1.0, min(float(t), 7 * 24 * 3600.0) - 1.0)   # answer before the caller gives up
+        caller.conn = self.connection
         if msg.get("complete") is not None:   # tab completion / pickers for a domain type
             res = {"result": store.registry.complete(store, str(msg["complete"]), str(msg.get("prefix") or ""), caller)}
         else:
@@ -154,6 +233,91 @@ class SockHandler(socketserver.StreamRequestHandler):
 class SockServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     tls_cert = None   # the certificate the HTTP side serves, for `grovy tls init` / `grovy url`
+
+
+class SessionSocks:
+    """One listening socket per session (and per old name a renamed session still answers to), at
+    core.session_sock_path(NAME), mode 0600. Whatever arrives on one is that session's: SockHandler with
+    `server.session_name` set. Opened and closed by Store._sync_socks from sessions.json (each reconcile)."""
+
+    def __init__(self, main, folder=None):
+        self.main = main                   # the shared SockServer: store, url, tls_cert
+        self.dir = folder or core.session_sock_dir()
+        self.lock = threading.Lock()
+        self.open = {}                     # name -> listening socket
+
+    def path(self, name):
+        return os.path.join(self.dir, name + ".sock")
+
+    def sync(self, names):
+        with self.lock:
+            for n in sorted(set(self.open) - set(names)):
+                self._close(n)
+            for n in sorted(set(names) - set(self.open)):
+                try:
+                    self._open(n)
+                except OSError as e:
+                    print(f"grovyd: can't open {n}'s socket: {e}", file=sys.stderr, flush=True)
+
+    def close_all(self):
+        with self.lock:
+            for n in list(self.open):
+                self._close(n)
+
+    def _open(self, name):
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        p = self.path(name)
+        try:
+            os.unlink(p)   # left by a daemon that didn't stop cleanly (serve() refuses to run twice)
+        except FileNotFoundError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            s.bind(p)
+        except OSError:
+            s.close()
+            raise
+        finally:
+            os.umask(old)
+        s.listen(16)
+        self.open[name] = s
+        view = types.SimpleNamespace(store=self.main.store, session_name=name,
+                                     url=getattr(self.main, "url", None), tls_cert=getattr(self.main, "tls_cert", None))
+        threading.Thread(target=self._accept, args=(s, view), name=f"grovy-sock-{name}", daemon=True).start()
+
+    def _close(self, name):
+        s = self.open.pop(name)
+        try:
+            s.shutdown(socket.SHUT_RDWR)   # wakes the accept() blocked on it
+        except OSError:
+            pass
+        s.close()
+        try:
+            os.unlink(self.path(name))
+        except OSError:
+            pass
+
+    @staticmethod
+    def _accept(s, view):
+        while True:
+            try:
+                conn, _ = s.accept()
+            except OSError:
+                return   # closed
+            threading.Thread(target=SessionSocks._serve, args=(conn, view), daemon=True).start()
+
+    @staticmethod
+    def _serve(conn, view):
+        try:
+            SockHandler(conn, "", view)
+        except Exception as e:
+            print(f"grovyd: {view.session_name}'s socket: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 INDEX_PATH = os.path.join(core.HERE, "index.html")
@@ -1191,6 +1355,7 @@ class HttpServer(http.server.ThreadingHTTPServer):
 
 def serve(bind, port):
     sdir = core.state_dir()
+    os.environ.pop("GROVY_SOCK", None)   # started from inside a session: the daemon's own requests use the shared socket
     try:   # HTTPS only if there is a certificate; one that's there but broken stops the daemon rather than fall back
         tls_paths = tls.cert_paths()
     except ValueError as e:
@@ -1219,6 +1384,7 @@ def serve(bind, port):
     sock = SockServer(sp, SockHandler)
     os.umask(old)
     sock.store = st
+    st.socks = SessionSocks(sock)   # opened from sessions.json by st.reconcile() below
 
     httpd = HttpServer((bind, port), Http)
     httpd.store = st
@@ -1290,6 +1456,8 @@ def serve(bind, port):
         pass
     finally:
         httpd.stopping = True
+        st.refuse_asks()   # consent never survives a restart: whoever waits is told no
+        st.socks.close_all()
         sock.server_close()
         try:
             os.unlink(sp)

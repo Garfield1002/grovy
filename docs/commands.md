@@ -1,6 +1,7 @@
 # Everything is a command: design
 
-Status: **design agreed** (grill of 2026-12-08); **phase 1 implemented** (see `DESIGN.md` → "Commands"). Each phase moves its part into `DESIGN.md` as it
+Status: **design agreed** (grill of 2026-12-08); **phases 1 and 2 implemented** (see `DESIGN.md` → "Commands"; phase 2
+without the tups part, which lives on its own branch, and with consent bound to versions left for phase 3). Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
 ## Why

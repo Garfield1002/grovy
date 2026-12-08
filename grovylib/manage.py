@@ -196,6 +196,7 @@ class SessionLifecycle:
             for pid in [k for k, p in self.pages.items() if p["session"] == name]:
                 self._drop_page(pid)
         self.publish(name)
+        self._sync_socks()
         return 200, "removed"
 
     def kill(self, name):
@@ -270,10 +271,21 @@ class SessionLifecycle:
                 self._save_prompts()
         for name in changed:
             self.publish(name)
+        self._sync_socks(reg)
         if self.oom:
             self._oom_check(gone)
         for name in list(self.sessions):
             self.try_deliver(name)
+
+    def _sync_socks(self, reg=None):
+        """Open a socket for every registered session and each old name it still answers to; close the rest."""
+        if self.socks is None:
+            return
+        try:
+            reg = sessions.registry() if reg is None else reg
+            self.socks.sync({n for k, v in reg.items() for n in [k, *(v.get("aliases") or [])] if core.valid_name(n)})
+        except Exception as e:   # never take reconcile down with it
+            print(f"grovyd: session sockets: {type(e).__name__}: {e}", file=sys.stderr)
 
     def _oom_check(self, gone):
         """Outside the lock (systemd and journal calls): say when the OOM killer took a session, and keep new

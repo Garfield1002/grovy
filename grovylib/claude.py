@@ -77,7 +77,7 @@ def grovy_cmd():
     return [sys.executable, os.path.join(core.HERE, "grovy.py")]
 
 
-SESSION_ENV_VERSION = 1   # bump when start_session's environment changes (1: PYTHONPATH), so sessions show Update
+SESSION_ENV_VERSION = 2   # bump when start_session's environment changes (1: PYTHONPATH, 2: GROVY_SOCK), so sessions show Update
 
 
 def auto_mode_hints():

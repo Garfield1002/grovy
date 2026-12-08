@@ -149,6 +149,8 @@ def _run(a):
     if a.cmd == "new":
         if [x for x in a.claude_args if x != "--"]:
             core.die("extra claude arguments work on the machine itself only")
+        if any(getattr(a, k, None) for k in ("allow", "ask", "deny", "strict")):
+            core.die("a session's own grants (--allow/--ask/--deny/--strict) work on the machine itself only")
         _call(peer, "POST", "/api/sessions", {"name": name, "path": a.path})
         tui.done(f"started {machine}:{name} in {a.path} on {machine}", f"  (grovy attach {machine}:{name})")
         return 0

@@ -5,7 +5,8 @@ import os
 import threading
 from collections import deque
 
-from . import core, corecmds, manage, perms, projects, sessions, states, tasks, tmuxctl
+from . import core, corecmds, identity, manage, perms, projects, sessions, states, tasks, tmuxctl
+from .asks import Asks
 from .tasks import Tasks
 from .perms import Permissions
 from .prompts import Prompts
@@ -60,7 +61,7 @@ def _owner(r):
 
 
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
-            Steps, SideQueries):
+            Steps, SideQueries, Asks):
     def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=tmuxctl.paste_prompt, notifier=None,
                  key=tmuxctl.send_key, lifecycle=None, oom=None, side_run=sidequery.run,
                  resubmit=tmuxctl.resubmit):
@@ -94,6 +95,9 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.plugins = None     # plugins.Plugins once grovyd has loaded the user's plugins
         self.peers = None       # peers.Peers in grovyd: other machines' sessions (empty without peers.json)
         self.registry = corecmds.new_registry()   # every command grovy offers (registry.py, docs/commands.md)
+        self.grant_asks = {}    # id -> a call held for the user's OK (asks.py): in memory only, never across a restart
+        self.panes = identity.Panes(sdir)   # which session a process on the shared socket belongs to (identity.py)
+        self.socks = None       # grovyd's per-session sockets (grovyd.SessionSocks): sync(names) after reconcile
         self.issues_path = os.path.join(sdir, "issues.json")
         self.issues = {}        # session name -> {root, base, branch, worktree, created} (issues.py)
         self.issue_lock = threading.Lock()
@@ -222,8 +226,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s["injecting"] = None   # a state change means this is no longer the prompt-delivery we set; try_deliver re-sets it
         s["last_event"] = core.now()
 
-    def publish(self, name=None):
-        msg = json.dumps({"session": name, "ts": core.now()})
+    def publish(self, name=None, **extra):
+        msg = json.dumps({"session": name, "ts": core.now(), **extra})
         for q in list(self.subscribers):
             q.append(msg)
             q.wake.set()

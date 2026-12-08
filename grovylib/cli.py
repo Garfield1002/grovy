@@ -134,10 +134,27 @@ def cmd_ls(a):
     return 0
 
 
+def new_grants(a):
+    """--allow/--ask/--deny/--strict as a session's own grants, checked now; None when none was given."""
+    from . import grants
+    g = {k: getattr(a, k, None) or [] for k in ("allow", "ask", "deny")}
+    g = {k: v for k, v in g.items() if v}
+    if getattr(a, "strict", False):
+        g["defaults"] = False
+    if not g:
+        return None
+    try:
+        grants.parse(g, "grants")
+    except grants.GrantsError as e:
+        core.die(str(e))
+    return g
+
+
 def cmd_new(a):
+    g = new_grants(a)
     try:
         extra = [x for x in a.claude_args if x != "--"][:20]
-        sessions.start_session(a.name, a.path, extra)
+        sessions.start_session(a.name, a.path, extra, grants=g)
         sessions.check_started(a.name, a.path, extra)
     except (ValueError, RuntimeError) as e:
         core.die(str(e))
@@ -389,6 +406,11 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("new", help="start Claude Code in a new tmux session")
     s.add_argument("name"), s.add_argument("path")
+    for kind in ("allow", "ask", "deny"):   # this session's own grants (grovylib/grants.py), kept for its resumes
+        s.add_argument("--" + kind, action="append", default=[], metavar="RULE",
+                       help=f"{kind} grovy commands for this session, e.g. 'session.stop(self)' (repeatable)")
+    s.add_argument("--strict", action="store_true",
+                   help="grovy commands not allowed by a rule are denied (default: all but what you deny or ask)")
     s.add_argument("claude_args", nargs=argparse.REMAINDER, help="extra claude arguments, after --")
     s.set_defaults(fn=cmd_new)
     s = sub.add_parser("ls", help="list sessions (a trunk's grafts' or a graft's trunk's too; `ls MACHINE` for one "

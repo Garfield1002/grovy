@@ -3092,7 +3092,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: []}, named: [], off: new Set(), steps: [], groups: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], event: []}, named: [], off: new Set(), steps: [], groups: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3307,7 +3307,8 @@ window.grovy = Object.freeze({
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.
   sessionGroup(fn) { ext.groups.push(fnArg(fn, "grovy.sessionGroup")); },
-  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false
+  // event(m): every live-update message from grovyd ({session, ts, ...}; an ask for your OK carries `ask`)
+  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false · event(m)
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
   },
@@ -3333,7 +3334,7 @@ function connect() {
   if (es) es.close();
   es = new EventSource("/api/events");
   es.onopen = () => { $("live").classList.add("on"); refresh(); };
-  es.onmessage = ev => { try { const m = JSON.parse(ev.data); if (!m.session || !view || m.session === view) refresh(); refreshSide(); } catch (e) {} };
+  es.onmessage = ev => { try { const m = JSON.parse(ev.data); if (!m.session || !view || m.session === view) refresh(); refreshSide(); if (ext.on.event.length) emit("event", Object.freeze(m)); } catch (e) {} };
   es.onerror = () => $("live").classList.remove("on");
 }
 function wake() { if (!es || es.readyState === 2) connect(); refresh(); }   // phone woke up / tab restored

@@ -168,6 +168,20 @@ grovy call session.get '{"session": "api"}'
 
 Scripts can do the same in Python with `grovy.call("session.list")`.
 
+### Grants
+
+Sessions may run any of these commands except the ones only you may answer. To have them ask you on the phone
+first (Allow once / Deny), or not at all, write `~/.config/grovy/grants.json`, in the style of Claude Code's
+permission rules:
+
+```json
+{"ask": ["session.stop", "page.remove"], "deny": ["session.rename(prod*)"],
+ "sessions": {"api": {"deny": ["session.*"]}}}
+```
+
+`self` is the session itself (`session.stop(self)`). One session can get its own rules when you start it:
+`grovy new --ask 'session.*' --strict api ~/src/api` (`--strict`: deny what no rule allows).
+
 In a terminal, `grovy ls` is a coloured table (sessions waiting on you stand out). Piped into another command, or
 with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.
 

@@ -116,6 +116,37 @@ def sock_path():
     return os.path.join(rt, "grovy-" + hashlib.sha256(state_dir().encode()).hexdigest()[:12] + ".sock")
 
 
+def session_sock_dir():
+    """Where the daemon puts each session's own socket (DESIGN.md, "Commands"): $STATE/s, or, when a session's path
+    there would be too long for AF_UNIX, a folder in the private runtime dir named after the state dir."""
+    d = os.path.join(state_dir(), "s")
+    if len(os.path.join(d, "x" * 32 + ".sock").encode()) >= 100:
+        rt = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+        d = os.path.join(rt, "grovy-" + hashlib.sha256(state_dir().encode()).hexdigest()[:12] + "-s")
+    return d
+
+
+def session_sock_path(name):
+    """A session's own socket. Connections on it are that session (renamed: its old names keep theirs)."""
+    return os.path.join(session_sock_dir(), name + ".sock")
+
+
+def client_sock_path():
+    """The socket a client in this environment talks to: its session's own if it is in one of this state dir's
+    sessions (GROVY_SOCK, set when the session started; for a session started before that, the socket of the
+    GROVY_SESSION it runs in, if the daemon has opened one), else the shared one. This is only which door to knock
+    on: who is calling is decided by the daemon, from the socket (and on the shared one, from the process)."""
+    p = os.environ.get("GROVY_SOCK")
+    if p and os.path.dirname(p) == session_sock_dir():
+        return p
+    name = env("SESSION")
+    if valid_name(name) and not p:
+        p = session_sock_path(name)
+        if os.path.exists(p):
+            return p
+    return sock_path()
+
+
 def die(msg, code=1):
     from . import tui   # only when it's needed: hooks import this module
     print(tui.paint("grovy:", "red", "bold", stream=sys.stderr) + f" {msg}", file=sys.stderr)

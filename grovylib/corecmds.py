@@ -1,8 +1,8 @@
 """grovy's own commands and domain types, defined on a Registry (grovylib/registry.py).
 
 Phase 1's slice (docs/commands.md, "Migration"): sessions and pages. Each command wraps the same Store method the
-older HTTP route and socket message call, so the two paths can't drift apart while both exist. Nothing user-only
-is defined yet: no caller on the socket can count as the user before sessions get sockets of their own.
+older HTTP route and socket message call, so the two paths can't drift apart while both exist. Phase 2 adds the
+asks (`ask.list`, `ask.answer`): user_only, so only you answer them.
 """
 import difflib
 
@@ -16,9 +16,9 @@ PAGE = {"$ref": "grovy:page"}
 def _resolve_session(value, call, path):
     """A session's name, `self` (the session the call came from), or an old name a renamed session still reports."""
     if value == "self":
-        if not call.caller.session:
+        if not call.caller.self_name:
             raise CmdError("invalid", f"{path or 'session'}: 'self' only means something inside a grovy session")
-        value = call.caller.session
+        value = call.caller.self_name
     if ":" in value:
         raise CmdError("unavailable", f"{value}: commands on other machines aren't supported yet (use the older "
                                       "command, e.g. grovy ls / grovy kill)")
@@ -39,7 +39,7 @@ def _resolve_session(value, call, path):
 def _complete_session(prefix, call):
     with call.store.lock:
         names = sorted(call.store.sessions)
-    return ["self"] * bool(call.caller.session and "self".startswith(prefix)) + [n for n in names if n.startswith(prefix)]
+    return ["self"] * bool(call.caller.self_name and "self".startswith(prefix)) + [n for n in names if n.startswith(prefix)]
 
 
 def _resolve_page(value, call, path):
@@ -52,15 +52,22 @@ def _resolve_page(value, call, path):
         raise CmdError("not_found", f"no page {value!r}")
     session, _, name = value.rpartition("/")
     if not session:
-        if not call.caller.session:
+        if not call.caller.self_name:
             raise CmdError("invalid", f"{path or 'page'}: a page id, or SESSION/NAME")
-        session = call.caller.session
+        session = call.caller.self_name
     session = _resolve_session(session, call, path)
     with store.lock:
         pid = next((k for k, p in store.pages.items() if p["session"] == session and p["name"] == name), None)
     if pid is None:
         raise CmdError("not_found", f"no page {name!r} in session {session!r}")
     return pid
+
+
+def _page_grant_names(pid, call):
+    """A grant may name a page by SESSION/NAME (page.remove(self/*)) as well as by id."""
+    with call.store.lock:
+        p = call.store.pages.get(pid)
+        return [f"{p['session']}/{p['name']}"] if p else []
 
 
 def public_page(p):
@@ -79,10 +86,10 @@ def session_get(call):
     d = call.store.detail(call.args["session"])
     if d is None:
         raise CmdError("not_found", f"no session {call.args['session']!r}")
-    if not call.caller.is_user:
-        # Over the socket nobody can be told apart yet (GROVY_SESSION is the caller's own claim): a session's Bash
-        # gets what the older socket gave it, the summary, never another session's events (tool inputs, prompts),
-        # pending permissions or queued prompts. Phase 2's per-session sockets make the full view possible again.
+    if not (call.caller.is_user or (call.caller.principal == "session" and call.caller.session == call.args["session"])):
+        # Another session (or a caller that can't be tied to one) gets what the older socket gave it, the summary,
+        # never this session's events (tool inputs, prompts), pending permissions or queued prompts. You and the
+        # session itself get the full view.
         d = {"session": d["session"], "now": d["now"], "pages": d["pages"], "limited": True}
     for p in (d.get("pages") or {}).values():
         p["shared"] = bool(p.pop("share", None))
@@ -127,6 +134,15 @@ def page_remove(call):
     return {"page": call.args["page"], "session": session, "status": "removed"}
 
 
+def ask_list(call):
+    return call.store.asks()
+
+
+def ask_answer(call):
+    a = call.args
+    return {"ask": a["ask"], "status": unwrap(*call.store.ask_answer(a["ask"], a["decision"]))}
+
+
 def command_list(call):
     out = []
     for name in call.store.registry.names():
@@ -151,7 +167,8 @@ def build(reg):
     reg.type("grovy:session", {"type": "string", "maxLength": 64}, _resolve_session, _complete_session,
              doc="a session's name, or self (the session you are in)")
     reg.type("grovy:page", {"type": "string", "maxLength": 200}, _resolve_page,
-             doc="a page's id, SESSION/NAME, or (inside a session) the name it was published under")
+             doc="a page's id, SESSION/NAME, or (inside a session) the name it was published under",
+             grant_names=_page_grant_names)
     one = lambda extra=None, req=("session",): {  # noqa: E731
         "type": "object", "required": list(req),
         "properties": {"session": dict(SESSION, description="the session"), **(extra or {})}}
@@ -184,6 +201,12 @@ def build(reg):
                doc="Publish an HTML page for the phone (a new version if the name exists). Only the user can share it.")
     reg.define("page.remove", page_remove, {"type": "object", "required": ["page"], "properties": {"page": PAGE}},
                destructive=True, doc="Delete a published page.")
+    reg.define("ask.list", ask_list, read=True, user_only=True, columns=["id", "who", "command", "why"],
+               doc="Calls waiting for your OK (a grant said ask): who asks, the command and its arguments.")
+    reg.define("ask.answer", ask_answer, {"type": "object", "required": ["ask", "decision"], "properties": {
+                   "ask": {"type": "string", "maxLength": 64, "description": "the ask's id (ask.list)"},
+                   "decision": {"enum": ["allow", "deny"], "description": "allow runs that one call; deny refuses it"}}},
+               user_only=True, doc="Allow or refuse one call waiting for your OK. It covers that call only.")
     reg.define("command.list", command_list, {"type": "object", "properties": {
                    "noun": {"type": "string", "maxLength": 64, "description": "only commands on this noun"}}},
                read=True, columns=["name", "doc"], positional=["noun"],

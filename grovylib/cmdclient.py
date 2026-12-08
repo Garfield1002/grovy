@@ -1,7 +1,8 @@
 """Calling grovy's commands from Python: `grovy.call(name, **args)` (re-exported by grovy.py) and what the CLI uses.
 
-Over the daemon's Unix socket (`{"type": "cmd"}`, grovyd.SockHandler._cmd). Inside a session the call says which
-session it came from (GROVY_SESSION), which is only what `self` means, never who you are. Unlike scriptlib's live
+Over the daemon's Unix socket (`{"type": "cmd"}`, grovyd.SockHandler._cmd): inside a session its own socket, which is
+what says who is calling (GROVY_SESSION in the message is never who you are). It also says how long it will wait,
+so a call a grant holds for your OK on the phone is answered before the caller gives up. Unlike scriptlib's live
 widgets, these raise: a command's failure is the caller's to handle. Cheap to import (json, os, socket).
 """
 import os
@@ -41,7 +42,7 @@ def _session():
 
 
 def request(msg, timeout=30.0):
-    msg = dict(msg, type="cmd", session=_session())
+    msg = dict(msg, type="cmd", session=_session(), timeout=timeout)
     try:
         msg["cwd"] = os.getcwd()
     except OSError:
