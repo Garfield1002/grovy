@@ -152,7 +152,8 @@ def session_get(call):
             d["at"] = st.objects.version_of("session:" + call.args["session"])
     if d is None:
         raise CmdError("not_found", f"no session {call.args['session']!r}")
-    if not (call.caller.is_user or (call.caller.principal == "session" and call.caller.session == call.args["session"])):
+    sees = _sees_all_of(call.caller)   # (a rule sees what its creator sees)
+    if not (sees is True or sees == call.args["session"]):
         # Another session (or a caller that can't be tied to one) gets what the older socket gave it, the summary,
         # never this session's events (tool inputs, prompts), pending permissions or queued prompts. You and the
         # session itself get the full view.

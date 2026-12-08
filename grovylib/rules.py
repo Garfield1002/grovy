@@ -46,7 +46,7 @@ ACTIONS_MAX = 10         # actions one run may return
 RULES_MAX, PER_CREATOR = 256, 32
 RETRY = 30.0             # seconds before following a source that failed again
 LOG_KEEP = 500
-SAVE_EVERY = 2.0         # an input acted on with no actions is persisted lazily (a re-run would give [] again)
+SAVE_EVERY = 30.0        # an input that gave no actions is persisted lazily (re-evaluated after a crash, at worst)
 STREAMS = ("notification",)
 ENV = {"type": "object", "additionalProperties": False,
        "properties": {"now": {"type": "number"}, "rule": {"type": "string"}}}

@@ -283,13 +283,16 @@ class RulesCase(Case):
         self.rules = rules.Rules(self.store)
         self.store.rules = self.rules
         self.rules.start()
-        self.addCleanup(self.rules.stop)
+        self.addCleanup(self.stop, self.rules)
 
-    def restart(self):
-        self.rules.stop()
-        for r in list(self.rules.rules.values()):
+    def stop(self, rs):
+        rs.stop()
+        for r in list(rs.rules.values()):
             if r.thread:
                 r.thread.join(5)
+
+    def restart(self):
+        self.stop(self.rules)
         self.start()
 
     def new(self, caller=U, **args):
@@ -344,7 +347,7 @@ class TestRules(RulesCase):
         r = self.new(watch={"cmd": "session.get", "args": {"session": "a"}, "map": "_.session.state"},
                      fn=self.ON_IDLE)
         until(lambda: self.ran)
-        self.rules.stop()
+        self.stop(self.rules)
         with open(self.rules.path) as f:
             data = json.load(f)
         data[0]["intent"] = {"at": 1, "actions": [{"cmd": "test.send", "args": {"n": 2}}], "cause": [r["id"]],
@@ -417,7 +420,7 @@ class TestRules(RulesCase):
 
     def test_owner_gone_disables_it(self):
         r = self.new(S("a"), watch={"every": 3600}, fn="t => []")
-        self.rules.stop()
+        self.stop(self.rules)
         with open(self.rules.path) as f:
             data = json.load(f)
         data[0]["creator"]["session"] = "gone"
