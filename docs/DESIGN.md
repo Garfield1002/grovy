@@ -379,7 +379,11 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   * `command(fn)` (one per plugin): answers `grovy x PLUGIN ...` run inside a session, so a plugin can give the
     session's Claude a verb. `fn(cmd)` gets `cmd.args`, `cmd.session` and `cmd.cwd` (for a relative path) and returns
     the text to print, or `(status, text)`. The CLI forwards it over the daemon's socket; the file-sharing plugin
-    (see "File sharing") uses it.
+    (see "File sharing") uses it. A verb that does what one of the plugin's commands does calls
+    `cmd.check(NAME, args)` first (`registry.gate` as the session, or `local`: by name only without args; an ask
+    refuses, `grovy x` can't wait), so it is never a way around the grants: `grovy x share` is checked as `share.new`
+    (with its path), `grovy x doc note` as `doc.comment.new`. `grovy x github` isn't (it only edits the calling review
+    session's own draft, which `github.draft.set` leaves to you).
   * `download(path, name=None, session=None)`: offer a file on disk to the phone, returning a `/xfile/TOKEN` URL. The
     file is **not** copied; grovyd serves it straight from `path` (absolute) as a download (see "File sharing"). The
     offers live in a bounded in-memory registry on the plugins host, so they are lost on a restart.
@@ -1634,8 +1638,9 @@ apart while both exist.
   `grovy:page` accepts an id, `SESSION/NAME`, or a bare name inside a session (and completes as `SESSION/NAME`). A
   `pc:` value of either is another machine's: the call runs there and is resolved there (see "Commands on other
   machines"); with no such machine it is `unavailable`. Each can list candidates (`/api/cmd-complete`, socket
-  `complete`; a session's include other machines' `pc:NAME` from the lists the hub holds, and a `pc:` prefix asks
-  that machine). `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
+  `complete`; for you, a session's include other machines' `pc:NAME` from the lists the hub holds, and a `pc:` prefix
+  asks that machine). Completion lists names, so anyone else gets a session's or page's candidates only where its
+  grants allow `session.list` / `page.list` (`peercmds.COMPLETE_AS`), and other types' none. `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
   the daemon that lists it), for a machine in peers.json.
 * **Results and errors.** A result is JSON; the frontends format it. Errors are
   `{"error": {"code", "message", "data"?}}` with `invalid` (400, exit 2), `not_found` (404, 3), `denied` (403, 4),
@@ -1724,7 +1729,9 @@ apart while both exist.
   (a domain type's `version_key`: `session:NAME`, which moves when the session stops or starts, is renamed or
   forgotten, not at every working/idle flip, so an OK about a busy session holds; and `page:ID`), and for a session
   its stable id too (`DomainType.ident`: its sessions.json `created`), so an OK given about one session never runs on
-  another that took its name since (`grovy forget` + `grovy new` between two looks); after the OK,
+  another that took its name since (`grovy forget` + `grovy new` between two looks; for another machine's `pc:t1`,
+  that machine's: its `/api/peer/resolve` also answers the `versions` there, and after an OK the hub asks again and
+  refuses `conflict` if they moved, `peercmds.forward`); after the OK,
   under `Store.lock`, any that moved means the call doesn't run on it: it is asked again (the new ask's `note` says
   it changed; `extensions/asks.js` doesn't show the note yet), at most `registry.ASK_ROUNDS` (3) times in all, then
   `conflict`. The versions also go to the command (`Call.bound_version`), which checks them in its own critical
@@ -1863,7 +1870,8 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
 **Limitations (phases 1–7).** The older routes stay beside the commands, calling the
 same Store methods (and helpers: `routecmds.projects_listing`, `grovyd.restart_daemon`), not the dispatcher; `page.new` over HTTP is limited by `MAX_BODY` (256 KB), the socket takes up
 to the page limit. Plugins' older routes and `grovy x` aren't commands (their commands are, below), so grants can't
-name those; live cards aren't commands yet. No UI for grants yet (the file, or `grovy new` flags); the New session
+name those (`grovy x share` and `grovy x doc note` are checked as the commands they do, `cmd.check`; a user plugin's
+verb is gated only if it calls that); live cards aren't commands yet. No UI for grants yet (the file, or `grovy new` flags); the New session
 sheet gives none.
 
 ### Plugin commands (phase 5)
@@ -1990,7 +1998,7 @@ Store method (or helper) its route calls; the routes stay. **Yours alone** (`use
 |---|---|---|
 | `prompt.send {session, text, force?}` | type a message (queued until a hook says idle); one a session sends carries `from` ("session t1"), shown on the phone with it while queued | anyone the grants allow (another session's: asks first by default); `force` ("type anyway") yours alone: `user_only_args` refuses it for anyone else before any grant or ask (`prompt.force` is in `grants.NEVER`), and the consent is gone once the call returns (`enqueue` resets it) |
 | `prompt.cancel {prompt}`, `prompt.side.send {session, question}` | take back a queued message (`grovy:prompt`, which names its session too: `DomainType.also`); a side question (/btw) | anyone; another session's asks first by default |
-| `session.new {name, path, ask, resume, fork, model, args, grants}` | start a session | anyone; from the phone only a folder Claude trusts (it can't answer the trust question). Anyone else never hands on more than it has: a folder Claude trusts or inside its own (the folder grovy started the session in, sessions.json, never the cwd its hooks report since; a rule's creator's; a local caller's cwd; never `/` or your home folder as that base); of claude's `args` only `--model` and `--effort` (`CLAUDE_ARGS_OK`; a permission mode, `--settings`, `--add-dir`, `--resume`, ... are the phone's); no `resume`/`fork`; `grants` only ask/deny (allow only with `"defaults": false`); never a name grants.json has a `sessions` section for (`section_free`; refused too when grants.json can't be read); and the new session carries, as narrowing layers, its starter's own grants, grants.json's sections for the starter (under all its names), and a reused name's. The name of a stopped session is reused as `grovy new` always did (`Store.create(reuse=)`; the phone's still refuses it), but by anyone else only when its remembered claude flags are ones anyone may give (`stored_args_ok`: `CLAUDE_ARGS_OK` and `--permission-mode default`) and no issue, pin or rule hangs on it |
+| `session.new {name, path, ask, resume, fork, model, args, grants}` | start a session | `path` is a `grovy:path` (`~`, relative to the CLI's folder, `..` and symlinks resolved before grants, a `when` condition or an ask see it; the session starts in exactly that folder; a grant names it by its absolute path, `session.new(/home/me/dev/**)`). Anyone; from the phone only a folder Claude trusts (it can't answer the trust question). Anyone else never hands on more than it has: a folder Claude trusts or inside its own (the folder grovy started the session in, sessions.json, never the cwd its hooks report since; a rule's creator's; a local caller's cwd; never `/` or your home folder as that base); of claude's `args` only `--model` and `--effort` (`CLAUDE_ARGS_OK`; a permission mode, `--settings`, `--add-dir`, `--resume`, ... are the phone's); no `resume`/`fork`; `grants` only ask/deny (allow only with `"defaults": false`); never a name grants.json has a `sessions` section for (`section_free`; refused too when grants.json can't be read); and the new session carries, as narrowing layers, its starter's own grants, grants.json's sections for the starter (under all its names), and a reused name's. The name of a stopped session is reused as `grovy new` always did (`Store.create(reuse=)`; the phone's still refuses it), but by anyone else only when its remembered claude flags are ones anyone may give (`stored_args_ok`: `CLAUDE_ARGS_OK` and `--permission-mode default`) and no issue, pin or rule hangs on it |
 | `session.restart {session, force?}` | ⋯ → Update session; `conflict` "not now: ..." while something would be cut off | anyone (another session's asks first by default); `force` is your second tap on the phone only (`user_only_args`) |
 | `session.cancel {session}` | Interrupt (Esc): `cancel` is the approved verb nearest "interrupt" (what is cancelled is the current turn; the session runs on) | anyone |
 | `session.resume {session, fresh?}` | gains `fresh` (a new conversation, `grovy resume --fresh`) | anyone, but a session remembered with claude flags only you give (`stored_args_ok`) is resumed by you only |
@@ -2050,8 +2058,8 @@ multiplexer.
   doesn't answer `unavailable` (its reason). `session.set` (`PEER_OK`) is never routed by its argument (the pin is the
   hub's). The hub needs to know a command to route by its arguments; with `machine` it forwards any name (a plugin
   only the peer has).
-* **The result** comes back with `pc:` put back where it names something there: `session`, `was`, `page` (an id), a
-  page record's `id` (a dict with `session` and an id), `pages`' keys, a session summary's `name` (in `session`, and
+* **The result** comes back with `pc:` put back where it names something there: `session`, `was`, `page` (an id),
+  `prompt.cancel`'s `prompt` (an event's `data.prompt` is what was typed: untouched), a page record's `id` (a dict with `session` and an id), `pages`' keys, a session summary's `name` (in `session`, and
   `session.list`'s items, which also get `machine`). Nothing else is touched: a result is data, untrusted like any.
   A peer's error keeps its code, its message gets `pc: ` in front (control characters removed), its data as sent.
 * **Authority, both sides, never amplified.** The hub decides first, as for any call: user-only and `NEVER` refused
@@ -2071,7 +2079,11 @@ multiplexer.
   rule (`rule:ID@CREATOR`) is decided twice, with its own sections and with its creator's (`HUB/CREATOR`), the
   stricter winning; never a user-only or `NEVER` command, nor what would act later on its behalf
   (`grants.NOT_FORWARDED`: `rule.new`, `rule.set`, `session.new/resume/restart/rename`, `prompt.send`, `prompt.side.send`); never an ask (`registry._clear`: the phone the caller watches
-  isn't the peer's), so `ask` is `denied` there; no `self`; `session.get` gives it the limited view. A call a hub
+  isn't the peer's), so `ask` is `denied` there. So that you're never asked for what the peer then refuses (the
+  defaults' cross-session asks, `session.cancel`/`prompt.cancel` on another session, apply there too: a forwarded
+  caller is in no session there), `/api/peer/resolve` also answers the peer's own `decision` for the caller, and a
+  call the hub would ask about is `denied` upfront unless the peer allows it (asked for that decision alone when
+  nothing in the call names something there); the hub also checks `user_only_args` first, as `registry.call`; no `self`; `session.get` gives it the limited view. A call a hub
   forwarded is never forwarded on (`denied`), nor one made on such a caller's authority (`peercmds.forwarded` follows
   a rule's creator). **Fail closed against an older peer**: every forwarded call, the user's included,
   goes to the new `/api/peer/...` routes, never to `/api/cmd`: a grovyd from before this answers them 404, so a
@@ -2102,11 +2114,13 @@ multiplexer.
   (caller, command, resources) plus `remote: {machine, id}`. Using it (`stream.get {stream}`, `/api/watch?handle=`,
   `GET /api/stream/ID`) checks that origin on the hub, then goes to the peer with the remote id (the bytes are relayed
   from the peer's `/api/stream`, re-served with the hub's download headers). In memory only, `objects.TTL` after
-  their last use, at most 10 000. A writer (`stream.new`'s `writer`) is a secret, not a handle: it is passed back as
+  their last use, at most 10 000 per machine (its oldest go first: one machine's results never evict another's). A writer (`stream.new`'s `writer`) is a secret, not a handle: it is passed back as
   is, and `stream.send/finish` reach it with `machine`.
 * **Registries are per machine**: `GET /api/cmd?machine=pc`, `/api/cmd/NAME?machine=pc` (the peer's own description),
   `command.list` with `machine`, `grovy help --machine pc`. Completion with `machine` (or a `pc:` prefix) asks the
-  peer (3 s), prefixing what names a session or page.
+  peer (3 s), prefixing what names a session or page: for you `/api/cmd-complete`; for anyone else, only when the
+  hub's grants allow it the listing command on that machine, `/api/peer/complete` as the attested caller (the peer
+  completes only what its grants let that caller list: never as the user). A forwarded caller gets none.
 
 **Since 7c is merged:** the session and prompt commands that start or drive a Claude (`session.new/resume/restart/rename`, `prompt.send`, `prompt.side.send`) are in `grants.NOT_FORWARDED`, and refused on the hub already (before any ask: the peer would always refuse them); `project.*` and `issue.*` are `user_only`. Prompt ids (`grovy:prompt`) route by their `MACHINE:` prefix like sessions and pages.
 

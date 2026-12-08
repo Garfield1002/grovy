@@ -1379,6 +1379,134 @@ class TestPeerCommands(PeerLink):
         code, d = self.get("/api/cmd-complete?type=grovy:session&prefix=&machine=pc")
         self.assertEqual(d["result"], ["pc:a"])
 
+    def ask_or_answer(self, fn):
+        """Run fn in a thread: ("ask", the hub's ask, which is then refused) if the hub asks you, else ("done", its
+        result or CmdError)."""
+        out = {}
+
+        def run():
+            try:
+                out["r"] = fn()
+            except registry.CmdError as e:
+                out["r"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        for _ in range(500):
+            if "r" in out or self.hub.asks():
+                break
+            time.sleep(0.01)
+        a = self.hub.asks()
+        if a:
+            self.hub.ask_answer(a[0]["id"], "deny")
+            t.join(5)
+            return "ask", a[0]
+        t.join(5)
+        return "done", out.get("r")
+
+    def test_never_asked_for_what_the_peer_would_refuse(self):
+        """Review: a session's session.cancel / prompt.cancel on another machine's session asks on both machines by
+        default; the peer never asks for a forwarded call, so it would refuse it after your OK: refused upfront."""
+        seen = self.sent()
+        for name, args in (("session.cancel", {"session": "pc:a"}),):
+            kind, r = self.ask_or_answer(lambda: self.call(name, args, caller=registry.Caller("session", "b", wait=5)))
+            self.assertEqual(kind, "done", r)
+            self.assertIsInstance(r, registry.CmdError)
+            self.assertEqual(r.code, "denied")
+            self.assertIn("pc would refuse it", r.message)
+            self.assertIn("peers", r.message)
+        self.assertNotIn("/api/peer/cmd/session.cancel", [x[1] for x in seen])   # never sent to run
+        # a machine= call (nothing in it names pc's): the peer is asked for its decision only when the hub would ask
+        write_grants({"ask": ["session.list"]})
+        seen.clear()
+        kind, r = self.ask_or_answer(lambda: self.call("session.list", caller=registry.Caller("session", "b", wait=5),
+                                                       machine="pc"))
+        self.assertEqual((kind, r.code), ("done", "denied"))
+        self.assertEqual([x[1] for x in seen], ["/api/peer/resolve/session.list"])
+        # where the peer allows it, you are asked here as before
+        write_grants({"peers": {"hub/session:b": {"defaults": False, "allow": ["*"]}}})
+        kind, a = self.ask_or_answer(lambda: self.call("session.cancel", {"session": "pc:a"},
+                                                       caller=registry.Caller("session", "b", wait=5)))
+        self.assertEqual(kind, "ask")
+        self.assertEqual(a["command"], "session.cancel")
+
+    def test_prompt_cancel_names_the_peers_prompt(self):
+        """Review: prompt.cancel's result names the prompt on pc (pc:ID), never a bare id that names one here."""
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="busy"))   # working: a prompt queues
+        p = self.call("prompt.send", {"session": "pc:a", "text": "later"})
+        self.assertTrue(p["id"].startswith("pc:"), p)
+        r = self.call("prompt.cancel", {"prompt": p["id"]})
+        self.assertEqual(r, {"prompt": p["id"], "status": "cancelled"})
+
+    def test_an_ok_about_a_peers_session_is_about_that_one(self):
+        """Review: an OK given on the hub about pc:a runs only on the session pc had under that name when you were
+        asked (its stable id there), never on one that took the name since."""
+        write_grants({"sessions": {"b": {"ask": ["session.get"]}}})   # the hub asks; pc allows (its defaults)
+        for swap, want in ((False, None), (True, "conflict")):
+            out = {}
+
+            def run():
+                try:
+                    out["r"] = self.call("session.get", {"session": "pc:a"}, caller=registry.Caller("session", "b", wait=5))
+                except registry.CmdError as e:
+                    out["r"] = e
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            self.assertTrue(wait_for(lambda: self.hub.asks()))
+            if swap:   # pc's a forgotten and made again meanwhile: another stable id there
+                self.reg.stop()
+                self.reg = mock.patch.object(sessions, "registry", lambda: {"a": {"created": 12345}})
+                self.reg.start()
+            time.sleep(1.1)   # (Allow works only a second after the card appears)
+            self.hub.ask_answer(self.hub.asks()[0]["id"], "allow")
+            t.join(5)
+            if want is None:
+                self.assertEqual(out["r"]["session"]["name"], "pc:a")
+            else:
+                self.assertIsInstance(out["r"], registry.CmdError)
+                self.assertEqual(out["r"].code, want)
+                self.assertIn("changed on pc", out["r"].message)
+
+    def test_user_only_arguments_are_checked_before_forwarding(self):
+        self.hub.registry.define("test.forceful", lambda c: c.args, {"type": "object", "properties": {
+            "force": {"type": "boolean"}}}, user_only_args=["force"])
+        seen = self.sent()
+        e = self.err("test.forceful", {"force": True}, caller=S("a"), machine="pc")
+        self.assertEqual(e.code, "denied")
+        self.assertIn("yours alone", e.message)
+        self.assertEqual(seen, [])
+
+    def test_completion_for_a_caller_is_what_it_may_list(self):
+        """Review: a peer completes for a hub caller as that caller (never as the user), only what its listing
+        command is allowed on both machines; the hub's lists of other machines' sessions are the user's."""
+        code, pg = self.peer.publish_page("a", "secret-notes", "S", "<p>x</p>")
+        self.assertEqual(code, 200)
+        seen = self.sent()
+        self.assertEqual(grovyd.complete(self.hub, "grovy:page", "pc:", S("a")), ["pc:a/secret-notes"])
+        self.assertEqual(seen[-1], ("GET", "/api/peer/complete", "hub/session:a"))
+        self.assertEqual(grovyd.complete(self.hub, "grovy:page", "pc:", USER), ["pc:a/secret-notes"])
+        for g in ({"sessions": {"b": {"deny": ["page.list"]}}},            # the hub's grants
+                  {"peers": {"hub/session:b": {"deny": ["page.list"]}}}):   # the peer's
+            write_grants(g)
+            self.assertEqual(grovyd.complete(self.hub, "grovy:page", "pc:", S("b")), [], g)
+            self.assertEqual(grovyd.complete(self.hub, "grovy:page", "", S("b"), "pc"), [], g)
+            self.assertEqual(grovyd.complete(self.hub, "grovy:page", "pc:", S("a")), ["pc:a/secret-notes"], g)
+        write_grants({"sessions": {"b": {"deny": ["session.list"]}}})
+        self.assertEqual(grovyd.complete(self.hub, "grovy:session", "pc:", S("b")), [])
+        self.assertEqual(grovyd.complete(self.hub, "grovy:session", "", S("b")), [])   # this machine's too
+        drop_grants()
+        self.assertNotIn("pc:a", self.hub.registry.complete(self.hub, "grovy:session", "", S("b")))   # not the hub's lists
+        self.assertIn("pc:a", self.hub.registry.complete(self.hub, "grovy:session", "", USER))
+        self.assertEqual(grovyd.complete(self.hub, "grovy:session", "pc:", S("b")), ["pc:a"])   # asked of pc, as b
+        self.assertEqual(grovyd.complete(self.hub, "grovy:rule", "", S("b"), "pc"), [])   # no listing command: the user's
+        self.assertEqual(grovyd.complete(self.hub, "grovy:session", "", registry.Caller("peer:hub/session:a"), "pc"), [])
+        # straight to the peer's route, as a hub caller its grants deny
+        write_grants({"peers": {"hub/session:b": {"deny": ["page.list"]}}})
+        r = urllib.request.Request(f"http://127.0.0.1:{self.phttpd.server_address[1]}/api/peer/complete?type=grovy:page"
+                                   "&prefix=", headers={"Authorization": "Bearer " + PEER_TOKEN,
+                                                        peercmds.HEADER: "hub/session:b"})
+        with urllib.request.urlopen(r, timeout=5) as f:
+            self.assertEqual(json.load(f)["result"], [])
+
 
 class TestMachineCli(unittest.TestCase):
     """`--machine pc` (grovy NOUN VERB, grovy help, grovy call) and `machine=` (grovy.call) reach the daemon."""
@@ -1547,6 +1675,20 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(PermissionError):
             peers.check_socket(path)
         os.chmod(d, 0o700)
+
+
+class TestProxyHandles(unittest.TestCase):
+    def test_one_peers_flood_never_evicts_anothers(self):
+        """Review: the cap on hub handles is per peer, so one machine's result full of handles can't evict the
+        handles every other caller holds for another machine."""
+        h = peercmds.Handles()
+        with mock.patch.object(peercmds, "PROXY_MAX", 50):
+            keep = [h.new("good", "stream", f"{i:032x}", {"caller": {"principal": "user"}}) for i in range(10)]
+            for i in range(200):
+                h.new("evil", "stream", f"{i:032x}", {"caller": {"principal": "user"}})
+            self.assertTrue(all(h.get(x) is not None for x in keep))
+            self.assertEqual(sum(1 for x in h.by_id.values() if x.peer == "evil"), 50)
+            self.assertEqual(h.count, {"good": 10, "evil": 50})
 
 
 class TestRewrite(unittest.TestCase):

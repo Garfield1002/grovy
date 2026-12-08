@@ -108,7 +108,7 @@ class SockHandler(socketserver.StreamRequestHandler):
             if rt:
                 self.connection.settimeout(None)
             msg = json.loads(line)
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             return
         if not isinstance(msg, dict):
             return
@@ -307,11 +307,14 @@ def sub_caller_is_user(caller):
 
 def complete(store, type_name, prefix, caller, machine=None):
     """Candidates for a domain type: this machine's, or (machine given, or a MACHINE: prefix) another's."""
-    got = peercmds.complete(store, type_name, prefix, machine)
+    got = peercmds.complete(store, type_name, prefix, machine, caller)
     if got is not None:
         return got
     if machine is not None:
         return []
+    if caller is not None and not caller.is_user and type_name in peercmds.COMPLETE_AS \
+            and not peercmds.may_complete(store, caller, type_name):
+        return []   # names it may not list
     return store.registry.complete(store, type_name, prefix, caller)
 
 
@@ -723,7 +726,7 @@ class Http(http.server.BaseHTTPRequestHandler):
             spec = json.loads(one("spec")) if one("spec") else None
             map_, filter_ = _fn_param(one("map")), _fn_param(one("filter"))
             min_interval = float(one("min") or 0)
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._send(400, registry.CmdError("invalid", "args, spec: JSON objects; map, filter: twig; "
                                                                 "min: seconds").to_json())
         store = self.server.store
@@ -814,7 +817,7 @@ class Http(http.server.BaseHTTPRequestHandler):
             if r.status != 200:
                 try:
                     obj = json.loads(r.read(1 << 20))
-                except (ValueError, OSError, http.client.HTTPException):
+                except (ValueError, OSError, http.client.HTTPException, RecursionError):
                     obj = {}
                 e = peercmds._error(p, r.status, obj if isinstance(obj, dict) else {})
                 return self._send(e.http_status, e.to_json())
@@ -1104,6 +1107,14 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._sse()
         if path == "/api/watch":   # follow a watch (grovylib/objects.py)
             return self._watch_sse(url.query)
+        if path == "/api/peer/complete":   # completion a hub forwards, as the caller it attests (peercmds.complete)
+            fwd = self._forwarded()
+            if fwd is None:
+                return self._send(400, self._bad_principal())
+            qs = parse_qs(url.query)
+            t, prefix = qs.get("type", [""])[0], qs.get("prefix", [""])[0]
+            ok = peercmds.may_complete(store, fwd, t)
+            return self._send(200, {"result": store.registry.complete(store, t, prefix, fwd) if ok else []})
         if path == "/api/peer/watch":   # a watch a hub forwards, as the caller it attests (grovylib/peercmds.py)
             fwd = self._forwarded()
             if fwd is None:
@@ -1235,7 +1246,7 @@ class Http(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._err(400, "invalid JSON object")
         path = urlsplit(self.path).path
         # Idempotency: the page retries an action once if the network drops it, with the same request id.
@@ -1388,8 +1399,10 @@ class Http(http.server.BaseHTTPRequestHandler):
             if fwd is None:
                 return 400, self._bad_principal()
             try:
-                if m.group(1) == "resolve":
-                    return 200, {"result": store.registry.resolve(store, m.group(2), body, fwd)}
+                if m.group(1) == "resolve":   # with what this machine decides for that caller (it never asks one)
+                    info = {}
+                    res = store.registry.resolve(store, m.group(2), body, fwd, info)
+                    return 200, {"result": res, "decision": list(info["decision"]), "versions": info["versions"]}
                 return 200, {"result": store.registry.call(store, m.group(2), body, fwd)}
             except registry.CmdError as e:
                 return e.http_status, e.to_json()

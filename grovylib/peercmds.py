@@ -8,7 +8,7 @@ The hub (grovylib/peers.py) forwards a command to another machine's grovyd when 
 `grovy:session` and `grovy:page` arguments route by their `MACHINE:` prefix; a command without such an argument
 takes `machine` beside its arguments (HTTP `?machine=`, socket `"machine"`, CLI `--machine`, Python `machine=`).
 Arguments naming two machines (this one included) are `invalid`; a machine that doesn't answer is `unavailable`.
-The result comes back with the prefix put back (`session`, `was`, `page`, a page's `id`, `pages`' keys, session
+The result comes back with the prefix put back (`session`, `was`, `page`, `prompt`, a page's `id`, `pages`' keys, session
 summaries' `name`), and every handle in it replaced by a hub handle standing for it (Handles below): a peer's
 handle ids never reach the caller.
 
@@ -37,7 +37,7 @@ HEADER = "X-Grovy-Principal"
 ROUTED = frozenset({"grovy:session", "grovy:page", "grovy:prompt"})   # domain types whose values say their machine
 HUB_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}")
 PRINCIPAL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}(@[A-Za-z][A-Za-z0-9_.:-]{0,159})?")
-PROXY_MAX = 10000          # hub handles standing for peers' handles, at most (the oldest go first)
+PROXY_MAX = 10000          # hub handles standing for one peer's handles, at most (that peer's oldest go first)
 WATCH_LINE_MAX = 16 << 20  # one watch message from a peer, at most
 OLDER = "its grovy is older: it doesn't take commands from another machine (update grovy there)"
 
@@ -95,7 +95,7 @@ class Handles:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.by_id, self.by_key = {}, {}
+        self.by_id, self.by_key, self.count = {}, {}, {}   # count: how many each peer has
 
     def new(self, peer, kind, rid, origin):
         key = (peer, kind, rid, json.dumps(origin.get("caller"), sort_keys=True))
@@ -105,17 +105,20 @@ class Handles:
             if hid and hid in self.by_id:
                 self.by_id[hid].expires = now + objects.TTL
                 return hid
-            if len(self.by_id) >= PROXY_MAX:
-                for old in sorted(self.by_id.values(), key=lambda x: x.expires)[:len(self.by_id) - PROXY_MAX + 1]:
+            if self.count.get(peer, 0) >= PROXY_MAX:   # per peer: one machine's flood never evicts another's
+                mine = [x for x in self.by_id.values() if x.peer == peer]
+                for old in sorted(mine, key=lambda x: x.expires)[:len(mine) - PROXY_MAX + 1]:
                     self._drop(old)
             px = Proxy()
             px.id, px.peer, px.kind, px.rid, px.expires = secrets.token_hex(16), peer, kind, rid, now + objects.TTL
             px.origin = dict(origin, remote={"machine": peer, "id": rid})
             self.by_id[px.id], self.by_key[key] = px, px.id
+            self.count[peer] = self.count.get(peer, 0) + 1
             return px.id
 
     def _drop(self, px):
-        self.by_id.pop(px.id, None)
+        if self.by_id.pop(px.id, None) is not None:
+            self.count[px.peer] -= 1
         for k in [k for k, v in self.by_key.items() if v == px.id]:
             del self.by_key[k]
 
@@ -275,7 +278,7 @@ def _send(p, path, body, caller, timeout):
         raise CmdError("failed", f"{p.name} answered with more than {peers.ANSWER_MAX >> 20} MB")
     try:
         obj = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         obj = None
     if not isinstance(obj, dict):
         raise CmdError("failed", f"{p.name} answered something that isn't grovy's API (HTTP {r.status})")
@@ -316,17 +319,24 @@ def _clear_within(reg, store, caller, name, resources, call, end, p, **kw):
         caller.wait = old
 
 
-def resolve(store, p, name, args, caller, resources, end=None):
+def resolve(store, p, name, args, caller, resources, end=None, info=None, need=False):
     """Ask the peer what the call's arguments name, canonically (a renamed session's old name, a page by id or by
     SESSION/NAME), so the hub's grants decide on what it really is: (resources, {(type, value): grant names}).
-    The user is never subject to grants: no round trip for them."""
-    if caller.is_user or not any(ref in ROUTED for ref, _ in resources):
+    The user is never subject to grants: no round trip for them. `info` (a dict) gets the peer's own decision for
+    the caller ("decision": [allow|ask|deny, why]; absent from an older peer); `need`: ask even when nothing in the
+    arguments names something there (only for that decision)."""
+    if caller.is_user or not (need or any(ref in ROUTED for ref, _ in resources)):
         return resources, {}
     code, obj = _send(p, f"/api/peer/resolve/{quote(name)}", args or {}, caller,
                       _left(deadline(caller) if end is None else end, p))
     got = obj.get("result") if code == 200 else None
     if not isinstance(got, list):
         raise _error(p, code, obj)
+    d = obj.get("decision")
+    if info is not None and isinstance(d, list) and len(d) == 2 and d[0] in ("allow", "ask", "deny"):
+        info["decision"] = (d[0], _clean(d[1], 500))
+    if info is not None and isinstance(obj.get("versions"), dict):
+        info["versions"] = (got, obj["versions"])
     out, names = [(ref, v) for ref, v in resources if ref not in ROUTED], {}
     for x in got:
         if not (isinstance(x, list) and len(x) == 3 and x[0] in ROUTED and isinstance(x[1], str)
@@ -336,6 +346,10 @@ def resolve(store, p, name, args, caller, resources, end=None):
         out.append((x[0], v))
         names[(x[0], v)] = [peers.join(p.name, n) for n in x[2] if isinstance(n, str)]
     return out, names
+
+
+def _unknown(versions):
+    return any(v == {"unknown": True} for v in versions.values())
 
 
 def typed_deny(reg, store, caller, name, args, resources):
@@ -383,16 +397,39 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
                                  "on its own): only you can, from the phone")
     if args is not None and not isinstance(args, dict):
         raise CmdError("invalid", f"{name}: arguments are one JSON object of named fields")
+    if not caller.is_user and cmd is not None and cmd.user_only_args and args:   # as registry.call does
+        given = [k for k in cmd.user_only_args if args.get(k) not in (None, False)]
+        if given:
+            raise CmdError("denied", f"{name} {given[0]} is yours alone: it can only be given on the phone")
     for px in used:
         check_origin(store, px)
     typed_deny(reg, store, caller, name, args, resources)
-    resources, names = resolve(store, p, name, new, caller, resources, end)
+    info = {}
+    resources, names = resolve(store, p, name, new, caller, resources, end, info)
     c = registry.Call(store, name, args or {}, caller)
     c.resources, c.grant_names = list(resources), names
     handles = cmd is not None and cmd.handles
+    if not caller.is_user and reg.decide(store, caller, name, resources, c)[0] == "ask":
+        # The hub would ask you, but the peer never asks for a call from another machine: if it would refuse it
+        # (its own deny, or an ask of its own, e.g. the defaults' on another session), say so now, not after your OK.
+        if "decision" not in info:
+            resolve(store, p, name, new, caller, resources, end, info, need=True)
+        d, why = info.get("decision") or ("allow", "")
+        if d != "allow":
+            raise CmdError("denied", f"{name}: {p.name} would refuse it, so you aren't asked here ({p.name}: {why}"
+                                     + ("; it never asks for a call from another machine: it needs a grant there, in "
+                                        "grants.json's \"peers\" section, that allows it" if d == "ask" else "")
+                                     + ")")
+    c.bound = None   # (set by an ask)
     _clear_within(reg, store, caller, name, resources, c, end, p, ask=ask and not handles,
                no_ask=("but it makes a handle that is checked again on every use: it needs a grant that allows it"
                        if handles else no_ask or "and a watch can't ask: it needs a grant that allows it"))
+    if c.bound is not None and "versions" in info:   # you said OK: about what it named there then, the same ones now
+        again = {}
+        resolve(store, p, name, new, caller, resources, end, again)
+        if again.get("versions") != info["versions"] or _unknown(info["versions"][1]):
+            raise CmdError("conflict", f"{name}: what you were asked about changed on {p.name} meanwhile (another "
+                                       "session of that name, or a new version): call it again")
     code, obj = _send(p, f"/api/peer/cmd/{quote(name)}", new or {}, caller, _left(end, p, new))
     if code != 200 or "result" not in obj:
         raise _error(p, code, obj)
@@ -447,6 +484,8 @@ def rewrite_result(store, peer, name, value, origin, seen=None):
             out["id"] = j(v["id"])   # a page
         return out
     out = walk(value)
+    if name == "prompt.cancel" and isinstance(out, dict) and peers.is_id(out.get("prompt")):
+        out["prompt"] = j(out["prompt"])   # (only there: an event's data.prompt is what was typed)
     if name == "session.list" and isinstance(out, list):
         out = [dict(s, name=j(s["name"]), machine=peer) if isinstance(s, dict) and core.valid_name(s.get("name"))
                else s for s in out]
@@ -470,9 +509,23 @@ def describe(store, machine, name=None):
     return dict(obj, machine=machine)
 
 
-def complete(store, type_name, prefix, machine=None):
+# Completion lists names, so a caller other than the user gets a type's candidates only where it may run the command
+# that lists them (on the hub and, as the caller the hub attests, on the peer); other types complete for the user only.
+COMPLETE_AS = {"grovy:session": "session.list", "grovy:page": "page.list"}
+
+
+def may_complete(store, caller, type_name, resources=()):
+    """Whether `caller` may have `type_name`'s candidates here: the user, or one its listing command is allowed to."""
+    if caller is None or caller.is_user:
+        return True
+    cmd = COMPLETE_AS.get(type_name)
+    return cmd is not None and store.registry.decide(store, caller, cmd, list(resources))[0] == "allow"
+
+
+def complete(store, type_name, prefix, machine=None, caller=None):
     """Candidates on another machine (machine given, or a MACHINE: prefix), MACHINE: put back on them; None when
-    this machine's own completion applies."""
+    this machine's own completion applies. A caller other than the user: only where its grants here allow the
+    listing command (COMPLETE_AS), asked of the peer as that caller (/api/peer/complete: its grants there too)."""
     ps = _peers(store)
     if not ps:
         return None
@@ -483,8 +536,15 @@ def complete(store, type_name, prefix, machine=None):
     p = ps.get(m)
     if p is None:
         return []
+    user = caller is None or caller.is_user
+    if not user and (forwarded(caller) or not may_complete(store, caller, type_name, [("grovy:machine", m)])):
+        return []
+    q = urlencode({"type": type_name, "prefix": rest})
     try:
-        code, obj = p.call("GET", "/api/cmd-complete?" + urlencode({"type": type_name, "prefix": rest}), timeout=3)
+        if user:
+            code, obj = p.call("GET", "/api/cmd-complete?" + q, timeout=3)
+        else:   # (an older peer has no such route: 404, nothing)
+            code, obj = p.call("GET", "/api/peer/complete?" + q, headers={HEADER: header_for(caller)}, timeout=3)
     except peers.PeerError:
         return []
     res = obj.get("result") if code == 200 else None
@@ -495,10 +555,11 @@ def complete(store, type_name, prefix, machine=None):
             if isinstance(x, str) and (not routed or (x != "self" and not x.startswith("self/")))]
 
 
-def listed_names(store, prefix):
-    """Other machines' session names (pc:NAME) from the lists the hub already holds (no request): for completion."""
+def listed_names(store, prefix, caller=None):
+    """Other machines' session names (pc:NAME) from the lists the hub already holds (no request): for completion, the
+    user's only (they are the user's view of those machines; anyone else gets a machine's names by asking it, pc:)."""
     ps = _peers(store)
-    if not ps:
+    if not ps or not (caller is None or caller.is_user):
         return []
     out = []
     for p in list(ps.peers.values()):
@@ -626,7 +687,7 @@ class RemoteSub:
             c.close()
         try:
             obj = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             obj = None
         raise _error(p, r.status, obj if isinstance(obj, dict) else {})
 
@@ -654,7 +715,7 @@ class RemoteSub:
                     continue
                 try:
                     m = json.loads(line[5:])
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(m, dict):
                     continue

@@ -275,7 +275,7 @@ class Peer:
         code, ctype, raw = self.request(method, path, data, h, timeout=timeout)
         try:
             obj = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             obj = None
         if not isinstance(obj, dict):
             raise PeerError(f"{self.name} answered something that isn't grovy's API (HTTP {code})")
@@ -325,7 +325,7 @@ class Peer:
         self.seen()
         try:
             obj = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             obj = None
         if not isinstance(obj, dict):
             return 502, {"error": f"{self.name} answered something that isn't grovy's API (HTTP {r.status})"}
@@ -396,7 +396,7 @@ class Peer:
                     continue
                 try:
                     msg = json.loads(line[5:])
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(msg, dict):
                     self._message(msg)

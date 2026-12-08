@@ -2051,7 +2051,8 @@ class TestDocPlugin(unittest.TestCase):
             return json.load(f)
 
     def cmd(self, *args, cwd=None):
-        c = type("C", (), {"args": list(args), "session": "s", "cwd": cwd or self.dir})()
+        c = type("C", (), {"args": list(args), "session": "s", "cwd": cwd or self.dir,
+                           "check": lambda self, name, args=None: None})()   # (grants: TestXFollowsGrants)
         return self.command_fn(c)
 
     def cmd_ok(self, *args, **kw):
