@@ -384,6 +384,223 @@ class TestRestart(StoreCase):
         self.assertEqual(c.exception.data, {"size": 4})
 
 
+class TestReviewFixes(StoreCase):
+    """Defects the adversarial reviews of phase 3 found; each test fails on 604ec40."""
+
+    def _blocked(self, fn, *args):
+        """Run fn in a thread while core.atomic_write_json blocks; returns (release, thread) once it is blocked."""
+        entered, release = threading.Event(), threading.Event()
+        real = core.atomic_write_json
+
+        def slow(path, data):
+            entered.set()
+            release.wait(5)
+            return real(path, data)
+        patch = mock.patch.object(core, "atomic_write_json", slow)
+        patch.start()
+        self.addCleanup(patch.stop)
+        t = threading.Thread(target=fn, args=args)
+        t.start()
+        self.assertTrue(entered.wait(5))
+        return release, t
+
+    def assert_touch_is_quick(self):
+        done = threading.Event()
+        threading.Thread(target=lambda: (self.store.objects.touch("page:x"), done.set()), daemon=True).start()
+        self.assertTrue(done.wait(1), "touch() (under Store.lock) waited on a file write")
+
+    def test_1_no_file_io_under_cond_stream_meta(self):
+        o = self.store.objects
+        sid, w = o.stream_new(U, open_=True)
+        release, t = self._blocked(o.stream_finish, w)
+        try:
+            self.assert_touch_is_quick()
+        finally:
+            release.set()
+            t.join()
+
+    def test_1_no_file_io_under_cond_promises(self):
+        o = self.store.objects
+        pid, r = o.promise_new(U, "test")
+        release, t = self._blocked(o.promise_settle, r, 1)
+        try:
+            self.assert_touch_is_quick()
+        finally:
+            release.set()
+            t.join()
+
+    def test_1_removal_never_lists_the_folder_per_stream(self):
+        o = self.store.objects
+        for _ in range(30):
+            o.stream_new(U, data=b"x", ttl=1)
+        with mock.patch("os.listdir", wraps=os.listdir) as ls, mock.patch.object(time, "time", lambda: 1e12):
+            o.sweep()
+        self.assertEqual(ls.call_count, 0)
+        self.assertEqual(os.listdir(o.sdir), [])
+
+    def test_1_values_are_bounded_in_total(self):
+        o = self.store.objects
+        with mock.patch.object(objects, "VALUES_MAX", 100):
+            o.cell_new(U, "test", "x" * 60)
+            with self.assertRaises(registry.CmdError) as c:
+                o.cell_new(U, "test", "y" * 60)
+            self.assertEqual(c.exception.code, "unavailable")
+
+    def test_2_watches_never_wait(self):
+        sid, w = self.store.objects.stream_new(U, open_=True)
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.objects.watch_command(U, "stream.get", {"stream": sid, "wait": 5})
+        self.assertEqual(c.exception.code, "invalid")
+
+    def test_2_a_slow_read_command_does_not_starve_others(self):
+        slow = threading.Event()
+
+        def slow_get(call):
+            if slow.is_set():
+                time.sleep(2)
+            return "v"
+        self.store.registry.define("test.get", slow_get, read=True, depends=["slow"])
+        s1 = self.store.objects.watch_command(U, "test.get", {})
+        s2 = self.store.objects.watch_command(U, "page.list", {})
+        s1.next(1), s2.next(1)
+        slow.set()
+        self.store.objects.invalidate("slow")
+        time.sleep(0.15)   # the slow one is being recomputed now
+        self.store.publish_page("a", "rep", "", "<p>1</p>")
+        t = time.monotonic()
+        self.assertIsNotNone(s2.next(1.5))
+        self.assertLess(time.monotonic() - t, 1.5)
+        s1.close(), s2.close()
+
+    def test_3_cwd_is_not_part_of_a_watch(self):
+        o = self.store.objects
+        subs = [o.watch_command(registry.Caller("session", "a", f"/tmp/{i}"), "session.get", {"session": "a"})
+                for i in range(5)]
+        self.assertEqual(len(o.derived), 1)
+        for s in subs:
+            s.close()
+
+    def test_3_watches_per_caller_are_capped(self):
+        o = self.store.objects
+        with mock.patch.object(objects, "SUBS_PER_CALLER", 2):
+            subs = [o.watch_command(S, "session.get", {"session": "a"}) for _ in range(2)]
+            with self.assertRaises(registry.CmdError) as c:
+                o.watch_command(S, "session.list", {})
+            self.assertEqual(c.exception.code, "unavailable")
+            subs[0].close()
+            subs.append(o.watch_command(S, "session.list", {}))   # room again
+        for s in subs:
+            s.close()
+
+    def test_4_a_change_during_the_first_computation_is_not_lost(self):
+        reg, first = self.store.registry, [True]
+        real = reg.call
+
+        def call(store_, name, args, caller, info=None):
+            res = real(store_, name, args, caller, info=info)
+            if first and name == "session.get":
+                first.clear()
+                self.store.ingest("a", ev("UserPromptSubmit", prompt="hi"))   # after our read, before we register
+            return res
+        with mock.patch.object(reg, "call", call):
+            sub = self.store.objects.watch_command(U, "session.get", {"session": "a"})
+            self.assertEqual(sub.next(1)["result"]["session"]["state"], "starting")
+            m = sub.next(2)
+        self.assertIsNotNone(m, "the watch stayed stale")
+        self.assertEqual(m["result"]["session"]["state"], "working")
+        sub.close()
+
+    def test_5_an_open_stream_written_to_outlives_its_first_ttl_across_a_restart(self):
+        o = self.store.objects
+        real = time.time()
+        with mock.patch.object(time, "time", lambda: real - 1000):
+            sid, w = o.stream_new(S, open_=True, ttl=60)
+        o.stream_send(w, b"still going")
+        o2 = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a: None).objects
+        self.assertEqual(o2.stream_read(sid)["data"], b"still going")
+
+    def test_6_a_rewrite_with_mtime_set_back_is_a_conflict(self):
+        path = os.path.join(self.dir, "f.txt")
+        with open(path, "wb") as f:
+            f.write(b"original")
+        sid, w = self.store.objects.stream_new(U, path=path)
+        st = os.stat(path)
+        time.sleep(0.02)
+        with open(path, "r+b") as f:
+            f.write(b"swapped!")
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.objects.stream_read(sid)
+        self.assertEqual(c.exception.code, "conflict")
+
+    def test_7_a_path_that_isnt_what_was_resolved_is_refused(self):
+        real = os.path.join(self.dir, "secret.txt")
+        with open(real, "w") as f:
+            f.write("s")
+        link = os.path.join(self.dir, "innocent.txt")
+        os.symlink(real, link)   # swapped in after the grant saw `link`'s realpath
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.objects.stream_new(U, path=link)
+        self.assertEqual(c.exception.code, "invalid")
+
+    def test_8_closing_unread_chunks_closes_the_file(self):
+        path = os.path.join(self.dir, "f.bin")
+        with open(path, "wb") as f:
+            f.write(b"abc")
+        sid, w = self.store.objects.stream_new(U, path=path)
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(5):
+            snap, n, chunks = self.store.objects.stream_chunks(sid)
+            chunks.close()
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+    def test_9_a_recomputation_never_moves_a_version_back(self):
+        o = self.store.objects
+        sub = o.watch_command(U, "page.list", {})
+        sub.next(1)
+        d = next(iter(o.derived.values()))
+        with o.cond:
+            d.n = 10 ** 9
+        computed = d.computed
+        o.invalidate("page")
+        for _ in range(200):
+            if d.computed != computed and not getattr(d, "computing", False):
+                break
+            time.sleep(0.01)
+        self.assertEqual(d.n, 10 ** 9)
+        sub.close()
+
+    def test_10_one_denied_watcher_does_not_poison_a_shared_watch(self):
+        o = self.store.objects
+        s_subs = [o.watch_command(registry.Caller("session", f"s{i}"), "page.list", {}) for i in range(8)]
+        u_sub = o.watch_command(U, "page.list", {})
+        for x in s_subs + [u_sub]:
+            x.next(1)
+        self.assertEqual(len(o.derived), 1)   # caller_independent: one computation for all nine
+        deny = lambda store_, caller, name, resources: "deny" if caller.principal == "session" else "allow"  # noqa: E731
+        with mock.patch.object(self.store.registry, "authorize", deny):
+            o.grants_changed()
+            self.assertEqual(s_subs[0].next(2)["error"]["code"], "denied")
+            m = u_sub.next(0.6)
+            self.assertTrue(m is None or "result" in m, m)   # not the session's denial
+        for x in s_subs + [u_sub]:
+            x.close()
+
+    def test_11_a_closed_stream_keeps_all_it_was_given(self):
+        o = self.store.objects
+        with mock.patch.object(objects, "SEG", 4), mock.patch.object(objects, "OPEN_WINDOW", 8):
+            sid, w = o.stream_new(U, data=b"0123456789abcdefghij")
+            self.assertEqual(o.stream_read(sid)["data"], b"0123456789abcdefghij")
+
+    def test_11_a_failed_write_leaves_nothing_behind(self):
+        o = self.store.objects
+        before = (o.disk, sorted(os.listdir(o.sdir)) if os.path.isdir(o.sdir) else [])
+        with mock.patch.object(os, "write", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(registry.CmdError):
+                o.stream_new(U, data=b"x" * 10)
+        self.assertEqual((o.disk, sorted(os.listdir(o.sdir))), before)
+
+
 class TestObjectTransports(unittest.TestCase):
     """HTTP (/api/watch, /api/stream/ID), the socket (watch), the Python client and the CLI."""
 

@@ -1610,9 +1610,15 @@ HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
   `session.get`'s `now`, left out of the change hash). `Store.publish(name)` invalidates `session`, `session:NAME`
   and `page` (`publish(None)`: everything). A watcher subscribes by calling the command once (so arguments, existence
   and authorization are checked then; a failure refuses the watch); watchers with the same command, resolved
-  arguments and **principal** (caller principal, session, cwd) share one computation, across principals only for a
-  `caller_independent` command. One worker thread recomputes dirty watches, at most every 0.1 s each, outside every
-  lock; a watcher hears only when the value's hash changed, the first message at once, changes it didn't read
+  arguments and **principal** (caller principal and session; not cwd, the caller's own claim) share one computation,
+  across principals only for a `caller_independent` command, which is then recomputed as `grovy` itself (so one
+  watcher's denied grant can't poison the others; each is authorized on its own). A worker hands dirty watches to at
+  most 4 recomputation threads at once, each watch at most every 0.1 s, outside every lock (a slow read command
+  delays only its own watchers); a version never goes back. An invalidation that lands while a watch's first value is
+  being computed marks it dirty (a global invalidation counter), so a quiet session's watch can't stay stale. A watch
+  may not pass `wait` (`stream.get`'s long poll): the watch itself waits. Limits: 512 distinct derived watches, 32
+  live watches per caller other than the user (the phone's are capped per client address); past them,
+  `unavailable`. A watcher hears only when the value's hash changed, the first message at once, changes it didn't read
   coalesced into one, at most one per its chosen `min` interval. Every message re-checks the watcher's authorization;
   `objects.grants_changed()` (for phase 2) wakes every watcher to do so: one no longer allowed gets a last message
   whose reading is `denied`, then the end. A read command without `depends` only recomputes on `publish(None)`.
@@ -1630,9 +1636,20 @@ HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
   streams: past those, `invalid` / `unavailable`, never silent loss. **From a path** (`stream.new {path}`,
   `grovy:path`: made absolute against the caller's cwd and canonical before any grant sees it): served from disk,
   not copied; device, inode, size and mtime are recorded and checked before and during every read, so it is the
-  original bytes or a `conflict` (a download that changes midway is cut short of its Content-Length). Watching a
+  original bytes or a `conflict` (a download that changes midway is cut short of its Content-Length). Recorded:
+  device, inode, size, mtime **and ctime** (mtime can be set back with `utime`, ctime can't); on creation and on
+  every open, `/proc/self/fd/N` must name the resolved path itself, so a symlink swapped in after the grant saw
+  the realpath is refused. A read's file is held by a `Chunks` object whose `close()` releases it even unread. Watching a
   stream gives `{state, size, earliest, name, type, error?}`: follow it by watching, then reading from your offset.
-* **Persistence** (`$STATE/objects/`): closed streams survive until their TTL; an open stream whose writer is
+* **Locks.** `objects.cond` guards only in-memory bookkeeping, because `touch` takes it under `Store.lock` (every
+  page change, and `publish` on every hook event): no file I/O ever happens under it. Decisions are made under it,
+  then appends, meta writes, fsyncs and unlinks happen after, ordered by each stream's own `io` lock (removal waits
+  for an append in flight, and unlinks the known segment range, never by listing the folder) or by `save_lock` for
+  `promises.json`/`cells.json`. Disk bytes are reserved under cond before writing and given back for what wasn't
+  written; a failed `stream.new` leaves no file. A stream's state is set before its first byte, so a closed one
+  never drops the start of what it was given. Cells' and promises' values: 32 MB in all.
+* **Persistence** (`$STATE/objects/`): closed streams survive until their TTL (an open stream's appends refresh it
+  without rewriting its meta; at start it is taken from its last segment's mtime); an open stream whose writer is
   outside (a CLI pipe, a script) stays open and its writer continues; one whose writer was the daemon's own
   (`inside`, a plugin's) is marked failed `interrupted`, its bytes kept. Promises are kept in `promises.json`:
   pending ones are rejected `interrupted` at start (never resurrected); persistent cells in `cells.json`; other
@@ -1656,7 +1673,8 @@ HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
 (`map`/`filter`/`zip`), and the read-only watch for sandboxed pages (needs the user's agreement). Cells and promises
 have no commands yet (no core noun for them), only the Python API. Only `page.new` takes `if_version`: `session.*`
 state is invalidated from `publish()`, outside the lock, so it has no lock-held version yet. Derived watches are
-local only (no `pc:`). The worker is one thread: a slow read command delays the others' recomputation.
+local only (no `pc:`). A recomputation can't be interrupted: a read command that hangs holds one of the 4 threads.
+A file stream's checks are Linux-only (`/proc/self/fd`).
 
 ## Other machines (peers)
 

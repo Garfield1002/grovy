@@ -17,8 +17,11 @@ in this daemon, so an old version never matches anything after a restart. `touch
 Store.lock, in the same critical section as the change it marks: that is what `if_version` compares against
 (`check_version`), so a conditional command is atomic with respect to grovy's state.
 
-Locks: `self.cond` (an RLock's Condition) guards everything here. Store.lock may be held when taking it (touch),
-never the other way round: nothing here calls into Store or a command while holding it.
+Locks. `self.cond` (an RLock's Condition) guards the bookkeeping here, and is only ever held for in-memory work:
+Store.lock may be held when taking it (touch, on every page change and hook event), so **no file I/O happens under
+it**. Decisions are made under it; writes, unlinks and fsyncs after it is released. A stream's own `io` lock orders
+the file work on that stream (appends, its meta file, its removal); `save_lock` orders the promises/cells files.
+Order: Store.lock → stream.io / save_lock → cond. Nothing here calls into Store or a command while holding cond.
 """
 import base64
 import hashlib
@@ -40,7 +43,11 @@ READ_MAX = 1 << 20             # bytes in one stream.get answer
 TTL = 24 * 3600                # default lifetime, after the last activity
 TTL_MAX = 30 * 24 * 3600
 VALUE_MAX = 256 * 1024         # JSON bytes in a cell's or a promise's value
+VALUES_MAX = 32 << 20          # JSON bytes in all cells' and promises' values together
 COUNT_MAX = 10000              # streams, promises, cells: each
+DERIVED_MAX = 512              # distinct derived watches computed at once
+SUBS_PER_CALLER = 32           # live watches one caller (other than the user) may hold; the user's: WATCH_PER_CLIENT
+POOL = 4                       # derived watches recomputed at the same time (a slow one can't starve the rest)
 RECOMPUTE_EVERY = 0.1          # a derived watch is recomputed at most this often (invalidations in between coalesce)
 KINDS = ("$watch", "$stream", "$promise")
 INTERRUPTED = {"code": "failed", "message": "interrupted: grovyd restarted before it finished"}
@@ -80,6 +87,11 @@ def caller_from(d):
     return registry.Caller(str(d.get("principal") or "unknown"), d.get("session"), d.get("cwd"))
 
 
+def _caller_key(c):
+    """Who a watch is for: principal and session. Not cwd: a caller's own claim, and the arguments are resolved."""
+    return json.dumps([c.principal, c.session])
+
+
 def origin(caller, command, resources=()):
     """Who made an object, with what command, on what: re-checked (registry.authorize) on every access."""
     return {"caller": caller_json(caller), "command": command, "resources": [list(r) for r in resources]}
@@ -94,13 +106,23 @@ def _ttl(ttl, default=TTL):
 
 
 def _json_value(v, what):
+    """(a copy of v nobody else holds, its size in bytes of JSON)."""
     try:
-        size = len(json.dumps(v, ensure_ascii=False).encode())
+        text = json.dumps(v, ensure_ascii=False)
     except (TypeError, ValueError):
         raise CmdError("invalid", f"{what}: not a JSON value")
+    size = len(text.encode())
     if size > VALUE_MAX:
         raise CmdError("invalid", f"{what}: too large ({size} bytes of JSON, max {VALUE_MAX})")
-    return json.loads(json.dumps(v))   # a copy nobody else holds
+    return json.loads(text), size
+
+
+def _unlink(paths):
+    for p in paths:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
 
 
 class _Obj:
@@ -113,6 +135,8 @@ class _Obj:
         self.changes = 0     # bumped on every change a watcher should hear about
         self.gone = None     # a CmdError once removed or expired: watchers get it as their last message
         self.subs = set()
+        self.whash = None
+        self.vbytes = 0      # JSON bytes of its value (cells, promises), counted against VALUES_MAX
 
     @property
     def owner(self):
@@ -167,9 +191,10 @@ class Stream(_Obj):
         self.name, self.type = name, ctype
         self.state, self.error = "open", None
         self.size = self.earliest = 0
-        self.path = None       # a path-backed stream: {path, dev, ino, size, mtime_ns}
+        self.path = None       # a path-backed stream: {path, dev, ino, size, mtime_ns, ctime_ns}
         self.inside = False    # its Writer lives in this daemon (a plugin's): it can't outlive a restart
         self.created = self.updated = time.time()
+        self.io = threading.Lock()   # orders this stream's file work: appends, its meta file, its removal
 
     def snapshot(self):
         d = {"state": self.state, "size": self.size, "earliest": self.earliest, "name": self.name, "type": self.type}
@@ -193,8 +218,8 @@ class Derived:
         self.key, self.name, self.args, self.deps = key, name, args, deps
         self.value = self.hash = None
         self.n = self.changes = 0
-        self.dirty, self.computed, self.gone = False, 0.0, None
-        self.subs, self.volatile = set(), []
+        self.dirty, self.computing, self.computed, self.gone = False, False, 0.0, None
+        self.subs, self.volatile, self.independent = set(), [], False
 
     def snapshot(self):
         return self.value
@@ -210,6 +235,7 @@ class Subscription:
         self.seen, self.last, self.grants = None, 0.0, objs.grants_gen
         self.closed = self.final = False
         self.client, self.opened = client, time.monotonic()
+        self.counted = None   # the caller key this watch counts against (SUBS_PER_CALLER)
 
     def next(self, timeout=None):
         """The next message, None if nothing changed within `timeout` seconds, or {"end": True} once it is over
@@ -261,6 +287,12 @@ class Subscription:
     def close(self):
         o = self.objs
         with o.cond:
+            if not self.closed and self.counted is not None:
+                left = o.sub_count.get(self.counted, 1) - 1
+                if left > 0:
+                    o.sub_count[self.counted] = left
+                else:
+                    o.sub_count.pop(self.counted, None)
             self.closed = True
             self.target.subs.discard(self)
             if isinstance(self.target, Derived) and not self.target.subs:
@@ -268,21 +300,56 @@ class Subscription:
             o.cond.notify_all()
 
 
+class Chunks:
+    """A stream's bytes, read lazily (stream_chunks). Iterate it, and close() it either way: that is what releases a
+    file stream's fd, even when it was never iterated."""
+
+    def __init__(self, gen, fd=-1):
+        self._gen, self._fd = gen, fd
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._gen)
+
+    def close(self):
+        self._gen.close()
+        fd, self._fd = self._fd, -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
 class Objects:
     def __init__(self, store, sdir):
         self.store, self.dir = store, sdir
         self.sdir = os.path.join(sdir, "streams")
         self.cond = threading.Condition(threading.RLock())
+        self.save_lock = threading.Lock()   # orders writes of promises.json / cells.json (outside cond)
         self.epoch = secrets.token_hex(4)   # new at every start: a version from before never matches
         self.n = 0
+        self.inval = 0        # bumped by every invalidation: a watch starting sees one it would have missed
         self.keyver = {}      # invalidation key -> n of its last touch (under Store.lock)
         self.derived = {}     # (command, args, principal) -> Derived
         self.by_dep = {}      # invalidation key -> {Derived}
+        self.sub_count = {}   # caller key -> live watches (SUBS_PER_CALLER)
         self.streams, self.promises, self.cells = {}, {}, {}
         self.secrets = {}     # hash of a Writer / Resolver / Cell id -> its object
-        self.disk = 0         # bytes byte streams keep on disk
+        self.disk = 0         # bytes byte streams keep (or have reserved) on disk
+        self.vbytes = 0       # JSON bytes of all cells' and promises' values
+        self.dirty_files = set()   # "promises", "cells": to write, after cond is released
         self.grants_gen = 0
         self.worker = None
+        self.running = 0      # recomputations in flight (at most POOL)
         self._load()
 
     # ------------------------------------------------------------ versions
@@ -302,12 +369,12 @@ class Objects:
 
     def touch(self, *keys):
         """A change to what `keys` name, made under Store.lock: bumps their versions (for if_version) in the same
-        critical section, and invalidates the watches that depend on them."""
+        critical section, and invalidates the watches that depend on them. In memory only: never waits on disk."""
         with self.cond:
             n = self._next()
             for k in keys:
                 self.keyver[k] = n
-        self.invalidate(*keys)
+            self.invalidate(*keys)
 
     def version_of(self, *keys):
         """The version a read under Store.lock reports for what `keys` name (pass it back as if_version)."""
@@ -330,8 +397,9 @@ class Objects:
     # ------------------------------------------------------------ derived watches
     def invalidate(self, *keys):
         """What `keys` name may have changed: recompute the watches depending on them ("*": all of them). Cheap;
-        the recomputation happens on the worker thread, and watchers hear only if the value really changed."""
+        the recomputation happens on worker threads, and watchers hear only if the value really changed."""
         with self.cond:
+            self.inval += 1
             if "*" in keys:
                 targets = list(self.derived.values())
             else:
@@ -346,6 +414,7 @@ class Objects:
         longer allowed gets a last "changed" whose reading is `denied`. Derived values are recomputed too."""
         with self.cond:
             self.grants_gen += 1
+            self.inval += 1
             for d in self.derived.values():
                 d.dirty = True
             self.cond.notify_all()
@@ -370,6 +439,16 @@ class Objects:
         if d != "allow":
             raise CmdError("denied", f"{name}: no longer allowed for {caller.principal}")
 
+    def _count(self, caller, sub):
+        """Under cond: count `sub` against its caller's SUBS_PER_CALLER (the user's are capped per client instead)."""
+        if caller is None or caller.is_user:
+            return
+        k = _caller_key(caller)
+        if self.sub_count.get(k, 0) >= SUBS_PER_CALLER:
+            raise CmdError("unavailable", f"too many watches open ({SUBS_PER_CALLER}): close some first")
+        self.sub_count[k] = self.sub_count.get(k, 0) + 1
+        sub.counted = k
+
     def watch_command(self, caller, name, args, min_interval=0.0, client=None):
         """Watch read command `name` with `args`, as `caller`. Raises CmdError if it can't be called now."""
         reg = self.store.registry
@@ -379,19 +458,32 @@ class Objects:
             raise CmdError("not_found", f"no command {name!r}")
         if not cmd.read:
             raise CmdError("invalid", f"{name} isn't a read command: only those can be watched")
+        if isinstance(args, dict) and args.get("wait"):   # a watch already waits; a recomputation never may
+            raise CmdError("invalid", "wait: not in a watch (the watch itself waits for changes)")
+        if not caller.is_user:
+            with self.cond:
+                if self.sub_count.get(_caller_key(caller), 0) >= SUBS_PER_CALLER:
+                    raise CmdError("unavailable", f"too many watches open ({SUBS_PER_CALLER}): close some first")
         info = {}
         with self.cond:
-            n0 = self._next()
+            n0, gen0 = self._next(), self.inval
         value = {"result": reg.call(self.store, name, args, caller, info=info)}   # raises: nothing to watch
         rargs, resources = info.get("args") or {}, info.get("resources") or []
-        principal = "*" if getattr(cmd, "caller_independent", False) else json.dumps(caller_json(caller), sort_keys=True)
-        key = (name, json.dumps(rargs, sort_keys=True), principal)
+        independent = bool(getattr(cmd, "caller_independent", False))
+        key = (name, json.dumps(rargs, sort_keys=True), "*" if independent else _caller_key(caller))
+        h = _change_hash(value, cmd.volatile)
+
+        def check():
+            if cmd.user_only and not caller.is_user:
+                raise CmdError("denied", f"{name} is yours alone")
+            self._authorize(caller, name, resources)
         with self.cond:
             d = self.derived.get(key)
-            h = _change_hash(value, cmd.volatile)
             if d is None:
+                if len(self.derived) >= DERIVED_MAX:
+                    raise CmdError("unavailable", f"too many different watches ({DERIVED_MAX})")
                 d = self.derived[key] = Derived(key, name, rargs, self._deps(cmd, rargs))
-                d.volatile = cmd.volatile
+                d.volatile, d.independent = cmd.volatile, independent
                 d.value, d.hash, d.n, d.changes, d.computed = value, h, n0, 1, time.monotonic()
                 for k in d.deps:
                     self.by_dep.setdefault(k, set()).add(d)
@@ -399,12 +491,16 @@ class Objects:
                 d.value, d.hash, d.n = value, h, n0
                 d.changes += 1
                 self.cond.notify_all()
-
-            def check():
-                if cmd.user_only and not caller.is_user:
-                    raise CmdError("denied", f"{name} is yours alone")
-                self._authorize(caller, name, resources)
+            if self.inval != gen0:   # something changed while we computed: it may not be in our value
+                d.dirty = True
+                self.cond.notify_all()
             sub = Subscription(self, d, caller, min_interval, check, client)
+            try:
+                self._count(caller, sub)
+            except CmdError:
+                if not d.subs:
+                    self._drop_derived(d)
+                raise
             d.subs.add(sub)
             self._start_worker()
         return sub
@@ -432,48 +528,98 @@ class Objects:
             self.worker.start()
 
     def _work(self):
-        reg = self.store.registry
+        """Hands dirty watches to recomputation threads, at most POOL at once, each watch at most every
+        RECOMPUTE_EVERY: one slow read command delays only its own watchers."""
         while True:
             with self.cond:
                 while True:
-                    now = time.monotonic()
-                    due = [d for d in self.derived.values() if d.dirty and d.subs]
-                    ready = [d for d in due if now - d.computed >= RECOMPUTE_EVERY]
-                    if ready:
-                        break
                     if not self.derived:
                         self.worker = None
                         return
-                    self.cond.wait(min((RECOMPUTE_EVERY - (now - d.computed) for d in due), default=None))
+                    now = time.monotonic()
+                    due = [d for d in self.derived.values() if d.dirty and d.subs and not d.computing]
+                    ready = [d for d in due if now - d.computed >= RECOMPUTE_EVERY]
+                    if ready and self.running < POOL:
+                        break
+                    wait = None if ready or not due else \
+                        min(RECOMPUTE_EVERY - (now - d.computed) for d in due)
+                    self.cond.wait(wait)
                 d = ready[0]
-                d.dirty, d.computed = False, now
+                d.dirty, d.computing, d.computed = False, True, now
+                self.running += 1
                 n0 = self._next()
-                caller = next(iter(d.subs)).caller
-            try:
-                value = {"result": reg.call(self.store, d.name, d.args, caller)}
-            except CmdError as e:
-                value = e.to_json()
-            except Exception as e:   # never the worker's end
-                value = CmdError("failed", f"{d.name}: {type(e).__name__}: {e}").to_json()
-            h = _change_hash(value, d.volatile)
-            with self.cond:
+                # A caller_independent command answers the same for everyone: computed as grovy itself, so no one
+                # watcher's authority decides it for the others (each is authorized on its own, in next()).
+                caller = registry.Caller("grovy") if d.independent else next(iter(d.subs)).caller
+            threading.Thread(target=self._recompute, args=(d, n0, caller), daemon=True,
+                             name="grovy-watch-compute").start()
+
+    def _recompute(self, d, n0, caller):
+        try:
+            value = {"result": self.store.registry.call(self.store, d.name, d.args, caller)}
+        except CmdError as e:
+            value = e.to_json()
+        except Exception as e:   # never the worker's end
+            value = CmdError("failed", f"{d.name}: {type(e).__name__}: {e}").to_json()
+        h = _change_hash(value, d.volatile)
+        with self.cond:
+            d.computing = False
+            self.running -= 1
+            if n0 > d.n:   # never older than what a watcher may already have (watch_command can be newer)
                 if h != d.hash:
                     d.value, d.hash = value, h
                     d.changes += 1
-                    self.cond.notify_all()
-                d.n = n0   # (unchanged value: a fresher version, silently)
+                d.n = n0   # (an unchanged value: a fresher version, silently)
+            self.cond.notify_all()
 
     # ------------------------------------------------------------ handles
+    def _detach(self, o, why):
+        """Under cond: forget `o` (its watchers get `why` as their last message). Returns the file work to do once
+        cond is released: call it then (never under cond)."""
+        o.gone = why
+        for table in (self.streams, self.promises, self.cells):
+            if table.get(o.id) is o:
+                del table[o.id]
+        if o.whash:
+            self.secrets.pop(o.whash, None)
+        self.vbytes -= o.vbytes
+        if isinstance(o, Stream):
+            if not o.path:
+                self.disk -= o.size - o.earliest
+            self.invalidate("stream:" + o.id)
+        elif isinstance(o, Promise):
+            self.dirty_files.add("promises")
+        elif isinstance(o, Cell) and o.persistent:
+            self.dirty_files.add("cells")
+        self.cond.notify_all()
+        return lambda: self._cleanup(o)
+
+    def _cleanup(self, o):
+        if isinstance(o, Stream):
+            with o.io:   # after any append in flight: it can't leave a segment behind
+                with self.cond:
+                    first, last = o.earliest // SEG, (o.size - 1) // SEG if o.size else -1
+                _unlink([os.path.join(self.sdir, o.id + ".json")] +
+                        ([] if o.path else [self._seg_path(o.id, i) for i in range(first, last + 1)]))
+        self._flush()
+
     def _find(self, oid, kinds=(Stream, Promise, Cell)):
+        later = None
         with self.cond:
+            found = None
             for table, cls in ((self.streams, Stream), (self.promises, Promise), (self.cells, Cell)):
                 o = table.get(oid) if cls in kinds and isinstance(oid, str) else None
                 if o is not None and o.expires is not None and o.expires < time.time():
-                    self._remove(o, CmdError("not_found", "expired"))
+                    later = self._detach(o, CmdError("not_found", "expired"))
                     o = None
                 if o is not None:
-                    return o
-        raise CmdError("not_found", "no such handle (it may have expired or been removed)")
+                    found = o
+                    break
+        if later:
+            later()
+        if found is None:
+            raise CmdError("not_found", "no such handle (it may have expired or been removed)")
+        return found
 
     def access(self, oid, kinds=(Stream, Promise, Cell)):
         """The object a read handle names, after checking its origin is still allowed. Raises CmdError."""
@@ -497,18 +643,19 @@ class Objects:
         if isinstance(min_interval, bool) or not isinstance(min_interval, (int, float)) or not 0 <= min_interval <= 3600:
             raise CmdError("invalid", "min: seconds between messages, 0 to 3600")
         if handle is not None:
-            return self.watch_handle(handle, min_interval, client)
+            return self.watch_handle(handle, min_interval, client, caller)
         if not isinstance(cmd, str):
             raise CmdError("invalid", "watch what? a read command (cmd) or a handle")
         if args is not None and not isinstance(args, dict):
             raise CmdError("invalid", "args: one JSON object of named fields")
         return self.watch_command(caller, cmd, args or {}, min_interval, client)
 
-    def watch_handle(self, handle, min_interval=0.0, client=None):
+    def watch_handle(self, handle, min_interval=0.0, client=None, caller=None):
         """Watch a cell, stream or promise by its read handle. The origin is re-checked on every message."""
         o = self.access(handle)
         with self.cond:
-            sub = Subscription(self, o, None, min_interval, lambda: self._check_origin(o), client)
+            sub = Subscription(self, o, caller, min_interval, lambda: self._check_origin(o), client)
+            self._count(caller, sub)
             o.subs.add(sub)
         return sub
 
@@ -518,48 +665,46 @@ class Objects:
         with self.cond:
             return {"version": self.version(o.n), "value": o.snapshot()}
 
-    def _remove(self, o, why):
-        """Under the lock: forget `o` (and its files); its watchers get `why` as their last message."""
-        o.gone = why
-        for table in (self.streams, self.promises, self.cells):
-            if table.get(o.id) is o:
-                del table[o.id]
-        if getattr(o, "whash", None):
-            self.secrets.pop(o.whash, None)
-        if isinstance(o, Stream):
-            if not o.path:
-                self.disk -= o.size - o.earliest
-            for f in self._stream_files(o.id):
-                try:
-                    os.unlink(f)
-                except OSError:
-                    pass
-        elif isinstance(o, Promise):
-            self._save_promises()
-        elif isinstance(o, Cell) and o.persistent:
-            self._save_cells()
-        if isinstance(o, Stream):
-            self.invalidate("stream:" + o.id)
-        self.cond.notify_all()
-
     def revoke(self, handle):
         """Remove an object now (the caretaker's switch): every copy of its handle stops working."""
         o = self._find(handle_id(handle))
         with self.cond:
-            self._remove(o, CmdError("not_found", "removed"))
+            later = self._detach(o, CmdError("not_found", "removed")) if o.gone is None else None
+        if later:
+            later()
 
     def sweep(self):
-        """Drop what has outlived its TTL (the daemon's loop calls this)."""
+        """Drop what has outlived its TTL (the daemon's loop calls this). Decided under cond, files removed after."""
         t = time.time()
         with self.cond:
-            for table in (self.streams, self.promises, self.cells):
-                for o in [o for o in table.values() if o.expires is not None and o.expires < t]:
-                    self._remove(o, CmdError("not_found", "expired"))
+            later = [self._detach(o, CmdError("not_found", "expired"))
+                     for table in (self.streams, self.promises, self.cells)
+                     for o in [o for o in table.values() if o.expires is not None and o.expires < t]]
+        for f in later:
+            f()
+        self._flush()
 
-    # ------------------------------------------------------------ cells
+    # ------------------------------------------------------------ cells and promises
+    def _flush(self):
+        """Write promises.json / cells.json if they changed: the metas taken under cond, written (and fsynced)
+        outside it, in order (save_lock)."""
+        with self.save_lock:
+            with self.cond:
+                todo, self.dirty_files = self.dirty_files, set()
+                promises = [p.meta() for p in self.promises.values()] if "promises" in todo else None
+                cells = [c.meta() for c in self.cells.values() if c.persistent] if "cells" in todo else None
+            if promises is not None:
+                core.atomic_write_json(os.path.join(self.dir, "promises.json"), promises)
+            if cells is not None:
+                core.atomic_write_json(os.path.join(self.dir, "cells.json"), cells)
+
+    def _values_room(self, extra):
+        if self.vbytes + extra > VALUES_MAX:
+            raise CmdError("unavailable", f"cells and promises hold too much ({VALUES_MAX >> 20} MB of values)")
+
     def cell_new(self, caller, command, value, resources=(), persistent=False, ttl=None):
         """A cell: (its read handle id, the Cell id that sets it). Persistent cells survive a restart."""
-        value = _json_value(value, "value")
+        value, size = _json_value(value, "value")
         c = Cell(secrets.token_hex(16), origin(caller, command, resources), None if persistent and ttl is None
                  else _ttl(ttl), value, bool(persistent))
         w = secrets.token_hex(16)
@@ -567,28 +712,35 @@ class Objects:
         with self.cond:
             if len(self.cells) >= COUNT_MAX:
                 raise CmdError("unavailable", f"too many cells ({COUNT_MAX})")
+            self._values_room(size)
+            c.vbytes = size
+            self.vbytes += size
             c.n, c.changes = self._next(), 1
             self.cells[c.id], self.secrets[c.whash] = c, c
             if c.persistent:
-                self._save_cells()
+                self.dirty_files.add("cells")
+        self._flush()
         return c.id, w
 
     def cell_set(self, cell, value):
         """Set a cell (by its Cell id). Watchers hear only if the value changed. Returns its version."""
-        value = _json_value(value, "value")
+        value, size = _json_value(value, "value")
         c = self._by_secret(cell, Cell, "cell")
         self._check_origin(c)
         h = _hash(value)
         with self.cond:
             c.refresh()
             if h != c.hash:
-                c.value, c.hash = value, h
+                self._values_room(size - c.vbytes)
+                self.vbytes += size - c.vbytes
+                c.value, c.hash, c.vbytes = value, h, size
                 self._bump(c)
                 if c.persistent:
-                    self._save_cells()
-            return self.version(c.n)
+                    self.dirty_files.add("cells")
+            v = self.version(c.n)
+        self._flush()
+        return v
 
-    # ------------------------------------------------------------ promises
     def promise_new(self, caller, command, resources=(), ttl=None):
         """A promise: (its read handle id, the Resolver id that settles it)."""
         p = Promise(secrets.token_hex(16), origin(caller, command, resources), _ttl(ttl))
@@ -599,40 +751,41 @@ class Objects:
                 raise CmdError("unavailable", f"too many promises ({COUNT_MAX})")
             p.n, p.changes = self._next(), 1
             self.promises[p.id], self.secrets[p.whash] = p, p
-            self._save_promises()
+            self.dirty_files.add("promises")
+        self._flush()
         return p.id, r
 
     def promise_settle(self, resolver, value=None, error=None):
         """Resolve (value) or reject (error: {"code", "message"}) once. A second time is a conflict."""
         p = self._by_secret(resolver, Promise, "resolver")
         self._check_origin(p)
+        size = 0
         if error is not None:
             if not isinstance(error, dict) or error.get("code") not in registry.ERRORS:
                 raise CmdError("invalid", "error: {code, message}, code one of " + ", ".join(registry.ERRORS))
             error = {"code": error["code"], "message": str(error.get("message") or "")[:2000]}
         else:
-            value = _json_value(value, "value")
+            value, size = _json_value(value, "value")
         with self.cond:
             if p.state != "pending":
                 raise CmdError("conflict", f"already {p.state}", p.snapshot())
+            self._values_room(size)
+            p.vbytes = size
+            self.vbytes += size
             p.state, p.value, p.error = ("rejected", None, error) if error is not None else ("resolved", value, None)
             self._bump(p)
             p.refresh()
-            self._save_promises()
-            return p.snapshot()
-
-    def _save_promises(self):
-        core.atomic_write_json(os.path.join(self.dir, "promises.json"), [p.meta() for p in self.promises.values()])
-
-    def _save_cells(self):
-        core.atomic_write_json(os.path.join(self.dir, "cells.json"),
-                               [c.meta() for c in self.cells.values() if c.persistent])
+            self.dirty_files.add("promises")
+            snap = p.snapshot()
+        self._flush()
+        return snap
 
     # ------------------------------------------------------------ streams
     def _seg_path(self, sid, i):
         return os.path.join(self.sdir, f"{sid}.{i:06d}")
 
     def _stream_files(self, sid):
+        """Every file of stream `sid` on disk (for tests and the start-up scan; never per removal)."""
         try:
             names = os.listdir(self.sdir)
         except OSError:
@@ -640,7 +793,64 @@ class Objects:
         return [os.path.join(self.sdir, n) for n in names if n.split(".")[0] == sid]
 
     def _save_stream(self, s):
-        core.atomic_write_json(os.path.join(self.sdir, s.id + ".json"), s.meta())
+        """Write `s`'s meta file: call with s.io held, never cond (taken here only to copy the meta)."""
+        with self.cond:
+            m = s.meta()
+            if s.gone is not None:
+                return
+        core.atomic_write_json(os.path.join(self.sdir, s.id + ".json"), m)
+
+    def _write(self, s, start, data):
+        """Write `data` at offset `start` of byte stream `s` (s.io held, cond not). Returns the bytes written;
+        raises CmdError (with how many in .data["written"]) when the disk refuses."""
+        view, off, done = memoryview(data), start, 0
+        while view:
+            i, o = divmod(off, SEG)
+            chunk = view[:SEG - o]
+            try:
+                fd = os.open(self._seg_path(s.id, i), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    while chunk:
+                        k = os.write(fd, chunk)
+                        off, done, chunk, view = off + k, done + k, chunk[k:], view[k:]
+                finally:
+                    os.close(fd)
+            except OSError as e:
+                raise CmdError("failed", f"writing the stream failed: {e.strerror or e}", {"written": done})
+        return done
+
+    def _verified_open(self, p):
+        """An fd on path stream `p`'s file if it is still that file (same path once opened: no symlink swapped in,
+        same device, inode, size, mtime and ctime), else a conflict. The caller closes it."""
+        changed = CmdError("conflict", f"{p['path']} has changed since the stream was made (a file stream is its "
+                                       "original bytes or nothing)", {"path": p["path"]})
+        try:
+            fd = os.open(p["path"], os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            raise changed
+        if not (self._same(fd, p) and self._opened_as(fd, p["path"])):
+            os.close(fd)
+            raise changed
+        return fd, changed
+
+    @staticmethod
+    def _opened_as(fd, path):
+        """Whether fd is the file at `path` itself, reached without a symlink swapped in along the way."""
+        try:
+            return os.readlink(f"/proc/self/fd/{fd}") == path
+        except OSError:
+            return False
+
+    @staticmethod
+    def _same(fd, p):
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return False
+        # ctime too: mtime can be set back by anyone who can write the file (utime); ctime can't
+        return stat.S_ISREG(st.st_mode) and "ctime_ns" in p and \
+            (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) == \
+            (p["dev"], p["ino"], p["size"], p["mtime_ns"], p["ctime_ns"])
 
     def stream_new(self, caller, command="stream.new", resources=(), name=None, ctype=None, data=b"", open_=False,
                    path=None, ttl=None, inside=False):
@@ -653,6 +863,7 @@ class Objects:
         s.inside = bool(inside)
         w = secrets.token_hex(16)
         s.whash = _secret(w)
+        data = b"" if path is not None else data
         if path is not None:
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)   # a fifo must not block us
@@ -660,134 +871,136 @@ class Objects:
                 raise CmdError("not_found", f"{path}: {e.strerror or e}")
             try:
                 st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise CmdError("invalid", f"{path}: not a regular file")
+                if not self._opened_as(fd, path):   # what the grant saw (its realpath) is what we opened
+                    raise CmdError("invalid", f"{path}: changed while being opened (a symlink?)")
             finally:
                 os.close(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise CmdError("invalid", f"{path}: not a regular file")
-            s.path = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
-            s.size, s.state = st.st_size, "closed"
+            s.path = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
+                      "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
+            s.size = st.st_size
         elif not isinstance(data, (bytes, bytearray)):
             raise CmdError("invalid", "data: bytes")
+        # Its state before any byte is written: a closed stream never drops the start of what it was given.
+        s.state = "open" if open_ and path is None else "closed"
+        data = bytes(data)
         with self.cond:
             if len(self.streams) >= COUNT_MAX:
                 raise CmdError("unavailable", f"too many streams ({COUNT_MAX}): remove some, or wait for them to expire")
+            self._disk_room(s, len(data))
+            self.disk += len(data)   # reserved now, written below (outside cond)
+        try:
             os.makedirs(self.sdir, mode=0o700, exist_ok=True)
-            if data:
-                self._append(s, bytes(data))
-            if path is None and not open_:
-                s.state = "closed"
+            with s.io:
+                if data:
+                    s.size = self._write(s, 0, data)
+                    self._drop_window(s)
+                core.atomic_write_json(os.path.join(self.sdir, s.id + ".json"), s.meta())
+        except (CmdError, OSError) as e:   # nothing of it may stay: not its bytes, nor their count
+            with self.cond:
+                self.disk -= len(data)
+            _unlink(self._stream_files(s.id))
+            raise e if isinstance(e, CmdError) else CmdError("failed", f"writing the stream failed: {e.strerror or e}")
+        with self.cond:
             s.n, s.changes = self._next(), 1
-            self._save_stream(s)
             self.streams[s.id], self.secrets[s.whash] = s, s
         return s.id, w
 
-    def _append(self, s, data):
-        """Under the lock: write `data` at the end of byte stream `s`; drop what falls out of an open one's window."""
-        if s.size + len(data) > STREAM_MAX:
+    def _disk_room(self, s, n):
+        """Under cond: whether `n` more bytes fit in stream `s` and on the disk budget."""
+        if s.size + n > STREAM_MAX:
             raise CmdError("invalid", f"stream too large (max {STREAM_MAX >> 20} MB)", {"size": s.size})
-        if self.disk + len(data) > DISK_MAX:
+        if self.disk + n > DISK_MAX:
             raise CmdError("unavailable", f"grovy's stream storage is full ({DISK_MAX >> 30} GB): remove streams "
                                           "you're done with, or wait for them to expire")
-        view = memoryview(data)
-        while view:
-            i, off = divmod(s.size, SEG)
-            chunk = view[:SEG - off]
-            fd = os.open(self._seg_path(s.id, i), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
-                while chunk:
-                    k = os.write(fd, chunk)
-                    s.size += k
-                    self.disk += k
-                    chunk, view = chunk[k:], view[k:]
-            except OSError as e:
-                raise CmdError("failed", f"writing the stream failed: {e.strerror or e}", {"size": s.size})
-            finally:
-                os.close(fd)
-        dropped = False
-        while s.state == "open" and s.size - (s.earliest + SEG) >= OPEN_WINDOW:
-            try:
-                os.unlink(self._seg_path(s.id, s.earliest // SEG))
-            except OSError:
-                pass
-            s.earliest += SEG
-            self.disk -= SEG
-            dropped = True
-        if dropped:
-            self._save_stream(s)
+
+    def _drop_window(self, s):
+        """s.io held: drop whole segments an open stream no longer keeps. Returns whether any were dropped."""
+        with self.cond:
+            drop = []
+            while s.state == "open" and s.size - (s.earliest + SEG) >= OPEN_WINDOW:
+                drop.append(self._seg_path(s.id, s.earliest // SEG))
+                s.earliest += SEG
+                self.disk -= SEG
+        _unlink(drop)
+        return bool(drop)
 
     def stream_send(self, writer, data, at=None):
         """Append `data` (bytes) with the stream's Writer. `at`: the offset you think it ends at (a reconnecting
         writer resuming): a mismatch is a conflict whose data says the real size."""
         s = self._by_secret(writer, Stream, "writer")
         self._check_origin(s)
-        with self.cond:
-            if s.state != "open":
-                raise CmdError("conflict", f"the stream is {s.state}", s.snapshot())
-            if at is not None and at != s.size:
-                raise CmdError("conflict", f"the stream is at {s.size}, not {at}", {"size": s.size})
-            if data:
-                try:
-                    self._append(s, bytes(data))
-                finally:
-                    s.updated = time.time()
-                    s.refresh()
-                    self._bump(s)
-            return {"size": s.size}
+        data = bytes(data or b"")
+        with s.io:   # one append at a time on this stream; other streams and Store never wait for it
+            with self.cond:
+                if s.gone is not None:
+                    raise s.gone
+                if s.state != "open":
+                    raise CmdError("conflict", f"the stream is {s.state}", s.snapshot())
+                if at is not None and at != s.size:
+                    raise CmdError("conflict", f"the stream is at {s.size}, not {at}", {"size": s.size})
+                if not data:
+                    return {"size": s.size}
+                self._disk_room(s, len(data))
+                self.disk += len(data)
+                start = s.size
+            err, written = None, 0
+            try:
+                written = self._write(s, start, data)
+            except CmdError as e:
+                err, written = e, e.data["written"]
+            with self.cond:
+                self.disk -= len(data) - written   # what wasn't written isn't kept
+                if s.gone is not None:   # removed meanwhile: _detach counted only what it saw
+                    self.disk -= written
+                s.size = start + written   # (what is on disk, also for the removal waiting on s.io)
+                s.updated = time.time()
+                s.refresh()
+                self._bump(s)
+                size = s.size
+            if self._drop_window(s):
+                self._save_stream(s)
+        if err:
+            raise CmdError(err.code, err.message, {"size": size})
+        return {"size": size}
 
     def stream_finish(self, writer, error=None):
         """End the stream: closed, or failed with `error` (text) when the producer failed."""
         s = self._by_secret(writer, Stream, "writer")
         self._check_origin(s)
-        with self.cond:
-            if s.state != "open":
-                raise CmdError("conflict", f"the stream is already {s.state}", s.snapshot())
-            if error:
-                s.state, s.error = "failed", {"code": "failed", "message": str(error)[:2000]}
-            else:
-                s.state = "closed"
-            s.updated = time.time()
-            s.refresh()
-            self._bump(s)
+        with s.io:
+            with self.cond:
+                if s.state != "open":
+                    raise CmdError("conflict", f"the stream is already {s.state}", s.snapshot())
+                if error:
+                    s.state, s.error = "failed", {"code": "failed", "message": str(error)[:2000]}
+                else:
+                    s.state = "closed"
+                s.updated = time.time()
+                s.refresh()
+                self._bump(s)
+                snap = s.snapshot()
             self._save_stream(s)
-            return s.snapshot()
+        return snap
 
     def stream_remove(self, writer):
         s = self._by_secret(writer, Stream, "writer")
         with self.cond:
-            self._remove(s, CmdError("not_found", "the stream was removed"))
+            later = self._detach(s, CmdError("not_found", "the stream was removed")) if s.gone is None else None
+        if later:
+            later()
 
     def _gone(self, s, earliest):
         return CmdError("gone", f"bytes before offset {earliest} are no longer kept (an open stream keeps its last "
                                 f"{OPEN_WINDOW >> 20} MB): read from {earliest}", {"earliest": earliest})
 
-    def _path_fd(self, p):
-        """An open fd on a path stream's file, if it still holds the original bytes; else a conflict."""
-        changed = CmdError("conflict", f"{p['path']} has changed since the stream was made (a file stream is its "
-                                       "original bytes or nothing)", {"path": p["path"]})
-        try:
-            fd = os.open(p["path"], os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
-            raise changed
-        if not self._same(fd, p):
-            os.close(fd)
-            raise changed
-        return fd, changed
-
-    @staticmethod
-    def _same(fd, p):
-        try:
-            st = os.fstat(fd)
-        except OSError:
-            return False
-        return stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) == \
-            (p["dev"], p["ino"], p["size"], p["mtime_ns"])
-
     def stream_chunks(self, sid, start=0, length=None, wait=0.0):
-        """Read stream `sid` from offset `start`: (state, a generator of byte chunks for up to `length` bytes of
-        what is there now). `wait`: seconds to wait for more when an open stream has nothing past `start` yet.
+        """Read stream `sid` from offset `start`: (state, length, Chunks: the bytes, lazily, up to `length` of what
+        is there now). `wait`: seconds to wait for more when an open stream has nothing past `start` yet.
         Raises CmdError: not_found, denied (origin), gone (before what is kept), conflict (a changed file), invalid.
-        The generator raises CmdError too, if the bytes go away or change while being read: stop there, the
-        reader must never take what it got as the whole."""
+        Iterating raises CmdError too, if the bytes go away or change while being read: stop there, the reader must
+        never take what it got as the whole. Always close() the Chunks."""
         s = self.access(sid, (Stream,))
         if isinstance(start, bool) or not isinstance(start, int) or start < 0:
             raise CmdError("invalid", "from: an offset, 0 or more")
@@ -808,50 +1021,49 @@ class Objects:
             raise CmdError("invalid", f"from: past the end (the stream holds {size} bytes)", {"size": size})
         n = size - start if length is None else max(0, min(length, size - start))
         if path:
-            fd, changed = self._path_fd(path)
+            fd, changed = self._verified_open(path)
 
-            def gen():
-                try:
-                    off, left = start, n
-                    while left > 0:
-                        b = os.pread(fd, min(left, 1 << 16), off)
-                        if not b or not self._same(fd, path):
-                            raise changed
-                        yield b
-                        off, left = off + len(b), left - len(b)
-                    if not self._same(fd, path):
-                        raise changed
-                finally:
-                    os.close(fd)
-        else:
             def gen():
                 off, left = start, n
                 while left > 0:
-                    i, o = divmod(off, SEG)
-                    try:
-                        with open(self._seg_path(s.id, i), "rb") as f:
-                            f.seek(o)
-                            b = f.read(min(left, SEG - o, 1 << 16))
-                    except OSError:
-                        b = b""
-                    if not b:   # dropped from the window (or removed) while we read
-                        with self.cond:
-                            if s.gone is not None:
-                                raise s.gone
-                            raise self._gone(s, s.earliest)
+                    b = os.pread(fd, min(left, 1 << 16), off)
+                    if not b or not self._same(fd, path):
+                        raise changed
                     yield b
                     off, left = off + len(b), left - len(b)
-        return snap, n, gen()
+                if not self._same(fd, path):
+                    raise changed
+            return snap, n, Chunks(gen(), fd)
+
+        def gen():
+            off, left = start, n
+            while left > 0:
+                i, o = divmod(off, SEG)
+                try:
+                    with open(self._seg_path(s.id, i), "rb") as f:
+                        f.seek(o)
+                        b = f.read(min(left, SEG - o, 1 << 16))
+                except OSError:
+                    b = b""
+                if not b:   # dropped from the window (or removed) while we read
+                    with self.cond:
+                        if s.gone is not None:
+                            raise s.gone
+                        raise self._gone(s, s.earliest)
+                yield b
+                off, left = off + len(b), left - len(b)
+        return snap, n, Chunks(gen())
 
     def stream_read(self, sid, start=0, length=READ_MAX, wait=0.0):
         """stream_chunks, gathered: {"data": bytes, "from", "next", "eof", and the stream's state}."""
         length = max(0, min(int(length), READ_MAX))
         snap, n, chunks = self.stream_chunks(sid, start, length, wait)
-        data = b"".join(chunks)
+        with chunks:
+            data = b"".join(chunks)
         return dict(snap, data=data, next=start + len(data), eof=snap["state"] != "open" and start + len(data) >= snap["size"],
                     **{"from": start})
 
-    # ------------------------------------------------------------ persistence
+    # ------------------------------------------------------------ persistence (at start, before anyone else)
     def _load(self):
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         t = time.time()
@@ -860,7 +1072,8 @@ class Objects:
                 p = Promise(m["id"], m["origin"], m.get("ttl"))
                 p.expires, p.whash = m.get("expires"), m["whash"]
                 p.state, p.value, p.error = m["state"], m.get("value"), m.get("error")
-            except (KeyError, TypeError):
+                p.vbytes = len(json.dumps(p.value, ensure_ascii=False).encode()) if p.value is not None else 0
+            except (KeyError, TypeError, ValueError):
                 continue
             if not core.ID_RE.fullmatch(str(p.id)) or (p.expires is not None and p.expires < t):
                 continue
@@ -869,23 +1082,33 @@ class Objects:
             p.n, p.changes = self._next(), 1
             self.promises[p.id] = p
             self.secrets[p.whash] = p
+            self.vbytes += p.vbytes
         for m in self._read_list("cells.json"):
             try:
                 c = Cell(m["id"], m["origin"], m.get("ttl"), m.get("value"), True)
                 c.expires, c.whash = m.get("expires"), m["whash"]
-            except (KeyError, TypeError):
+                c.vbytes = len(json.dumps(c.value, ensure_ascii=False).encode())
+            except (KeyError, TypeError, ValueError):
                 continue
             if core.ID_RE.fullmatch(str(c.id)) and (c.expires is None or c.expires >= t):
                 c.n, c.changes = self._next(), 1
                 self.cells[c.id] = c
                 self.secrets[c.whash] = c
+                self.vbytes += c.vbytes
         try:
             names = os.listdir(self.sdir)
         except OSError:
             names = []
-        metas = {n[:-5] for n in names if n.endswith(".json") and core.ID_RE.fullmatch(n[:-5])}
-        for sid in metas:
-            m = core.read_json(os.path.join(self.sdir, sid + ".json"), None)
+        segs = {}
+        for n in names:
+            sid, _, rest = n.partition(".")
+            if rest.isdigit():
+                segs.setdefault(sid, []).append(int(rest))
+        for n in names:
+            sid = n[:-5]
+            if not (n.endswith(".json") and core.ID_RE.fullmatch(sid)):
+                continue
+            m = core.read_json(os.path.join(self.sdir, n), None)
             try:
                 s = Stream(sid, m["origin"], m.get("ttl"), m["name"], m["type"])
                 s.expires, s.whash, s.state, s.error = m.get("expires"), m["whash"], m["state"], m.get("error")
@@ -893,39 +1116,36 @@ class Objects:
                 s.created, s.updated = m.get("created") or t, m.get("updated") or t
             except (KeyError, TypeError, ValueError):
                 s = None
-            if s is None or (s.expires is not None and s.expires < t):
-                for f in self._stream_files(sid):
+            mine = sorted(segs.get(sid, []))
+            if s is not None and not s.path:
+                s.size = s.earliest
+                if mine:   # what is on disk is what was written (a torn last append included)
                     try:
-                        os.unlink(f)
+                        last = self._seg_path(sid, mine[-1])
+                        s.size = mine[-1] * SEG + os.path.getsize(last)
+                        if s.ttl is not None:   # appends refresh its TTL without rewriting the meta: their time
+                            s.expires = max(s.expires or 0, os.path.getmtime(last) + s.ttl)   # is the last segment's
                     except OSError:
                         pass
+            if s is None or (s.expires is not None and s.expires < t):
+                _unlink([os.path.join(self.sdir, n)] + [self._seg_path(sid, i) for i in mine])
                 continue
             if s.path:
                 s.size = int(s.path.get("size") or 0)
-            else:   # what is on disk is what was written (a torn last append included)
-                segs = sorted(int(n.split(".")[1]) for n in names if n.startswith(sid + ".")
-                              and n.split(".")[1].isdigit())
-                s.size = s.earliest
-                if segs:
-                    try:
-                        s.size = segs[-1] * SEG + os.path.getsize(self._seg_path(sid, segs[-1]))
-                    except OSError:
-                        pass
+            else:
                 self.disk += s.size - s.earliest
             if s.state == "open" and s.inside:   # its Writer was the old daemon: readers keep what was written
                 s.state, s.error = "failed", dict(INTERRUPTED)
-                self._save_stream(s)
+                core.atomic_write_json(os.path.join(self.sdir, n), s.meta())
             s.n, s.changes = self._next(), 1
             self.streams[sid] = s
             self.secrets[s.whash] = s
         for n in names:   # segments without a stream (a crash between unlinks)
             if n.split(".")[0] not in self.streams and not n.endswith(".json"):
-                try:
-                    os.unlink(os.path.join(self.sdir, n))
-                except OSError:
-                    pass
+                _unlink([os.path.join(self.sdir, n)])
         if self.promises:
-            self._save_promises()
+            self.dirty_files.add("promises")
+            self._flush()
 
     def _read_list(self, name):
         got = core.read_json(os.path.join(self.dir, name), [])
