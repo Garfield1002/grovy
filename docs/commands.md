@@ -5,7 +5,10 @@ Status: **design agreed** (grill of 2026-12-08); **phases 1, 2, 3, 4, 5, 6a and 
 which lives on its own branch; the live-card migration still to do; `grovy.download` stays on its own path (see "Plugin
 commands"). 6b: function arguments (`where`), derived watches with map/filter/zip/every, grant conditions,
 notifications as records, rules, consent bound to versions; decided there: a rule never runs a user-only command even
-when you made it, and Callables are `{cmd, args}` records, not twig values). Phase 7 remains.
+when you made it, and Callables are `{cmd, args}` records, not twig values). Phase 7c is in (`DESIGN.md` → "The rest
+(phase 7c)": the older routes' actions as commands, the older CLI verbs through them, the plugins' interactive forms;
+`session.cancel` is Interrupt, `issue.set {rebase}` the rebase; live cards still on their path); the rest of phase 7
+(peer forwarding, the SessionStart hint, the widget registry, `grovy mcp`) is on its own branches.
 Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
@@ -501,7 +504,9 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    keep the routes for other machines' sessions until commands are forwarded, phase 7.)*
 6. **twig and rules**: parser, core, both evaluators, conformance suite, derived watches, rules.
 7. **The rest**: remaining core routes (incl. `permission.answer` behind phase 2), peer forwarding, the generated
-   SessionStart hint, the widget registry, optional `grovy mcp`.
+   SessionStart hint, the widget registry, optional `grovy mcp`. *(7c done: the routes' actions as commands, user-only
+   where they are a consent of yours; `grovy new/kill/resume/rename/forget` through them, directly only with grovyd
+   down; the plugins' `grovy.interactive` forms.)*
 
 Later: delegation, the TUI, peer → hub calls, stream merge, twig in grants beyond simple conditions.
 
