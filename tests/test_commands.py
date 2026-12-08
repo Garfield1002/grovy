@@ -788,7 +788,7 @@ class TestPageCall(unittest.TestCase):
         self.assertIn('api("/api/cmd/" + encodeURIComponent(name)', html)
         with open(os.path.join(ROOT, "examples", "custom.js")) as f:
             doc = f.read()
-        self.assertIn("grovy.call(name, args?)", doc)
+        self.assertIn("grovy.call(name, args?, {machine}?)", doc)
         for api in ("define(name, run, opts)", "interactive(name, fn)"):   # phase 4, documented beside call
             self.assertIn(api, html)
         self.assertIn("grovy.define(name, run, {doc, label, args})", doc)
