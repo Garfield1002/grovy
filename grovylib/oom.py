@@ -16,15 +16,27 @@ def proc_scope(pid):
     return m.group(1) if m else None
 
 
+def with_children(pid):
+    """`pid` and its direct children, as strings. An SDK session's pane runs the runner, and claude is its child
+    (already running when the guard looks): both have to move."""
+    try:
+        with open(f"/proc/{int(pid)}/task/{int(pid)}/children") as f:
+            kids = [k for k in f.read().split() if k.isdigit()]
+    except (OSError, ValueError):
+        kids = []
+    return [str(int(pid))] + kids
+
+
 def oom_protect(name, pid):
     """Move a running Claude into a new scope that systemd-oomd only picks when nothing else is left (the D-Bus call
     `systemd-run --scope` makes; ManagedOOMPreference only takes effect when given at creation). Commands it starts
     from then on are in that scope too. Returns the unit name, or None."""
     unit = f"grovy-{name}-{int(pid)}.scope"
+    pids = with_children(pid)
     try:
         r = subprocess.run(["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail",
-                            "4", "PIDs", "au", "1", str(int(pid)), "ManagedOOMPreference", "s", "avoid",
+                            "4", "PIDs", "au", str(len(pids)), *pids, "ManagedOOMPreference", "s", "avoid",
                             "CollectMode", "s", "inactive-or-failed",
                             "Description", "s", f"grovy session {name} (Claude Code)", "0"],
                            capture_output=True, text=True, timeout=5)

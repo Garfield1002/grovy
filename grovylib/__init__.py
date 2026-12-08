@@ -17,7 +17,10 @@ Claude sessions (used by the CLI and the daemon):
   tmuxctl.py     tmux, and typing into Claude safely
   projects.py    Claude's own files: trusted folders, past conversations
   oom.py         keeping sessions out of the out-of-memory killer's way
-  hook.py        the hook adapter Claude Code runs for every event (`grovy hook NAME`, `grovy statusline NAME`)
+  hook.py        the hook adapter Claude Code runs for every event (`grovy hook NAME`, `grovy statusline NAME`);
+                 `handle` is the logic, shared with the SDK runner
+  sdkrun.py      SDK sessions: `grovy sdk-run NAME` drives headless claude over its stream protocol; `command` is how
+                 the daemon talks to a runner
 
 Command line:
   cli.py         the `grovy` subcommands

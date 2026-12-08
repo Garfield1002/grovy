@@ -49,8 +49,15 @@ def registry_readable():
         return False
 
 
-def start_session(name, cwd, extra_args=()):
-    """Create the tmux session running claude. Returns pane id. Never touches other sessions."""
+def kind_of(entry):
+    """"tui" (Claude Code's terminal UI in tmux) or "sdk" (the headless runner, grovylib/sdkrun.py) of a registry
+    entry; entries from before there were two kinds have no key and are "tui"."""
+    return "sdk" if isinstance(entry, dict) and entry.get("kind") == "sdk" else "tui"
+
+
+def start_session(name, cwd, extra_args=(), kind="tui"):
+    """Create the tmux session running claude (kind "tui") or its SDK runner (kind "sdk": `grovy sdk-run`, which
+    starts claude headless and drives it over its stream protocol). Returns pane id. Never touches other sessions."""
     if not core.valid_name(name):
         raise ValueError(f"invalid session name {name!r} (use letters, digits, - and _, max 32)")
     cwd = os.path.realpath(os.path.expanduser(cwd))
@@ -63,10 +70,15 @@ def start_session(name, cwd, extra_args=()):
         raise ValueError(f"{name!r} is the old name of {canonical_name(reg, name)!r}; pick another name")
     if not shutil.which(claude.claude_cmd()):
         raise ValueError(f"{claude.claude_cmd()!r} not found on PATH (set GROVY_CLAUDE)")
-    settings = claude.hook_settings(name)
+    if kind not in ("tui", "sdk"):
+        raise ValueError(f"unknown session kind {kind!r}")
+    settings = claude.hook_settings(name, kind=kind)
     # The ⚙ → Model default is added here, not remembered in the registry's args: a resume or Update then starts with
     # whatever it is at that moment. A session's own --model (picked in New session) is remembered and wins.
-    argv = [claude.claude_cmd(), "--settings", settings, *claude.model_args(extra_args), *extra_args]
+    if kind == "sdk":   # the runner builds claude's command line itself (and the same --model rule); see sdkrun.claude_argv
+        argv = [*claude.grovy_cmd(), "sdk-run", name, "--", *extra_args]
+    else:
+        argv = [claude.claude_cmd(), "--settings", settings, *claude.model_args(extra_args), *extra_args]
     # Multiple trailing args => tmux execs them directly, no shell, so paths/names are never interpolated.
     r = tmuxctl.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxctl.tmux_name(name), "-c", cwd,
                      "-x", "200", "-y", "50", "-e", f"GROVY_SESSION={name}",
@@ -97,7 +109,8 @@ def start_session(name, cwd, extra_args=()):
         args = [a for a in args if a != "--fork-session"]
         reg[name] = {"name": name, "cwd": cwd, "created": prev.get("created", time.time()),
                      "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
-                     "config": claude.session_fingerprint(name),
+                     "config": claude.session_fingerprint(name, kind),
+                     **({"kind": "sdk"} if kind == "sdk" else {}),
                      "args": args if args or "args" not in prev else prev["args"]}
     client.notify_daemon({"type": "refresh"})
     return pane
@@ -110,11 +123,13 @@ def transcript_exists(sid):
     return bool(glob.glob(os.path.join(base, "projects", "*", glob.escape(sid) + ".jsonl")))
 
 
-def check_started(name, cwd, extra_args, wait=2.0):
+def check_started(name, cwd, extra_args, wait=2.0, kind="tui"):
     """claude errors (bad flag, unknown conversation...) kill the tmux session and its message with it."""
     time.sleep(wait)
     if not tmuxctl.tmux_alive(name):
         cmd = " ".join(claude._shquote(a) for a in [claude.claude_cmd(), *claude.model_args(extra_args), *extra_args])
+        if kind == "sdk":   # the runner prints claude's own error to the pane, which is gone: run it again by hand
+            cmd = " ".join(claude._shquote(a) for a in claude.grovy_cmd() + ["sdk-run", name, "--", *extra_args])
         raise RuntimeError(f"claude exited immediately; to see why run: cd {claude._shquote(cwd)} && {cmd}")
 
 
@@ -154,13 +169,19 @@ def rename_session(old, new):
             tmuxctl.tmux("rename-session", "-t", "=" + tmuxctl.tmux_name(old), tmuxctl.tmux_name(new))
             tmuxctl.tmux("set-option", "-t", "=" + tmuxctl.tmux_name(new) + ":", "@grovy", new)
             tmuxctl.tmux("set-environment", "-t", "=" + tmuxctl.tmux_name(new), "GROVY_SESSION", new)
+        if live and kind_of(reg[old]) == "sdk":   # the runner's socket (bound, so it keeps working under its new name)
+            try:
+                os.rename(core.sdk_sock_path(old), core.sdk_sock_path(new))
+            except OSError:
+                pass
         entry = reg.pop(old)
         entry["name"] = new
         entry["aliases"] = sorted((set(entry.get("aliases") or []) | {old}) - {new})
         reg[new] = entry
-    claude.hook_settings(new)  # used on its next start
+    kind = kind_of(entry)
+    claude.hook_settings(new, kind=kind)  # used on its next start
     if live:            # the running Claude points at the old file: make it report the new name too
-        claude.hook_settings(new, file_name=old)
+        claude.hook_settings(new, file_name=old, kind=kind)
     return live
 
 
@@ -184,6 +205,6 @@ def resume_session(name, fresh=False):
     if not fresh and (not sid or not transcript_exists(sid)):
         fresh, note = True, " (previous conversation was never saved: started a new one)"
     extra = list(reg.get("args") or []) + ([] if fresh else ["--resume", sid])
-    start_session(name, reg["cwd"], extra)
-    check_started(name, reg["cwd"], extra)
+    start_session(name, reg["cwd"], extra, kind_of(reg))
+    check_started(name, reg["cwd"], extra, kind=kind_of(reg))
     return f"resumed {name}" + (" with a new conversation" if fresh else f" (conversation {sid})") + note

@@ -156,6 +156,17 @@ def sock_path():
     return os.path.join(rt, "grovy-" + hashlib.sha256(state_dir().encode()).hexdigest()[:12] + ".sock")
 
 
+def sdk_sock_path(name):
+    """The Unix socket of an SDK session's runner (grovylib/sdkrun.py), where the daemon sends prompts and interrupts.
+    Same length rule as sock_path."""
+    p = os.path.join(state_dir(), "sdk", name + ".sock")
+    if len(p.encode()) < 100:
+        return p
+    import hashlib
+    rt = os.environ.get("XDG_RUNTIME_DIR") or state_dir()
+    return os.path.join(rt, "grovy-sdk-" + hashlib.sha256((state_dir() + "/" + name).encode()).hexdigest()[:12] + ".sock")
+
+
 def die(msg, code=1):
     from . import tui   # only when it's needed: hooks import this module
     print(tui.paint("grovy:", "red", "bold", stream=sys.stderr) + f" {msg}", file=sys.stderr)

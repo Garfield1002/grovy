@@ -1677,6 +1677,74 @@ shows. **Stop sharing** (`grovy page unshare NAME`) revokes it; sharing again is
 revokes it too. Sharing exists **only on the phone**: there is no CLI or socket command for it, so a Claude
 session can publish pages but can't make one public.
 
+## SDK sessions
+
+A second session backend next to Claude Code's terminal UI (the registry entry's `kind`: `"sdk"`, or `"tui"`, which is also
+what a missing key means). An SDK session is web-UI only: claude runs headless, there is nothing to attach to and no live
+token streaming (the phone shows the same events as for a TUI session). It uses the same Claude login and settings.
+
+**Process.** It is still a tmux session `grovy-NAME` with the same tags and environment, so liveness, reconcile, kill,
+rename, the OOM guard (it moves the runner and its child claude) and `import grovy` in scripts work unchanged. The pane runs
+`grovy sdk-run NAME -- ARGS` (`grovylib/sdkrun.py`) instead of claude; `sessions.start_session(..., kind="sdk")` picks that
+argv, and `SessionLifecycle.create(..., kind=)` takes the kind (default `"tui"`). The runner spawns
+`claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` with the
+session's own flags (`--resume`, `--fork-session`, `--model`, `--permission-mode`; the ⚙ → Model default as for the TUI),
+`--session-id UUID` for a new conversation or a fork (so the id is known at once; verified that claude accepts it with
+`--resume --fork-session`), and `--settings` of a file with the auto-mode hints and the attachments folder but no hooks and
+no status line (`claude.sdk_settings`). Claude's own system prompt is kept; grovy's context (widget guide, the user's
+`instructions.md`, an issue's note: `claude.session_context`, the same text the SessionStart hook gives a TUI session) goes in
+`--append-system-prompt`. When claude exits the runner exits, and reconcile marks the session exited. SIGHUP/SIGTERM
+(tmux kill) terminate claude. claude's stderr goes to the pane.
+
+**Hooks.** `initialize` registers a callback for every event in `claude.HOOK_EVENTS` but PermissionRequest. Each
+`hook_callback` is handed, in order, to `hook.handle(name, payload)`, the function `grovy hook` (`cmd_hook`) also calls; the
+dict it returns is the control response (PostToolUse steering is `additionalContext`, exactly as for the TUI). Verified
+(claude 2.1.335): claude does not send SessionStart for startup or `--resume` to callbacks (it does for `/clear`, `/compact`),
+so the runner synthesizes it right after `initialize` (`source` startup/resume, the session id, the transcript path Claude
+files it under); it is the same record as in the TUI. A `/clear` changes the session id; `handle` keeps the registry's
+`claude_session_id` current, as for the TUI. `can_use_tool` requests (what would be a terminal dialog) are turned into a
+PermissionRequest payload and go through the same `handle`, in a worker thread each; allow answers `updatedInput` (the
+original input, or the answers to an AskUserQuestion), anything else (a deny, a request that ended with no decision) is a
+deny: never an allow. They wait for the user as long as it takes; if claude withdraws one (`control_cancel_request`, after an
+interrupt) it is not answered, and the daemon's connection is closed so its card goes away. A permission request is sent only
+once the outbox is empty, so an older event can't land after it and undo `needs_input`.
+
+**Outbox.** Everything the runner tells the daemon (hook records, status line, turn ends) goes through one ordered queue
+that retries until the daemon answers (it is away for about a second when restarted); each message carries `"ack": true` and
+the next is sent once the daemon has applied the last, because every connection is its own thread there and back-to-back
+sends could be applied out of order. A PostToolUse waits up to 3 s for its steering answer, then goes on without (and without
+asking for steering, so nothing is taken from the queue for nobody). A permission request that loses its connection to a
+restarting daemon simply asks again. Messages queued while the daemon is down are applied when it is back.
+
+**Daemon to runner.** The runner listens on `<state>/sdk/NAME.sock` (`core.sdk_sock_path`, with the same long-path fallback to
+`$XDG_RUNTIME_DIR` as the daemon's own socket; renamed with the session) for one JSON line: `{"op":"prompt","text"}` (a user
+message, written whole: no chunked typing and no 20,000-character limit), `{"op":"interrupt"}`, and
+`{"op":"control","request":{"subtype":...}}` for any control request (answered `{"ok":true,"response":...}`). `Store.paste` and
+`Store.key` default to a dispatch on the session's `kind`: the TUI as before, or `sdkrun.command` (Escape is an interrupt, any
+other key an error). `Store._paste` does not take a command like /reload-plugins as "done at Enter" for an SDK session: its
+result frame ends it.
+
+**Ending a turn without a hook.** An interrupt (Esc) fires no hook in the TUI, so there the session is left `unknown`. Here the
+result frame is a confirmation: when a `result` arrives that no Stop/StopFailure hook (or `/clear`, and `/compact` typed by
+us, whose SessionStart is their end) preceded in this turn, the runner sends `{"type":"turn_ended", reason: interrupted |
+command | ended, result, ...}` and `Store.turn_ended` sets a *working* session idle (and confirms an injected prompt: a built-in
+command like `/context` fires no UserPromptSubmit; its answer is `result`, kept for later use). It sends nothing when a Stop
+came first, and nothing when a prompt was written after the turn began (`session_state_changed running` not seen yet: the
+result belongs to the turn before), so a late result can never turn a new turn idle. Needs
+`CLAUDE_CODE_SDK_READS_SESSION_STATE=1` (set by the runner) for those frames; without them nothing is ever sent
+(the state then stays as it was: never guessed).
+
+**Status line.** Claude runs no status line headless. The runner sends the daemon the `statusline` message `grovy statusline`
+sends (`hook.STATUS_FIELDS`): the model (the resolved id from `system/init`, shown by its display name from the `initialize`
+answer), the effort from the hook payloads, `rate_limit_event` windows (a 0-1 fraction there, percent here), and after each
+result the context percentage of `get_context_usage` (`mode: "summary"`, no model call).
+
+**Limitations.** No SessionStart context after `/clear`: the system prompt keeps it, and adding it again would duplicate it,
+so an edit of `instructions.md` reaches a running SDK session on Update. Queued messages are never typed (steering is the way
+a message reaches a working session, as for the TUI). Subagent hooks, background tasks and the steps view work as for the TUI
+(they only need the hook payloads and the transcript). Task 2-4 of this feature (plan cards, replay after restart, commands,
+the UI) are not part of this section yet.
+
 ## Other machines (peers)
 
 **How the CLI looks (`grovylib/tui.py`).** Commands people read (`ls`, `peer ls`, `page ls`, `doctor`, `url`, the

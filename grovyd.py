@@ -83,6 +83,8 @@ class SockHandler(socketserver.StreamRequestHandler):
                         self._reply({"steer": steer})
                     except OSError:
                         pass   # the hook gave up waiting; the message was marked steered but may not have arrived
+                elif msg.get("ack"):   # an SDK runner keeps its events in order: one is sent once the last is applied
+                    self._ack(msg)
         elif t == "status":
             self._reply({"sessions": {s["name"]: s for s in store.list_sessions()}, "url": self.server.url,
                          "tls": self.server.tls_cert,
@@ -101,6 +103,12 @@ class SockHandler(socketserver.StreamRequestHandler):
             name = msg.get("session")
             if core.valid_name(name) and isinstance(msg.get("data"), dict):
                 store.status(name, msg["data"])
+            self._ack(msg)
+        elif t == "turn_ended":   # an SDK runner: a turn ended with no Stop hook (sdkrun.py)
+            name = msg.get("session")
+            if core.valid_name(name):
+                store.turn_ended(name, msg)
+            self._ack(msg)
         elif t == "rename":
             code, res = store.rename(str(msg.get("old", "")), msg.get("new"))
             self._reply({"ok": res} if code == 200 else {"error": res})
@@ -140,6 +148,13 @@ class SockHandler(socketserver.StreamRequestHandler):
     def _reply(self, obj):
         self.wfile.write(json.dumps(obj).encode() + b"\n")
         self.wfile.flush()
+
+    def _ack(self, msg):
+        if msg.get("ack"):
+            try:
+                self._reply({"ok": True})
+            except OSError:
+                pass
 
     def _permission(self, store, name, payload):
         p = store.open_permission(name, payload)

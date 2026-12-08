@@ -74,14 +74,30 @@ class Prompts:
                 return 404, "unknown session"
             if s["state"] not in ("working", "needs_input") or self._pending(name):
                 return 409, f"nothing to interrupt (Claude is {s['state']})"
+            sdk = s.get("kind") == "sdk"
+            if not sdk:
+                try:
+                    self.key(name, "Escape")
+                except Exception as e:
+                    return 409, str(e)
+                # Esc emits no hook. We pressed it, so say so instead of leaving a stale state.
+                self._record(name, "Interrupted", {})
+                self._set(name, "unknown", "interrupted from the phone")
+                self._save_state()
+        if sdk:
+            # The runner's answer can take seconds (sdkrun.command waits on claude): never under the lock every session
+            # shares. A permission opened meanwhile is withdrawn by claude itself (control_cancel_request).
             try:
                 self.key(name, "Escape")
             except Exception as e:
                 return 409, str(e)
-            # Esc emits no hook. We pressed it, so say so instead of leaving a stale state.
-            self._record(name, "Interrupted", {})
-            self._set(name, "unknown", "interrupted from the phone")
-            self._save_state()
+            with self.lock:
+                self._record(name, "Interrupted", {})
+                # The result frame says when the turn really ended (store.turn_ended): until then it is still
+                # working. Not if it ended meanwhile (a Stop hook): nothing would ever end "interrupting".
+                if s["state"] in ("working", "needs_input"):
+                    self._set(name, "working", "interrupting")
+                self._save_state()
         self.publish(name)
         return 200, "interrupted"
 
@@ -201,7 +217,9 @@ class Prompts:
         with self.lock:
             if not err and p["status"] == "injected":
                 p["typed"] = core.now()  # Enter pressed: Claude Code has it; its hook (the read receipt) may come much later
-                if self._no_turn(p):   # no hook will ever confirm it: the Enter is the receipt, go back to idle
+                if self._no_turn(p) and not (self.sessions.get(p["session"]) or {}).get("kind") == "sdk":
+                    # no hook will ever confirm it: the Enter is the receipt, go back to idle. (An SDK session's
+                    # runner says when the command finished: store.turn_ended.)
                     p["status"], p["updated"], no_turn = "submitted", core.now(), True
                     done = ("goal cleared" if goal_arg(p["text"]) else "goal status") if p["command"] == "goal" \
                         else "ran /" + p["command"]

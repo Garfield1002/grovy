@@ -6,7 +6,7 @@ import os
 import threading
 from collections import deque
 
-from . import core, manage, perms, projects, sessions, states, tasks, tmuxctl
+from . import core, manage, perms, projects, sdkrun, sessions, states, tasks, tmuxctl
 from .tasks import Tasks
 from .perms import Permissions
 from .prompts import Prompts
@@ -86,13 +86,13 @@ def _forgot_marks(path):
 
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
             Steps, SideQueries):
-    def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=tmuxctl.paste_prompt, notifier=None,
-                 key=tmuxctl.send_key, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run):
+    def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=None, notifier=None,
+                 key=None, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run):
         self.dir = sdir
         self.lock = threading.RLock()
         self.tmux_live = tmux_live
-        self.paste = paste
-        self.key = key
+        self.paste = paste or self._paste_by_kind   # (name, text, command, abort=): type into the TUI, or hand to the runner
+        self.key = key or self._key_by_kind         # (name, key)
         self.screen = screen    # name -> the visible pane (to check a dialog before answering it)
         self.lifecycle = lifecycle or manage.Lifecycle()
         self.notifier = notifier
@@ -214,6 +214,27 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         core.atomic_write_json(self.prompts_path, self.prompts)
 
     # ------------------------------------------------------------ helpers
+    def _is_sdk(self, name):
+        with self.lock:
+            return (self.sessions.get(name) or {}).get("kind") == "sdk"
+
+    def _paste_by_kind(self, name, text, command=False, abort=None):
+        """Deliver a prompt: typed into the TUI's pane, or, for an SDK session, written whole as one message by its
+        runner (no typing, no length limit). `abort()` is asked once before the write: nothing is typed in between."""
+        if not self._is_sdk(name):
+            return tmuxctl.paste_prompt(name, text, command, abort=abort)
+        why = abort() if abort else None
+        if why:
+            raise tmuxctl.PasteAborted(why)
+        sdkrun.command(name, {"op": "prompt", "text": text})
+
+    def _key_by_kind(self, name, key):
+        if not self._is_sdk(name):
+            return tmuxctl.send_key(name, key)
+        if key != "Escape":
+            raise RuntimeError(f"an SDK session has no terminal to press {key} in")
+        sdkrun.command(name, {"op": "interrupt"})   # Escape is the user's "stop"
+
     @staticmethod
     def _read_aliases():
         return {a: n for n, v in sessions.registry().items() for a in (v.get("aliases") or [])}
@@ -225,7 +246,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     def _session(self, name):
         s = self.sessions.get(name)
         if s is None:
-            s = self.sessions[name] = {"name": name, "state": "starting", "cwd": None,
+            s = self.sessions[name] = {"name": name, "kind": "tui", "state": "starting", "cwd": None,
                                        "claude_session_id": None, "last_event": None, "activity": "",
                                        "last_error": None, "background": 0, "injecting": None}
         return s
@@ -408,6 +429,28 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 self._task_snapshot(s, [], t)
                 self._steps_end(s)
                 self._fail_queued(name, "Claude exited before it was sent")
+
+    def turn_ended(self, name, d):
+        """An SDK session's runner saw a turn's result frame that no Stop hook accompanied: the turn was interrupted
+        (from the phone), or it was a built-in command like /context, which runs without a model and fires no hook.
+        The result frame confirms Claude is idle again (unlike Esc in the TUI, which emits nothing, so the session is
+        left "unknown" there). Only a working session changes: a result after a Stop is never sent (sdkrun.py)."""
+        name = self._canon(name)
+        with self.lock:
+            s = self.sessions.get(name)
+            if not s or s.get("kind") != "sdk" or s["state"] not in ("working", "needs_input"):
+                return
+            self._expire_perms(name, "the turn ended")   # a request still open belonged to it (control_cancel_request)
+            for p in self.prompts:   # a command's only receipt (no UserPromptSubmit)
+                if p["session"] == name and p["status"] == "injected":
+                    p["status"], p["updated"] = "submitted", core.now()
+            reason = d.get("reason")
+            self._set(name, "idle", "interrupted" if reason == "interrupted" else
+                      "command finished" if reason == "command" else "turn ended")
+            self._save_state()
+            self._save_prompts()
+        self.publish(name)
+        self.try_deliver(name)
 
     def status(self, name, d):
         """Status-line data (model, effort, context). Claude refreshes it often: keep it in memory and

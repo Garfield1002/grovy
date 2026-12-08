@@ -15,9 +15,9 @@ class Lifecycle:
         return projects.trusted_projects()
 
     @staticmethod
-    def start(name, path, extra):
-        sessions.start_session(name, path, extra)
-        sessions.check_started(name, path, extra)
+    def start(name, path, extra, kind="tui"):
+        sessions.start_session(name, path, extra, kind)
+        sessions.check_started(name, path, extra, kind=kind)
 
     @staticmethod
     def accept_trust(name, path):
@@ -66,10 +66,13 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="tui"):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
-        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's."""
+        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
+        kind "sdk": the session runs claude headless under grovy's runner instead of its terminal UI (sdkrun.py)."""
+        if kind not in ("tui", "sdk"):
+            return 400, "kind must be tui or sdk"
         if not core.valid_name(name):
             return 400, "name: letters, digits, - and _ (max 32)"
         if not isinstance(path, str) or path not in self.lifecycle.trusted_projects():
@@ -91,7 +94,7 @@ class SessionLifecycle:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
         try:
-            self.lifecycle.start(name, path, extra)
+            self.lifecycle.start(name, path, extra, **({"kind": kind} if kind != "tui" else {}))   # (test doubles take three)
         except (ValueError, RuntimeError) as e:
             # claude can die after the registry entry was written ("exited immediately"): the name was free above, so
             # whatever is held under it is this failed start, and it must not stay in the list, blocking the name.
@@ -244,7 +247,7 @@ class SessionLifecycle:
     def reconcile(self):
         changed, gone = set(), []
         try:   # outside the lock: reads the user's settings files
-            expected = {n: claude.session_fingerprint(n) for n in sessions.registry()}
+            expected = {n: claude.session_fingerprint(n, sessions.kind_of(e)) for n, e in sessions.registry().items()}
         except (OSError, ValueError) as e:
             print(f"grovyd: can't tell whether sessions are up to date: {e}", file=sys.stderr)
             expected = {}
@@ -261,6 +264,7 @@ class SessionLifecycle:
             was, self.aliases = self.aliases, {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
+                s["kind"] = sessions.kind_of(reg.get(name) or s)   # a session predating the SDK backend is "tui"
                 if name in reg:
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")
                     s["start_cwd"] = reg[name].get("cwd")   # where it was started: `cwd` follows Claude's `cd`
