@@ -534,6 +534,10 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
       outgoingText() { return [pb.input.value.trim(), pb._atts.map(a => "Attached: " + a.path).join("\n")].filter(Boolean).join("\n\n"); },
       setAttachments(l) { pb._atts = l || []; }, clearAll() { pb.input.value = ""; pb._atts = []; }, focus() {}};
     return pb; },
+  interactive() {},   // the palette's forms for issue.* (tests/test_routecmds.py checks they are registered)
+  // the commands (issue.new, ...): answered as a grovyd without them, so the extension falls back to the routes
+  cmdCalls: [], call(name, args) { grovy.cmdCalls.push([name, args]);
+    return Promise.reject(Object.assign(new Error("no command '" + name + "'"), {code: "not_found"})); },
   extension(name, setup) { setup(grovy); }};
 """
 
@@ -1010,6 +1014,7 @@ const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sh
   call(name, args) { cmds.push(name + " " + JSON.stringify(args));
     if (oldDaemon) return Promise.reject(new Error("not found"));
     return name === "github.review.get" ? answer() : Promise.reject(new Error("no")); },
+  interactive() {},   // the palette's forms (tests/test_routecmds.py checks they are registered)
   extension(name, setup) { setup(grovy); }};
 const top = () => slots.header.kids[0], quick = () => slots.composer.kids[0];
 const go = name => { session = name; on.route.forEach(f => f(name)); };

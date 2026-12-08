@@ -55,7 +55,7 @@ def prompt_side_send(call):
 # ------------------------------------------------------------------ sessions
 def session_new(call):
     a, st = call.args, call.store
-    path = a["path"]
+    path = a["path"] if call.caller.is_user else os.path.expanduser(a["path"])
     if not os.path.isabs(path):   # (a CLI call: relative to where it ran)
         if not call.caller.cwd or not os.path.isabs(call.caller.cwd):
             raise CmdError("invalid", "path: an absolute path")

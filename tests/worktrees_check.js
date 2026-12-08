@@ -31,7 +31,8 @@ const grovy = {h, api: async (p, body) => { calls.push(p); if (!(p in fakeApi)) 
     if (k in fakeCmds) return fakeCmds[k];
     throw oldDaemon ? new Error("not found") : Object.assign(new Error("no command " + name), {code: "not_found"}); },
   sessionGroup: fn => reg.groups.push(fn), newSessionStep: fn => reg.steps.push(fn),
-  picker: o => ({picker: o}), sheet: (...n) => { grovy.sheeted = n; }, closeSheet() {}, say: m => { grovy.said = m; }};
+  picker: o => ({picker: o}), sheet: (...n) => { grovy.sheeted = n; }, closeSheet() {}, say: m => { grovy.said = m; },
+  interactive: (name, fn) => { reg.forms = Object.assign(reg.forms || {}, {[name]: fn}); }};
 let setup;
 global.grovy = {extension: (name, fn) => { setup = fn; }};
 new Function(fs.readFileSync(path.join(root, "extensions", "worktrees.js"), "utf8"))();

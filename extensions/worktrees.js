@@ -169,6 +169,7 @@ grovy.extension("worktrees", grovy => {
   }
   // The palette's worktrees.remove: this confirmation, which looks up what would be lost (the confirm and seen the
   // command needs) and removes nothing without a tap on Remove
-  grovy.interactive("worktrees.remove", (a, {form}) => a.path
-    ? confirmRemoval(null, {path: a.path, name: base(a.path)}, null, () => grovy.closeSheet()) : form());
+  const removeForm = (a, how) => a.path
+    ? confirmRemoval(null, {path: a.path, name: base(a.path)}, null, () => grovy.closeSheet()) : how.form();
+  grovy.interactive("worktrees.remove", removeForm);
 }, {about: "Git worktrees: choose or make one when starting a session; a repository's sessions listed together."});
