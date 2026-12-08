@@ -1,6 +1,7 @@
 # Everything is a command: design
 
-Status: **design agreed** (grill of 2026-12-08); **phase 1 implemented** (see `DESIGN.md` → "Commands"). Each phase moves its part into `DESIGN.md` as it
+Status: **design agreed** (grill of 2026-12-08); **phase 1 implemented** (see `DESIGN.md` → "Commands"); **phase 6a (the twig language) implemented** (see
+`DESIGN.md` → "twig": parser, core, both evaluators, checker, conformance suite; not yet wired into anything). Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
 ## Why
@@ -318,8 +319,9 @@ let over = threshold.bind(50); tasks.filter(over)
 
 ### Core and implementation
 
-* The **semantics are defined on the core**: JSON S-expressions, `["fn", ["t"], ["and", ["=", [".", "t", "state"],
-  "running"], …]]`. The text syntax desugars to it; the core is what is checked, stored and shipped.
+* The **semantics are defined on the core**: JSON S-expressions, `["fn", ["t"], ["and", ["==", [".", "t", "state"],
+  ["lit", "running"]], …]]` (as built: a bare string is a variable, a string literal is `["lit", …]`; the full list
+  of forms is in `DESIGN.md` → "twig"). The text syntax desugars to it; the core is what is checked, stored and shipped.
 * **One parser, in Python, in the daemon.** The page/TUI/peers get the core and only need an **evaluator** (Python
   and JS; realistically 600–1000 lines each with sum types, errors and accounting) with a **shared JSON conformance
   suite** both test suites run. The page's editor validates

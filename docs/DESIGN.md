@@ -1586,6 +1586,106 @@ the transports, and a first slice of commands. The older routes and CLI verbs st
 older routes and CLI verbs are not yet aliases of the commands (they call the same Store methods); `page.new` over
 HTTP is limited by `MAX_BODY` (256 KB), the socket takes up to the page limit.
 
+## twig
+
+The pure expression language of [`commands.md`](commands.md) §5, phase 6a: the language only. One parser (Python,
+`grovylib/twig.py`) desugars text to a versioned JSON **core**; two evaluators run the core, `grovylib/twig.py` and
+`extensions/twig.js` (a plain library setting `window.grovyTwig`, not a `grovy.extension`; it evaluates core only),
+and must agree exactly: `tests/twig_conformance.json` (~440 cases: `src`/`core`, `input`, `env`, `fuel` → `expect`,
+a parse `error`, or `check` errors) runs through both (`tests/test_twig.py`, the JS side via `node
+tests/twig_check.js`), plus a seeded differential test of 4000 random cores with tight fuel. The two evaluators are
+written line for line alike, fuel charged at the same places: change both, and add a case. `grovy twig EXPR [--input
+JSON] [--env JSON] [--schema JSON] [--fuel N] [--core | --print]` tries one locally (no daemon; exit 1 on an Err).
+Not yet wired into the daemon, the registry, grants or watches (phase 6b).
+
+**Syntax.** Literals (`1`, `2.5e3`, `"s"`/`'s'` with JSON escapes and `\u{1F600}`, `true false null`), lists, records
+(`{a: 1, "b c": 2, name}`), `.field`, `.0` (after a member `.` only an integer: `t.0.1` is two fields), `[i]`, `?.`,
+calls, `name(args)` and method sugar `x.name(args)` = `name(x, args)` for built-ins only (to call a function in a
+field: `(r.f)(x)`; a built-in can't be a value: `len(_)`), lambdas `x => e`, `(a, b) => e`, `() => e` with
+destructuring `([a, b]) =>`, `({name, age: a}) =>`, `let p = e; body`, `match e { ok(p) => …, err(e) => …,
+unknown(u) => …, none => …, _ => … }`, `e is err|unknown|none|ok`, `c ? a : b`, `x |> f` (a built-in name on the
+right gets x as its first argument: `xs |> take(5)`, `xs |> len`; anything else is applied: `x |> (y => …)`,
+`x |> (_.a)`; the right side is a postfix expression or a lambda), `//` comments. Precedence, loosest first: `let`
+and lambdas, `|>`, `?:`, `||`, `&&`, `== != is`, `< <= > >=`, `??` (right-assoc; tighter than comparisons, as in
+Swift/Kotlin, so `s.used ?? 0 > 90` is `(s.used ?? 0) > 90`), `+ -`, `* / %`, unary `! -`, postfix. Locals may
+shadow built-ins; a free variable comes from the `env` record (unbound → `Err unbound`).
+
+**The `_` rule** (syntactic, Scala's): `_` turns the innermost enclosing **boundary** into `_ => …`. Boundaries: each
+call argument (built-in or applied) and the right side of `|>`, else the whole expression. A method's receiver is not
+an argument (`_.tasks.filter(_.cpu > 50)` = `s => s.tasks.filter(t => t.cpu > 50)`), nor is a `let` value or a
+lambda body. A bare `_` as the argument itself belongs to the boundary outside (`f(_, 1)` = `x => f(x, 1)`; so
+`xs.map(len(str(_)))` is `len(x => str(x))`, a type error; write `str(_).len()`). Unlike Scala, every `_` in one
+boundary is the same argument (`_ * _` squares). `_` can't be a parameter name.
+
+**Core** (`["twig", 1, expr]`; the semantics are defined here). A JSON string is a **variable**; a number, bool or
+null is itself; everything else is `[head, ...]`: `["lit", json]` (string literals and constant data), `["list",
+e...]`, `["record", [k, e]...]`, `["fn", [pattern...], body]` (pattern: a name, `["tuple", p...]`, `["fields", [k,
+p]...]`), `["call", builtin, e...]`, `["apply", f, e...]`, `[".", e, name | index]`, `["?.", e, tmp, chain]` (tmp is
+bound to e's value in chain, the rest of the postfix chain: `a?.b.c` short-circuits whole), `["index", e, i]`, `["??",
+a, b]`, `["and"|"or", a, b]`, `["not", e]`, `["neg", e]`, `[op, a, b]` for `+ - * / % == != < <= > >=`, `["if", c, a,
+b]`, `["let", pattern, value, body]`, `["match", e, [kind, pattern|null, body]...]` (kind `ok err unknown none _`),
+`["is", e, [kind...]]`. The parser's temporaries are `$1`, `$2`…, the placeholder parameter is `_`: neither can
+clash with a name written in source. `validate()` checks a core's shape (forms, built-in names and arities, depth) in
+both evaluators; a bad one runs to `Err bad_core`. `to_text(core)` prints source that compiles back to the same core
+(a test round-trips every conformance case).
+
+**Values and their JSON.** JSON values, plus three that JSON lacks: `null` is **None** (absent, and we know it);
+`{"$unknown": {"reason", "since"?}}` is **Unknown**; `{"$err": {"code", "message"}}` is **Err**; a function is
+returned as `{"$fn": arguments-it-still-takes}` and can't be passed in. A record whose only key is `$err`, `$unknown`
+or `$fn` would read back as one of these, so building one (literal, `group_by`, `pick`, `omit`, `merge`) is `Err arg`.
+Unknown and Err pass through every operation and built-in (the first, left to right, wins) except `??`, `?.`,
+`match`, `is`, `&&`/`||` (CEL's rule: a deciding `false`/`true` on either side wins over an Err or Unknown on the
+other) and a lambda's arguments (a function gets them as values; an Err inside a list stays there: `[1, 0].map(1 /
+_)` is `[1, Err]`). `.x` on None is `Err type`; `?.` returns None, Unknown or Err as they are. A missing field is
+`Err no_field` (CEL), which `??` collapses. `match` with no arm for None/Unknown/Err returns the value; for anything
+else `Err no_match`. Records are compared and iterated in code-point key order (`keys`, `values`, `entries` too),
+never in insertion order (JS reorders integer-like keys).
+
+**Numbers** are what JSON and JS have: IEEE doubles. An integer is a number that is integral and within ±(2⁵³−1);
+the Python side normalises (integral floats to int, larger ints to float, no -0) so both see one representation.
+Integer `+ - * %` whose exact result leaves that range is `Err overflow` (no silent rounding); any result that is not
+finite is `Err overflow`; `/` and `%` by zero are `Err div_zero` (no Infinity or NaN ever). `/` is real division
+(`7 / 2` = 3.5); `%` truncates toward zero (JS, CEL); `round` is half away from zero. `1 == 1.0`; cross-type `==` is
+`false` (CEL); `<` etc. only between two numbers or two strings (code-point order). `str(x)` formats as JS's
+`String(x)` (`1e+21`, `1e-7`). Strings count code points; lone surrogates become U+FFFD on the way in.
+
+**Built-ins** (`twig.ARITY`, only ever added to): lists `map filter reduce(xs, init, (acc, x) => …) sort_by sort
+reverse take drop zip flat_map any all count(xs, f?) sum min max group_by unique range(n | a, b) len`; records
+`keys values entries merge pick omit has`, field access and `[k]`; strings `+ len lower upper trim split join
+contains starts_with ends_with replace matches str`; numbers `round floor ceil abs clamp`; time `duration("1h30m")`
+(seconds; `now` is passed in as data); functions `bind(f, args…)` (`f.bind(a)`: explicit partial application, never
+automatic currying) and `|>`. `sort_by`/`sort`/`min`/`max` take all numbers or all strings; `group_by` keys are
+strings; `min`/`max` of `[]` is None; `contains` works on strings and (deep equality) lists; `trim` strips ASCII
+whitespace only. `matches` is a linear-time regex subset (literals, `.`, classes `[a-z]`/`[^…]`, `\d \w \s` and
+`\D \W \S`, `\n \t \r`, escaped punctuation, groups, `|`, `* + ?`, `^ $`; no `{n,m}`, backreferences or lookaround),
+compiled to a Thompson NFA and simulated without backtracking (`^(a+)+$` is fast), search semantics; the same code
+in both evaluators. Watch built-ins (`map`/`filter`/`zip` over a Watch, `time.every`) wait for phase 6b: there are no
+watches yet. `lower`/`upper` use each runtime's Unicode tables: a character newer than one side's tables could case
+differently.
+
+**Fuel and limits.** Fuel (default 1,000,000) is charged one per node evaluated, plus what is produced: one per
+element, field or character of every list, record or string built (literals, `+`, `map`, `range`, …), `zip` and
+`entries` 3 per pair, `sort`/`sort_by` n + n·⌈log₂ n⌉, `matches` (len(text)+1)·(len(pattern)+1), one per node
+compared by `==`/`contains`/`unique`. Running out is fatal: the whole result is `Err fuel`; `??` can't catch it
+(nor `limit`). Limits: a value of over 1,000,000 elements/fields/characters (`Err limit`, checked before it's built),
+evaluation nested deeper than 200 (function calls included: there is no recursion, but `(x => x(x))(x => x(x))` is
+expressible and stops here), core deeper than 100 (also the parser's limit, so a 120-term `a + b + …` is refused),
+values deeper than 64 to compare, pass in or return, patterns over 1000 characters or 50 nested groups, source over
+64 KB. `range(10000) |> xs => xs.flat_map(x => xs.map(y => [x, y]))` runs out of fuel in ~1.5 s in Python, a few ms
+in node. Python's own recursion stays under ~5 frames per level, inside the default limit.
+
+**Type checking** (`twig.check(core, input=schema, env=schema, positions=)`, positions from `twig.parse`): types are
+grovy schemas (`schema.py`'s subset; `$ref` domain types are "anything"). It reports, with line/col: unknown fields
+on records with known properties (`additionalProperties` false, or absent with properties given: `schema.validate`'s
+rule) with the nearest name (transpositions first: `mpa` → `map`), tagged unions (a field in no branch), tuples
+(`.2` of a pair), fields of scalars and lists, unknown free variables against an env schema, what built-ins and
+operators expect against what they get when both sides are known single kinds, lambda arity (applied, or given to a
+built-in), and a non-function applied to the input. Functions are checked where applied, with that place's argument
+types (no recursion, so it terminates; capped at 50,000 steps). It doesn't check: anything typed "any", nullability
+(`.x` on a value that may be null), bodies of functions never applied (e.g. the result, unless an `input` schema is
+given), `match` exhaustiveness, `??` making sense. A variable's error points at the node around it (variables carry
+no position of their own).
+
 ## Other machines (peers)
 
 **How the CLI looks (`grovylib/tui.py`).** Commands people read (`ls`, `peer ls`, `page ls`, `doctor`, `url`, the

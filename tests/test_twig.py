@@ -89,7 +89,129 @@ class TwigConformance(unittest.TestCase):
                 self.assertEqual(twig.compile(text), core, text)
 
 
+class _Gen:
+    """Random well-formed cores over a small world (for the differential test): every form, most built-ins, the
+    special values, awkward numbers and strings."""
+    NUMS = [0, 1, -1, 2, 3, 7, 10, 0.5, -2.5, 3.14, 1e-7, 1e21, 1e300, 9007199254740991, -9007199254740991, 100]
+    STRS = ["", "a", "abc", "é", "😀", "a,b", "ß", "Ab C", "  x ", ",", "$err", "｡", "1"]
+    FIELDS = ["a", "b", "c", "0", 0, 1, "__proto__"]
+    ENV = {"u": {"$unknown": {"reason": "r", "since": 1}}, "e": {"$err": {"code": "x", "message": "m"}}, "n": None,
+           "xs": [3, 1, 2, 1], "ws": ["b", "a", "😀", "｡"], "r": {"a": 1, "b": [1, 2], "c": {"a": "x"}},
+           "s": "héllo, wörld", "t": [[1, "a"], [2, "b"]], "m": [1, "a", None, [1], {"a": 1}]}
+    ONE = ["map", "filter", "sort_by", "flat_map", "any", "all", "count", "group_by"]
+
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+        self.n = 0
+
+    def var(self, scope):
+        return self.r.choice(list(scope) + list(self.ENV))
+
+    def fn(self, nparams, d, scope):
+        names = []
+        for _ in range(nparams):
+            self.n += 1
+            names.append(f"v{self.n}")
+        params = list(names)
+        if nparams == 1 and self.r.random() < 0.15:
+            self.n += 1
+            params = [["tuple", names[0], f"v{self.n}"]]
+            names.append(f"v{self.n}")
+        elif nparams == 1 and self.r.random() < 0.1:
+            params = [["fields", ["a", names[0]]]]
+        return ["fn", params, self.e(d - 1, scope + names)]
+
+    def e(self, d, scope=()):
+        r = self.r
+        scope = list(scope)
+        if d <= 0 or r.random() < 0.2:
+            k = r.random()
+            if k < 0.3:
+                return r.choice(self.NUMS)
+            if k < 0.5:
+                return ["lit", r.choice(self.STRS)]
+            if k < 0.6:
+                return r.choice([True, False, None])
+            return self.var(scope)
+        k = r.randrange(16)
+        if k == 0:
+            return ["list", *[self.e(d - 1, scope) for _ in range(r.randrange(4))]]
+        if k == 1:
+            return ["record", *[[r.choice(["a", "b", "c", "$err", "__proto__"]), self.e(d - 1, scope)]
+                                for _ in range(r.randrange(3))]]
+        if k == 2:
+            return [r.choice(twig.BINOPS), self.e(d - 1, scope), self.e(d - 1, scope)]
+        if k == 3:
+            return [r.choice(["and", "or", "??"]), self.e(d - 1, scope), self.e(d - 1, scope)]
+        if k == 4:
+            return [r.choice(["not", "neg"]), self.e(d - 1, scope)]
+        if k == 5:
+            return ["if", self.e(d - 1, scope), self.e(d - 1, scope), self.e(d - 1, scope)]
+        if k == 6:
+            return [".", self.e(d - 1, scope), r.choice(self.FIELDS)]
+        if k == 7:
+            self.n += 1
+            tmp = f"${self.n}"
+            return ["?.", self.e(d - 1, scope), tmp, [".", tmp, r.choice(self.FIELDS)]]
+        if k == 8:
+            return ["index", self.e(d - 1, scope), self.e(d - 1, scope)]
+        if k == 9:
+            return ["is", self.e(d - 1, scope), r.sample(twig.KINDS, r.randrange(1, 3))]
+        if k == 10:
+            self.n += 1
+            v = f"v{self.n}"
+            return ["let", v, self.e(d - 1, scope), self.e(d - 1, scope + [v])]
+        if k == 11:
+            arms = []
+            for kind in r.sample(["ok", "err", "unknown", "none", "_"], r.randrange(1, 4)):
+                self.n += 1
+                v = f"v{self.n}"
+                pat = v if kind in ("ok", "err", "unknown") and r.random() < 0.7 else None
+                arms.append([kind, pat, self.e(d - 1, scope + ([v] if pat else []))])
+            return ["match", self.e(d - 1, scope), *arms]
+        if k == 12:
+            f = self.fn(r.randrange(3), d, scope)
+            return ["apply", f, *[self.e(d - 1, scope) for _ in range(len(f[1]) if r.random() < 0.9 else 1)]]
+        name = r.choice(sorted(twig.ARITY))
+        if name in self.ONE:
+            return ["call", name, self.e(d - 1, scope), self.fn(1, d, scope)]
+        if name == "reduce":
+            return ["call", name, self.e(d - 1, scope), self.e(d - 1, scope), self.fn(2, d, scope)]
+        if name == "bind":
+            return ["apply", ["call", "bind", self.fn(2, d, scope), self.e(d - 1, scope)], self.e(d - 1, scope)]
+        if name == "matches":
+            pat = r.choice(["a", "^a", "b$", "[a-c]+", "(a|b)*c", "\\w+", ".", "x?y*", "[^a]", "(", "\\d", "é|😀"])
+            return ["call", name, self.e(d - 1, scope), ["lit", pat]]
+        if name == "duration":
+            return ["call", name, ["lit", r.choice(["1h30m", "5s", "250ms", "x", "1.5d", ""])]]
+        lo, hi = twig.ARITY[name]
+        return ["call", name, *[self.e(d - 1, scope) for _ in range(r.randint(lo, hi))]]
+
+
 class TwigUnit(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_js_agrees_on_random_programs(self):
+        """Differential: thousands of random cores (with a random, often tight, fuel) give exactly the same JSON
+        from both evaluators, out-of-fuel at the same point included."""
+        g = _Gen(20261208)
+        batch = []
+        for i in range(4000):
+            core = ["twig", 1, g.e(g.r.randrange(2, 7))]
+            twig.validate(core)
+            batch.append({"core": core, "env": _Gen.ENV, "fuel": g.r.choice([30, 100, 300, 1000, 100000])})
+        out = subprocess.run(["node", os.path.join(ROOT, "tests", "twig_check.js")], input=json.dumps(batch),
+                             capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        results = json.loads(out.stdout)
+        bad = []
+        for c, r in zip(batch, results):
+            py = twig.run(c["core"], env=c["env"], fuel=c["fuel"])
+            if "threw" in r or _canon(py) != _canon(r["ok"]):
+                bad.append((c, py, r))
+        self.assertFalse(bad, "\n\n".join(f"{json.dumps(c['core'])} fuel={c['fuel']}\n  py: {_canon(py)}\n  js: "
+                                          f"{_canon(r.get('ok')) if 'ok' in r else r['threw']}"
+                                          for c, py, r in bad[:10]))
+
     def test_runaway_flat_map_fails_fast(self):
         t = time.monotonic()
         out = twig.evaluate("range(10000) |> xs => xs.flat_map(x => xs.map(y => [x, y]))")
@@ -122,8 +244,10 @@ class TwigUnit(unittest.TestCase):
         with open(os.path.join(ROOT, "docs", "DESIGN.md"), encoding="utf-8") as f:
             design = f.read()
         section = design[design.index("## twig"):]
+        section = section[:section.index("\n## ", 5)]
+        builtins = section[section.index("**Built-ins**"):section.index("**Fuel and limits.**")]
         for name in twig.ARITY:
-            self.assertIn(f"`{name}", section, name)
+            self.assertRegex(builtins, rf"\b{name}\b", name)
 
     def test_js_evaluator_is_inlined_in_the_page(self):
         """The page loader drops a file holding `</script` or `<!--`: twig.js must reach the page."""

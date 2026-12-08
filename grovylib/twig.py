@@ -2306,6 +2306,8 @@ class _Printer:
             f = e[2]
             if isinstance(f, int) or _is_ident(f):
                 return f"{self.recv(e[1])}.{f}", 11
+            if self.chain and e[1] == self.chain[0]:
+                raise ValueError("not printable: ?. followed by a field that isn't a name")
             return f"{self.recv(e[1])}[{json.dumps(f, ensure_ascii=False)}]", 11
         if h == "?.":
             root = self.pr(e[1], 11)
@@ -2349,6 +2351,8 @@ class _Printer:
         """A receiver of .field or .method(): the ?. temporary prints as `root?`."""
         if self.chain and e == self.chain[0]:
             return self.chain[1]
+        if _num(e):   # 2.1 would lex as a number
+            return f"({self.literal(e)[0]})"
         return self.pr(e, 11)
 
 
