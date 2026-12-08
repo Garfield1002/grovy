@@ -48,20 +48,30 @@ makes that the architecture rather than a direction:
   for page-only commands, `grovy.call(name, args)` everywhere. Plugin names are prefixed automatically. Results are
   JSON; each frontend formats them. Six error codes (`invalid`, `not_found`, `denied`, `conflict`, `unavailable`,
   `failed`), with messages that teach the caller how to fix the call. The caller chooses the timeout.
-* **Identity**: each session gets its own socket (its hooks use it too). Inside a tups container, that socket is
-  the only way out, so the rules are enforced; outside, they guard against accidents and prompt injection, and
-  `DESIGN.md` says so plainly.
-* **Objects** are handles: unguessable, owned, revocable, encoded as `{"$watch": id}` etc. in JSON. Watches expose a
-  version, so calls can be conditional (`if_version`): compare-and-set instead of special cases. Across a restart,
-  data survives, authority is re-derived from current rules, and pending consent is never carried over.
+* **Identity**: each session gets its own socket (its hooks use it too), and from phase 2 everything a session
+  sends over it goes through the dispatcher. Inside a tups container, that socket is the only way out, so the rules
+  are enforced; outside, they guard against accidents and prompt injection, and `DESIGN.md` says so plainly.
+* **Consent is bound to what was shown**: an `ask` records the versions it displayed; on approval the call runs with
+  them and grants are checked again, or it asks again.
+* **Objects** are handles: unguessable, owned, revocable, encoded as `{"$watch": id}` etc. in JSON. A handle
+  records its origin; using it needs possession *and* that origin still being authorised, so revoking a grant
+  revokes every copy. Shared watch computations never cross principals unless the command says its result is the
+  same for everyone. Watches expose a version `(epoch, n)`, so calls can be conditional (`if_version`, checked
+  atomically with the change): compare-and-set instead of special cases. Across a restart, data survives,
+  authority is re-derived from current rules, and pending consent is never carried over.
 * **Types**: scalars, records, maps, lists, tuples (`.0`, `.1`), tagged unions and the handles. No user-defined
   generics, no inference.
 * **twig** is an expression language that looks like JS/CEL (`=>`, `_`, `?.` and `??` over none/unknown/errors,
   `match`, `.bind`). The semantics are defined on a JSON S-expression core. It's parsed once (Python, in the
   daemon) and evaluated in Python and JS against a shared test suite. It's pure, deterministic, and always terminates
-  (fuel).
-* **Other machines**: a call is routed by its arguments (`pc:t1`), checked on both sides, and never reaches a peer
-  with more authority than its caller had.
+  (fuel, charged for everything it allocates). Its core is versioned, so stored functions keep working. In grant
+  conditions, unknown or failed fails closed.
+* **Rules** run as `rule:<id>` with their creator's current grants, at most once: a run interrupted by a crash is
+  reported `uncertain`, never silently repeated. Watch rules can miss transient states; `rule(stream, fn)` sees
+  every record.
+* **Other machines**: a call is routed by its arguments (`pc:t1`), checked on both sides with the caller's full,
+  hub-attested identity, and never reaches a peer with more authority than its caller had. Remote handles are
+  proxied, never forwarded raw.
 
 ## Phases
 
@@ -69,7 +79,8 @@ Each on its own branch, reviewed, leaving grovy fully working; old routes and CL
 
 1. **Registry**: dispatcher, schema validator, `/api/cmd`, `grovy help`, `grovy call`; first slice of `session.*`
    and `page.*`.
-2. **Identity and grants**: per-session sockets, principals, rules, `ask` on the phone; tups mounts only its socket.
+2. **Identity and grants**: per-session sockets, principals, rules, `ask` on the phone; session traffic all through
+   the dispatcher; tups mounts only its socket.
 3. **Objects**: Watch/Cell, Stream/Writer, Promise/Resolver; live cards and downloads move onto them.
 4. **Page**: palette and menus generated from the registry; pins move to the daemon.
 5. **Plugins**: git, github, worktrees, doc and overleaf move to `define`.

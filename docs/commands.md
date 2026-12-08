@@ -104,10 +104,18 @@ Python library: `grovy.call("session.list")`. CLI: `grovy session list`, `grovy 
   `--detach` returns a job (below) instead of waiting. An `ask` blocks until answered or the caller's timeout
   (→ `denied`).
 * A command does not emit notifications itself: the `Store` change it causes invalidates watches.
+* **Read commands** are declared `read=True`, with the invalidation keys they depend on (`depends=`). Only read
+  commands can be watched or recomputed. A read command must not mutate: in tests and dev mode a `Store` mutation
+  under a read call raises. A read command may declare `caller_independent=True` when its result does not depend on
+  who asks (see shared watches).
+* **Results are validated at the boundary, always** for plugin commands (core ones in tests and dev mode): a
+  malformed result becomes `failed: plugin X returned …`. twig and derived watches rely on declared result types.
 
 ### Schema evolution
 
-Add optional arguments and result fields; never remove or rename. A breaking change gets a new name.
+Add optional arguments and result fields; never remove or rename. A breaking change gets a new name. The same rule
+covers everything that is persisted or shared: schemas, plugin contracts, persisted handles, and twig (see
+*Compatibility*, §5).
 
 ## 2. Authority
 
@@ -126,7 +134,20 @@ Add optional arguments and result fields; never remove or rename. A breaking cha
   editing grants, the login link, plus commands a plugin marks `user_only` (e.g. GitHub merge: "Claude drafts, the
   user posts"). With Promise/Resolver (below) most of this becomes structural: a session can't answer its own
   permission request because it **never holds the Resolver**.
+* **A call naming several resources** checks every domain-type argument: any deny → deny; any ask → **one** ask
+  listing them all; otherwise allow.
 * `ask` holds the call and asks on the phone, like a permission request; the answer covers that one call only.
+  **Consent is bound to what was shown**: the ask records the versions of the resources it displayed; on approval the
+  call runs with those versions (`if_version`) and **grants are checked again**. If either changed: `conflict`, and
+  it asks again.
+* **Commands and handles compose by one rule.** Commands are principal-based (grants); handles are possession-based.
+  A handle records its **origin** (principal, command, resource that created it). Access needs possession **and** the
+  origin still being authorised, re-checked lazily on each access. Passing a handle on is delegation on the
+  creator's authority; revoking the creator's grant revokes every copy. A handle never carries more than its creator
+  had, now.
+* **Legacy paths are not a bypass.** From phase 2, every socket operation from a *session* principal goes through
+  the dispatcher (migrated ones as commands, unmigrated ones on an explicit list). HTTP routes need the user's login
+  cookie, so for sessions the socket is the boundary (plus the same-UID limit below).
 * `destructive` is a UX hint (the page asks "are you sure?", even for the user), not authorization.
 * Sources: core defaults per class → `~/.config/grovy/grants.json` → per session at `session.new` (New session
   sheet, `--allow/--ask`).
@@ -162,12 +183,20 @@ arguments bound: a capability to do exactly that).
   separate resync concept).
 * Made two ways: a **cell** (`w = grovy.cell(v)`, `w.set(v)`: a plugin pushes) or **derived** from a read command
   (`watch(session.get {...})`, recomputed on internal invalidation: a read command declares what it depends on;
-  `Store` changes and `grovy.invalidate(...)` invalidate those keys). The dispatcher coalesces, shares one
-  computation between identical watchers, notifies only when the value actually changed (hash), and rate-limits
-  with a minimum interval the caller may choose.
+  `Store` changes and `grovy.invalidate(...)` invalidate those keys). The dispatcher coalesces, notifies only when
+  the value actually changed (hash), and rate-limits with a minimum interval the caller may choose.
+* **Sharing never crosses principals by default**: one computation is shared between watchers with the same command,
+  arguments **and principal**; across principals only for read commands declared `caller_independent`. Subscribing
+  checks the grant; a grant change re-checks every live subscription: one that is no longer allowed gets a last
+  "changed", and reading it gives `denied`.
 * **The version is exposed**, so calls can be conditional: `session.send {session, text, if_version: 42}` →
   `conflict` if the state moved. "Typing needs a hook-confirmed idle state" and "consent applies at the moment it's
   given" become compare-and-set.
+* `if_version` is checked **in the same `Store.lock` critical section as the mutation**: atomic with respect to
+  grovy's state. A command whose effect is outside grovy (typing into tmux) re-checks before every step (today's
+  `_still_safe`, generalised).
+* A version is **`(epoch, n)`**; the epoch changes at every daemon start, so an `if_version` from before a restart is
+  always a `conflict`.
 * Watches are handles: returned by commands, embedded in values, passed on. A widget whose data is a
   `Watch<Widget>` is a live widget (today's live cards: `grovy.show(...).update()`, `Live`, `liveNode`). Handing a
   **read-only watch to a sandboxed page** through the bridge would give live pages without `connect-src`; it touches
@@ -182,12 +211,14 @@ arguments bound: a capability to do exactly that).
   length and state) + read from *your* offset; a reader that disconnects resumes losslessly.
 * Bounded retention, explicit: closed streams on disk until their TTL; open ones keep a window (e.g. 16 MB); reading
   before it → `gone` with the earliest offset. Never silent loss.
-* Made from a **path** (served from disk, not copied: today's `grovy.download`; size/mtime change → `conflict`),
-  from **bytes** (`grovy stream put FILE`, or a pipe: `make | grovy stream put --name build.log`, open until the pipe
+* Made from a **path** (served from disk, not copied: today's `grovy.download`). A path-backed stream is **the
+  original bytes or nothing**: it records inode, size and mtime at creation, and any change makes reads fail with
+  `conflict`; it is never silently "the current file". Or from **bytes** (`grovy stream new FILE`, or a pipe:
+  `make | grovy stream new --name build.log`, open until the pipe
   ends; this is how a tups-contained session hands over files), or by a plugin (`s = grovy.stream(...)`,
   `s.write()`, `s.close()`).
 * Creator gets a **Writer** and a read handle; only the read handle is passed around. Handles are unguessable;
-  possession is access; creating one checks the creator's grants (no handle carries more than its creator had).
+  access is possession plus a still-authorised origin (§2); creating one checks the creator's grants.
 * Transports: `GET /api/stream/ID?from=N` (never rendered, today's download rules), the socket,
   `for chunk in grovy.read(h)`, `grovy stream get H > out`, argument type `grovy:stream`. Size limit: today's upload
   limit (100 MB).
@@ -215,7 +246,8 @@ palette entries, key bindings, choices options, rule actions. Partial applicatio
 
 ### All handles
 
-* An owner and a lifetime (tied to a resource, or owner + TTL); **revocable** (caretaker pattern).
+* An owner and a lifetime (tied to a resource, or owner + TTL); **revocable** (caretaker pattern); an **origin**
+  re-checked on access (§2).
 * One encoding inside JSON: `{"$watch"|"$promise"|"$stream"|"$ref"|"$call": id}`, recognised by every frontend.
 * Ids are stable for anything that survives a restart.
 
@@ -232,7 +264,8 @@ palette entries, key bindings, choices options, rule actions. Partial applicatio
 | Cell | lost, unless created `persistent: true` (e.g. plugin settings) |
 | Promise / Resolver | **pending ones rejected** (`failed: interrupted`): a permission, `ask` or question is asked again |
 | Callable, Fn | survive as data; Callables re-checked on every call |
-| Rule | survives; re-authorised at start-up; disabled if its owner is gone |
+| Rule | survives; re-authorised at start-up; disabled if its owner is gone. A run that had started but not finished is **not re-run**: logged `uncertain`, the user notified (§6) |
+| Watch version | new epoch: old versions never match |
 | Grants | survive (a file) |
 
 ## 4. Types
@@ -247,8 +280,8 @@ palette entries, key bindings, choices options, rule actions. Partial applicatio
 * **Attenuation is the only subtyping**: `Cell<T>` → `Watch<T>`, `Resolver<T>` → `Promise<T>`, `Writer` →
   `Stream`.
 * **Not**: user-defined generics, inference, structural subtyping beyond attenuation, recursive types.
-* Checking only at boundaries: the dispatcher validates arguments (and results in tests/dev mode). TypedDict/JSDoc
-  stubs can be generated later.
+* Checking only at boundaries: the dispatcher validates arguments always, plugin results always, core results in
+  tests/dev mode. TypedDict/JSDoc stubs can be generated later.
 
 ## 5. twig: pure functions
 
@@ -270,8 +303,10 @@ let over = threshold.bind(50); tasks.filter(over)
 ```
 
 * Expression-only (`let … ; expr` at most): no statements, assignment or loops.
-* `_` becomes `_ => expr` at the **innermost** position expecting a function: `_.tasks.filter(_.cpu > 50)` =
-  `s => s.tasks.filter(t => t.cpu > 50)`. To use an outer value inside, name it.
+* `_` is **syntactic** (Scala's placeholder rule, no help from the type checker): it expands at the innermost
+  enclosing **call argument**, or over the whole expression if it is in none. `_.tasks.filter(_.cpu > 50)` =
+  `s => s.tasks.filter(t => t.cpu > 50)`. To use an outer value inside, name it. Where a value was expected, the
+  resulting function is an ordinary type error.
 * `?.` and `??` treat **every** "no usable value" alike: `None`, `Unknown{…}`, `Err{…}`. `?.` **propagates the
   reason** (an Unknown stays Unknown, an Err keeps its error); `??` is where you deliberately collapse to a default;
   `match` / `is err|unknown|none` when you care which.
@@ -286,7 +321,8 @@ let over = threshold.bind(50); tasks.filter(over)
 * The **semantics are defined on the core**: JSON S-expressions, `["fn", ["t"], ["and", ["=", [".", "t", "state"],
   "running"], …]]`. The text syntax desugars to it; the core is what is checked, stored and shipped.
 * **One parser, in Python, in the daemon.** The page/TUI/peers get the core and only need an **evaluator** (Python
-  and JS, ~200 lines each) with a **shared JSON conformance suite** both test suites run. The page's editor validates
+  and JS; realistically 600–1000 lines each with sum types, errors and accounting) with a **shared JSON conformance
+  suite** both test suites run. The page's editor validates
   through `fn.check` on the daemon. A printer turns core back into text; both the source as written and the core are
   stored.
 * Where a schema expects `Fn<A, B>`, a string is source (compiled at the boundary), an array is core:
@@ -295,8 +331,19 @@ let over = threshold.bind(50); tasks.filter(over)
 * **Pure and total**: no effects; deterministic (no clock or randomness: time is an argument); no recursion,
   iteration only over finite input; a **fuel** budget. Runtime failures (division by zero, index, fuel) are `Err`
   values, so `Fn<A, B>` returns `Result<B>`. Regex only with linear-time matching.
+* **Fuel charges for what is produced, not just for steps**: every element or record allocated, `sort` at n·log n,
+  strings by length; plus a hard cap on the size of any value. `items.flat_map(x => items.map(y => [x, y]))` over
+  10,000 items runs out of fuel long before its 100 M pairs.
+* **In grant conditions twig fails closed**: a condition must give `Known<Bool>`; `Unknown` or `Err` means an allow
+  rule does not match and a deny rule does. `??` is allowed there (the author picks the default explicitly) but
+  linted.
 * Semantics copied from CEL where we're unsure (overflow, cross-type equality, missing fields).
 * `grovy twig '_.state' --on session.get t1`: a REPL against live data.
+
+### Compatibility
+
+The core carries a version: `["twig", 1, <expr>]`. Stored functions and rules keep the version they were written in;
+evaluators support every published version, or migrate stored ones at load (logged). Built-ins are only ever added.
 
 ### Standard library (starting set)
 
@@ -334,13 +381,23 @@ rule(session.get("t1") |> _.context.used ?? 0 > 90,
 ```
 
 * Runs `fn` on the current value at each "changed" (lossy, like everything watched). Edges are free: a derived watch
-  notifies only when its output changes.
-* Persists the fingerprint of the last value acted on, so a restart doesn't re-fire.
-* Loops bounded three ways: a causation chain ("caused by rule R"; past N, e.g. 8, the chain stops and **the rule is
-  paused** and the user told), a per-rule rate limit (interval and burst, adjustable), fuel.
+  notifies only when its output changes. **A watch rule can miss transient states** (A → B → A between two
+  recomputations): it is not an event handler, and the docs say so.
+* **`rule(stream, fn)`** is the reliable form, over a stream of JSON records (e.g. notifications): it runs `fn` on
+  every record, in order, and persists its offset.
+* Persists the fingerprint (watch) or offset (stream) of the last input acted on, so a restart doesn't re-fire.
+* **Crashes: at-most-once, with visible uncertainty.** Exactly-once is impossible for external effects. A run
+  writes an intent record before acting and a completion after; on restart, an intent without a completion is **not
+  re-run**: it is logged `uncertain` and the user is notified. (Never guess state, applied to rules.)
+* Actions run as the principal `rule:<id>`, whose authority is its creator's **current** grants; the log records
+  both.
+* Loops bounded: a causation chain ("caused by rule R", carried through the invalidations a command triggers inside
+  grovy; past N, e.g. 8, the chain stops, **the rule is paused** and the user told), a per-rule rate limit (interval
+  and burst, adjustable), a **global budget** across all rules, and fuel. An effect that leaves grovy (a process
+  changing a file) loses the chain: the rate limits are the backstop.
 * One evaluation at a time per rule; actions in order, each checked against grants; an `ask` says which rule asks.
-* Observable with our own primitives: `rule.get` → `Watch<RuleState>` (on/paused, last run/error, count),
-  `rule.log` → a Stream of runs; ⚙ → Rules on the phone (pause, resume, remove, log).
+* Observable with our own primitives: `rule.get` → `Watch<RuleState>` (on/paused, last run/error, count, and
+  `log`: a Stream of runs); ⚙ → Rules on the phone (pause, resume, remove, log).
 * Creation needs no permission (permissive defaults), but a rule a **session** creates **notifies the user** (a
   notice they can pause it from, not a consent).
 
@@ -380,9 +437,12 @@ rule(session.get("t1") |> _.context.used ?? 0 > 90,
   naming two machines → `invalid` (cross-machine logic belongs in the caller's script). The hub forwards to the peer's
   `/api/cmd/NAME` with `pc:` stripped, and re-prefixes the result.
 * **Checked on both sides, never amplified**: the hub checks the caller's grants (never-grantable included) first,
-  then forwards the caller's **class**, not its own power: `user` stays `user`, anything else arrives as
-  `peer:<hub>` with the peer's session defaults (a never-grantable command is refused again there). Today the hub
-  calls peers with their full token: without this a hub session would reach a peer as the user (confused deputy).
+  then forwards the caller's **full principal id, attested by the hub** (`hub/session:abc`), not its own power:
+  `user` stays `user`; anything else gets the peer's grants for that id if its `grants.json` names it, else the
+  peer's session defaults (a never-grantable command is refused again there). Today the hub calls peers with their
+  full token: without this a hub session would reach a peer as the user (confused deputy).
+* **Handles from a peer are proxied by the hub** as hub handles whose origin includes the remote one; they are never
+  forwarded raw.
 * The link stays one-way (no PC → hub calls; later, with delegation).
 * Registries are per machine, never merged: `grovy help --machine pc`; the palette asks the open session's machine.
   Watches forward one bit per change.
@@ -415,7 +475,8 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    `grovy call`, `grovy.call` (Python, JS). First slice end to end: `session.list/get/stop/resume/rename`, `page.*`;
    old routes and CLI verbs become aliases. Nothing user-only exposed yet.
 2. **Identity and grants**: per-session sockets (hooks too), principals, never-grantable, `grants.json`, `ask` on the
-   phone; tups launcher mounts only the session's socket.
+   phone (bound to the versions shown); every socket operation from a session goes through the dispatcher; tups
+   launcher mounts only the session's socket.
 3. **Objects**: Watch/Cell (with versions), Stream/Writer, Promise/Resolver, handle encoding, persistence rules;
    live cards and downloads moved onto them.
 4. **Page**: palette and menus as bindings from the registry, `grovy.define`/`interactive`, pins to the daemon.
@@ -426,6 +487,15 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    SessionStart hint, the widget registry, optional `grovy mcp`.
 
 Later: delegation, the TUI, peer → hub calls, stream merge, twig in grants beyond simple conditions.
+
+## Review (2026-12-08)
+
+An outside architecture review found the design coherent and flagged interactions; all resolutions above were
+adopted: shared watches keyed by principal, consent bound to versions, handle origins, legacy socket paths through
+the dispatcher, fuel charging allocation, full remote principal ids and proxied handles, rule identity, syntactic
+`_`, path-backed streams as original bytes or nothing, `(epoch, n)` versions, plugin results always validated,
+fail-closed grant conditions, `rule(stream, fn)` and at-most-once rules, twig versioning, `stream.new` and
+`rule.get().log` for the verb slips.
 
 ## Open
 
