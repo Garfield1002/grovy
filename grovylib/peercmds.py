@@ -289,7 +289,10 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
     if code != 200 or "result" not in obj:
         raise _error(p, code, obj)
     origin = objects.origin(caller, name, resources)
-    return True, rewrite_result(store, p.name, name, obj["result"], origin)
+    try:
+        return True, rewrite_result(store, p.name, name, obj["result"], origin)
+    except Exception as e:   # a shape nothing foresaw: that call's failure, never the transport's
+        raise CmdError("failed", f"{p.name} answered something unexpected ({type(e).__name__})") from None
 
 
 def rewrite_result(store, peer, name, value, origin, seen=None):
