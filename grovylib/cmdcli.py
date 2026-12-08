@@ -309,7 +309,7 @@ def dispatch(words, legacy):
         got = lookup(words)
     except CommandError as e:   # grovyd can't be asked: for one of grovy's own nouns say so; for anything else
         # (an older subcommand's word, a typo, a plugin's noun) argparse's own usage error says more
-        if words[0] in CORE_NOUNS and len(words) >= 2 and not words[1].startswith("-"):
+        if words[0] in CORE_NOUNS and words[0] not in legacy and len(words) >= 2 and not words[1].startswith("-"):
             return _fail(e, "--json" in words)
         return None
     if got:

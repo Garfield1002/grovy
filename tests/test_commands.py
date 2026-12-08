@@ -148,6 +148,7 @@ class TestReviewFixes(unittest.TestCase):
     def test_typos_with_grovyd_down_are_argparse_errors(self):
         with mock.patch.object(client, "sock_request", side_effect=ConnectionRefusedError(111, "refused")):
             self.assertIsNone(cmdcli.dispatch(["kil", "t1"], {"kill"}))
+            self.assertIsNone(cmdcli.dispatch(["page", "share", "x"], {"page"}))   # an older subcommand's own error
             with mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(cmdcli.dispatch(["session", "list"], {"kill"}), 6)
             err = io.StringIO()
