@@ -41,7 +41,7 @@ QUIET_VERBS = ("pull", "push", "fetch", "merge")
 # Nouns that are grovy's own (docs/commands.md, "Naming"): a plugin of that name can't define commands.
 CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
                         "theme", "model", "rule", "stream", "grovy", "command", "ask", "grant", "login", "cell",
-                        "promise", "watch"})
+                        "promise", "watch", "notification"})
 # A route's (status, value) answer from a command function: the error code each status becomes.
 STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
 GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
@@ -51,6 +51,17 @@ DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "handles", 
 
 def log(msg):
     print(f"grovyd: {msg}", file=sys.stderr, flush=True)
+
+
+def _slot_key(caller):
+    """Whose share of the plugin slots a call takes: a rule's are its creator's (one session can't multiply its share
+    by making rules), and every rule you made shares one key (they aren't you: the phone's reserve stays yours)."""
+    if getattr(caller, "rule", None) is not None:
+        c = caller.creator
+        if c is None or c.is_user:
+            return json.dumps(["rules-of", "user"])
+        return json.dumps(["rules-of", c.principal, c.session])
+    return json.dumps([caller.principal, caller.session])
 
 
 class Api:
@@ -224,6 +235,11 @@ class Api:
             caller = self._caller()
         elif not isinstance(caller, registry.Caller):
             raise TypeError("grovy.call: caller is the .caller of a call this plugin was given")
+        elif caller.principal == "grovy":
+            # grovy itself (a shared watch's recompute: a caller-independent read), whom grants don't restrict.
+            # Passed on, it would act past every grant; and a read shared by everyone acts for no one: refused.
+            raise registry.CmdError("denied", f"{name}: a caller-independent read can't act on behalf of its caller "
+                                              "(it is shared by everyone who watches it)")
         store = self._host.store
         return copy.deepcopy(store.registry.call(store, name, args, caller))
 
@@ -617,7 +633,7 @@ class Plugins:
         that never returns costs a thread, not one of the server's connection slots. caller: who asks (None or the
         user: the phone; anyone else gets the slots left after USER_RESERVED, OTHER_PER_CALLER at most). Returns
         ("ok", its result), ("exc", what it raised), or (503 | 504, why)."""
-        key = None if caller is None or caller.is_user else json.dumps([caller.principal, caller.session])
+        key = None if caller is None or caller.is_user else _slot_key(caller)
         why = self._take(key)
         if why:
             return 503, why

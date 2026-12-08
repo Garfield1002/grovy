@@ -194,7 +194,8 @@ def session_get(call):
 
 
 def session_stop(call):
-    return {"session": call.args["session"], "status": unwrap(*call.store.kill(call.args["session"]))}
+    return {"session": call.args["session"], "status": unwrap(*call.store.kill(
+        call.args["session"], if_version=call.bound_version("session:" + call.args["session"])))}
 
 
 def session_resume(call):
@@ -226,7 +227,8 @@ def session_set(call):
 
 
 def session_remove(call):
-    return {"session": call.args["session"], "status": unwrap(*call.store.forget(call.args["session"]))}
+    return {"session": call.args["session"], "status": unwrap(*call.store.forget(
+        call.args["session"], if_version=call.bound_version("session:" + call.args["session"])))}
 
 
 def page_list(call):

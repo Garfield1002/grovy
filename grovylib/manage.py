@@ -200,8 +200,14 @@ class SessionLifecycle:
         code, msg = self.resume(name)
         return (200, "updated: " + msg) if code == 200 else (code, "stopped, but resume failed: " + msg)
 
-    def forget(self, name):
-        """Remove an ended session from the list (its conversation stays resumable from ＋)."""
+    def forget(self, name, if_version=None):
+        """Remove an ended session from the list (its conversation stays resumable from ＋). `if_version`: only if its
+        version is still that (an ask's OK)."""
+        if if_version is not None:
+            with self.lock:
+                why = self.objects.check_version(if_version, "session:" + name)
+            if why:
+                return 409, why
         if name in self.tmux_live():
             return 409, f"{name} is still running; stop it first"
         if name in self.issues:   # its worktree and branch would be left with no way to finish or discard them
@@ -270,7 +276,12 @@ class SessionLifecycle:
     def _save_pins(self):
         core.atomic_write_json(self.pins_path, self.pins)
 
-    def kill(self, name):
+    def kill(self, name, if_version=None):
+        if if_version is not None:   # an ask's OK was for that session as it was (not a new one of the same name)
+            with self.lock:
+                why = self.objects.check_version(if_version, "session:" + name)
+            if why:
+                return 409, why
         try:
             self.lifecycle.kill(name)
         except (ValueError, RuntimeError) as e:

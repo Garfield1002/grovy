@@ -62,6 +62,7 @@ grovy.extension("asks", grovy => {
       h("div", {}, String(a.who), " asks to run"),
       h("div", {class: "ask-what"}, String(a.command), target ? ` (${target})` : ""),
       h("pre", {class: "ask-args"}, JSON.stringify(a.args || {}, null, 2)),
+      a.note ? h("div", {class: "ask-why"}, String(a.note)) : null,   // asked again: what changed since your OK
       h("div", {class: "ask-why"}, "A grant says to ask: ", String(a.why || "")),
       h("div", {class: "ask-row"}, deny, allow));
   }

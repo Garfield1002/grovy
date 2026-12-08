@@ -2664,7 +2664,8 @@ const CMD_NAME = /^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31}){1,3}$/;
 // grovyd's own nouns (docs/commands.md "Naming"): no page command takes one, so none can pass for a core command
 // (the same set as grovylib/plugins.py CORE_NOUNS: a test keeps them equal)
 const CORE_NOUNS = new Set(["session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
-  "theme", "model", "rule", "stream", "grovy", "command", "ask", "grant", "login", "cell", "promise", "watch"]);
+  "theme", "model", "rule", "stream", "grovy", "command", "ask", "grant", "login", "cell", "promise", "watch",
+  "notification"]);
 const pageCmds = new Map();       // grovy.define: name -> {name, run, doc, args, label, owner}
 const interactives = new Map();   // grovy.interactive: command name -> fn(args, {form}) replacing its generated form
 let cmdList = null;               // GET /api/cmd: {commands: [describe…], types: {name: {doc, schema}}}
@@ -2750,6 +2751,7 @@ async function confirmText(desc, args) {   // -> nodes for ask(): the question, 
         (a.resources || []).some(r => r[1] === (a.args || {})[k])) : [];
       out.push(`${a.who || "?"} asks to run ${a.command}` + (targets.length ? ", on:" : ":"),
         argBlock([...targets, ...(targets.length ? [""] : []), ...argLines(a.args, named)]));
+      if (a.note) out.push(String(a.note));   // asked again: what changed since the last OK
     }
   }
   out.push(firstLine(desc.doc));

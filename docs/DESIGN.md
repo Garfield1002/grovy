@@ -1861,6 +1861,14 @@ user's UID and can do much of it with its own tools, but then under Claude Code'
 command would skip those, so it doesn't offer them to anyone but the phone. A `doc` note or reply is the user's when
 the phone adds it and Claude's when anyone else does (`author` from the caller, never from the arguments).
 
+**Rules, plugins and the page together (phases 4, 5, 6b).** A rule's plugin calls take its creator's share of the
+plugin slots (`plugins._slot_key`: all rules of one session share that session's share; all rules you made share
+one, never the phone's reserve). A rule never asks on any path, a plugin's delegated call included (`registry._clear`
+refuses the ask for any rule caller). A plugin can't pass grovy's own principal on (a caller-independent read's
+recompute): `Api.call(caller=<grovy>)` is refused, since a read shared by everyone acts for no one. `notification` is
+one of grovy's nouns in both `CORE_NOUNS`. A repeated ask shows why it came back (`note`), on the card and in the
+palette's confirm. `session.stop` and `session.remove` check the version an OK was given on, like `session.rename`.
+
 **Phases 4 and 5 together.** The palette rebuilds its command entries from a fresh `GET /api/cmd` at every opening,
 so plugin commands loaded (or gone) since the last one show at once, and a daemon command hides a page command of the
 same name immediately. A schema type list that allows text (`["integer", "string"]`) is a text field. The page and the

@@ -318,6 +318,8 @@ class Registry:
             return
         if decision == "deny":
             raise CmdError("denied", f"{name}: not allowed for {caller.describe()} ({why})")
+        if getattr(caller, "rule", None) is not None:   # a rule never asks, whatever path its call took (a plugin...)
+            ask, no_ask = False, "and a rule never asks: it needs a grant that allows it"
         if not ask or store is None or not hasattr(store, "ask_open"):
             raise CmdError("denied", f"{name}: needs your OK on the phone ({why}), " + (
                 no_ask or f"which this older form can't wait for: use the command (grovy call {name} ..., or "
