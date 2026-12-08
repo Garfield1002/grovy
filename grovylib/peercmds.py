@@ -1,0 +1,618 @@
+"""Commands, watches and handles across machines (docs/commands.md §8; DESIGN.md "Commands on other machines").
+
+The hub (grovylib/peers.py) forwards a command to another machine's grovyd when its arguments name something there:
+
+    session.stop {"session": "pc:t1"}        -> pc: POST /api/peer/cmd/session.stop {"session": "t1"}
+    command.list {} with machine "pc"        -> pc: POST /api/peer/cmd/command.list {}
+
+`grovy:session` and `grovy:page` arguments route by their `MACHINE:` prefix; a command without such an argument
+takes `machine` beside its arguments (HTTP `?machine=`, socket `"machine"`, CLI `--machine`, Python `machine=`).
+Arguments naming two machines (this one included) are `invalid`; a machine that doesn't answer is `unavailable`.
+The result comes back with the prefix put back (`session`, `was`, `page`, a page's `id`, `pages`' keys, session
+summaries' `name`), and every handle in it replaced by a hub handle standing for it (Handles below): a peer's
+handle ids never reach the caller.
+
+Authority, checked on both sides and never amplified: the hub checks the caller's grants first (never-grantable and
+user-only included), then sends the caller's principal in `X-Grovy-Principal`, attested by the hub (only the hub
+holds the peer's token): `user`, or `HUB/PRINCIPAL` (`hub/session:abc`, `hub/local`, `hub/plugin:git`,
+`hub/rule:ID`). The peer runs a `user` call as the user and anything else as `peer:HUB/PRINCIPAL`: its grants.json's
+`"peers"` section for that id (or for HUB), else its session defaults, never a user-only or never-grantable command,
+and never asking (the peer's phone isn't the one the caller is watching). Everything goes to `/api/peer/...` routes,
+which a grovyd from before this doesn't have: an older peer answers 404, so a call that isn't the user's can never
+run there as the user.
+"""
+import http.client
+import json
+import re
+import secrets
+import socket
+import threading
+import time
+from urllib.parse import quote, urlencode
+
+from . import core, grants, objects, peers, registry
+from .registry import CmdError
+
+HEADER = "X-Grovy-Principal"
+ROUTED = frozenset({"grovy:session", "grovy:page"})   # domain types whose values say their machine (MACHINE:...)
+HUB_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}")
+PRINCIPAL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}")
+PROXY_MAX = 10000          # hub handles standing for peers' handles, at most (the oldest go first)
+WATCH_LINE_MAX = 16 << 20  # one watch message from a peer, at most
+OLDER = "its grovy is older: it doesn't take commands from another machine (update grovy there)"
+
+
+def hub_name():
+    """This machine's name in the principals it sends (`hub/session:abc`): its short host name."""
+    n = re.sub(r"[^a-z0-9_.-]", "-", socket.gethostname().split(".")[0].lower()).strip("-.")[:63]
+    return n if HUB_RE.fullmatch(n) else "hub"
+
+
+def principal_id(caller):
+    if caller.is_user:
+        return "user"
+    if caller.principal == "session":
+        return f"session:{caller.session}"
+    return str(caller.principal)
+
+
+def header_for(caller):
+    """What the hub attests about `caller` to a peer."""
+    p = principal_id(caller)
+    return "user" if p == "user" else f"{hub_name()}/{p}"
+
+
+def caller_from_header(value):
+    """On the peer: the Caller a hub's X-Grovy-Principal names. Raises ValueError for a malformed one."""
+    if value == "user":
+        return registry.Caller.user()
+    hub, sep, p = (value or "").partition("/")
+    if not sep or not HUB_RE.fullmatch(hub) or not PRINCIPAL_RE.fullmatch(p) or p == "user":
+        raise ValueError(f"{HEADER}: user, or HUB/PRINCIPAL")
+    return registry.Caller("peer:" + value, via="peer")
+
+
+def _clean(text, n=2000):
+    """A peer's text for a message: no control characters (it may reach a terminal)."""
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(text))[:n]
+
+
+# ------------------------------------------------------------------ hub handles for a peer's handles
+class Proxy:
+    __slots__ = ("id", "peer", "kind", "rid", "origin", "expires")
+
+
+class Handles:
+    """Hub handles (32 hex digits, like the hub's own) standing for handles a peer gave: the caller never sees a
+    peer's ids. Each records its origin (who got it, with what command, on what, and the remote id): every use checks
+    on the hub that the origin is still allowed, then the peer checks its own. In memory only (lost on a restart);
+    kept as long as the hub's own handles are (objects.TTL after their last use)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.by_id, self.by_key = {}, {}
+
+    def new(self, peer, kind, rid, origin):
+        key = (peer, kind, rid, json.dumps(origin.get("caller"), sort_keys=True))
+        now = time.time()
+        with self.lock:
+            hid = self.by_key.get(key)
+            if hid and hid in self.by_id:
+                self.by_id[hid].expires = now + objects.TTL
+                return hid
+            if len(self.by_id) >= PROXY_MAX:
+                for old in sorted(self.by_id.values(), key=lambda x: x.expires)[:len(self.by_id) - PROXY_MAX + 1]:
+                    self._drop(old)
+            px = Proxy()
+            px.id, px.peer, px.kind, px.rid, px.expires = secrets.token_hex(16), peer, kind, rid, now + objects.TTL
+            px.origin = dict(origin, remote={"machine": peer, "id": rid})
+            self.by_id[px.id], self.by_key[key] = px, px.id
+            return px.id
+
+    def _drop(self, px):
+        self.by_id.pop(px.id, None)
+        for k in [k for k, v in self.by_key.items() if v == px.id]:
+            del self.by_key[k]
+
+    def get(self, hid):
+        if not isinstance(hid, str) or not core.ID_RE.fullmatch(hid):
+            return None
+        now = time.time()
+        with self.lock:
+            px = self.by_id.get(hid)
+            if px is None:
+                return None
+            if px.expires < now:
+                self._drop(px)
+                return None
+            px.expires = now + objects.TTL
+            return px
+
+
+def check_origin(store, px):
+    """A hub handle for a peer's is used: its origin must still be allowed here (the peer checks its own)."""
+    org = px.origin
+    d = store.registry.authorize(store, objects.caller_from(org.get("caller")), org.get("command") or "?",
+                                 [tuple(r) for r in org.get("resources") or []])
+    if d != "allow":
+        raise CmdError("denied", f"{org.get('command')}: no longer allowed for whoever made this handle")
+
+
+def proxy(store, v):
+    """The Proxy a hub handle (or its id) names, or None (not one of a peer's)."""
+    ps = _peers(store)
+    if ps is None:
+        return None
+    return ps.handles.get(objects.handle_id(v))
+
+
+# ------------------------------------------------------------------ routing
+def _walk(sch, v, fn):
+    """`v` with every string at a domain-type reference of schema `sch` passed through fn(ref, value)."""
+    if not isinstance(sch, dict):
+        return v
+    ref = sch.get("$ref")
+    if isinstance(ref, str) and isinstance(v, str):
+        return fn(ref, v)
+    if isinstance(v, dict):
+        props = sch.get("properties") if isinstance(sch.get("properties"), dict) else {}
+        alts = [a for a in sch.get("oneOf") or [] if isinstance(a, dict)]
+        for a in alts:   # a tagged oneOf: the alternative whose constants this value has
+            ap = a.get("properties") or {}
+            if all(not isinstance(s, dict) or "const" not in s or v.get(k) == s["const"] for k, s in ap.items()):
+                props = ap
+                break
+        return {k: _walk(props.get(k), x, fn) for k, x in v.items()}
+    if isinstance(v, list):
+        pre = sch.get("prefixItems") or []
+        return [_walk(pre[i] if i < len(pre) else sch.get("items"), x, fn) for i, x in enumerate(v)]
+    return v
+
+
+def _peers(store):
+    ps = getattr(store, "peers", None)
+    return ps if isinstance(ps, peers.Peers) else None
+
+
+def route(store, name, args, machine=None):
+    """Where a call goes: None for this machine, else (Peer, the arguments for it, the resources the hub's grants
+    see, [Proxy used]). Raises CmdError: a machine that isn't configured, arguments naming two machines."""
+    ps = _peers(store)
+    if machine is not None:
+        if not isinstance(machine, str) or not peers.valid_peer(machine):
+            raise CmdError("invalid", "machine: a machine's name (grovy peer ls)")
+        if not ps or ps.get(machine) is None:
+            raise CmdError("not_found", f"no machine named {machine!r} (see `grovy peer ls`)")
+    elif not ps:
+        return None   # without peers.json nothing changes
+    from . import corecmds
+    cmd = store.registry.get(name) if isinstance(name, str) else None
+    claims, resources, used = set(), [], []
+
+    def fn(ref, v):
+        if ref == "grovy:stream":
+            px = ps.handles.get(v) if ps else None
+            if px is None:
+                return v
+            claims.add(px.peer)
+            used.append(px)
+            resources.append((ref, v))
+            return px.rid
+        if ref not in ROUTED:
+            return v
+        got = peers.split(v)
+        if got is not None:
+            claims.add(got[0])
+            resources.append((ref, v))
+            return got[1]
+        if machine is None or v == "self" or v.startswith("self/"):
+            claims.add("")   # this machine's (self: the calling session, here)
+            return v
+        resources.append((ref, peers.join(machine, v)))
+        return v
+    new = args
+    if cmd is not None and isinstance(args, dict) and not (machine is None and name in corecmds.PEER_OK):
+        new = _walk(cmd.args, args, fn)
+    if machine is not None:
+        claims.add(machine)
+    if not claims - {""}:
+        return None
+    if len(claims) > 1:
+        shown = ", ".join(sorted(c or "this machine" for c in claims))
+        raise CmdError("invalid", f"{name}: its arguments name more than one machine ({shown}): one call runs on "
+                                  "one machine (a script can make one call on each)")
+    m = next(iter(claims))
+    p = ps.get(m) if ps else None
+    if p is None:
+        raise CmdError("not_found", f"no machine named {m!r} (see `grovy peer ls`)")
+    return p, new, resources or [("grovy:machine", m)], used
+
+
+def _not_again(caller):
+    """The link is one way: a call another machine forwarded here isn't forwarded on (only the user's could be)."""
+    if caller.principal.startswith("peer:"):
+        raise CmdError("denied", "a call from another machine isn't forwarded to a third")
+
+
+def _send(p, path, body, caller, timeout):
+    try:
+        return p.call("POST", path, body, {HEADER: header_for(caller)}, timeout=timeout)
+    except peers.PeerError as e:
+        raise CmdError("unavailable", str(e)) from None
+
+
+def _error(p, code, obj):
+    """A peer's refusal as a CmdError."""
+    err = obj.get("error")
+    if isinstance(err, dict):
+        c = err.get("code") if err.get("code") in registry.ERRORS else "failed"
+        data = err.get("data")
+        try:
+            json.dumps(data)
+        except (TypeError, ValueError):
+            data = None
+        return CmdError(c, f"{p.name}: {_clean(err.get('message') or '')}", data)
+    if code == 404:   # a route it doesn't have: a grovyd from before commands crossed machines
+        return CmdError("not_found", f"{p.name}: {OLDER}", {"machine": p.name, "older": True})
+    if code == 502 or code == 401:
+        return CmdError("unavailable", _clean(err) if isinstance(err, str) else f"{p.name} refused this grovy")
+    return CmdError(registry.STATUS_CODE.get(code, "failed"),
+                    f"{p.name}: {_clean(err)}" if isinstance(err, str) else f"{p.name} answered HTTP {code}")
+
+
+def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None):
+    """Run a call on the machine its arguments name: (True, result), or (False, None) when it is this machine's.
+    Raises CmdError."""
+    r = route(store, name, args, machine)
+    if r is None:
+        return False, None
+    p, new, resources, used = r
+    _not_again(caller)
+    cmd = reg.get(name) if isinstance(name, str) else None
+    if not isinstance(name, str) or not registry.NAME_RE.fullmatch(name):
+        raise CmdError("invalid", "a command's name: noun.verb")
+    if not caller.is_user and ((cmd is not None and cmd.user_only) or name in grants.NEVER):
+        raise CmdError("denied", f"{name} is yours alone: it can only be run from the phone")
+    if args is not None and not isinstance(args, dict):
+        raise CmdError("invalid", f"{name}: arguments are one JSON object of named fields")
+    for px in used:
+        check_origin(store, px)
+    c = registry.Call(store, name, args or {}, caller)
+    c.resources = list(resources)
+    handles = cmd is not None and cmd.handles
+    reg._clear(store, caller, name, resources, c, c.args, ask=ask and not handles,
+               no_ask=("but it makes a handle that is checked again on every use: it needs a grant that allows it"
+                       if handles else no_ask or "and a watch can't ask: it needs a grant that allows it"))
+    wait = (new or {}).get("wait")
+    extra = min(float(wait), 3600.0) if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0 else 0
+    code, obj = _send(p, f"/api/peer/cmd/{quote(name)}", new or {}, caller, peers.REQUEST_TIMEOUT + extra)
+    if code != 200 or "result" not in obj:
+        raise _error(p, code, obj)
+    origin = objects.origin(caller, name, resources)
+    return True, rewrite_result(store, p.name, name, obj["result"], origin)
+
+
+def rewrite_result(store, peer, name, value, origin, seen=None):
+    """A peer's result as the hub gives it: MACHINE: put back on what names a session or page there, and each
+    handle replaced by a hub handle standing for it (`seen`: remote id -> hub id, kept across a watch's messages).
+    Nothing else is touched: a result is data, and the caller treats it as untrusted like any other."""
+    seen = {} if seen is None else seen
+    ps = store.peers
+
+    def collect(v):
+        if isinstance(v, dict):
+            if len(v) == 1:
+                (k, x), = v.items()
+                if k in objects.KINDS and peers.is_id(x) and x not in seen:
+                    seen[x] = ps.handles.new(peer, k, x, origin)
+            for x in v.values():
+                collect(x)
+        elif isinstance(v, list):
+            for x in v:
+                collect(x)
+    collect(value)
+    j = lambda x: peers.join(peer, x)  # noqa: E731
+
+    def walk(v):
+        if isinstance(v, str):
+            return seen.get(v, v)
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if not isinstance(v, dict):
+            return v
+        out = {}
+        for k, x in v.items():
+            if k in ("session", "was") and isinstance(x, str) and core.valid_name(x):
+                out[k] = j(x)
+            elif k == "session" and isinstance(x, dict) and core.valid_name(x.get("name")):
+                out[k] = dict(walk(x), name=j(x["name"]), machine=peer)
+            elif k == "page" and peers.is_id(x) and x not in seen:
+                out[k] = j(x)
+            elif k == "pages" and isinstance(x, dict):
+                out[k] = {(j(kk) if peers.is_id(kk) else kk): walk(vv) for kk, vv in x.items()}
+            else:
+                out[k] = walk(x)
+        if isinstance(v.get("session"), str) and peers.is_id(v.get("id")) and v["id"] not in seen:
+            out["id"] = j(v["id"])   # a page
+        return out
+    out = walk(value)
+    if name == "session.list" and isinstance(out, list):
+        out = [dict(s, name=j(s["name"]), machine=peer) if isinstance(s, dict) and core.valid_name(s.get("name"))
+               else s for s in out]
+    return out
+
+
+# ------------------------------------------------------------------ registries, completion
+def describe(store, machine, name=None):
+    """GET /api/cmd (or /api/cmd/NAME) of a machine: its own registry, never merged with this one's."""
+    p = store.peers.get(machine) if store.peers else None
+    if p is None:
+        raise CmdError("not_found", f"no machine named {machine!r} (see `grovy peer ls`)")
+    try:
+        code, obj = p.call("GET", "/api/cmd" + (f"/{quote(name)}" if name else ""))
+    except peers.PeerError as e:
+        raise CmdError("unavailable", str(e)) from None
+    if code != 200:
+        raise _error(p, code, obj)
+    return obj
+
+
+def complete(store, type_name, prefix, machine=None):
+    """Candidates on another machine (machine given, or a MACHINE: prefix), MACHINE: put back on them; None when
+    this machine's own completion applies."""
+    ps = _peers(store)
+    if not ps:
+        return None
+    got = peers.split(prefix) if machine is None else None
+    if machine is None and got is None:
+        return None
+    m, rest = (got if got else (machine, prefix))
+    p = ps.get(m)
+    if p is None:
+        return []
+    try:
+        code, obj = p.call("GET", "/api/cmd-complete?" + urlencode({"type": type_name, "prefix": rest}), timeout=3)
+    except peers.PeerError:
+        return []
+    res = obj.get("result") if code == 200 else None
+    if not isinstance(res, list):
+        return []
+    routed = type_name in ROUTED
+    return [peers.join(m, x) if routed else x for x in res[:200]
+            if isinstance(x, str) and (not routed or (x != "self" and not x.startswith("self/")))]
+
+
+def listed_names(store, prefix):
+    """Other machines' session names (pc:NAME) from the lists the hub already holds (no request): for completion."""
+    ps = _peers(store)
+    if not ps:
+        return []
+    out = []
+    for p in list(ps.peers.values()):
+        out += [s["name"] for s in p.listed() if isinstance(s.get("name"), str) and s["name"].startswith(prefix)]
+    return sorted(out)
+
+
+# ------------------------------------------------------------------ watches across machines
+def watch(store, caller, cmd=None, args=None, handle=None, min_interval=0.0, client=None, machine=None):
+    """A watch on another machine (its arguments, a hub handle of a peer's, or `machine`): a RemoteSub, or None
+    when it is this machine's. Raises CmdError (nothing is watched)."""
+    reg = store.registry
+    if handle is not None:
+        px = proxy(store, handle)
+        if px is None:
+            if machine is not None:
+                raise CmdError("invalid", "a handle says its machine: no machine beside it")
+            return None
+        _not_again(caller)
+        check_origin(store, px)
+        p = store.peers.get(px.peer)
+        if p is None:
+            raise CmdError("not_found", f"no machine named {px.peer!r} (see `grovy peer ls`)")
+        q = {"handle": px.rid}
+        org = px.origin
+
+        def check():
+            check_origin(store, px)
+    else:
+        r = route(store, cmd, args, machine)
+        if r is None:
+            return None
+        p, new, resources, used = r
+        _not_again(caller)
+        c = reg.get(cmd)
+        if c is not None and not c.read:
+            raise CmdError("invalid", f"{cmd} isn't a read command: only those can be watched")
+        if isinstance(new, dict) and new.get("wait"):
+            raise CmdError("invalid", "wait: not in a watch (the watch itself waits for changes)")
+        if not caller.is_user and ((c is not None and c.user_only) or cmd in grants.NEVER):
+            raise CmdError("denied", f"{cmd} is yours alone: it can only be run from the phone")
+        for px in used:
+            check_origin(store, px)
+        call = registry.Call(store, cmd, args or {}, caller)
+        reg._clear(store, caller, cmd, resources, call, call.args, ask=False,
+                   no_ask="and a watch can't ask: it needs a grant that allows it")
+        q = {"cmd": cmd, "args": json.dumps(new or {})}
+        org = objects.origin(caller, cmd, resources)
+
+        def check():
+            if not caller.is_user and ((c is not None and c.user_only) or cmd in grants.NEVER):
+                raise CmdError("denied", f"{cmd} is yours alone")
+            if reg.authorize(store, caller, cmd, resources, call) != "allow":
+                raise CmdError("denied", f"{cmd}: no longer allowed for {caller.describe()}")
+    if isinstance(min_interval, bool) or not isinstance(min_interval, (int, float)) or not 0 <= min_interval <= 3600:
+        raise CmdError("invalid", "min: seconds between messages, 0 to 3600")
+    if min_interval:
+        q["min"] = min_interval
+    sub = RemoteSub(store, p, caller, "/api/peer/watch?" + urlencode(q), check, client, cmd, org)
+    with store.objects.cond:
+        store.objects._room(caller, client)
+    sub.open_first()   # raises: the peer refused it, or doesn't answer
+    try:
+        store.objects.count_part(caller, sub)
+    except CmdError:
+        sub.close()
+        raise
+    return sub
+
+
+class RemoteSub:
+    """A watch followed on a peer: the hub holds one stream from the peer (/api/peer/watch, as the caller's attested
+    principal) and passes its "changed" messages on with MACHINE: put back and handles proxied. Like
+    objects.Subscription: next(timeout), close(); counted against the caller's caps here. Each message re-checks the
+    caller on the hub first. When the link drops it says so once ({"error": unavailable}) and follows again when it
+    is back (the first message then is the value as it is)."""
+
+    def __init__(self, store, p, caller, path, check, client, cmd, origin):
+        self.store, self.peer, self.caller, self.path, self.check = store, p, caller, path, check
+        self.client, self.opened, self.cmd, self.origin = client, time.monotonic(), cmd, origin
+        self.cond = threading.Condition()
+        self.msg, self.ended, self.closed, self.final = None, False, False, False
+        self.counted, self.cause, self.conn, self.seen = None, None, None, {}
+
+    # -- the peer's side
+    def _open(self):
+        """(connection, response) of a stream the peer accepted. Raises CmdError (refused, unreachable)."""
+        p = self.peer
+        try:
+            c, r = p.open("GET", self.path, headers={HEADER: header_for(self.caller)}, timeout=peers.STREAM_TIMEOUT)
+        except peers.PeerError as e:
+            raise CmdError("unavailable", str(e)) from None
+        if r.status == 200:
+            return c, r
+        try:
+            raw = r.read(1 << 20)
+        except (OSError, http.client.HTTPException):
+            raw = b""
+        finally:
+            c.close()
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            obj = None
+        raise _error(p, r.status, obj if isinstance(obj, dict) else {})
+
+    def open_first(self):
+        c, r = self._open()
+        self.conn = c
+        threading.Thread(target=self._run, args=(c, r), name=f"grovy-rwatch-{self.peer.name}", daemon=True).start()
+
+    def _put(self, m=None, end=False):
+        with self.cond:
+            if m is not None:
+                self.msg = m
+            self.ended = self.ended or end
+            self.cond.notify_all()
+
+    def _read(self, c, r):
+        """Pass the stream's messages on until it ends: True when the peer ended the watch, False when the link
+        dropped."""
+        try:
+            while not self.closed:
+                line = r.fp.readline(WATCH_LINE_MAX + 1)
+                if not line:
+                    return False
+                if not line.startswith(b"data:"):
+                    continue
+                try:
+                    m = json.loads(line[5:])
+                except ValueError:
+                    continue
+                if not isinstance(m, dict):
+                    continue
+                if m.get("end"):
+                    return True
+                self._put(self._rewrite(m))
+        except (OSError, http.client.HTTPException, ValueError):
+            return False
+        finally:
+            c.close()
+        return True
+
+    def _rewrite(self, m):
+        out = {"version": m.get("version") if isinstance(m.get("version"), str) else None}
+        if "error" in m:
+            e = m["error"] if isinstance(m["error"], dict) else {}
+            code = e.get("code") if e.get("code") in registry.ERRORS else "failed"
+            out["error"] = {"code": code, "message": f"{self.peer.name}: {_clean(e.get('message') or '')}"}
+            return out
+        key = "result" if "result" in m else "value"
+        try:
+            out[key] = rewrite_result(self.store, self.peer.name, self.cmd or "", m.get(key), self.origin, self.seen)
+        except Exception as e:   # never the hub's own error
+            out["error"] = {"code": "failed", "message": f"{self.peer.name} sent something unexpected ({type(e).__name__})"}
+        return out
+
+    def _run(self, c, r):
+        delay = 1
+        while not self.closed:
+            started = time.monotonic()
+            if self._read(c, r) or self.closed:
+                self._put(end=True)
+                return
+            self.conn = None
+            self._put({"version": None, "error": {"code": "unavailable", "message":
+                       f"{self.peer.name}: the link dropped; following again once it is back"}})
+            while not self.closed:
+                if time.monotonic() - started > 60:
+                    delay = 1
+                time.sleep(delay)
+                delay = min(delay * 2, peers.BACKOFF_MAX)
+                if self.closed or self.store.peers.get(self.peer.name) is not self.peer:
+                    self._put({"version": None, "error": {"code": "not_found", "message":
+                               f"{self.peer.name} is no longer one of this grovy's machines"}}, end=True)
+                    return
+                try:
+                    c, r = self._open()
+                except CmdError as e:
+                    if e.code == "unavailable":
+                        continue
+                    self._put({"version": None, "error": e.to_json()["error"]}, end=True)
+                    return
+                self.conn = c
+                break
+
+    # -- the caller's side
+    def next(self, timeout=None):
+        end = None if timeout is None else time.monotonic() + timeout
+        with self.cond:
+            while True:
+                if self.closed or self.final:
+                    return {"end": True}
+                if self.msg is not None:
+                    m, self.msg = self.msg, None
+                    break
+                if self.ended:
+                    self.final = True
+                    return {"end": True}
+                left = None if end is None else end - time.monotonic()
+                if left is not None and left <= 0:
+                    return None
+                self.cond.wait(left)
+        try:
+            self.check()   # re-checked on the hub before every message (outside the lock)
+        except CmdError as e:
+            self.final = True
+            self.close()
+            return {"version": m.get("version"), "error": e.to_json()["error"]}
+        return m
+
+    def __iter__(self):
+        while True:
+            m = self.next()
+            if m.get("end"):
+                return
+            yield m
+
+    def close(self):
+        with self.cond:
+            was, self.closed = self.closed, True
+            self.cond.notify_all()
+        if not was:
+            self.store.objects.uncount_part(self)
+        c = self.conn
+        if c is not None and c.sock is not None:
+            try:
+                c.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass

@@ -8,10 +8,11 @@
      grovy.h(tag, attrs, ...children)   build DOM safely (text is never parsed as HTML)
      grovy.md(text)                     markdown -> DOM, the way replies are drawn
      grovy.api(path, body?)             call grovy's API (GET, or POST with a JSON body), plugins' routes included
-     grovy.call(name, args?)            run one of grovy's commands ("session.list", "page.remove" ...; `grovy help`
+     grovy.call(name, args?, {machine}?)   run one of grovy's commands ("session.list", "page.remove" ...; `grovy help`
                                         lists them, with their arguments) as you: -> Promise of its result; a
                                         failure rejects with an Error whose .code is invalid, not_found, denied,
-                                        conflict, unavailable or failed
+                                        conflict, unavailable or failed. A session or page named "pc:..." runs on
+                                        that machine; {machine: "pc"} runs any command there
      grovy.define(name, run, {doc, label, args})   a command of the page's own: in the command palette (Ctrl/⌘+K)
                                         by name, and bindable to a key with grovy.key(combo, name); the CLI and
                                         agents don't see it. name is noun.verb ("notes.open"; not one of grovy's

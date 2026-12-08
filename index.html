@@ -2626,8 +2626,10 @@ function palette() {
 // its schema (cmdForm), unless grovy.interactive replaced that form, and shows what it returned. Page commands
 // (grovy.define) live only here: the CLI and agents never see them.
 const enc = encodeURIComponent;
-// Commands don't reach another machine's session yet (docs/commands.md, phase 7): for one (pc:NAME, or a page id
-// pc:<hex>) a binding goes through the older route that does the same, which the hub forwards to that machine.
+// A command naming another machine's session or page (pc:NAME, pc:<hex>) runs there: the hub forwards it
+// (grovylib/peercmds.py), as it does a call with `machine` (?machine=pc). A peer whose grovy is older than that
+// answers not_found with data.older (a hub older than this page refuses pc: names as unavailable): then a binding
+// goes through the older route that does the same, which the hub forwards too.
 const PEER_ROUTES = {
   "session.stop": a => [`/api/sessions/${enc(a.session)}/kill`],
   "session.resume": a => [`/api/sessions/${enc(a.session)}/resume`],
@@ -2635,12 +2637,16 @@ const PEER_ROUTES = {
   "session.remove": a => [`/api/sessions/${enc(a.session)}/forget`],
   "page.remove": a => [`/api/pages/${enc(a.page)}/delete`],
 };
-function callCmd(name, args = {}) {
-  if (PEER_ROUTES[name] && [args.session, args.page].some(v => typeof v === "string" && machineOf(v))) {
+const olderPeer = e => e && ((e.code === "not_found" && e.data && e.data.older) ||
+  (e.code === "unavailable" && /aren't supported yet/.test(e.message)));
+function callCmd(name, args = {}, machine = null) {
+  const got = api("/api/cmd/" + encodeURIComponent(name) + (machine ? "?machine=" + enc(machine) : ""), args).then(j => j.result);
+  if (!PEER_ROUTES[name] || machine || ![args.session, args.page].some(v => typeof v === "string" && machineOf(v))) return got;
+  return got.catch(e => {
+    if (!olderPeer(e)) throw e;
     const [path, body] = PEER_ROUTES[name](args);
     return api(path, body || {});
-  }
-  return api("/api/cmd/" + encodeURIComponent(name), args).then(j => j.result);
+  });
 }
 const runEntry = e => e.run ? e.run() : runBinding(e);
 async function runBinding(b) {
@@ -2669,8 +2675,15 @@ const CORE_NOUNS = new Set(["session", "page", "permission", "prompt", "issue", 
 const pageCmds = new Map();       // grovy.define: name -> {name, run, doc, args, label, owner}
 const interactives = new Map();   // grovy.interactive: command name -> fn(args, {form}) replacing its generated form
 let cmdList = null;               // GET /api/cmd: {commands: [describe…], types: {name: {doc, schema}}}
+let cmdOn = null;                 // whose list that is: null this machine's, else the open session's machine (pc)
+// The palette lists (and runs) the commands of the open session's machine: registries are per machine, never merged.
+// A machine that can't list them (offline, or a grovy from before commands crossed machines): this machine's.
 async function loadCmdList() {
-  try { cmdList = await api("/api/cmd"); } catch (e) { if (!cmdList) throw e; }
+  const m = machineOf(view);
+  if (m) {
+    try { cmdList = await api("/api/cmd?machine=" + enc(m)); cmdOn = m; return cmdList; } catch (e) { /* this machine's */ }
+  }
+  try { const l = await api("/api/cmd"); cmdList = l; cmdOn = null; } catch (e) { if (!cmdList) throw e; }
   return cmdList;
 }
 const daemonCmd = name => ((cmdList && cmdList.commands) || []).find(c => c.name === name) || null;
@@ -2700,7 +2713,8 @@ function commandEntries() {
 }
 function commandsSheet() {   // palette → All commands…: every command, by noun
   const all = commandEntries().map(c => ({...c, section: c.label.includes(".") ? c.label.split(".")[0] : "Page"}));
-  openSheet(h("h2", {}, "Commands"), h("div", {class: "cmddoc"}, "Each runs as you, with a form for what it needs."),
+  openSheet(h("h2", {}, "Commands" + (cmdOn ? " on " + cmdOn : "")),
+    h("div", {class: "cmddoc"}, "Each runs as you" + (cmdOn ? ", on " + cmdOn : "") + ", with a form for what it needs."),
     ...grouped([], "Page", all.map(c => ({section: c.section, node: cmdRow({...c, section: ""}, false, runEntry)}))));
 }
 const allCmdsEntry = () => ({label: "All commands…", section: "grovy", sub: "Everything grovyd can do, by name",
@@ -2742,7 +2756,7 @@ async function confirmText(desc, args) {   // -> nodes for ask(): the question, 
   const out = [`Run ${desc.name}?`, argBlock(argLines(args, refs))];
   if (desc.name === "ask.answer") {   // the call this decides, as the asks card shows it
     let a, failed = false;
-    try { a = ((await callCmd("ask.list")) || []).find(x => x.id === args.ask); } catch (e) { failed = true; }
+    try { a = ((await callCmd("ask.list", {}, cmdOn)) || []).find(x => x.id === args.ask); } catch (e) { failed = true; }
     if (failed) out.push("Couldn't look up this call: grovy didn't say which one it is.");
     else if (!a) out.push("That call isn't waiting any more.");
     else {
@@ -2763,7 +2777,7 @@ async function submitCmd(desc, args, again = null) {   // again: reopens the for
     return;
   }
   let r;
-  try { r = desc.page ? await desc.run(structuredClone(args)) : await callCmd(desc.name, args); }
+  try { r = desc.page ? await desc.run(structuredClone(args)) : await callCmd(desc.name, args, cmdOn); }
   catch (e) {
     if (again) return again(errText(e));
     return say(errText(e));
@@ -2845,7 +2859,8 @@ function cmdField(key, sch, required, value) {
       const suggest = async () => {
         const mine = ++seq, prefix = inp.value.trim();
         let got = [];
-        try { got = (await api(`/api/cmd-complete?type=${enc(sch.$ref)}&prefix=${enc(prefix)}`)).result || []; } catch (e) {}
+        const on = cmdOn ? "&machine=" + enc(cmdOn) : "";   // the machine the palette's commands run on
+        try { got = (await api(`/api/cmd-complete?type=${enc(sch.$ref)}&prefix=${enc(prefix)}${on}`)).result || []; } catch (e) {}
         if (mine !== seq) return;
         chips.replaceChildren(...got.filter(x => x !== prefix).slice(0, 12).map(x =>
           h("button", {class: "chip", type: "button", onclick: ev => { ev.preventDefault(); inp.value = x; suggest(); }}, x)));
@@ -3520,11 +3535,14 @@ window.grovy = Object.freeze({
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
   h, md, api,
   // one of grovy's commands (grovy help lists them): resolves to its result, rejects with an Error carrying .code
-  // (invalid, not_found, denied, conflict, unavailable, failed) and .data; runs as you, like a tap
-  call(name, args) {
+  // (invalid, not_found, denied, conflict, unavailable, failed) and .data; runs as you, like a tap. A session or
+  // page named pc:... runs on that machine; opts.machine runs any command there (a machine's own commands)
+  call(name, args, opts) {
     if (typeof name !== "string") throw new Error("grovy.call: name must be a string, e.g. \"session.list\"");
     if (args != null && (typeof args !== "object" || Array.isArray(args))) throw new Error("grovy.call: args must be an object");
-    return api("/api/cmd/" + encodeURIComponent(name), args || {}).then(j => j.result);
+    const m = opts && opts.machine;
+    if (m != null && typeof m !== "string") throw new Error("grovy.call: opts.machine must be a machine's name");
+    return api("/api/cmd/" + encodeURIComponent(name) + (m ? "?machine=" + encodeURIComponent(m) : ""), args || {}).then(j => j.result);
   },
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),

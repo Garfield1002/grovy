@@ -320,6 +320,9 @@ class Registry:
             raise CmdError("denied", f"{name}: not allowed for {caller.describe()} ({why})")
         if getattr(caller, "rule", None) is not None:   # a rule never asks, whatever path its call took (a plugin...)
             ask, no_ask = False, "and a rule never asks: it needs a grant that allows it"
+        if caller.principal.startswith("peer:"):   # another machine's caller: the phone it watches isn't this one's
+            ask, no_ask = False, "and a call from another machine can't wait for an OK here: it needs a grant in " \
+                                 "this machine's grants.json that allows it"
         if not ask or store is None or not hasattr(store, "ask_open"):
             raise CmdError("denied", f"{name}: needs your OK on the phone ({why}), " + (
                 no_ask or f"which this older form can't wait for: use the command (grovy call {name} ..., or "
@@ -418,10 +421,17 @@ class Registry:
         return difflib.get_close_matches(name, self.names(), n=n, cutoff=0.5)
 
     # ------------------------------------------------------------ calling
-    def call(self, store, name, args, caller, info=None, ask=True, no_ask=None):
+    def call(self, store, name, args, caller, info=None, ask=True, no_ask=None, machine=None):
         """Validate and run one command. Returns its JSON result; raises CmdError. `info` (a dict), if given, gets
         the validated arguments ("args") and the resolved resources ("resources"): what a watch keys and re-checks on.
-        ask=False (a watch: recomputed again and again, nobody to wait): a grant saying ask refuses at once."""
+        ask=False (a watch: recomputed again and again, nobody to wait): a grant saying ask refuses at once.
+        `machine`, or arguments naming another machine's session or page (pc:t1): run there (grovylib/peercmds.py),
+        after this machine's grants."""
+        if machine is not None or getattr(store, "peers", None):
+            from . import peercmds
+            done, res = peercmds.forward(self, store, name, args, caller, machine, ask, no_ask)
+            if done:
+                return res
         cmd = self.get(name) if isinstance(name, str) else None
         if cmd is None:
             near = self.near(name) if isinstance(name, str) else []

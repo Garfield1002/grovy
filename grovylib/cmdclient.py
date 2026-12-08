@@ -61,15 +61,17 @@ def request(msg, timeout=30.0):
     return reply
 
 
-def call(name, args=None, /, *, timeout=30.0, **kwargs):
+def call(name, args=None, /, *, timeout=30.0, machine=None, **kwargs):
     """Run one of grovy's commands and return its result: `grovy.call("session.list")`,
     `grovy.call("session.rename", session="t1", name="t2")` (the command's own `name`, not this one's: the first two
     parameters are positional only), or the arguments as a dict: `grovy.call("x.set", {"timeout": 5})` for an argument
-    named like an option here. Raises CommandError. `timeout` (seconds) is yours to pick: how long to wait."""
+    named like an option here. Raises CommandError. `timeout` (seconds) is yours to pick: how long to wait.
+    `machine`: run it on another machine (a peer, `pc`); a session or page named `pc:...` goes there by itself."""
     if args is not None and not isinstance(args, dict):
         raise TypeError("args: a dict of named arguments")
     args = dict(args or {}, **kwargs)
-    reply = request({"name": name, "args": args}, timeout=check_timeout(timeout))
+    msg = {"name": name, "args": args, **({"machine": machine} if machine is not None else {})}
+    reply = request(msg, timeout=check_timeout(timeout))
     err = reply.get("error")
     if isinstance(err, dict):
         raise CommandError(err.get("code") or "failed", err.get("message") or "", err.get("data"))
@@ -78,10 +80,11 @@ def call(name, args=None, /, *, timeout=30.0, **kwargs):
     return reply["result"]
 
 
-def complete(type_name, prefix="", timeout=2.0):
+def complete(type_name, prefix="", timeout=2.0, machine=None):
     """Candidates for a domain type (`grovy:session`), for tab completion. [] when grovyd isn't there."""
     try:
-        got = request({"complete": type_name, "prefix": prefix}, timeout=timeout).get("result")
+        got = request({"complete": type_name, "prefix": prefix, **({"machine": machine} if machine else {})},
+                      timeout=timeout).get("result")
     except CommandError:
         return []
     return got if isinstance(got, list) else []
@@ -89,7 +92,7 @@ def complete(type_name, prefix="", timeout=2.0):
 
 # ------------------------------------------------------------------ objects (grovylib/objects.py)
 def watch(name=None, args=None, /, *, handle=None, min_interval=0, timeout=None, spec=None, map=None, filter=None,  # noqa: A002
-          **kwargs):
+          machine=None, **kwargs):
     """Follow a watch: `for m in grovy.watch("session.get", session="t1"): ...`, or `grovy.watch(handle=h)` for a
     cell, stream or promise handle ({"$stream": id}, ...). Yields each "changed": {"version", "result"} for a read
     command, {"version", "value"} for a handle, {"version", "error"} when it can't be read. The first comes at once;
@@ -98,7 +101,7 @@ def watch(name=None, args=None, /, *, handle=None, min_interval=0, timeout=None,
     Raises CommandError if it can't be watched. Close the generator (or break out of the loop) to stop.
     `map` / `filter` (twig, run in grovyd: only output changes are sent) and `spec` (a watch spec: {"zip": [...]},
     {"every": "5m"}, ...; DESIGN.md → "Derived watches with twig") compose watches on the server. A command's own
-    arguments named map, filter or spec go in `args`."""
+    arguments named map, filter, spec or machine go in `args`. `machine`: a read command on another machine."""
     import json
     import socket
     from . import core
@@ -107,6 +110,8 @@ def watch(name=None, args=None, /, *, handle=None, min_interval=0, timeout=None,
         msg["cwd"] = os.getcwd()
     except OSError:
         pass
+    if machine is not None:
+        msg["machine"] = machine
     if map is not None:
         msg["map"] = map
     if filter is not None:

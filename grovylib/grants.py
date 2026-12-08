@@ -24,7 +24,8 @@ Sources, for every caller that isn't the user: the built-in defaults (allow ever
 `"defaults": false` to drop the built-in allow-all, so that what no rule matches is denied.
 
     {"allow": [...], "ask": [...], "deny": [...], "defaults": true,     every session (and unidentified callers)
-     "sessions": {"NAME": {"allow": [...], ...}}}                        one session
+     "sessions": {"NAME": {"allow": [...], ...}},                        one session
+     "peers": {"hub": {...}, "hub/session:abc": {...}}}                  callers another machine (a hub) forwards
 
 For each resource: deny > ask > allow > (nothing matched) deny. A call naming several: any deny denies it, any ask
 asks once for all of them. The user is never subject to grants; commands marked user_only (and NEVER) are never
@@ -219,6 +220,12 @@ def load_file():
             raise GrantsError("grants.json.sessions: an object of session name -> rules")
         for name, obj in per.items():
             val["sessions"][name] = parse(obj, f"grants.json.sessions.{name}")
+        val["peers"] = {}
+        per = raw.get("peers", {})   # callers another machine forwards: "HUB" or "HUB/PRINCIPAL" (grovylib/peercmds.py)
+        if not isinstance(per, dict):
+            raise GrantsError("grants.json.peers: an object of HUB or HUB/PRINCIPAL -> rules")
+        for name, obj in per.items():
+            val["peers"][name] = parse(obj, f"grants.json.peers.{name}")
     except GrantsError as e:
         old = _cache["key"]
         _cache.update(key=key, val=e)
@@ -245,6 +252,13 @@ def sources(caller, own=None, names=()):
                 rules, d = f["sessions"][n]
                 sets.append(rules)
                 keep = keep and d
+        if caller.principal.startswith("peer:"):   # forwarded by a hub: its section, then the caller's own
+            fwd = caller.principal[len("peer:"):]
+            for n in dict.fromkeys((fwd.partition("/")[0], fwd)):
+                if n in f.get("peers", {}):
+                    rules, d = f["peers"][n]
+                    sets.append(rules)
+                    keep = keep and d
     if own is not None:
         rules, d = parse(own, f"the grants of session {caller.session}")
         sets.append(rules)
