@@ -534,6 +534,17 @@ class TestPeerLink(PeerLink):
         self.assertEqual((code, d), (200, {"status": "interrupted"}))
         self.assertTrue(call.called)
 
+    def test_sdk_settings_and_commands_go_to_the_machine_and_a_sessions_mode_survives_the_rewrite(self):
+        pc = self.pc()
+        with mock.patch.object(pc, "call", return_value=(200, {"mode": "plan"})) as call:
+            self.assertEqual(self.post("/api/sessions/pc:a/settings", {"mode": "plan"}), (200, {"mode": "plan"}))
+            self.assertEqual(self.get("/api/sessions/pc:a/settings")[0], 200)
+        self.assertEqual([c.args[:3] for c in call.call_args_list][0], ("POST", "/api/sessions/a/settings", {"mode": "plan"}))
+        self.assertEqual(call.call_args_list[1].args[:2], ("GET", "/api/sessions/a/settings"))
+        s = peers.rewrite_summary("pc", {"name": "a", "state": "idle", "meta": {"mode": "plan", "fast": False}})
+        self.assertEqual(s["meta"]["mode"], "plan")
+        self.assertIsNone(peers.rewrite_summary("pc", {"name": "a", "meta": {"mode": 5}})["meta"]["mode"])
+
     def test_wrong_token_is_a_readable_error(self):
         conf = {"pc": {"socket": self.sock, "token": "wrong-token-123456", "tls": False}}
         peers.write_config(conf, self.conf)
@@ -747,6 +758,7 @@ class TestInfo(PeerLink):
         self.assertEqual(res["plugins"], [{"name": "echo", "builtin": False}])
         self.assertIn({"name": "machines", "on": True}, res["extensions"])
         self.assertIsInstance(res["terminal"], bool)
+        self.assertEqual(res["features"], ["sdk-settings"])
         self.assertEqual(self.req("/api/info")[0], 403)   # like the other API reads: X-Grovy
 
     def test_the_hub_learns_the_peers_info(self):
@@ -756,6 +768,7 @@ class TestInfo(PeerLink):
         self.assertEqual((st["api"], st["version"], st["skew"]), (1, core.version(), False))
         peers_ = self.get("/api/sessions")[1]["peers"]
         self.assertEqual(peers_[0]["plugins"], ["echo"])
+        self.assertEqual(peers_[0]["features"], ["sdk-settings"])   # the page gates the pickers on it
 
     def test_an_older_peer_without_info_is_api_0_and_still_works(self):
         real = peers.Peer.call
@@ -791,6 +804,12 @@ class TestInfo(PeerLink):
             self.assertIsNone(st["version"])
             self.assertIn(st["plugins"], ([], None))
             self.assertEqual(self.get("/api/sessions")[0], 200)
+
+    def test_a_peers_features_are_only_short_names(self):
+        for feats, want in ((["sdk-settings", "../x", 5, "A" * 99], ["sdk-settings"]), ("x", []), (None, [])):
+            with mock.patch.object(self.pc(), "call", return_value=(200, {"api": 1, "features": feats})):
+                self.pc().info = self.pc()._learn()
+            self.assertEqual(self.pc().status()["features"], want)
 
     def test_plugins_are_unknown_until_read(self):
         for i in (None, {"api": 0}, {"api": 1, "plugins": ["git"], "plugins_loading": True}):

@@ -17,6 +17,7 @@ from .uploads import Attachments
 from .issues import Issues
 from .newproject import NewProjects
 from .steps import Steps
+from .sdkset import SdkSettings
 from . import sidequery
 from .sidequery import SideQueries
 
@@ -85,7 +86,7 @@ def _forgot_marks(path):
 
 
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
-            Steps, SideQueries):
+            Steps, SideQueries, SdkSettings):
     def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=None, notifier=None,
                  key=None, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run):
         self.dir = sdir
@@ -441,10 +442,16 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             if not s or s.get("kind") != "sdk" or s["state"] not in ("working", "needs_input"):
                 return
             self._expire_perms(name, "the turn ended")   # a request still open belonged to it (control_cancel_request)
+            sent = None
             for p in self.prompts:   # a command's only receipt (no UserPromptSubmit)
                 if p["session"] == name and p["status"] == "injected":
-                    p["status"], p["updated"] = "submitted", core.now()
+                    p["status"], p["updated"], sent = "submitted", core.now(), p
             reason = d.get("reason")
+            text = d.get("result")
+            if reason == "command" and isinstance(text, str) and text.strip():   # a local command's output: the reply
+                self._record(name, "CommandResult", {"prompt": core.clip(sent["text"], 500) if sent else None,
+                                                     "text": core.clip(text, 4000), "error": d.get("is_error") is True},
+                             d.get("session_id") if isinstance(d.get("session_id"), str) else None)
             self._set(name, "idle", "interrupted" if reason == "interrupted" else
                       "command finished" if reason == "command" else "turn ended")
             self._save_state()
@@ -479,6 +486,9 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         with self.lock:
             name = self._canon(name)
             s = self.sessions.get(name)
+            if s and s.get("kind") == "sdk":   # the TUI has no way to say it (and a meta of its own stays as it was)
+                mode = d.get("permission_mode")
+                meta["mode"] = mode[:20] if isinstance(mode, str) and mode else None
             if not s or s.get("meta") == meta:
                 return
             s["meta"] = meta

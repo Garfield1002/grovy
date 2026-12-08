@@ -15,6 +15,7 @@ second while it restarts). The wire protocol is documented in docs/DESIGN.md ("S
 import collections
 import json
 import os
+import re
 import signal
 import socket
 import socketserver
@@ -29,6 +30,9 @@ from . import claude, core, hook, projects, sessions
 
 CONTROL_TIMEOUT = 30
 HOOK_EVENTS = tuple(e for e in claude.HOOK_EVENTS if e != "PermissionRequest")   # that one comes as can_use_tool
+EFFORT_SET = re.compile(r"Set effort level to (\w+)")   # what claude answers /effort X with
+MODEL_KEYS = ("value", "resolvedModel", "displayName", "description", "supportsEffort", "supportedEffortLevels",
+              "supportsFastMode", "supportsAutoMode")
 STEER_WAIT = 3.0        # how long a PostToolUse waits for the daemon's answer (same as the TUI hook)
 
 
@@ -55,6 +59,25 @@ def command(name, msg, timeout=CONTROL_TIMEOUT + 5):
     if not isinstance(reply, dict) or reply.get("error") or not reply.get("ok"):
         raise RuntimeError((reply or {}).get("error") or "the session's runner gave no answer")
     return reply
+
+
+_info = {}   # session name -> (monotonic time, the runner's "info" answer)
+INFO_TTL = 10
+
+
+def info(name, fresh=False):
+    """What the runner knows of claude: commands, models, mode ... (kept a few seconds: the phone asks on every prompt
+    that starts with a slash). Raises RuntimeError."""
+    hit = _info.get(name)
+    if hit and not fresh and time.monotonic() - hit[0] < INFO_TTL:
+        return hit[1]
+    got = command(name, {"op": "info"}, timeout=5)
+    _info[name] = (time.monotonic(), got)
+    return got
+
+
+def forget_info(name):
+    _info.pop(name, None)
 
 
 # ---------------------------------------------------------------- the runner's side
@@ -181,7 +204,12 @@ class Runner:
         self.fast = False
         self.context = None          # percent used
         self.limits = {}
+        self.mode = None             # the permission mode: default, acceptEdits, plan, auto ... (not shown by the TUI)
+        self.fast_reason = None      # why fast mode can't serve (fast_mode_disabled_reason), None when nothing blocks it
+        self.commands = []           # what claude lists as commands (skills included): [{name, description, hint}]
+        self.model_list = []         # what claude offers for set_model, trimmed (see MODEL_KEYS)
         self.ctx_ev = threading.Event()
+        self.ready = False           # claude answered `initialize` (commands and models are known)
 
     # ------------------------------------------------------------ claude's stdin/stdout
     def send(self, obj):
@@ -204,7 +232,9 @@ class Runner:
             raise RuntimeError(f"claude isn't accepting input: {e}")
         finally:
             self.pending.pop(rid, None)
-        resp = slot["resp"] or {}
+        if slot["resp"] is None:   # woken by EOF (claude is gone), not by an answer: never a success
+            raise RuntimeError("claude has exited")
+        resp = slot["resp"]
         if resp.get("subtype") == "error":
             raise RuntimeError(str(resp.get("error") or "claude refused"))
         return resp.get("response") or {}
@@ -263,9 +293,18 @@ class Runner:
                     pass
         elif t == "system" and sub == "init":
             self.learn(f.get("session_id"))
-            self.model_id = f.get("model") or self.model_id
-            self.fast = f.get("fast_mode_state") == "on"
+            self.model_id = f.get("model") or self.model_id   # (/model X, a local command, sends one: the new model)
+            if "fast_mode_state" in f:
+                self.fast = f["fast_mode_state"] == "on"
+                self.fast_reason = f.get("fast_mode_disabled_reason")
+            self.mode = f.get("permissionMode") or self.mode
             self.push_status()
+        elif t == "system" and sub == "status" and f.get("permissionMode"):   # a mode change, ours or claude's own
+            if f["permissionMode"] != self.mode:
+                self.mode = f["permissionMode"]
+                self.push_status()
+        elif t == "system" and sub == "commands_changed":   # /reload-plugins, a new skill on disk ...
+            self.learn_commands(f.get("commands"))
         elif t == "system" and sub == "session_state_changed" and f.get("state") == "running":
             self.pending_start = False
             self.stopped = False
@@ -290,6 +329,11 @@ class Runner:
         self.ctx_ev.set()   # refresh the status line (context grew)
         if f.get("fast_mode_state"):
             self.fast = f["fast_mode_state"] == "on"
+            self.fast_reason = f.get("fast_mode_disabled_reason")
+        m = EFFORT_SET.match(f.get("result") or "") if f.get("num_turns") == 0 else None
+        if m and m.group(1) != self.effort:   # /effort X fires no hook: the next one would say it, too late for the bar
+            self.effort = m.group(1)
+            self.push_status()
         # The Stop hook (handled before claude sent this) already told the daemon. A result without one is an
         # interrupt, a built-in command, ...: the daemon is told from here, which is a confirmation, not a guess.
         # Not if a prompt was written meanwhile: this result belongs to the turn before it.
@@ -300,6 +344,38 @@ class Runner:
         self.outbox.post({"type": "turn_ended", "session": self.name, "session_id": self.sid, "reason": reason,
                           "is_error": bool(f.get("is_error")), "terminal_reason": term,
                           "result": core.clip(f.get("result"), 4000) if isinstance(f.get("result"), str) else None})
+
+    def learn_commands(self, cmds):
+        """claude's list of commands (built-ins, skills, plugins' commands): kept as the phone offers them."""
+        if isinstance(cmds, list):
+            self.commands = [{"name": c["name"], "description": str(c.get("description") or "")[:140],
+                              "hint": str(c.get("argumentHint") or "")[:60]}
+                             for c in cmds if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"]]
+
+    def info(self):
+        """What the daemon needs to offer commands and settings (served to it on the socket; it asks, so a daemon
+        restart loses nothing). Until claude has answered `initialize` there is nothing to offer: an error, so the daemon
+        neither caches an empty list nor tells the phone the session has no commands."""
+        if not self.ready:
+            raise RuntimeError("claude is still starting")
+        return {"ok": True, "commands": self.commands, "models": self.model_list, "mode": self.mode,
+                "model": self.model_id, "effort": self.effort, "fast": self.fast, "fast_reason": self.fast_reason}
+
+    def applied(self, req, resp):
+        """A control request of the daemon went through: what the status line shows follows at once (claude would
+        only say it at the next turn or hook)."""
+        sub = req.get("subtype")
+        if sub == "set_model" and isinstance(resp.get("model"), str):
+            self.model_id = resp["model"]
+        elif sub == "set_permission_mode" and isinstance(resp.get("mode"), str):
+            self.mode = resp["mode"]
+        elif sub == "apply_flag_settings" and isinstance(req.get("settings"), dict):
+            lvl = req["settings"].get("effortLevel")
+            if isinstance(lvl, str):
+                self.effort = lvl
+        else:
+            return
+        self.push_status()
 
     # ------------------------------------------------------------ hooks
     def hook_loop(self):
@@ -352,6 +428,10 @@ class Runner:
             return
         decision = ((out or {}).get("hookSpecificOutput") or {}).get("decision") or {}
         if decision.get("behavior") == "allow":
+            for u in decision.get("updatedPermissions") if isinstance(decision.get("updatedPermissions"), list) else []:   # a plan approved with a mode (store.choose_plan)
+                if isinstance(u, dict) and u.get("type") == "setMode" and isinstance(u.get("mode"), str):
+                    self.mode = u["mode"]
+                    self.push_status()
             self.respond(rid, {"behavior": "allow", "updatedInput": decision.get("updatedInput", req.get("input") or {}),
                                **({"updatedPermissions": decision["updatedPermissions"]}
                                   if isinstance(decision.get("updatedPermissions"), list) else {})})
@@ -412,7 +492,8 @@ class Runner:
                 "effort": {"level": self.effort} if self.effort else None, "fast_mode": self.fast,
                 "context_window": {"used_percentage": used, "remaining_percentage": 100 - used}
                 if used is not None else None,
-                "rate_limits": dict(self.limits) or None, "cwd": self.cwd, "session_id": self.sid}
+                "rate_limits": dict(self.limits) or None, "cwd": self.cwd, "session_id": self.sid,
+                "permission_mode": self.mode}
         self.outbox.post({"type": "statusline", "session": self.name,
                           "data": {k: data.get(k) for k in hook.STATUS_FIELDS}})
 
@@ -485,7 +566,11 @@ class Runner:
             req = msg.get("request")
             if not isinstance(req, dict) or not isinstance(req.get("subtype"), str):
                 raise RuntimeError("control: request needs a subtype")
-            return {"ok": True, "response": self.request(req, timeout=msg.get("timeout") or CONTROL_TIMEOUT)}
+            resp = self.request(req, timeout=msg.get("timeout") or CONTROL_TIMEOUT)
+            self.applied(req, resp)
+            return {"ok": True, "response": resp}
+        if op == "info":
+            return self.info()
         raise RuntimeError(f"unknown command {op!r}")
 
     # ------------------------------------------------------------ the process
@@ -511,6 +596,17 @@ class Runner:
         for m in init.get("models") or []:
             if isinstance(m, dict) and m.get("resolvedModel"):
                 self.models[m["resolvedModel"]] = m.get("displayName") or m["resolvedModel"]
+        self.model_list = [{k: m[k] for k in MODEL_KEYS if k in m} for m in init.get("models") or []
+                           if isinstance(m, dict) and isinstance(m.get("value"), str)]
+        self.learn_commands(init.get("commands"))
+        if not self.model_id:   # claude names it (system/init) only with the first message: until then, what it will use
+            want = argv[argv.index("--model") + 1] if "--model" in argv[:-1] else "default"
+            hit = next((m for m in self.model_list if m["value"] == want and m.get("resolvedModel")), None)
+            self.model_id = hit["resolvedModel"] if hit else None
+        self.mode = init.get("current_permission_mode") or self.mode
+        self.fast = init.get("fast_mode_state") == "on"
+        self.fast_reason = init.get("fast_mode_disabled_reason")
+        self.ready = True
         self.learn(sid)
         fork = "--fork-session" in self.extra
         source = "resume" if "--resume" in self.extra and not fork else "startup"

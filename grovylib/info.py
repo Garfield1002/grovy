@@ -5,6 +5,7 @@ import socket
 
 from . import appearance, core, plugins
 
+FEATURES = ["sdk-settings"]   # what a hub may rely on beyond the API number (a daemon without the key has none)
 API = 1   # bumped when a route or field a hub depends on changes incompatibly; a daemon without /api/info is api 0
 
 
@@ -23,4 +24,4 @@ def info(store, extensions, trunk_only, graft=False):
             "plugins_failed": sorted(host.failed) if host else [],
             "extensions": [{"name": n, "on": n not in off} for n in extensions],
             "terminal": core.env("TERMINAL", "off") == "on",
-            "plugins_loading": host is None}   # just started: the hub asks again (grovyd publishes once they're loaded)
+            "features": FEATURES, "plugins_loading": host is None}   # just started: the hub asks again (grovyd publishes once they're loaded)

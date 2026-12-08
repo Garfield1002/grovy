@@ -2,6 +2,7 @@
 (tests/fake_claude_sdk.py), the real runner in a subprocess and the real daemon socket in front of a Store."""
 from _base import *  # noqa: F401,F403
 from _base import TMP, ROOT, StoreCase, ev  # noqa: F401
+from grovylib import terminal
 from grovylib import perms, sdkrun
 
 FAKE = os.path.join(ROOT, "tests", "fake_claude_sdk.py")
@@ -106,6 +107,23 @@ class SdkCase(unittest.TestCase):
 
     def say(self, text):
         self.assertEqual(self.store.enqueue(self.NAME, text)[0], 200)
+
+
+class TestRunnerBeforeInit(unittest.TestCase):
+    def test_info_is_an_error_until_claude_has_initialized(self):   # an empty list would be cached and shown as "no commands"
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)}):
+            r = sdkrun.Runner("s1", [])
+            with self.assertRaises(RuntimeError):
+                r.info()
+            r.ready = True
+            self.assertTrue(r.info()["ok"])
+
+    def test_a_request_woken_by_eof_is_an_error_not_a_success(self):
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)}):
+            r = sdkrun.Runner("s1", [])
+            r.send = lambda obj: [s["ev"].set() for s in list(r.pending.values())]   # (what reader() does at EOF)
+            with self.assertRaises(RuntimeError):
+                r.request({"subtype": "set_model", "model": "x"}, timeout=2)
 
 
 class TestRunnerArgv(unittest.TestCase):
@@ -538,6 +556,7 @@ class TestRunner(SdkCase):
 
     def test_approving_a_plan_with_auto_mode_sets_that_mode_in_the_answer(self):
         self.approve("auto", "auto")
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["meta"].get("mode") == "auto"), self.diag())   # shown
 
     def test_approving_a_plan_to_review_edits_goes_on_in_the_default_mode(self):
         self.approve("manual", "default")
@@ -567,6 +586,270 @@ class TestRunner(SdkCase):
             sessions.rename_session(self.NAME, "s2")
         self.assertFalse(os.path.exists(old))
         self.assertEqual(sdkrun.command("s2", {"op": "control", "request": {"subtype": "get_status"}})["ok"], True)
+
+
+class TestSdkCommandsAndSettings(SdkCase):
+    """Commands (what claude lists), local commands' output, and the pickers' endpoints, against the fake claude."""
+
+    def settings(self):
+        return self.store.sdk_settings(self.NAME)
+
+    def sent(self, sub):   # what the fake claude received as control requests of this subtype
+        return [m["in"]["request"] for m in self.fake_in()
+                if m.get("in", {}).get("type") == "control_request" and m["in"]["request"]["subtype"] == sub]
+
+    def test_the_runner_serves_claudes_commands_models_and_mode(self):
+        self.up()
+        i = sdkrun.info(self.NAME, fresh=True)
+        self.assertEqual(i["mode"], "default")
+        self.assertIn("context", [c["name"] for c in i["commands"]])
+        self.assertEqual([c["hint"] for c in i["commands"] if c["name"] == "model"], ["[model]"])
+        self.assertNotIn("extra", i["models"][0])   # only what the pickers use
+        self.assertEqual(i["fast_reason"], "sdk_opt_in_required")
+
+    def test_the_model_is_known_before_the_first_message(self):
+        self.up("--model", "sonnet")   # (claude's init frame comes with the first message)
+        self.assertTrue(wait(lambda: (self.store.sessions[self.NAME].get("meta") or {}).get("model")), self.diag())
+        self.assertEqual(self.store.sessions[self.NAME]["meta"]["model"], "Sonnet 5.5")
+        self.assertEqual(self.settings()[1]["model"], "claude-sonnet-5-5")
+
+    def test_commands_claude_lists_are_sent_and_the_others_refused_with_the_grovy_way(self):
+        self.up()
+        for ok in ("/context", "/model sonnet", "/my-skill do it"):
+            self.assertEqual(self.store.enqueue(self.NAME, ok)[0], 200, ok)
+            self.assertTrue(wait(lambda: self.state() == "idle"), self.diag())
+        for text, hint in (("/resume", "Continue a conversation"), ("/rewind", "Rewind"), ("/exit", "Kill"),
+                           ("/rename x", "Rename"), ("/hooks", "settings.json"), ("/login", "terminal"),
+                           ("/btw why", "message box")):
+            code, msg = self.store.enqueue(self.NAME, text)
+            self.assertEqual(code, 400, text)
+            self.assertIn(hint, msg)
+            self.assertNotIn("grovy attach", msg)
+        code, msg = self.store.enqueue(self.NAME, "/nonesuch")
+        self.assertEqual(code, 400)
+        self.assertIn("isn't a command", msg)
+        self.assertEqual(self.store.enqueue(self.NAME, "plain text")[0], 200)
+
+    def test_a_local_commands_output_is_a_reply_and_the_queue_goes_on(self):
+        self.up()
+        got = []
+        self.store.plugins = mock.Mock(emit=lambda *a, **k: got.append(a))
+        self.say("/context")
+        self.say("/effort low")   # queued behind: delivered once the first is done
+        self.assertTrue(wait(lambda: self.types().count("CommandResult") == 2), self.diag())
+        self.assertTrue(wait(lambda: self.state() == "idle"), self.diag())
+        evs = [r for r in self.store.events[self.NAME] if r["type"] == "CommandResult"]
+        self.assertEqual([(r["data"]["prompt"], r["data"]["text"], r["data"]["error"]) for r in evs],
+                         [("/context", "## Context Usage\n42%", False),
+                          ("/effort low", "Set effort level to low (this session only)", False)])
+        self.assertEqual([p["status"] for p in self.store.prompts], ["submitted", "submitted"])
+        self.assertTrue(any(a[0] == "event" and a[2]["type"] == "CommandResult" for a in got))   # plugins see it
+        # /effort fires no hook: the status line has it from the answer
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["meta"]["effort"] == "low"), self.diag())
+
+    def test_a_failing_command_is_marked_and_an_empty_answer_is_no_reply(self):
+        self.up()
+        with mock.patch.object(sdkrun, "info", lambda n, fresh=False: {"commands": [{"name": "boom"}, {"name": "clear"}]}):
+            self.say("/boom")
+            self.assertTrue(wait(lambda: "CommandResult" in self.types()), self.diag())
+            self.assertTrue(self.store.events[self.NAME][-1]["data"]["error"])
+            self.assertTrue(wait(lambda: self.state() == "idle"), self.diag())
+            n = self.types().count("CommandResult")
+            self.say("/clear")   # answers with nothing
+            self.assertTrue(wait(lambda: self.store.prompts[-1]["status"] == "submitted"), self.diag())
+            self.assertEqual(self.types().count("CommandResult"), n)
+
+    def test_the_pickers_list_what_claude_offers_for_the_current_model(self):
+        self.up("--model", "haiku")
+        self.say("hello")   # (its hook says the effort)
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME].get("meta", {}).get("effort") == "high"), self.diag())
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["meta"].get("effort")), self.diag())   # (a hook says it, after init)
+        code, d = self.settings()
+        self.assertEqual(code, 200)
+        self.assertEqual([m["value"] for m in d["models"]], ["haiku", "sonnet"])   # no "default": it is not the launch model
+        self.assertEqual((d["model"], d["mode"], d["effort"]), ("claude-haiku-5-5", "default", "high"))
+        self.assertEqual(d["efforts"], ["low", "medium", "high"])
+        self.assertEqual(d["modes"], ["default", "acceptEdits", "plan"])   # haiku has no auto mode
+        self.assertEqual(d["fast"], {"on": False, "reason": "sdk_opt_in_required", "can_set": False})
+
+    def test_changing_the_model_effort_and_mode_reaches_claude_and_the_status_line(self):
+        self.up("--model", "haiku")
+        self.say("hello")
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME].get("meta", {}).get("effort") == "high"), self.diag())
+        self.assertEqual(self.store.sdk_set(self.NAME, {"model": "sonnet"})[0], 200)
+        self.assertEqual(self.sent("set_model"), [{"subtype": "set_model", "model": "sonnet"}])
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["meta"]["model"] == "Sonnet 5.5"), self.diag())
+        code, d = self.store.sdk_set(self.NAME, {"effort": "max"})   # sonnet has it (haiku has not)
+        self.assertEqual(code, 200, d)
+        self.assertEqual(self.sent("apply_flag_settings"), [{"subtype": "apply_flag_settings",
+                                                              "settings": {"effortLevel": "max"}}])
+        self.assertEqual(d["effort"], "max")
+        self.assertIn("auto", d["modes"])
+        self.assertEqual(self.store.sdk_set(self.NAME, {"mode": "plan"})[0], 200)
+        self.assertEqual(self.sent("set_permission_mode"), [{"subtype": "set_permission_mode", "mode": "plan"}])
+        meta = self.store.sessions[self.NAME]["meta"]
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["meta"]["mode"] == "plan"), self.diag())
+        self.assertEqual(self.store.sessions[self.NAME]["meta"]["effort"], "max")
+        self.assertEqual(self.store.sdk_set(self.NAME, {"mode": "default"})[0], 200)
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["meta"]["mode"] == "default"), self.diag())
+        self.assertEqual([r["data"] for r in self.store.events[self.NAME] if r["type"] == "Settings"],
+                         [{"model": "sonnet"}, {"effort": "max"}, {"mode": "plan"}, {"mode": "default"}])
+        self.assertTrue(meta)
+
+    def test_a_setting_claude_doesnt_validate_is_checked_here_and_nothing_else_is_sent(self):
+        self.up("--model", "haiku")
+        self.say("hello")
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME].get("meta", {}).get("effort") == "high"), self.diag())
+        for body in ({"effort": "max"}, {"effort": "bogus"}, {"mode": "auto"}, {"mode": "bypassPermissions"},
+                     {"mode": "dontAsk"}, {"model": "default"}, {"model": "nonesuch"}, {"model": None},
+                     {"model": "haiku", "mode": "plan"}, {}, []):
+            self.assertEqual(self.store.sdk_set(self.NAME, body)[0], 400, body)
+        self.assertEqual(self.store.sdk_set(self.NAME, {"fast": True})[0], 409)   # not available in the SDK (verified)
+        for sub in ("set_model", "apply_flag_settings", "set_permission_mode"):
+            self.assertEqual(self.sent(sub), [], sub)
+        self.assertNotIn("Settings", self.types())
+
+    def test_a_terminal_session_has_no_settings_and_an_exited_one_none_either(self):
+        self.up()
+        self.store.sessions[self.NAME]["kind"] = "tui"
+        self.assertEqual(self.store.sdk_settings(self.NAME)[0], 409)
+        self.assertEqual(self.store.sdk_set(self.NAME, {"mode": "plan"})[0], 409)
+        self.assertEqual(self.store.sdk_set("nope", {"mode": "plan"})[0], 404)
+        self.store.sessions[self.NAME]["kind"] = "sdk"
+        self.store.sessions[self.NAME]["state"] = "exited"
+        self.assertEqual(self.store.sdk_settings(self.NAME)[0], 409)
+        self.assertEqual(self.sent("set_permission_mode"), [])
+
+    def test_a_runner_that_does_not_answer_says_so(self):
+        self.up()
+        with mock.patch.object(sdkrun, "command", side_effect=RuntimeError("the session's runner isn't answering: x")):
+            sdkrun._info.clear()
+            self.assertEqual(self.settings()[0], 409)
+            self.assertEqual(self.store.enqueue(self.NAME, "/context")[0], 409)   # its commands aren't known
+
+
+class TestSdkCommandsStore(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.store.sessions["a"]["kind"] = "sdk"
+
+    def test_a_tui_session_keeps_its_rules_and_its_hint(self):
+        code, msg = self.store.enqueue("b", "/resume")
+        self.assertEqual(code, 400)
+        self.assertIn("grovy attach b", msg)   # (the TUI is unchanged)
+        with mock.patch.object(sdkrun, "info") as info:
+            self.store.enqueue("b", "/clear")
+        info.assert_not_called()
+
+    def test_the_picker_for_an_sdk_session_is_claudes_list_without_what_the_phone_refuses(self):
+        got = commands.sdk_commands([{"name": "context", "description": "d", "hint": ""},
+                                     {"name": "resume", "description": "x", "hint": ""},
+                                     {"name": "Rename", "description": "x", "hint": ""},
+                                     {"name": "zed", "description": "z", "hint": "[a]"}])
+        self.assertEqual([c["name"] for c in got], ["btw", "context", "zed"])   # /btw: grovy answers it
+        self.assertEqual(got[-1]["hint"], "[a]")
+
+    def test_command_output_is_recorded_only_for_a_command_that_ended_a_working_session(self):
+        st = self.store
+        st.ingest("a", ev("UserPromptSubmit", prompt="x"))
+        st.turn_ended("a", {"reason": "interrupted", "result": "ignored"})
+        self.assertNotIn("CommandResult", [r["type"] for r in st.events["a"]])
+        st.ingest("a", ev("UserPromptSubmit", prompt="y"))
+        with st.lock:
+            st.prompts.append({"id": "p1", "session": "a", "text": "/usage", "status": "injected", "command": "usage",
+                               "created": core.now(), "updated": core.now(), "error": None})
+        st.turn_ended("a", {"reason": "command", "result": "5h: 3%", "is_error": False})
+        (r,) = [r for r in st.events["a"] if r["type"] == "CommandResult"]
+        self.assertEqual(r["data"], {"prompt": "/usage", "text": "5h: 3%", "error": False})
+        self.assertEqual((st.prompts[-1]["status"], st.sessions["a"]["state"]), ("submitted", "idle"))
+        st.turn_ended("a", {"reason": "command", "result": "again"})   # idle already: nothing more
+        self.assertEqual(sum(r["type"] == "CommandResult" for r in st.events["a"]), 1)
+
+    def test_a_delivery_failure_of_an_sdk_prompt_does_not_point_at_the_terminal(self):
+        def paste(n, t, c=False, abort=None):
+            raise tmuxctl.PasteAborted("Claude started something else")
+        st = store.Store(tempfile.mkdtemp(dir=TMP), tmux_live=lambda: {"a": "%1"}, paste=paste)
+        with mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a", "kind": "sdk"}}):
+            st.reconcile()
+        st.ingest("a", ev("SessionStart", source="startup"))
+        self.assertEqual(st.enqueue("a", "hello")[0], 200)
+        self.assertTrue(wait(lambda: st.prompts and st.prompts[0]["status"] == "failed"))
+        self.assertNotIn("terminal", st.prompts[0]["error"])
+        self.assertNotIn("attach", st.prompts[0]["error"])
+
+
+class TestSdkHasNoTerminal(unittest.TestCase):
+    """attach, logs, the screen and the terminal endpoints say there is no terminal, for an SDK session only."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.reg = mock.patch.object(sessions, "registry", lambda: {"d": {"cwd": "/d", "kind": "sdk"}, "t": {"cwd": "/t"}})
+        cls.reg.start()
+        cls.store = store.Store(tempfile.mkdtemp(dir=TMP), tmux_live=lambda: {"d": "%1", "t": "%2"}, paste=lambda *a: None)
+        cls.store.reconcile()
+        cls.httpd = grovyd.HttpServer(("127.0.0.1", 0), grovyd.Http)
+        cls.httpd.store, cls.httpd.token = cls.store, ""
+        cls.httpd.page = grovyd.load_index()
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.stopping = True
+        cls.httpd.shutdown()
+        cls.reg.stop()
+
+    def req(self, path, body=None, headers=None):
+        data = json.dumps(body).encode() if body is not None else None
+        r = urllib.request.Request(self.base + path, data=data, method="POST" if data is not None else "GET",
+                                   headers={**({"Content-Type": "application/json"} if data else {}), **(headers or {})})
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_screen_and_terminal_refuse_an_sdk_session(self):
+        with mock.patch.object(tmuxctl, "capture", return_value="pane text") as cap, \
+                mock.patch.dict(os.environ, {"GROVY_TERMINAL": "on"}), mock.patch.object(tmuxctl, "tmux_alive", lambda n: True):
+            code, obj = self.req("/api/sessions/d/screen?lines=5", headers={"X-Grovy": "1"})
+            self.assertEqual(code, 409)
+            self.assertIn("no terminal", obj["error"])
+            cap.assert_not_called()
+            self.assertEqual(self.req("/api/sessions/t/screen?lines=5", headers={"X-Grovy": "1"}), (200, {"text": "pane text"}))
+            code, obj = self.req("/api/sessions/d/terminal", {}, headers={"X-Grovy": "1", "Upgrade": terminal.UPGRADE})
+            self.assertEqual(code, 409)
+            self.assertIn("no terminal", obj["error"])
+
+    def test_settings_and_commands_routes(self):
+        self.assertEqual(self.req("/api/sessions/t/settings")[0], 409)   # a terminal session has none
+        self.assertEqual(self.req("/api/sessions/t/settings", {"mode": "plan"})[0], 409)
+        with mock.patch.object(sdkrun, "info", lambda n, fresh=False: {"commands": [
+                {"name": "context", "description": "d", "hint": ""}], "models": [], "mode": "plan", "model": None,
+                "effort": None, "fast": False, "fast_reason": None}):
+            code, obj = self.req("/api/sessions/d/commands")
+            self.assertEqual((code, [c["name"] for c in obj["commands"]]), (200, ["btw", "context"]))
+            code, obj = self.req("/api/sessions/d/settings")
+            self.assertEqual((code, obj["mode"]), (200, "plan"))
+        self.assertEqual([c["name"] for c in self.req("/api/sessions/t/commands")[1]["commands"]][:2], ["clear", "compact"])
+
+    def test_the_cli_refuses_attach_and_logs_for_an_sdk_session_only(self):
+        reg = {"d": {"cwd": "/d", "kind": "sdk"}, "t": {"cwd": "/t"}}
+        with mock.patch.object(sessions, "registry", lambda: reg), mock.patch.object(tmuxctl, "tmux_alive", lambda n: True), \
+                mock.patch.object(tmuxctl, "capture", return_value="pane\n"), mock.patch("os.execvp") as ex:
+            for fn in (cli.cmd_attach, cli.cmd_logs):
+                err = io.StringIO()
+                with mock.patch("sys.stderr", err), self.assertRaises(SystemExit):
+                    fn(types.SimpleNamespace(name="d", lines=5))
+                self.assertIn("SDK session", err.getvalue())
+                self.assertIn("no terminal", err.getvalue())
+            ex.assert_not_called()
+            cli.cmd_attach(types.SimpleNamespace(name="t"))
+            ex.assert_called_once()
+            out = io.StringIO()
+            with redirect_stdout(out):
+                cli.cmd_logs(types.SimpleNamespace(name="t", lines=5))
+            self.assertEqual(out.getvalue(), "pane\n")
 
 
 class TestSocketPath(unittest.TestCase):

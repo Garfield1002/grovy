@@ -36,9 +36,9 @@ GRAFT = core.graft() and not TRUNK_ONLY   # managed from its trunk (docs/setup.m
 # (debugging) turns the page, the login and the cookie back on.
 HEADLESS = GRAFT and core.env("GRAFT_UI") != "1"
 if TRUNK_ONLY:   # nothing that could start or touch a session is imported: there is nothing to reach
-    claude = commands = newproject = oom = projects = terminal = tmuxctl = update = Store = None
+    claude = commands = newproject = oom = projects = sdkrun = terminal = tmuxctl = update = Store = None
 else:
-    from grovylib import claude, commands, newproject, oom, projects, terminal, tmuxctl, update
+    from grovylib import claude, commands, newproject, oom, projects, sdkrun, terminal, tmuxctl, update
     from grovylib.store import Store
 
 
@@ -269,6 +269,8 @@ def plugins_on():
 
 
 PLUGIN_PATH = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")   # a plugin's own routes (grovylib/plugins.py)
+SDK_NO_TERMINAL = ("this is an SDK session: claude runs headless under grovy, so there is no terminal to attach to "
+                   "or read. Use grovy in the browser.")
 PLUGINS_OFF = {"error": "plugins are turned off here (GROVY_PLUGINS=0)", "code": "no-plugin"}
 
 # A trunk-only daemon (grovylib/trunk.py) answers only these (a peer's own routes are proxied before this is asked):
@@ -703,6 +705,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         if m and core.valid_name(m.group(1)):   # `grovy logs pc:NAME` from the trunk: the pane's recent text
             if self.headers.get("X-Grovy") != "1":
                 return self._err(403, "X-Grovy header missing")
+            if store.sessions.get(m.group(1), {}).get("kind") == "sdk":
+                return self._err(409, SDK_NO_TERMINAL)
             n = parse_qs(url.query).get("lines", ["200"])[0]
             try:
                 text = tmuxctl.capture(m.group(1), min(int(n), 5000) if n.isdigit() else 200)
@@ -748,7 +752,16 @@ class Http(http.server.BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/sessions/([^/]+)/commands", path)
         if m and core.valid_name(m.group(1)):
             s = store.sessions.get(m.group(1))
+            if s and s.get("kind") == "sdk":   # what claude itself lists for this session (skills included)
+                try:
+                    return self._send(200, {"commands": commands.sdk_commands(sdkrun.info(m.group(1))["commands"])})
+                except RuntimeError as e:
+                    return self._err(409, str(e))
             return self._send(200, {"commands": commands.commands_for(s.get("cwd"))}) if s else self._err(404, "unknown session")
+        m = re.fullmatch(r"/api/sessions/([^/]+)/settings", path)   # an SDK session's model, effort, permission mode
+        if m and core.valid_name(m.group(1)):
+            code, res = store.sdk_settings(m.group(1))
+            return self._send(code, res) if code == 200 else self._err(code, res)
         m = re.fullmatch(r"/api/sessions/([^/]+)", path)
         if m and core.valid_name(m.group(1)):
             d = store.detail(m.group(1))
@@ -968,6 +981,10 @@ class Http(http.server.BaseHTTPRequestHandler):
         if m and core.valid_name(m.group(1)):
             code, res = store.enqueue(m.group(1), body.get("text"), body.get("force") is True)
             return code, (res if code == 200 else {"error": res})
+        m = re.fullmatch(r"/api/sessions/([^/]+)/settings", path)
+        if m and core.valid_name(m.group(1)):
+            code, res = store.sdk_set(m.group(1), body)
+            return code, (res if code == 200 else {"error": res})
         m = re.fullmatch(r"/api/sessions/([^/]+)/side", path)   # a side question (grovy's /btw)
         if m and core.valid_name(m.group(1)):
             code, res = store.ask_side(m.group(1), body.get("question"))
@@ -1071,6 +1088,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._err(400, "not a terminal request")
         if name is not None and (not core.valid_name(name) or not tmuxctl.tmux_alive(name)):
             return self._err(404, f"no live session {name!r} here")
+        if name is not None and self.server.store.sessions.get(name, {}).get("kind") == "sdk":
+            return self._err(409, SDK_NO_TERMINAL)
         what = "a shell" if name is None else name
         def num(h, d):
             v = self.headers.get(h, "")

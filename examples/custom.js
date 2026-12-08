@@ -11,10 +11,11 @@
                                         {machine: "pc"} runs it on that machine (plugin routes: an X-Grovy-Machine header; others peer= /
                                         body.peer; a plugin's own `peer` param is untouched), for a route with no session; a "pc:NAME" session already goes to its machine. A failed call's
                                         Error has .code when the daemon sent one (e.g. "no-plugin")
-     grovy.machines()                   [{name, state, local, version, api, plugins, skew}]: the machines this page can
+     grovy.machines()                   [{name, state, local, version, api, plugins, features, skew}]: the machines this page can
                                         address. The hub itself is {name: null, local: true} (pass no machine for it),
                                         absent on a gateway. version/api/plugins are null until read; api 0 is an older
-                                        grovy; skew: it runs another release than this trunk
+                                        grovy; skew: it runs another release than this trunk; features: short names of
+                                        what its grovy supports beyond the API number ("sdk-settings"), empty if unread
      grovy.isNoPlugin(err, machine?)    does this error from grovy.api mean the plugin isn't on that machine? true for code "no-plugin",
                                         and for "not found" from a graft too old to send that code (api 0)
      grovy.machineHas(machine, plugin)  true/false: does that graft have the plugin? null when unknown (always for this machine): try the route
@@ -80,7 +81,8 @@
      grovy.on("render", (node, event))  a message was drawn: add to it
      grovy.on("update", (state, detail)) the open session changed (a copy of its state); detail.lastEventId
                                         is its newest event's id, detail.events its
-                                        recent hook events (a reply is a "Stop" event: data.last_assistant_message)
+                                        recent hook events (a reply is a "Stop" event: data.last_assistant_message; a
+                                        built-in command's output in a web session is "CommandResult": data.text)
                                         and detail.permissions the requests waiting on you
      grovy.on("route", session)         another session (or the home screen) was opened
      grovy.on("send", text)             return new text to send instead, or false to keep it from being sent

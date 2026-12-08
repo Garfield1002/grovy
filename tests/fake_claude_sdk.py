@@ -10,7 +10,7 @@ prompt contains   what the turn does
 "cancel"          a can_use_tool request that claude withdraws itself at once (the turn goes on for a second)
 "hang"            waits for an interrupt (result aborted_streaming, no Stop)
 "/clear"          like claude's: new session id, SessionStart(clear) callback, empty result
-"/context"        a local command: result text only, no hooks
+"/context"        a local command: result text only, no hooks; "/effort X" answers like claude; "/boom" is an error result
 anything else     UserPromptSubmit, Stop, result
 """
 import json
@@ -52,13 +52,41 @@ def state(s):
     out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": SID})
 
 
+MODELS = [
+    {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)",
+     "description": "Opus 5.5", "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+     "supportsAutoMode": True, "supportsFastMode": True, "extra": "dropped"},
+    {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5", "description": "Fastest",
+     "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high"], "supportsAutoMode": False},
+    {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet 5.5", "description": "Everyday",
+     "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAutoMode": True}]
+COMMANDS = [{"name": n, "description": "the " + n + " command", "argumentHint": h} for n, h in (
+    ("context", ""), ("model", "[model]"), ("effort", "[level]"), ("clear", ""), ("compact", ""), ("rename", "[name]"),
+    ("usage", ""), ("my-skill", "")) ]
+
+
 def ctl_reply(m):
-    """Answer a control request of the runner's."""
-    sub = m["request"]["subtype"]
-    body = {"percentage": 42, "totalTokens": 1, "maxTokens": 400000} if sub == "get_context_usage" else \
-        {"models": [{"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5"}]} \
-        if sub == "initialize" else {"still_queued": []} if sub == "interrupt" else {}
+    """Answer a control request of the runner's (or the daemon's, through it)."""
+    req = m["request"]
+    sub = req["subtype"]
+    if sub == "get_context_usage":
+        body = {"percentage": 42, "totalTokens": 1, "maxTokens": 400000}
+    elif sub == "initialize":
+        body = {"models": MODELS, "commands": COMMANDS, "current_permission_mode": "default", "fast_mode_state": "off",
+                "fast_mode_disabled_reason": "sdk_opt_in_required"}
+    elif sub == "interrupt":
+        body = {"still_queued": []}
+    elif sub == "set_model":
+        body = {"model": next(x["resolvedModel"] for x in MODELS if x["value"] == req["model"])}
+    elif sub == "set_permission_mode":
+        body = {"mode": req["mode"]}
+    else:
+        body = {}
     out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": body}})
+    if sub == "set_permission_mode":
+        out({"type": "system", "subtype": "status", "status": None, "permissionMode": req["mode"], "session_id": SID})
+    if sub == "set_model":
+        out({"type": "system", "subtype": "commands_changed", "commands": COMMANDS})   # (a reload's)
 
 
 def wait_for(rid):
@@ -103,6 +131,12 @@ def turn(text):
         callback("SessionStart", source="clear", model="haiku")
         init_frame()
         return result("", num_turns=0)
+    if text.startswith("/effort "):
+        init_frame()
+        return result("Set effort level to " + text.split()[1] + " (this session only)", num_turns=0)
+    if text.startswith("/boom"):
+        init_frame()
+        return result("it failed", num_turns=0, is_error=True)
     if text.startswith("/"):
         init_frame()
         return result("## Context Usage\n42%", num_turns=0)

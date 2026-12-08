@@ -7,7 +7,8 @@ import sys
 from . import claude, client, core, sessions
 
 
-STATUS_FIELDS = ("model", "effort", "fast_mode", "context_window", "rate_limits", "cwd", "session_id")
+STATUS_FIELDS = ("model", "effort", "fast_mode", "context_window", "rate_limits", "cwd", "session_id",
+                 "permission_mode")   # (the last: only an SDK runner knows it; the TUI's status line has none)
 
 
 def cmd_statusline(name):

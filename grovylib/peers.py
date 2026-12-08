@@ -568,7 +568,9 @@ class Peer:
             return {"api": api, "version": v if isinstance(v, str) and re.fullmatch(r"[\w.+-]{1,64}", v) else None,
                     "plugins": [p["name"] for p in pl[:100] if isinstance(p, dict) and isinstance(p.get("name"), str)
                                 and PLUGIN_NAME.fullmatch(p["name"])] if isinstance(pl, list) else [],
-                    "plugins_loading": got.get("plugins_loading") is True}
+                    "plugins_loading": got.get("plugins_loading") is True,
+                    "features": [f for f in got["features"][:50] if isinstance(f, str) and PLUGIN_NAME.fullmatch(f)]
+                    if isinstance(got.get("features"), list) else []}
         return {"api": 0} if code in (403, 404) else None
 
     def _missed(self, before, after, before_at=None):
@@ -603,7 +605,8 @@ class Peer:
             i = self.info or {}   # as _learn checked it
             st = {"name": self.name, "state": self.state, "last_seen": self.last_seen, "error": self.error,
                   "version": i.get("version"), "api": i.get("api"),   # plugins: None while not known (unread, api 0, loading)
-                  "plugins": list(i.get("plugins") or []) if i.get("api") and not i.get("plugins_loading") else None}
+                  "plugins": list(i.get("plugins") or []) if i.get("api") and not i.get("plugins_loading") else None,
+                  "features": list(i.get("features") or [])}
             st["skew"] = bool(self.info is not None and (i.get("api") == 0 or (mine and i.get("version") and i["version"] != mine)))
         return st
 
@@ -722,7 +725,7 @@ def rewrite_summary(peer, s):
     s["tasks"] = [t for t in _list(s.get("tasks")) if isinstance(t, dict)]
     m = s.get("meta")
     s["meta"] = {"limits": _limits(m.get("limits")), "model": _str(m.get("model")), "effort": _str(m.get("effort")),
-                 "fast": m.get("fast") is True, "context": _num(m.get("context"))} if isinstance(m, dict) else None
+                 "fast": m.get("fast") is True, "context": _num(m.get("context")), "mode": _str(m.get("mode"))} if isinstance(m, dict) else None
     i = s.get("issue")
     s["issue"] = {k: _str(i.get(k)) for k in ("branch", "base", "root", "tag")} if isinstance(i, dict) else None
     r = s.get("repo")
@@ -836,14 +839,14 @@ class Answer(Exception):
         self.code, self.body = code, {"error": msg}
 
 
-SESSION_GET = re.compile(r"/api/sessions/([^/]+)(/history|/pages|/commands)?")
+SESSION_GET = re.compile(r"/api/sessions/([^/]+)(/history|/pages|/commands|/settings)?")
 ISSUE_GET = re.compile(r"/api/issues/([^/]+)")
 FILE_GET = re.compile(r"/api/(attachments|images)/([^/]+)/([^/]+)")
 PAGE_GET = re.compile(r"/p/([^/]+)")
 SHARED_GET = re.compile(r"/s/([^/]+)")
 XFILE_GET = re.compile(r"/xfile/([^/]+)")
 PLUGIN = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")
-SESSION_POST = re.compile(r"/api/sessions/([^/]+)/(prompts|rename|restart|resume|kill|forget|interrupt|side)")
+SESSION_POST = re.compile(r"/api/sessions/([^/]+)/(prompts|rename|restart|resume|kill|forget|interrupt|side|settings)")
 ISSUE_POST = re.compile(r"/api/issues/([^/]+)/(finish|rebase|discard)")
 ID_POST = re.compile(r"/api/(permissions/([^/]+)/(?:decision|choose)|prompts/([^/]+)/cancel|pages/([^/]+)/(?:share|delete))")
 UPLOAD = re.compile(r"/api/sessions/([^/]+)/attachments")

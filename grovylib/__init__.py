@@ -44,6 +44,7 @@ Daemon state (Store, in store.py, is assembled from one class per feature; all s
   perms.py       permission requests and questions: waiting for the user's decision, never guessing one
   prompts.py     the prompt queue: typing into idle sessions, steering busy ones, interrupting
   commands.py    the slash commands offered on the phone
+  sdkset.py      an SDK session's model, effort and permission mode from the phone
   manage.py      start/resume/rename/restart/stop from the phone; reconciling with tmux
   pages.py       HTML pages Claude publishes, their sandbox, sharing
   live.py        live widgets scripts show and update

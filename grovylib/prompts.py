@@ -2,7 +2,7 @@
 import threading
 import uuid
 
-from . import commands, core, states, tmuxctl
+from . import commands, core, sdkrun, states, tmuxctl
 
 
 MAX_PROMPT = 100_000     # chars accepted for a browser prompt
@@ -33,11 +33,18 @@ class Prompts:
         if len(text) > MAX_PROMPT:
             return 413, "prompt too long"
         lead = text.lstrip()  # Claude Code trims leading whitespace/newlines before parsing (verified)
-        known = None
-        if lead.startswith("/"):  # reads files (cached 30s): not under the lock
+        known = sdk_known = sdk = None
+        if lead.startswith("/"):  # reads files (cached 30s), or asks the runner: not under the lock
             with self.lock:
                 cwd = (self.sessions.get(name) or {}).get("cwd")
-            known = {c["name"] for c in commands.commands_for(cwd)}
+                sdk = (self.sessions.get(name) or {}).get("kind") == "sdk"
+            if sdk:   # claude itself says which commands it has (None: its runner doesn't answer)
+                try:
+                    sdk_known = {c["name"] for c in sdkrun.info(name)["commands"]}
+                except RuntimeError:
+                    pass
+            else:
+                known = {c["name"] for c in commands.commands_for(cwd)}
         with self.lock:
             if name not in self.sessions:
                 return 404, "unknown session"
@@ -47,7 +54,14 @@ class Prompts:
             if lead.startswith("/"):
                 m = commands.CMD_RE.match(lead)
                 command = m.group(1) if m else None
-                if not command or command.lower() in commands.RESERVED_COMMANDS - commands.PHONE_SAFE or \
+                if sdk:
+                    if sdk_known is None:
+                        return 409, "the session's runner isn't answering, so its commands aren't known"
+                    if command and command.lower() in commands.SDK_REFUSED:
+                        return 400, f"/{command} isn't available in this session. " + commands.SDK_REFUSED[command.lower()]
+                    if not command or command not in sdk_known:
+                        return 400, f"{lead.split()[0]} isn't a command this session knows."
+                elif not command or command.lower() in commands.RESERVED_COMMANDS - commands.PHONE_SAFE or \
                         command not in known:
                     return 400, (f"{lead.split()[0]} can't be run from the phone (only skills, custom commands, "
                                  f"/clear, /compact, /goal and /reload-*). Use the terminal: grovy attach {name}.")
@@ -233,8 +247,11 @@ class Prompts:
                         commands._cmd_cache.clear()   # a reload exists to pick up new skills: don't serve the stale list
             if err and p["status"] == "injected":
                 p["status"], p["updated"] = "failed", core.now()
-                p["error"] = (err + ". Enter was not pressed; part of it may be left in the terminal input "
-                              "(check it: grovy attach " + p["session"] + ")") if aborted else err
+                if aborted and (self.sessions.get(p["session"]) or {}).get("kind") == "sdk":
+                    p["error"] = err + ". It was not sent."   # (nothing is typed: no terminal input to check)
+                else:
+                    p["error"] = (err + ". Enter was not pressed; part of it may be left in the terminal input "
+                                  "(check it: grovy attach " + p["session"] + ")") if aborted else err
                 if not aborted:
                     self._set(p["session"], "unknown", f"prompt delivery failed: {err}")
             self._save_prompts()

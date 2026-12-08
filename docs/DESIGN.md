@@ -683,7 +683,8 @@ accepted:
   can't shadow them, but unlike menu-openers they produce a conversational effect that works when typed)
 
 Anything else (`/model`, `/config`, `/resume`, …) opens a terminal menu or prints only to the terminal, so it's
-refused with a pointer to `grovy attach`. Skill names that would shadow a built-in or alias (compared case-insensitively)
+refused with a pointer to `grovy attach` (an SDK session has no terminal and takes every command headless claude lists:
+see "SDK sessions"). Skill names that would shadow a built-in or alias (compared case-insensitively)
 are ignored. A message starting with `!` (bash mode) is refused as well. Commands are typed followed by a space, which closes Claude Code's fuzzy menu so
 Enter can't pick a neighbour. Skills confirm through `UserPromptSubmit`; `/clear` and `/compact` emit none and confirm
 through `SessionStart(source=clear|compact)`. Typing `/` in the composer opens a picker of the allowed commands. `/clear`
@@ -1767,10 +1768,58 @@ sends (`hook.STATUS_FIELDS`): the model (the resolved id from `system/init`, sho
 answer), the effort from the hook payloads, `rate_limit_event` windows (a 0-1 fraction there, percent here), and after each
 result the context percentage of `get_context_usage` (`mode: "summary"`, no model call).
 
+**Commands.** An SDK session may be sent every command headless claude lists (`initialize`'s `commands`: built-ins, skills,
+plugins' commands, kept by the runner and refreshed by `system/commands_changed`; the daemon asks it with the socket op
+`{"op":"info"}`, cached 10 s, so a daemon restart loses nothing). `GET /api/sessions/NAME/commands` and `prompts.enqueue` use
+that list, not the TUI's `PHONE_SAFE`; the TUI's rules are unchanged. If the runner doesn't answer, a slash command is
+refused with 409 (its commands aren't known). Not sent, with a message naming the grovy way (`commands.SDK_REFUSED`): what
+claude has no headless equivalent of or grovy does itself (`/resume` and `/continue` -> Continue a conversation, `/rewind`
+and `/fork` -> Rewind, `/exit` -> Kill, `/export` -> Share, `/permissions` `/hooks` `/memory` `/add-dir` -> edit the settings
+or CLAUDE.md files, `/plugin`, `/login`, `/logout` -> a terminal, ...). A name claude doesn't list is refused too: an
+unknown `/x` would reach the model as plain text. `/rename` is refused (it would rename only claude's conversation title,
+not grovy's session): use Rename. `/btw` stays what the page does itself (a side question) for both kinds.
+*Output.* Local built-ins (`/context`, `/usage`, `/model X`, `/effort X`, `/recap`, `/mcp`, `/output-style` ... verified: they
+fire no hook, `num_turns` 0) answer in the result frame; the runner's `turn_ended` (reason `command`) carries the text and
+`Store.turn_ended` records a **`CommandResult`** event `{prompt, text, error}` (nothing for an empty answer, as `/clear` and
+`/compact` give), marks the prompt submitted and sets the session idle, so the queue goes on. The page draws it as a reply
+(markdown, folded when long) under the command's name. Plugins see it in `on("event")` and extensions in `render`; a reply to
+read or forward is still only `Stop`. `/effort X` fires no hook, so the runner takes the new level from its answer
+(`Set effort level to X`) for the status line.
+
+**Settings from the phone.** `GET/POST /api/sessions/NAME/settings` (`grovylib/sdkset.py`; 409 for a terminal session or an
+exited one; proxied to peers; the machine's `/api/info` says `features: ["sdk-settings"]`, which the page checks for `pc:NAME`
+sessions). GET gives what the pickers show, from claude's own `initialize` answer: the models (value, name, description; not
+the `default` entry: `set_model` with null resets to the *account* default, not the launch model, so there is no "reset"),
+the efforts the current model supports, the permission modes, and the current values. POST takes exactly one of `model`,
+`effort`, `mode` and sends the runner a control request: `set_model` (takes effect with the next message), `apply_flag_settings
+{"settings":{"effortLevel":L}}`, `set_permission_mode`. Claude validates only the mode (an invalid effort is answered
+success and ignored), so values are checked against the lists first (400). Modes offered: default, acceptEdits, plan, and
+auto when the model supports it; not dontAsk or bypassPermissions (nothing is approved unasked). The runner applies the
+answer to its status line at once and records a `Settings` event (`{model|effort|mode}`, a line in the conversation).
+*Mode.* The runner follows the permission mode from `initialize`, `system/init`, `system/status`, `set_permission_mode` answers
+and a plan approved with `setMode`, and sends it with the status line (`permission_mode`, only for an SDK session's `meta.mode`).
+The model is known from `initialize` + the launch `--model` before the first message (claude's `system/init` comes with it).
+The page: the context-bar sheet lists the mode, and the built-in extension `extensions/sdk-settings.js` adds ⋯ -> Model and
+permissions and a badge above the message box for a mode other than the default.
+*Fast mode.* Shown, not switchable: `fast_mode_state`/`fast_mode_disabled_reason` come back as `off`/`sdk_opt_in_required` and
+claude answers `/fast on` with "Fast mode is not available in the Agent SDK". `apply_flag_settings {"fastMode":true}` clears the
+opt-in reason, but on the account tested the reason then becomes `preference` and fast mode stays off, so a working toggle
+could not be verified: POST `fast` is refused (409) and the sheet shows it disabled.
+
+**No terminal.** `grovy attach NAME` and `grovy logs NAME` say the session has no terminal; `GET /api/sessions/NAME/screen` and
+`POST /api/sessions/NAME/terminal` answer 409 (so `grovy attach pc:NAME` and `grovy logs pc:NAME`, which call them, print that
+message). The page's hints for a session that needs input, is starting or fails to deliver never send an SDK session to
+the terminal; `grovy attach` text stays for terminal sessions.
+
 **Limitations.** No SessionStart context after `/clear`: the system prompt keeps it, and adding it again would duplicate it,
 so an edit of `instructions.md` reaches a running SDK session on Update. Queued messages are never typed (steering is the way
 a message reaches a working session, as for the TUI). Subagent hooks, background tasks and the steps view work as for the TUI
-(they only need the hook payloads and the transcript). Tasks 3-4 of this feature (commands and pickers, the UI) are not part of this section yet.
+(they only need the hook payloads and the transcript). Differences from the TUI, by design or because claude's headless mode
+differs: no fast mode; `/rename`, `/resume`, `/rewind`, `/permissions`, `/hooks`, `/memory`, `/add-dir`, `/plugin`, `/login`
+and the other terminal menus don't exist (see Commands); a model chosen with `/model X` or the picker applies from the next
+message; the effort is unknown until set or the first hook (the TUI's status line reports it from the start); `/focus`
+answers "isn't available here yet"; `/doctor`, `/init`, `/import` are skills that run a model turn (and may ask permissions).
+The backend choice in the UI/API (task 4) is not part of this section yet.
 
 ## Other machines (peers)
 

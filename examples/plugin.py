@@ -5,7 +5,11 @@ serves the totals at /api/x/worktime/totals.
 A plugin runs inside the daemon. It defines setup(grovy) and uses only `grovy` (grovy's own plugins, in plugins/ in the
 grovy folder, are written the same way: read plugins/git.py for a longer example):
 
-    grovy.on("event", fn)    fn(session, record): each event the conversation records (a copy)
+    grovy.on("event", fn)    fn(session, record): each event the conversation records (a copy). record["type"] is a hook
+                             name (UserPromptSubmit, Stop, ...) or grovy's own (Interrupted, Page, ...). A web (SDK)
+                             session adds CommandResult (data: prompt, text, error: the output of a built-in command
+                             such as /context, which gives no Stop) and Settings (data: model, effort or mode: changed
+                             from the phone). A reply to read aloud, log or forward is still only "Stop".
     grovy.on("state", fn)    fn(session, old, new): a session's state changed (idle, working, needs_input, ...)
     grovy.on("notify", fn)   fn(session, kind, text): the moments GROVY_NOTIFY_CMD runs (kind: input, done, error)
     grovy.route(method, path, fn)   GET or POST /api/x/PLUGIN/PATH, behind grovy's login; fn(request) returns

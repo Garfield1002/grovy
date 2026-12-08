@@ -156,7 +156,16 @@ def cmd_resume(a):
     return 0
 
 
+def sdk_refuse(name, what):
+    """An SDK session has no terminal (claude runs headless under grovy's runner): say so, and what to do instead."""
+    reg = sessions.registry()
+    if sessions.kind_of(reg.get(sessions.canonical_name(reg, name))) == "sdk":
+        core.die(f"{name} is an SDK session: it has no terminal, so there is nothing to {what}. "
+                 "Use grovy in the browser or on the phone.")
+
+
 def cmd_attach(a):
+    sdk_refuse(a.name, "attach to")
     if not tmuxctl.tmux_alive(a.name):
         core.die(f"no live managed session {a.name!r}" +
                  (f" here (the trunk's: grovy attach trunk:{a.name})" if remote.trunk_host() else ""))
@@ -200,6 +209,7 @@ def cmd_forget(a):
 
 
 def cmd_logs(a):
+    sdk_refuse(a.name, "show logs of")
     try:
         sys.stdout.write(tmuxctl.capture(a.name, a.lines))
     except (ValueError, RuntimeError) as e:
