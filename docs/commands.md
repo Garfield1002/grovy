@@ -240,7 +240,7 @@ palette entries, key bindings, choices options, rule actions. Partial applicatio
 * `Option<T>` (`T | None`: absent, and we know it), `Known<T>` (`T | Unknown{reason, since?}`: we don't know right
   now), `Result<T, E>` (implicit at the call boundary; explicit in Promises and inside values, e.g. one folder of a
   batch failing). `Known<Option<Branch>>` = unknown / no branch / branch X; `null` is no longer overloaded.
-  **Open**: the user has not fully settled these three (leaning yes: twig's `?.`/`??` depend on them).
+  The three are **distinct types** (decided): keeping them apart is what lets `?.` preserve the reason.
 * **Attenuation is the only subtyping**: `Cell<T>` → `Watch<T>`, `Resolver<T>` → `Promise<T>`, `Writer` →
   `Stream`.
 * **Not**: user-defined generics, inference, structural subtyping beyond attenuation, recursive types.
@@ -426,6 +426,5 @@ Later: delegation, the TUI, peer → hub calls, stream merge, twig in grants bey
 
 ## Open
 
-* `Option` / `Known` / `Result` as distinct types: not fully settled.
 * Exact fuel costs, retention sizes, rate-limit defaults, causation depth.
 * Live pages through a read-only watch: needs the user's agreement (page sandbox).
