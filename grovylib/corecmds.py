@@ -106,7 +106,7 @@ SESSION_ITEM = {"type": "object", "additionalProperties": True, "properties": {
     "activity": {"type": ["string", "null"]}, "last_event": {"type": ["number", "null"]},
     "last_error": {"type": ["string", "null"]}, "background": {"type": "integer"},
     "pending_permissions": {"type": "integer"}, "queued_prompts": {"type": "integer"},
-    "accepts_input": {"type": "boolean"}, "goal": True, "tasks": {"type": "array"}, "repo": True, "issue": True,
+    "accepts_input": {"type": "boolean"}, "at": {"type": "string"}, "goal": True, "tasks": {"type": "array"}, "repo": True, "issue": True,
     "meta": {"type": ["object", "null"], "properties": {
         "model": {"type": ["string", "null"]}, "effort": {"type": ["string", "null"]}, "fast": {"type": "boolean"},
         "context": {"type": ["integer", "null"]}}}}}
@@ -136,18 +136,27 @@ def _filtered(call, items, label):
 
 # ------------------------------------------------------------------ commands
 def session_list(call):
-    return _filtered(call, call.store.list_sessions(), lambda s: s.get("name"))
+    st = call.store
+    st._warm_repos()
+    with st.lock:   # each session's `at` in the same critical section as its summary
+        out = [dict(x, at=st.objects.version_of("session:" + x["name"])) for x in st.list_sessions(warm=False)]
+    return _filtered(call, out, lambda s: s.get("name"))
 
 
 def session_get(call):
-    d = call.store.detail(call.args["session"])
+    st = call.store
+    st._warm_repos()
+    with st.lock:   # its `at` in the same critical section as what it describes
+        d = st.detail(call.args["session"], warm=False)
+        if d is not None:
+            d["at"] = st.objects.version_of("session:" + call.args["session"])
     if d is None:
         raise CmdError("not_found", f"no session {call.args['session']!r}")
     if not (call.caller.is_user or (call.caller.principal == "session" and call.caller.session == call.args["session"])):
         # Another session (or a caller that can't be tied to one) gets what the older socket gave it, the summary,
         # never this session's events (tool inputs, prompts), pending permissions or queued prompts. You and the
         # session itself get the full view.
-        d = {"session": d["session"], "now": d["now"], "pages": d["pages"], "limited": True}
+        d = {"session": d["session"], "now": d["now"], "pages": d["pages"], "limited": True, "at": d["at"]}
     for p in (d.get("pages") or {}).values():
         p["shared"] = bool(p.pop("share", None))
     return d
@@ -193,7 +202,8 @@ def page_new(call):
 def page_remove(call):
     with call.store.lock:
         session = (call.store.pages.get(call.args["page"]) or {}).get("session")
-    unwrap(*call.store.delete_page(call.args["page"]))
+    unwrap(*call.store.delete_page(call.args["page"], if_version=call.args.get("if_version")
+                                   or call.bound_version("page:" + call.args["page"])))
     return {"page": call.args["page"], "session": session, "status": "removed"}
 
 
@@ -269,10 +279,10 @@ def command_get(call):
 def build(reg):
     """Define grovy's own domain types and commands on `reg`."""
     reg.type("grovy:session", {"type": "string", "maxLength": 64}, _resolve_session, _complete_session,
-             doc="a session's name, or self (the session you are in)")
+             doc="a session's name, or self (the session you are in)", version_key="session:{}")
     reg.type("grovy:page", {"type": "string", "maxLength": 200}, _resolve_page,
              doc="a page's id, SESSION/NAME, or (inside a session) the name it was published under",
-             grant_names=_page_grant_names)
+             grant_names=_page_grant_names, version_key="page:{}")
     reg.type("grovy:stream", {"type": "string", "maxLength": 32}, _resolve_stream,
              doc="a stream's id (the $stream of a handle)")
     reg.type("grovy:path", {"type": "string", "maxLength": 4096}, _resolve_path,
@@ -312,7 +322,8 @@ def build(reg):
                    "if_version": VERSION}},
                positional=["session", "name"], files=["html"],
                doc="Publish an HTML page for the phone (a new version if the name exists). Only the user can share it.")
-    reg.define("page.remove", page_remove, {"type": "object", "required": ["page"], "properties": {"page": PAGE}},
+    reg.define("page.remove", page_remove, {"type": "object", "required": ["page"], "properties": {
+                   "page": PAGE, "if_version": VERSION}},
                destructive=True, doc="Delete a published page.")
     data = {"type": "string", "maxLength": 16 << 20, "description": "bytes, base64"}
     text = {"type": "string", "maxLength": 12 << 20, "description": "text (stored as UTF-8)"}

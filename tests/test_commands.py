@@ -176,7 +176,7 @@ class TestReviewFixesStore(StoreCase):
         for caller in (registry.Caller("session", "a"), registry.Caller("local", claimed="b"), registry.Caller("local")):
             got = self.store.registry.call(self.store, "session.get", {"session": "b"}, caller)
             older = {x["name"]: x for x in self.store.list_sessions()}["b"]   # what `status` has always sent
-            self.assertEqual(set(got), {"session", "now", "pages", "limited"})
+            self.assertEqual(set(got), {"session", "now", "pages", "limited", "at"})
             self.assertEqual(set(got["session"]), set(older))
             self.assertNotIn("queued secret", json.dumps(got))
         full = self.store.registry.call(self.store, "session.get", {"session": "b"}, registry.Caller.user())

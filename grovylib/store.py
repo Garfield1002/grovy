@@ -221,6 +221,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     def _set(self, name, state, activity=None):
         s = self._session(name)
         old, s["state"] = s.get("state"), state
+        if old != state:   # (under the lock) its version moves with its state: if_version, consent bound to it
+            self.objects.touch("session:" + name)
         if self.plugins and old != state:
             self.plugins.emit("state", name, old, state)
         if activity is not None:

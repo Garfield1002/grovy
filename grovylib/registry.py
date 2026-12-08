@@ -33,6 +33,7 @@ VERBS = ("list", "get", "new", "remove", "set", "rename", "start", "stop", "rest
 ERRORS = {"invalid": (400, 2), "not_found": (404, 3), "denied": (403, 4), "conflict": (409, 5),
           "unavailable": (503, 6), "failed": (500, 1),
           "gone": (410, 7)}   # (gone: a stream's bytes before what it still keeps; data.earliest says where to read)
+ASK_ROUNDS = 3   # an ask whose subject changed before it could run is asked again this many times in all
 # The Store's (code, result) convention, as error codes.
 STATUS_CODE = {400: "invalid", 413: "invalid", 404: "not_found", 403: "denied", 409: "conflict", 503: "unavailable"}
 
@@ -120,6 +121,12 @@ class Call:
     def __init__(self, store, name, args, caller):
         self.store, self.name, self.args, self.caller = store, name, args, caller
         self.resources = []   # (domain type, value) pairs the arguments named, once resolved
+        self.bound = {}       # version key -> the version an approved ask showed: the call runs only on that
+
+    def bound_version(self, key):
+        """The version of `key` the user's OK was given on (an ask), or None: pass it as if_version to check it in
+        the critical section that makes the change."""
+        return self.bound.get(key)
 
 
 class Command:
@@ -168,8 +175,11 @@ class DomainType:
     the canonical value or raising CmdError (not_found for a name that doesn't exist). complete(prefix, call)
     lists candidates for pickers and tab completion."""
 
-    def __init__(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None):
+    def __init__(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None, version_key=None):
         self.name, self.doc = name, doc
+        # "session:{}": the objects.py key whose version moves (under Store.lock) when the thing named changes; an
+        # ask's consent is bound to it (docs/commands.md: consent is bound to what was shown)
+        self.version_key = version_key
         self.schema = schema_ or {"type": "string"}
         self.resolve, self.complete = resolve, complete
         # grant_names(value, call) -> the strings a grant rule's resource may match (default: the canonical value)
@@ -219,7 +229,7 @@ class Registry:
             self.commands[name] = cmd
         return cmd
 
-    def type(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None):
+    def type(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None, version_key=None):
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*", name):
             raise ValueError(f"domain type {name!r}: owner:name, e.g. grovy:session")
         if schema_ is not None:
@@ -227,7 +237,7 @@ class Registry:
         with self.lock:
             if name in self.types:
                 raise ValueError(f"{name}: already defined")
-            self.types[name] = DomainType(name, schema_, resolve, complete, doc, grant_names)
+            self.types[name] = DomainType(name, schema_, resolve, complete, doc, grant_names, version_key)
 
     def get(self, name):
         with self.lock:
@@ -291,22 +301,53 @@ class Registry:
             raise CmdError("denied", f"{name}: needs your OK on the phone ({why}), " + (
                 no_ask or f"which this older form can't wait for: use the command (grovy call {name} ..., or "
                           "grovy.call) instead"))
-        # TODO(phase 3): bind the consent to the versions of the resources the phone showed (if_version), and
-        # answer `conflict` (asking again) when one changed before the call runs.
-        a = store.ask_open(caller, name, args, resources, why)
-        if a is None:
-            raise CmdError("denied", f"{name}: needs your OK on the phone, but too many of this caller's calls are "
-                                     "already waiting for it")
-        answer = store.ask_wait(a)
-        if answer != "allow":
-            raise CmdError("denied", {"deny": f"{name}: you said no on the phone",
-                                      "gone": f"{name}: the caller stopped waiting before you answered",
-                                      "restart": f"{name}: grovyd stopped before you answered"}.get(
-                answer, f"{name}: not answered on the phone in time (it asked for your OK; wait longer with "
-                        "--timeout, or timeout= in grovy.call)"))
-        decision, why = self.decide(store, caller, name, resources, call)
-        if decision == "deny":
-            raise CmdError("denied", f"{name}: the grants changed while you were asked: not allowed now ({why})")
+        # Consent is bound to what was shown: the ask records the versions of what it names, and an OK covers
+        # those versions only. Changed meanwhile: ask again (a few times), then conflict. The command checks them
+        # once more in its own critical section where it can (call.bound_version: page.remove).
+        note = None
+        for _ in range(ASK_ROUNDS):
+            versions = self._versions(store, resources)
+            a = store.ask_open(caller, name, args, resources, why, versions=versions, note=note)
+            if a is None:
+                raise CmdError("denied", f"{name}: needs your OK on the phone, but too many of this caller's calls "
+                                         "are already waiting for it")
+            answer = store.ask_wait(a)
+            if answer != "allow":
+                raise CmdError("denied", {"deny": f"{name}: you said no on the phone",
+                                          "gone": f"{name}: the caller stopped waiting before you answered",
+                                          "restart": f"{name}: grovyd stopped before you answered"}.get(
+                    answer, f"{name}: not answered on the phone in time (it asked for your OK; wait longer with "
+                            "--timeout, or timeout= in grovy.call)"))
+            decision, why = self.decide(store, caller, name, resources, call)
+            if decision == "deny":
+                raise CmdError("denied", f"{name}: the grants changed while you were asked: not allowed now ({why})")
+            changed = self._changed(store, versions)
+            if not changed:
+                if call is not None:
+                    call.bound = dict(versions)
+                return
+            note = "it changed since you were last asked: " + ", ".join(changed)
+        raise CmdError("conflict", f"{name}: what you were asked about kept changing before it could run "
+                                   f"({note}): call it again", {"changed": changed})
+
+    def _versions(self, store, resources):
+        """{version key: its version now} for what the call names (read under Store.lock)."""
+        keys = []
+        for ref, value in resources:
+            t = self.types.get(ref)
+            if t is not None and t.version_key and isinstance(value, str):
+                keys.append(t.version_key.format(value))
+        objs = getattr(store, "objects", None)
+        if not keys or objs is None:
+            return {}
+        with store.lock:
+            return {k: objs.version_of(k) for k in keys}
+
+    def _changed(self, store, versions):
+        if not versions:
+            return []
+        with store.lock:
+            return [k for k, v in versions.items() if store.objects.check_version(v, k)]
 
     def gate(self, store, caller, name, args, ask=False):
         """Grants for an older socket message that does what command `name` does (docs/commands.md: legacy paths

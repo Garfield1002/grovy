@@ -143,6 +143,7 @@ class SessionLifecycle:
                 self.aliases[old] = new
                 self.aliases.pop(new, None)
                 self._record(new, "Renamed", {"from": old, "to": new})
+                self.objects.touch("session:" + old, "session:" + new)
                 self._save_state()
                 self._save_prompts()
         self.publish(old)
@@ -193,6 +194,7 @@ class SessionLifecycle:
         with self.lock:
             self.sessions.pop(name, None)
             self.live.pop(name, None)
+            self.objects.touch("session:" + name)
             self._save_state()
             for pid in [k for k, p in self.pages.items() if p["session"] == name]:
                 self._drop_page(pid)
