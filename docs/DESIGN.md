@@ -1637,7 +1637,10 @@ numbers that fit a double) in both evaluators; a bad one runs to `Err bad_core`.
 compiles back to the same core for everything the parser produces (a test round-trips every conformance case). A
 hand-written core may not have a text form that parses back identically (a `_` parameter that isn't used as the
 placeholder, a `_` function where no boundary is): it prints with a named parameter (`it`) instead, equivalent but
-not identical; `round_trips(core)` tells, and `to_text(core, exact=True)` raises then. Use the exact form before
+not identical; `round_trips(core)` tells, and `to_text(core, exact=True)` raises then. A field that is a string but
+not a name (`[".", e, "0"]`, `[".", e, "a b"]`) has no text form at all: it prints as `e["0"]` (an `index`, the
+same value, a different error message on a list), which `round_trips` reports. A piped `-_ |> f` prints back as a
+pipe, so that `_` stays where it was read. Use the exact form before
 showing a core to a person as what will run.
 
 **Values and their JSON.** JSON values, plus three that JSON lacks: `null` is **None** (absent, and we know it);
@@ -1686,14 +1689,18 @@ differently.
 element, field or character of every list, record or string built (literals, `+`, `map`, `range`, `join`, …), `zip`
 and `entries` 3 per pair, `sort`/`sort_by` n + n·⌈log₂ n⌉, `matches` (len(text)+1)·(len(pattern)+1), one per node
 scanned or compared by `==`/`contains`/`unique`, and string work at one per 64 characters (`==` and `<` on strings,
-`contains`, `starts_with`, `ends_with`, `split`, `replace`, `unique`, `group_by` keys, string sort keys per
-comparison round). Running out is fatal: the whole result is `Err fuel`; `??` can't catch it (nor `limit`).
+record keys matched by `==` and `unique`, `contains`, `starts_with`, `ends_with`, `split`, `replace`, `trim`,
+`lower`, `upper`, `duration`, `has`, `pick`/`omit` keys, `[key]`, `group_by` keys, string sort keys per comparison
+round). A literal is decoded once per run and costs its size / 64 each time it's evaluated. Running out is fatal: the whole result is `Err fuel`; `??` can't catch it (nor `limit`).
 **Size**: every list or record built is measured, its total size (1 per value, plus the characters of strings and
-keys, nested, a part shared n times counted n times: what encoding it would write) memoised per object so a shared
+keys, and the code, message and reason of an Err or Unknown inside, nested, a part shared n times counted n
+times: what encoding it would write) memoised per object so a shared
 part costs once; over 1,000,000 is `Err limit` ("value too large"). So `let a1 = [a0, a0]; …` doubling and
 `range(2000).map(i => big)` stop early, and the encoded result is bounded. `join` and `replace` compute their
 result's length first and refuse before building. Input itself isn't capped, but wrapping or returning one over the
-limit is. Other limits:
+limit is. User text quoted in an error message (a missing field's name, an unreadable duration, an unbound name) is
+cut to 200 characters plus "…", so an error never carries a copy of a huge string. A core is at most 1,000,000 in
+size (nodes plus characters, literals included: `bad core: too large`). Other limits:
 evaluation nested deeper than 200 (function calls included: there is no recursion, but `(x => x(x))(x => x(x))` is
 expressible and stops here), core deeper than 100 (also the parser's limit, so a 120-term `a + b + …` is refused),
 values deeper than 64 to compare, pass in or return, patterns over 1000 characters or 50 nested groups, source over

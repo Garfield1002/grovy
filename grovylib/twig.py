@@ -24,6 +24,8 @@ DEFAULT_FUEL = 1_000_000
 MAX_SIZE = 1_000_000          # a value's total size: 1 per value, list or record node, plus characters of strings and
                               # keys, nested, a part shared n times counted n times (what encoding it would write)
 MAX_FLOAT_INT = 2 ** 1024     # an integer this large has no float: "number too large"
+MAX_CORE_SIZE = 1_000_000     # a core's size: its nodes plus the characters of its strings and literals
+QUOTE_MAX = 200               # user text quoted in an error message is cut to this many characters
 STR_CHUNK = 64                # string work (compare, search, hash) costs 1 fuel per this many characters
 MAX_EVAL_DEPTH = 200          # nested evaluation (function calls included): (x => x(x))(x => x(x)) stops here
 MAX_CORE_DEPTH = 100          # nesting of the core itself
@@ -106,6 +108,11 @@ class CoreError(ValueError):
 
 class DecodeError(ValueError):
     pass
+
+
+def _quote(s):
+    """User text inside an error message, cut short: an error can't carry a copy of a huge string."""
+    return s if len(s) <= QUOTE_MAX else s[:QUOTE_MAX] + "…"
 
 
 def _special(v):
@@ -948,8 +955,27 @@ def validate(core):
         raise CoreError('bad core: not ["twig", version, expr]')
     if core[1] != VERSION or isinstance(core[1], bool):
         raise CoreError(f"bad core: version {json.dumps(core[1])} (this evaluator knows {VERSION})")
+    _core_size(core[2])
     _val(core[2], 0)
     return core[2]
+
+
+def _core_size(e):
+    """Refuse a core over MAX_CORE_SIZE (nodes plus characters, literals included), without recursion."""
+    n, stack = 0, [e]
+    while stack:
+        x = stack.pop()
+        n += 1
+        if isinstance(x, str):
+            n += len(x)
+        elif isinstance(x, list):
+            stack.extend(x)
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                n += 1 + (len(k) if isinstance(k, str) else 0)
+                stack.append(v)
+        if n > MAX_CORE_SIZE:
+            raise CoreError(f"bad core: too large (over {MAX_CORE_SIZE})")
 
 
 def _val(e, d):
@@ -1059,12 +1085,13 @@ def _valpat(p, d):
 # ------------------------------------------------------------------------------------------------- the evaluator
 
 class _Ctx:
-    __slots__ = ("fuel", "depth", "globals", "sizes", "keep")
+    __slots__ = ("fuel", "depth", "globals", "sizes", "keep", "lits")
 
     def __init__(self, fuel, globals_):
         self.fuel, self.depth, self.globals = fuel, 0, globals_
         self.sizes = {}   # id(list or dict) -> its total size (see MAX_SIZE); keep holds them so no id is reused
         self.keep = []
+        self.lits = {}    # id(["lit", ...] node) -> its value, decoded once per run (the core outlives the run)
 
     def size(self, v):
         """A value's total size: what encoding it would write, shared parts counted each time (memoised, so a
@@ -1075,7 +1102,9 @@ class _Ctx:
             n = self.sizes.get(id(v))
             return n if n is not None else self.made(v, True)
         if isinstance(v, Unknown):
-            return 1 + (self.size(v.since) if v.since is not None else 0)
+            return 1 + len(v.reason) + (self.size(v.since) if v.since is not None else 0)
+        if isinstance(v, Err):
+            return 1 + len(v.code) + len(v.message)
         return 1
 
     def made(self, v, measure=False):
@@ -1121,7 +1150,7 @@ def _lookup(env, name, cx):
         env = env[2]
     if name in cx.globals:
         return cx.globals[name]
-    return Err("unbound", f'unbound variable "{name}"')
+    return Err("unbound", f'unbound variable "{_quote(name)}"')
 
 
 def _ev(e, env, cx):
@@ -1143,8 +1172,12 @@ def _ev1(e, env, cx):
     if isinstance(e, str):
         return _lookup(env, e, cx)
     h = e[0]
-    if h == "lit":
-        return decode(e[1])
+    if h == "lit":   # decoded once, charged for its size each time
+        v = cx.lits.get(id(e), _NO)
+        if v is _NO:
+            v = cx.lits[id(e)] = decode(e[1])
+        cx.step(cx.size(v) // STR_CHUNK)
+        return v
     if h == "list":
         out = [_ev(x, env, cx) for x in e[1:]]
         cx.alloc(len(out))
@@ -1186,6 +1219,8 @@ def _ev1(e, env, cx):
             return v
         if _special(i):
             return i
+        if isinstance(i, str):
+            cx.strwork(i)
         return _index(v, i)
     if h == "??":
         v = _ev(e[1], env, cx)
@@ -1304,7 +1339,7 @@ def _bind(p, v, env):
         return Err("type", f"expected a record, got {typename(v)}")
     for k, sub in p[1:]:
         if k not in v:
-            return Err("no_field", f'no field "{k}"')
+            return Err("no_field", f'no field "{_quote(k)}"')
         env = _bind(sub, v[k], env)
         if not isinstance(env, tuple):
             return env
@@ -1341,7 +1376,7 @@ def _field(v, f):
         k = str(f)
         if k in v:
             return v[k]
-        return Err("no_field", f'no field "{k}"')
+        return Err("no_field", f'no field "{_quote(k)}"')
     if isinstance(v, list) and _int(f):
         if f >= len(v):
             return Err("index", f"index {f} out of range ({len(v)} items)")
@@ -1357,7 +1392,7 @@ def _index(v, i):
     if isinstance(v, dict) and isinstance(i, str):
         if i in v:
             return v[i]
-        return Err("no_field", f'no field "{i}"')
+        return Err("no_field", f'no field "{_quote(i)}"')
     return Err("type", f"[]: can't index a {typename(v)} with a {typename(i)}")
 
 
@@ -1406,6 +1441,7 @@ def _eq(cx, a, b, d):
     if isinstance(a, dict):
         if not isinstance(b, dict) or len(a) != len(b):
             return False
+        cx.strwork(*a)   # matching keys costs their length
         for k in _keys(a):
             if k not in b or not _eq(cx, a[k], b[k], d + 1):
                 return False
@@ -1526,6 +1562,7 @@ def _canon(cx, v, d):
     if isinstance(v, list):
         return "[" + ",".join(_canon(cx, x, d + 1) for x in v) + "]"
     if isinstance(v, dict):
+        cx.strwork(*v)
         return "{" + ",".join(json.dumps(k) + ":" + _canon(cx, v[k], d + 1) for k in _keys(v)) + "}"
     if _num(v):
         return "n" + repr(v)
@@ -1795,6 +1832,7 @@ def _names(name, ks):
 def b_pick(cx, r, ks):
     _rec("pick", r)
     _names("pick", ks)
+    cx.strwork(*ks)
     out = {k: r[k] for k in ks if k in r}
     cx.alloc(len(out))
     return _mkrec(cx, out)
@@ -1803,6 +1841,7 @@ def b_pick(cx, r, ks):
 def b_omit(cx, r, ks):
     _rec("omit", r)
     _names("omit", ks)
+    cx.strwork(*ks)
     drop = set(ks)
     out = {k: v for k, v in r.items() if k not in drop}
     cx.alloc(len(out))
@@ -1812,11 +1851,13 @@ def b_omit(cx, r, ks):
 def b_has(cx, r, k):
     _rec("has", r)
     _str("has", k)
+    cx.strwork(k)
     return k in r
 
 
 def b_lower(cx, s):
     _str("lower", s)
+    cx.strwork(s)
     out = s.lower()
     cx.alloc(_cplen(out))
     return out
@@ -1824,6 +1865,7 @@ def b_lower(cx, s):
 
 def b_upper(cx, s):
     _str("upper", s)
+    cx.strwork(s)
     out = s.upper()
     cx.alloc(_cplen(out))
     return out
@@ -1834,6 +1876,7 @@ _WS = " \t\n\r\x0b\x0c"
 
 def b_trim(cx, s):
     _str("trim", s)
+    cx.strwork(s)
     out = s.strip(_WS)
     cx.alloc(_cplen(out))
     return out
@@ -1978,6 +2021,7 @@ _UNITS = (("ms", 0), ("s", 1), ("m", 60), ("h", 3600), ("d", 86400))
 def b_duration(cx, s):
     """"1h30m", "90s", "1.5d", "250ms" -> seconds."""
     _str("duration", s)
+    cx.strwork(s)
     i, n, total, ok = 0, len(s), 0, False
     while i < n:
         j = i
@@ -1988,7 +2032,7 @@ def b_duration(cx, s):
             while j < n and "0" <= s[j] <= "9":
                 j += 1
         if j == i:
-            return Err("arg", f'duration: can\'t read "{s}"')
+            return Err("arg", f'duration: can\'t read "{_quote(s)}"')
         num = float(s[i:j])
         for u, f in _UNITS:
             if s.startswith(u, j):
@@ -1997,9 +2041,9 @@ def b_duration(cx, s):
                 ok = True
                 break
         else:
-            return Err("arg", f'duration: can\'t read "{s}"')
+            return Err("arg", f'duration: can\'t read "{_quote(s)}"')
     if not ok:
-        return Err("arg", f'duration: can\'t read "{s}"')
+        return Err("arg", f'duration: can\'t read "{_quote(s)}"')
     return _norm(total)
 
 
@@ -2392,6 +2436,8 @@ def _bad_under(e):
     if h == "apply":
         if len(e) == 3 and isinstance(e[1], list) and e[1] and e[1][0] == "fn":   # printed as `x |> (f)`
             return _bad_under(e[1]) or _bad_under(e[2])
+        if _pipe_apply(e):   # printed as `x |> (f)`: x is read where the pipe is
+            return _bad_under(e[2])
         return _bad_under(e[1]) or any(x != "_" and _free_in(x, "_") for x in e[2:])
     if h == "?.":
         return _bad_under(e[1]) or (e[2] != "_" and _bad_under(e[3]))
@@ -2403,6 +2449,13 @@ def _bad_under(e):
         return _bad_under(e[1]) or any((a[1] is None or "_" not in _pat_names([a[1]])) and _bad_under(a[2])
                                        for a in e[2:])
     return any(_bad_under(x) for x in e[1:])
+
+
+def _pipe_apply(e):
+    """An application f(x) the parser makes from `x |> f`, x using the placeholder: it must print as a pipe, where x
+    is read in the enclosing boundary (as an argument it would be a boundary of its own)."""
+    return (len(e) == 3 and not (isinstance(e[1], list) and e[1] and e[1][0] == "fn") and e[2] != "_"
+            and _free_in(e[2], "_") and not _free_in(e[1], "_"))
 
 
 def _all_names(e, out=None):
@@ -2502,6 +2555,9 @@ class _Printer:
             f, args = e[1], e[2:]
             if len(args) == 1 and isinstance(f, list) and f and f[0] == "fn":
                 return f"{self.pr(args[0], 2)} |> ({self.fmt(f, True)[0]})", 1
+            if _pipe_apply(e):
+                rhs = f if isinstance(f, str) and f != "_" and self.is_bound(f) else f"({self.fmt(f)[0]})"
+                return f"{self.pr(args[0], 2)} |> {rhs}", 1
             if isinstance(f, str) and f != "_" and self.is_bound(f):
                 ftext = f
             else:

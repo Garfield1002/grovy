@@ -11,7 +11,7 @@
   const VERSION = 1;
   const SAFE = Number.MAX_SAFE_INTEGER;
   const DEFAULT_FUEL = 1000000, MAX_SIZE = 1000000, MAX_EVAL_DEPTH = 200, MAX_CORE_DEPTH = 100;
-  const MAX_VALUE_DEPTH = 64, MAX_PATTERN = 1000, STR_CHUNK = 64;
+  const MAX_VALUE_DEPTH = 64, MAX_PATTERN = 1000, STR_CHUNK = 64, MAX_CORE_SIZE = 1000000, QUOTE_MAX = 200;
   const RESERVED = ["$err", "$unknown", "$fn"];
   const ARITY = {
     map: [2, 2], filter: [2, 2], reduce: [3, 3], sort_by: [2, 2], sort: [1, 1], reverse: [1, 1],
@@ -89,6 +89,17 @@
   }
   const sortedKeys = r => Object.keys(r).sort(cmpStr);
 
+  // User text inside an error message, cut to QUOTE_MAX code points (as grovylib/twig.py's _quote).
+  function quote(s) {
+    let i = 0, n = 0;
+    while (i < s.length && n < QUOTE_MAX) {
+      const c = s.charCodeAt(i);
+      i += c >= 0xd800 && c <= 0xdbff && i + 1 < s.length ? 2 : 1;
+      n++;
+    }
+    return i >= s.length ? s : s.slice(0, i) + "…";
+  }
+
   function numstr(x) { return String(x === 0 ? 0 : x); }
 
   function decode(j, depth) {
@@ -162,8 +173,22 @@
   function validate(core) {
     if (!(Array.isArray(core) && core.length === 3 && core[0] === "twig")) throw BadCore('not ["twig", version, expr]');
     if (core[1] !== VERSION) throw BadCore("version " + pyJson(core[1]) + " (this evaluator knows " + VERSION + ")");
+    coreSize(core[2]);
     val(core[2], 0);
     return core[2];
+  }
+
+  function coreSize(e) {   // refuse a core over MAX_CORE_SIZE, without recursion (as _core_size)
+    let n = 0;
+    const stack = [e];
+    while (stack.length) {
+      const x = stack.pop();
+      n += 1;
+      if (isStr(x)) n += cplen(x);
+      else if (Array.isArray(x)) { for (const y of x) stack.push(y); }
+      else if (x !== null && typeof x === "object") { for (const k of Object.keys(x)) { n += 1 + cplen(k); stack.push(x[k]); } }
+      if (n > MAX_CORE_SIZE) throw BadCore("too large (over " + MAX_CORE_SIZE + ")");
+    }
   }
 
   function val(e, d) {
@@ -250,6 +275,7 @@
       this.fuel = fuel; this.depth = 0; this.globals = globals;
       this.sizes = new WeakMap();   // list or record -> its total size (MAX_SIZE), as grovylib/twig.py's _Ctx
       this.slens = new Map();       // string -> its length in code points (V8 caches a string's hash)
+      this.lits = new WeakMap();    // ["lit", ...] node -> its value, decoded once per run
     }
     slen(s) {
       let n = this.slens.get(s);
@@ -262,7 +288,8 @@
         const n = this.sizes.get(v);
         return n !== undefined ? n : this.made(v, true);
       }
-      if (v instanceof Unknown) return 1 + (v.since !== null ? this.size(v.since) : 0);
+      if (v instanceof Unknown) return 1 + this.slen(v.reason) + (v.since !== null ? this.size(v.since) : 0);
+      if (v instanceof Err) return 1 + this.slen(v.code) + this.slen(v.message);
       return 1;
     }
     made(v, measure) {
@@ -276,6 +303,7 @@
       this.sizes.set(v, n);
       return measure ? n : v;
     }
+    strworkList(strs) { let n = 0; for (const x of strs) n += this.slen(x); this.step(Math.floor(n / STR_CHUNK)); }
     strwork(...strs) {
       let n = 0;
       for (const x of strs) n += this.slen(x);
@@ -300,7 +328,7 @@
       env = env.parent;
     }
     if (own(cx.globals, name)) return cx.globals[name];
-    return new Err("unbound", 'unbound variable "' + name + '"');
+    return new Err("unbound", 'unbound variable "' + quote(name) + '"');
   }
 
   function ev(e, env, cx) {
@@ -319,7 +347,12 @@
     if (isNum(e)) return norm(e);
     if (isStr(e)) return lookup(env, e, cx);
     const h = e[0];
-    if (h === "lit") return decode(e[1]);
+    if (h === "lit") {   // decoded once, charged for its size each time
+      let v = cx.lits.get(e);
+      if (v === undefined) { v = decode(e[1]); cx.lits.set(e, v); }
+      cx.step(Math.floor(cx.size(v) / STR_CHUNK));
+      return v;
+    }
     if (h === "list") {
       const out = e.slice(1).map(x => ev(x, env, cx));
       cx.alloc(out.length);
@@ -359,6 +392,7 @@
       const i = ev(e[2], env, cx);
       if (special(v)) return v;
       if (special(i)) return i;
+      if (isStr(i)) cx.strwork(i);
       return index(v, i);
     }
     if (h === "??") {
@@ -478,7 +512,7 @@
     }
     if (!isRec(v)) return new Err("type", "expected a record, got " + typename(v));
     for (const [k, sub] of p.slice(1)) {
-      if (!own(v, k)) return new Err("no_field", 'no field "' + k + '"');
+      if (!own(v, k)) return new Err("no_field", 'no field "' + quote(k) + '"');
       const r = bind(sub, v[k], env);
       if (!isEnvResult(r)) return r;
       env = r.env;
@@ -513,7 +547,7 @@
     if (isRec(v)) {
       const k = String(f);
       if (own(v, k)) return v[k];
-      return new Err("no_field", 'no field "' + k + '"');
+      return new Err("no_field", 'no field "' + quote(k) + '"');
     }
     if (Array.isArray(v) && isInt(f)) {
       if (f >= v.length) return new Err("index", "index " + f + " out of range (" + v.length + " items)");
@@ -529,7 +563,7 @@
     }
     if (isRec(v) && isStr(i)) {
       if (own(v, i)) return v[i];
-      return new Err("no_field", 'no field "' + i + '"');
+      return new Err("no_field", 'no field "' + quote(i) + '"');
     }
     return new Err("type", "[]: can't index a " + typename(v) + " with a " + typename(i));
   }
@@ -567,6 +601,7 @@
       if (!isRec(b)) return false;
       const ka = sortedKeys(a);
       if (ka.length !== Object.keys(b).length) return false;
+      cx.strworkList(ka);   // matching keys costs their length
       for (const k of ka) if (!own(b, k) || !eq(cx, a[k], b[k], d + 1)) return false;
       return true;
     }
@@ -621,7 +656,7 @@
     if (v instanceof Fn) throw new Fail(new Err("type", "unique: can't compare functions"));
     if (special(v)) throw new Fail(v);
     if (Array.isArray(v)) return "[" + v.map(x => canon(cx, x, d + 1)).join(",") + "]";
-    if (isRec(v)) return "{" + sortedKeys(v).map(k => JSON.stringify(k) + ":" + canon(cx, v[k], d + 1)).join(",") + "}";
+    if (isRec(v)) { cx.strworkList(Object.keys(v)); return "{" + sortedKeys(v).map(k => JSON.stringify(k) + ":" + canon(cx, v[k], d + 1)).join(",") + "}"; }
     if (isNum(v)) return "n" + String(v);
     if (isStr(v)) cx.strwork(v);
     return JSON.stringify(v);
@@ -774,7 +809,7 @@
     return cx.made(out);
   };
   B.len = (cx, v) => {
-    if (isStr(v)) return cplen(v);
+    if (isStr(v)) return cx.slen(v);
     if (Array.isArray(v)) return v.length;
     if (isRec(v)) return Object.keys(v).length;
     throw new Fail(new Err("type", "len: expected a string, list or record, got " + typename(v)));
@@ -795,25 +830,26 @@
     for (const k of ks) if (!isStr(k)) throw new Fail(new Err("type", name + ": expected a list of strings, got a " + typename(k) + " in it"));
   }
   B.pick = (cx, r, ks) => {
-    record("pick", r); names("pick", ks);
+    record("pick", r); names("pick", ks); cx.strworkList(ks);
     const out = rec();
     for (const k of ks) if (own(r, k)) out[k] = r[k];
     cx.alloc(Object.keys(out).length);
     return mkrec(cx, out);
   };
   B.omit = (cx, r, ks) => {
-    record("omit", r); names("omit", ks);
+    record("omit", r); names("omit", ks); cx.strworkList(ks);
     const drop = new Set(ks), out = rec();
     for (const k of Object.keys(r)) if (!drop.has(k)) out[k] = r[k];
     cx.alloc(Object.keys(out).length);
     return mkrec(cx, out);
   };
-  B.has = (cx, r, k) => { record("has", r); str("has", k); return own(r, k); };
-  B.lower = (cx, s) => { str("lower", s); const out = s.toLowerCase(); cx.alloc(cplen(out)); return out; };
-  B.upper = (cx, s) => { str("upper", s); const out = s.toUpperCase(); cx.alloc(cplen(out)); return out; };
+  B.has = (cx, r, k) => { record("has", r); str("has", k); cx.strwork(k); return own(r, k); };
+  B.lower = (cx, s) => { str("lower", s); cx.strwork(s); const out = s.toLowerCase(); cx.alloc(cplen(out)); return out; };
+  B.upper = (cx, s) => { str("upper", s); cx.strwork(s); const out = s.toUpperCase(); cx.alloc(cplen(out)); return out; };
   const WS = " \t\n\r\x0b\x0c";
   B.trim = (cx, s) => {
     str("trim", s);
+    cx.strwork(s);
     let i = 0, j = s.length;
     while (i < j && WS.includes(s[i])) i++;
     while (j > i && WS.includes(s[j - 1])) j--;
@@ -896,7 +932,8 @@
   const UNITS = [["ms", 0], ["s", 1], ["m", 60], ["h", 3600], ["d", 86400]];
   B.duration = (cx, s) => {
     str("duration", s);
-    const bad = () => new Err("arg", 'duration: can\'t read "' + s + '"');
+    cx.strwork(s);
+    const bad = () => new Err("arg", 'duration: can\'t read "' + quote(s) + '"');
     const digit = c => c >= "0" && c <= "9";
     let i = 0, total = 0, ok = false;
     const n = s.length;

@@ -86,8 +86,21 @@ class TwigConformance(unittest.TestCase):
                 continue
             with self.subTest(case=c["src"]):
                 core = twig.compile(c["src"])
-                text = twig.to_text(core)
+                text = twig.to_text(core, exact=True)   # raises unless it compiles back to this very core
                 self.assertEqual(twig.compile(text), core, text)
+
+    def test_parser_output_always_round_trips(self):
+        """Random cores printed and parsed give parser-produced cores; every one of those prints back exactly."""
+        g = _Gen(7)
+        n = 0
+        for _ in range(3000):
+            try:
+                core = twig.compile(twig.to_text(["twig", 1, g.e(g.r.randrange(2, 6))]))
+            except (ValueError, twig.TwigError):
+                continue
+            n += 1
+            self.assertTrue(twig.round_trips(core), json.dumps(core)[:300] + "\n" + twig.to_text(core))
+        self.assertGreater(n, 2000)
 
 
 class _Gen:
@@ -189,7 +202,44 @@ class _Gen:
         return ["call", name, *[self.e(d - 1, scope) for _ in range(r.randint(lo, hi))]]
 
 
+def _node_run(batch):
+    out = subprocess.run(["node", os.path.join(ROOT, "tests", "twig_check.js")], input=json.dumps(batch),
+                         capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
 class TwigUnit(unittest.TestCase):
+    def test_large_generated_cases(self):
+        """Cases too big for the conformance file, through both evaluators: text inside an Err or Unknown counts
+        towards a value's size; a core's size is bounded; a literal is decoded once, not on every evaluation."""
+        big = "x" * 120_000
+        lit60k = "a" * 60_000
+        cases = [
+            ({"core": ["twig", 1, ["call", "map", ["call", "range", 10], ["fn", ["i"], "u"]]],
+              "env": {"u": {"$unknown": {"reason": big}}}}, {"$err": {"code": "limit", "message": "value too large"}}),
+            ({"core": ["twig", 1, ["call", "map", ["call", "range", 10], ["fn", ["i"], "e"]]],
+              "env": {"e": {"$err": {"code": "x", "message": big}}}},
+             {"$err": {"code": "limit", "message": "value too large"}}),
+            ({"core": ["twig", 1, ["call", "map", ["call", "range", 8], ["fn", ["i"], "e"]]],
+              "env": {"e": {"$err": {"code": "x", "message": big}}}}, None),
+            ({"core": ["twig", 1, ["lit", "a" * 1_000_001]]},
+             {"$err": {"code": "bad_core", "message": "bad core: too large (over 1000000)"}}),
+            ({"core": twig.compile(f"count(range(3000), i => len('{lit60k}') > 0)")},
+             {"$err": {"code": "fuel", "message": "out of fuel"}}),
+        ]
+        t = time.monotonic()
+        py = [twig.run(c["core"], **{k: c[k] for k in ("env",) if k in c}) for c, _ in cases]
+        self.assertLess(time.monotonic() - t, 10)
+        for (c, want), got in zip(cases, py):
+            if want is not None:
+                self.assertEqual(got, want)
+        self.assertEqual(len(py[2]), 8)
+        if shutil.which("node"):
+            for got, js in zip(py, _node_run([c for c, _ in cases])):
+                self.assertEqual(twig.dumps(got), js["text"])
+
+
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_js_agrees_on_random_programs(self):
         """Differential: thousands of random cores (with a random, often tight, fuel) give exactly the same JSON
