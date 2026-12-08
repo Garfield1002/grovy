@@ -257,6 +257,32 @@ def ask_answer(call):
     return {"ask": a["ask"], "status": unwrap(*call.store.ask_answer(a["ask"], a["decision"]))}
 
 
+def _sees_all_of(caller):
+    """True: the caller sees everything (you, or a rule you made); else the one session whose details it may see
+    (its own; a rule's creator's), or None."""
+    c = caller.creator if caller.rule is not None else caller
+    if c is None:
+        return None
+    if c.is_user:
+        return True
+    return c.session if c.principal == "session" else None
+
+
+def notification_list(call):
+    a = call.args
+    try:
+        got = call.store.notifications.read(a.get("from"), a.get("max", 100))
+    except LookupError as e:
+        raise CmdError("gone", f"notifications before {e.args[0]} are no longer kept: read from there",
+                       {"earliest": e.args[0]})
+    sees = _sees_all_of(call.caller)
+    if sees is not True:   # another session's notification: that it happened, not what it said (as session.get)
+        got["records"] = [r if r.get("session") == sees else dict({k: v for k, v in r.items() if k != "text"},
+                                                                  limited=True)
+                          for r in got["records"]]
+    return got
+
+
 def command_list(call):
     out = []
     for name in call.store.registry.names():
@@ -362,6 +388,13 @@ def build(reg):
     reg.define("stream.remove", stream_remove, {"type": "object", "required": ["writer"], "properties": {
                    "writer": writer}},
                destructive=True, doc="Remove a stream now, with its writer: every copy of its id stops working.")
+    reg.define("notification.list", notification_list, {"type": "object", "properties": {
+                   "from": {"type": "integer", "minimum": 1,
+                            "description": "the first record's number (next, from the last read); omitted: the latest"},
+                   "max": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}}},
+               read=True, depends=["notification"], columns=["n", "session", "kind", "text"],
+               doc="Notifications (needs you, finished, failed) as numbered records: read from `from`, then from "
+                   "`next`; watch it to hear of more. Another session's come without their text.")
     reg.define("ask.list", ask_list, read=True, user_only=True, columns=["id", "who", "command", "why"],
                doc="Calls waiting for your OK (a grant said ask): who asks, the command and its arguments.")
     reg.define("ask.answer", ask_answer, {"type": "object", "required": ["ask", "decision"], "properties": {

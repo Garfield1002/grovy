@@ -56,6 +56,29 @@ KINDS = ("$watch", "$stream", "$promise")
 INTERRUPTED = {"code": "failed", "message": "interrupted: grovyd restarted before it finished"}
 
 
+_ctx = threading.local()
+
+
+def current_cause():
+    """The causation chain of what this thread is doing (a tuple of rule ids), or None: a rule's actions run with
+    their chain set, so the invalidations they make carry it to the watches (and rules) they wake."""
+    return getattr(_ctx, "cause", None)
+
+
+class caused_by:
+    """`with caused_by(chain): ...`: what runs inside is caused by `chain` (grovylib/rules.py)."""
+
+    def __init__(self, chain):
+        self.chain = tuple(chain) if chain else None
+
+    def __enter__(self):
+        self.old, _ctx.cause = current_cause(), self.chain
+        return self
+
+    def __exit__(self, *a):
+        _ctx.cause = self.old
+
+
 def _hash(v):
     try:
         text = json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -241,6 +264,7 @@ class Derived:
         self.n = self.changes = 0
         self.dirty, self.computing, self.computed, self.gone = False, False, 0.0, None
         self.subs, self.volatile, self.independent = set(), [], False
+        self.cause = self.vcause = None   # the causation chain of what dirtied it / of its current value
 
     def snapshot(self):
         return self.value
@@ -257,6 +281,7 @@ class Subscription:
         self.closed = self.final = False
         self.client, self.opened = client, time.monotonic()
         self.counted = None   # the keys this watch counts against (SUBS_PER_CALLER, LOCAL_SUBS_MAX)
+        self.cause = None     # the causation chain of the change last returned (rules' loop bound), if any
 
     def next(self, timeout=None):
         """The next message, None if nothing changed within `timeout` seconds, or {"end": True} once it is over
@@ -304,6 +329,7 @@ class Subscription:
                 continue
             self.seen, self.last = changes, time.monotonic()
             if isinstance(t, Derived):
+                self.cause = t.vcause
                 return dict(value, version=version)   # {"result": ...} or {"error": ...}, as the command answered
             return {"version": version, "value": value}
 
@@ -435,8 +461,11 @@ class Objects:
                 targets = list(self.derived.values())
             else:
                 targets = [d for k in keys for d in self.by_dep.get(k, ())]
+            cause = current_cause()
             for d in targets:
                 d.dirty = True
+                if cause and (d.cause is None or len(cause) > len(d.cause)):
+                    d.cause = cause
             if targets:
                 self.cond.notify_all()
 
@@ -588,15 +617,16 @@ class Objects:
                     self.cond.wait(wait)
                 d = ready[0]
                 d.dirty, d.computing, d.computed = False, True, now
+                cause, d.cause = d.cause, None
                 self.running += 1
                 n0 = self._next()
                 # A caller_independent command answers the same for everyone: computed as grovy itself, so no one
                 # watcher's authority decides it for the others (each is authorized on its own, in next()).
                 caller = registry.Caller("grovy") if d.independent else next(iter(d.subs)).caller
-            threading.Thread(target=self._recompute, args=(d, n0, caller), daemon=True,
+            threading.Thread(target=self._recompute, args=(d, n0, caller, cause), daemon=True,
                              name="grovy-watch-compute").start()
 
-    def _recompute(self, d, n0, caller):
+    def _recompute(self, d, n0, caller, cause=None):
         value = h = None
         try:
             try:
@@ -612,7 +642,7 @@ class Objects:
                 self.running -= 1
                 if h is not None and n0 > d.n:   # never older than what a watcher may have (watch_command's can be)
                     if h != d.hash:
-                        d.value, d.hash = value, h
+                        d.value, d.hash, d.vcause = value, h, cause
                         d.changes += 1
                     d.n = n0   # (an unchanged value: a fresher version, silently)
                 self.cond.notify_all()

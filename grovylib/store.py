@@ -5,7 +5,7 @@ import os
 import threading
 from collections import deque
 
-from . import core, corecmds, identity, manage, objects, perms, projects, sessions, states, tasks, tmuxctl
+from . import core, corecmds, identity, manage, objects, perms, projects, records, sessions, states, tasks, tmuxctl
 from .asks import Asks
 from .tasks import Tasks
 from .perms import Permissions
@@ -96,6 +96,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.peers = None       # peers.Peers in grovyd: other machines' sessions (empty without peers.json)
         self.registry = corecmds.new_registry()   # every command grovy offers (registry.py, docs/commands.md)
         self.objects = objects.Objects(self, os.path.join(sdir, "objects"))   # watches, streams, promises (objects.py)
+        # needs-you / finished / failed, as a stream of JSON records (records.py): notification.list, rules
+        self.notifications = records.RecordLog(os.path.join(sdir, "notifications.jsonl"),
+                                               on_append=lambda: self.objects.invalidate("notification"))
+        self.rules = None       # rules.Rules once grovyd starts them (rule.* commands; None: not running)
         self.grant_asks = {}    # id -> a call held for the user's OK (asks.py): in memory only, never across a restart
         self.ask_pushed = {}    # (principal, session) -> when an ask of theirs last sent a push (asks.NOTIFY_GAP)
         self.panes = identity.Panes(sdir)   # which session a process on the shared socket belongs to (identity.py)
@@ -240,6 +244,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             q.wake.set()
 
     def _notify(self, name, kind, text):
+        self.notifications.append({"session": name or None, "kind": kind, "text": str(text)[:300]},
+                                  objects.current_cause())
         # A hub following this daemon (grovylib/peers.py) asked for these on its event stream (?notify=1).
         msg = None
         for q in list(self.subscribers):
