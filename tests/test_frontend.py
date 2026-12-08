@@ -969,7 +969,7 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   get text() { return this.kids.map(k => typeof k === "string" ? k : k instanceof El ? k.text : "").join(""); } }
 const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t)};
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
-const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [];
+const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [], cmds = [];
 let session = null, cur = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
 let gate = null;   // a promise the next review_of answer waits on, so a test can change things mid-lookup
 const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); },
@@ -979,7 +979,7 @@ const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sh
     const r = reply, g = gate; gate = null;
     return (g || Promise.resolve()).then(() => r instanceof Error ? Promise.reject(r) : r); },
   // a command, as the routes it stands for (github.js uses the command for a session on this machine)
-  call(name, args) { const route = {"github.review.get": "review_of", "github.pr.get": "pr"}[name];
+  call(name, args) { cmds.push(name); const route = {"github.review.get": "review_of", "github.pr.get": "pr"}[name];
     return route ? grovy.api("/api/x/github/" + route + "?" + new URLSearchParams(args))
       : Promise.reject(new Error("no command " + name)); },
   extension(name, setup) { setup(grovy); }};
@@ -1067,6 +1067,11 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
   go("review-d"); await update(rv("review-d"));
   calls.length = 0; top().click(); await tick();
   out.prCalled = calls.some(c => c.startsWith("/api/x/github/pr?"));
+  out.cmds = [...new Set(cmds)].sort();
+  // another machine's session: the route, never the command (commands don't reach other machines yet)
+  cmds.length = 0; calls.length = 0;
+  go("pc:review-g"); await update(rv("pc:review-g"));
+  out.remote = [cmds.length, calls.some(c => c.startsWith("/api/x/github/review_of?") && c.includes("pc%3Areview-g"))];
   console.log(JSON.stringify(out));""")
         self.assertFalse(r["idleDuringLookup"])
         self.assertFalse(r["lateShown"])
@@ -1075,6 +1080,8 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
         self.assertTrue(r["retriedLater"])
         self.assertTrue(r["nextSessionAsked"])
         self.assertTrue(r["prCalled"])
+        self.assertEqual(r["cmds"], ["github.pr.get", "github.review.get"])   # this machine's sessions: the commands
+        self.assertEqual(r["remote"], [0, True])
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
