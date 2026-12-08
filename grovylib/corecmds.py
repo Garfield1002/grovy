@@ -40,6 +40,14 @@ def _resolve_session(value, call, path):
     return name
 
 
+def _session_ident(store, name):
+    """A session's stable id: its sessions.json entry's `created` (None when it has none; raises if unreadable)."""
+    from . import sessions
+    reg = sessions.registry()
+    e = reg.get(sessions.canonical_name(reg, name))
+    return e.get("created") if isinstance(e, dict) else None
+
+
 def _complete_session(prefix, call):
     with call.store.lock:
         names = sorted(call.store.sessions)
@@ -310,6 +318,7 @@ def build(reg):
     """Define grovy's own domain types and commands on `reg`."""
     reg.type("grovy:session", {"type": "string", "maxLength": 64}, _resolve_session, _complete_session,
              doc="a session's name, or self (the session you are in)", version_key="session:{}")
+    reg.types["grovy:session"].ident = _session_ident
     reg.type("grovy:page", {"type": "string", "maxLength": 200}, _resolve_page,
              doc="a page's id, SESSION/NAME, or (inside a session) the name it was published under",
              grant_names=_page_grant_names, version_key="page:{}")

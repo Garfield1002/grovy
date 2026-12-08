@@ -180,6 +180,9 @@ class DomainType:
         # "session:{}": the objects.py key whose version moves (under Store.lock) when the thing named changes; an
         # ask's consent is bound to it (docs/commands.md: consent is bound to what was shown)
         self.version_key = version_key
+        # ident(value) -> a stable id of the thing named now (a session's sessions.json `created`), or None: an
+        # ask's OK names that one thing, never another that took its name since
+        self.ident = None
         self.schema = schema_ or {"type": "string"}
         self.resolve, self.complete = resolve, complete
         # grant_names(value, call) -> the strings a grant rule's resource may match (default: the canonical value)
@@ -334,23 +337,46 @@ class Registry:
                                    f"({note}): call it again", {"changed": changed})
 
     def _versions(self, store, resources):
-        """{version key: its version now} for what the call names (read under Store.lock)."""
-        keys = []
+        """{version key: its version now} for what the call names (read under Store.lock), plus {"id:" + key: its
+        stable id} for a type that has one."""
+        keys, ids = [], {}
         for ref, value in resources:
             t = self.types.get(ref)
             if t is not None and t.version_key and isinstance(value, str):
-                keys.append(t.version_key.format(value))
+                k = t.version_key.format(value)
+                keys.append(k)
+                if t.ident is not None:
+                    ids["id:" + k] = (t.ident, value)
         objs = getattr(store, "objects", None)
         if not keys or objs is None:
             return {}
         with store.lock:
-            return {k: objs.version_of(k) for k in keys}
+            out = {k: objs.version_of(k) for k in keys}
+        for k, (fn, value) in ids.items():
+            out[k] = self._ident(fn, store, value)
+        return out
+
+    @staticmethod
+    def _ident(fn, store, value):
+        try:
+            return fn(store, value)
+        except Exception:
+            return {"unknown": True}   # can't tell: never equal to anything, so the OK won't carry over
 
     def _changed(self, store, versions):
         if not versions:
             return []
+        out = []
+        for k, v in versions.items():
+            if k.startswith("id:"):
+                t = next((t for t in self.types.values() if t.version_key and t.ident
+                          and k[3:].startswith(t.version_key.split("{")[0])), None)
+                value = k[3:][len(t.version_key.split("{")[0]):] if t else None
+                if t is None or v == {"unknown": True} or self._ident(t.ident, store, value) != v:
+                    out.append(k[3:] + " (another one now)")
         with store.lock:
-            return [k for k, v in versions.items() if store.objects.check_version(v, k)]
+            out += [k for k, v in versions.items() if not k.startswith("id:") and store.objects.check_version(v, k)]
+        return out
 
     def gate(self, store, caller, name, args, ask=False):
         """Grants for an older socket message that does what command `name` does (docs/commands.md: legacy paths

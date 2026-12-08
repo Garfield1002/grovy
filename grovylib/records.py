@@ -102,6 +102,13 @@ class RecordLog:
                     print(f"grovyd: can't write {self.path}: {e}", flush=True)
                     self._warned = True
 
+    def reserve(self, n):
+        """Never number a record below `n` again: a reader persisted that it has read up to there (a rule's offset,
+        synced with its intent) while the records themselves may not have reached the file before a crash."""
+        with self.lock:
+            if isinstance(n, int) and n > self.next:
+                self.next = n
+
     def close(self):
         """No more writes (its file is about to be removed): what is pending is dropped."""
         with self.lock:

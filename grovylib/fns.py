@@ -29,34 +29,79 @@ _budgets = {}
 _budget_lock = threading.Lock()
 
 
+LOCAL_SCALE = 4   # every `local` connection has its own budget, and all of them together this many budgets' worth
+_sids = {"at": 0.0, "map": {}}
+
+
+def _session_sid(name):
+    """A session's stable id (sessions.json `created`), cached a couple of seconds; its name when it has none."""
+    now = time.monotonic()
+    if now - _sids["at"] > 2:
+        try:
+            from . import sessions
+            reg = sessions.registry()
+            m = {}
+            for k, v in reg.items():
+                if isinstance(v, dict) and v.get("created") is not None:
+                    for n in [k, *(v.get("aliases") or [])]:
+                        m.setdefault(n, v["created"])
+            _sids.update(at=now, map=m)
+        except (OSError, ValueError):
+            pass
+    got = _sids["map"].get(name)
+    return got if got is not None else name
+
+
 def budget_key(caller):
-    """Whose budget `caller`'s twig is charged to: None for you and grovy itself (no budget)."""
+    """Whose budgets `caller`'s twig is charged to: a tuple of keys (all must have room), or None for you and grovy
+    itself. A session's is its stable id (a rename keeps it); a program on this computer has one per connection,
+    plus a ceiling for all of them; a rule's is its creator's (a `local` creator's: per rule, under that ceiling)."""
     if caller is None:
         return None
     if getattr(caller, "rule", None) is not None:
-        return budget_key(caller.creator) if caller.creator is not None else "rule:" + str(caller.rule)
+        c = caller.creator
+        if c is not None and c.principal == "local":
+            return ("rule:" + str(caller.rule), "local:*")
+        return budget_key(c) if c is not None else ("rule:" + str(caller.rule),)
     if caller.principal in ("user", "grovy"):
         return None
-    return json.dumps([caller.principal, caller.session])
+    if caller.principal == "local":
+        return (json.dumps(["local", id(caller.conn) if caller.conn is not None else None]), "local:*")
+    if caller.principal == "session":
+        return (json.dumps(["session", _session_sid(caller.session)]),)
+    return (json.dumps([caller.principal, caller.session]),)
 
 
-def _available(key):
-    if key is None:
+def _scale(k):
+    return LOCAL_SCALE if k == "local:*" else 1
+
+
+def _available(keys):
+    if keys is None:
         return None
+    if isinstance(keys, str):
+        keys = (keys,)
+    now = time.monotonic()
     with _budget_lock:
-        tokens, at = _budgets.get(key, (BUDGET_BURST, time.monotonic()))
-        now = time.monotonic()
-        tokens = min(BUDGET_BURST, tokens + (now - at) * BUDGET_RATE)
-        _budgets[key] = (tokens, now)
-        return tokens
+        have = None
+        for k in keys:
+            burst, rate = BUDGET_BURST * _scale(k), BUDGET_RATE * _scale(k)
+            tokens, at = _budgets.get(k, (burst, now))
+            tokens = min(burst, tokens + (now - at) * rate)
+            _budgets[k] = (tokens, now)
+            have = tokens if have is None else min(have, tokens)
+        return have
 
 
-def _charge(key, used):
-    if key is None or not used:
+def _charge(keys, used):
+    if keys is None or not used:
         return
+    if isinstance(keys, str):
+        keys = (keys,)
     with _budget_lock:
-        tokens, at = _budgets.get(key, (BUDGET_BURST, time.monotonic()))
-        _budgets[key] = (tokens - used, at)
+        for k in keys:
+            tokens, at = _budgets.get(k, (BUDGET_BURST * _scale(k), time.monotonic()))
+            _budgets[k] = (tokens - used, at)
 
 
 BUDGET_ERR = {"$err": {"code": "budget", "message": "this caller's twig budget is used up for now: try again "

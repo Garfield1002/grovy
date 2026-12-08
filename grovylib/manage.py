@@ -220,7 +220,7 @@ class SessionLifecycle:
 
     # ------------------------------------------------------------ reconciliation
     def reconcile(self):
-        changed, gone = set(), []
+        changed, gone, forgotten = set(), [], []
         try:   # outside the lock: reads the user's settings files
             expected = {n: claude.session_fingerprint(n) for n in sessions.registry()}
         except (OSError, ValueError) as e:
@@ -239,6 +239,13 @@ class SessionLifecycle:
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
                 if name in reg:
+                    sid = reg[name].get("created")
+                    if s.get("sid") is not None and sid is not None and sid != s["sid"]:
+                        # another session took this name between two looks (grovy forget + grovy new): nothing
+                        # given or made for the old one (an ask's OK, its rules) may reach this one
+                        self.objects.touch("session:" + name)
+                        forgotten.append((name, sid))
+                    s["sid"] = sid
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")
                     s["start_cwd"] = reg[name].get("cwd")   # where it was started: `cwd` follows Claude's `cd`
                     s["claude_session_id"] = s.get("claude_session_id") or reg[name].get("claude_session_id")
@@ -259,7 +266,9 @@ class SessionLifecycle:
                     self._set(name, "starting", "process started")
                     changed.add(name)
                 if name not in reg and name not in live:
-                    del self.sessions[name]  # forgotten
+                    del self.sessions[name]  # forgotten (grovy forget edits sessions.json: the daemon sees it here)
+                    self.objects.touch("session:" + name)
+                    forgotten.append((name, None))
                     changed.add(name)
             for pid in [k for k, p in self.perms.items()
                         if p["status"] not in ("pending", "deciding") and core.now() - p["created"] > 3600]:
@@ -280,6 +289,9 @@ class SessionLifecycle:
             if changed:
                 self._save_state()
                 self._save_prompts()
+        if self.rules is not None:   # (outside the lock) the old session's rules are disabled
+            for name, keep in forgotten:
+                self.rules.forgotten(name, keep)
         for name in changed:
             self.publish(name)
         self._sync_socks(reg)

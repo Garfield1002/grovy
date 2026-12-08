@@ -49,6 +49,7 @@ MADE_PER_HOUR = 20       # rules one creator other than you may make in an hour
 NOTICE_GAP = 60.0        # seconds between notices about one creator's rules (the ones between are counted)
 ACTIONS_MAX = 10         # actions one run may return
 RULES_MAX, PER_CREATOR = 256, 32
+DEFER_RETRY = 5.0        # seconds before a deferred run is tried again (same value / same record)
 RETRY = 30.0             # seconds before following a source that failed again
 LOG_KEEP = 500
 SAVE_EVERY = 30.0        # an input that gave no actions is persisted lazily (re-evaluated after a crash, at worst)
@@ -114,6 +115,21 @@ def _stable(v, volatile=()):
     if volatile and isinstance(v, dict):
         v = {k: y for k, y in v.items() if k not in volatile}
     return strip(v)
+
+
+def read_offsets(sdir):
+    """The highest notification number any stream rule has read past (its offset, synced with its intent): the
+    records it read may not have reached the file before a crash, so new ones are never numbered below it
+    (Store.__init__ reserves it before the first notification; a rule would skip a reused number)."""
+    raw = core.read_json(os.path.join(sdir, "rules.json"), [])
+    top = 0
+    for d in raw if isinstance(raw, list) else []:
+        if isinstance(d, dict):
+            for v in (d.get("offset"), (d.get("intent") or {}).get("offset") if isinstance(d.get("intent"), dict)
+                      else None):
+                if isinstance(v, int) and not isinstance(v, bool) and v > top:
+                    top = v
+    return top
 
 
 def _session_ident(name):
@@ -228,6 +244,7 @@ class Rules:
             if r.intent:
                 uncertain.append(r)
         self._uncertain = uncertain
+        self.store.notifications.reserve(read_offsets(self.dir))   # (Store did at start; again for a new file)
 
     def _save(self, now=True):
         """rules.json, atomically and synced (now=False: at most every SAVE_EVERY, for what can safely be redone).
@@ -258,32 +275,52 @@ class Rules:
         self._changed(r)
 
     def _tell(self, r, text, kind="error"):
-        """A notice about a rule: non-urgent, at most one per creator every NOTICE_GAP (the ones held back are
-        counted in the next). Also in the rule's log, always."""
-        key = r.creator_key()
-        now = time.monotonic()
-        with self.lock:
-            last, held = self.told.get(key, (None, 0))
-            if last is not None and now - last < NOTICE_GAP:
-                self.told[key] = (last, held + 1)
-                return
-            self.told[key] = (now, 0)
+        """A notice about a rule: non-urgent, at most one per creator every NOTICE_GAP. The ones in between are
+        held and sent together when the gap ends (a timer): you always hear of every one, a few at a time. Also
+        in the rule's log, always."""
         c = r.creator or {}
         label = r.name if c.get("principal") == "user" and r.name else r.id   # (a session's name for it: not in a push)
-        self.store._notify(c.get("session") if c.get("principal") == "session" else "", kind,
-                           f"rule {label}: {text}" + (f" (and {held} more notices about rules)" if held else ""))
+        self._notice(r.creator_key(), c.get("session") if c.get("principal") == "session" else "", kind,
+                     f"rule {label}: {text}")
+
+    def _notice(self, key, target, kind, text):
+        now = time.monotonic()
+        with self.lock:
+            last, held, timer = self.told.get(key, (None, [], None))
+            if last is not None and now - last < NOTICE_GAP:
+                held.append(text)
+                if timer is None:
+                    timer = threading.Timer(NOTICE_GAP - (now - last), self._release, (key, target, kind))
+                    timer.daemon = True
+                    timer.start()
+                self.told[key] = (last, held, timer)
+                return
+            self.told[key] = (now, [], None)
+        self.store._notify(target, kind, text)
+
+    def _release(self, key, target, kind):
+        """The gap is over: what was held back, in one notice."""
+        with self.lock:
+            last, held, _ = self.told.get(key, (None, [], None))
+            self.told[key] = (time.monotonic(), [], None)
+        if held:
+            self.store._notify(target, kind, (f"{len(held)} more notices about rules: " if len(held) > 1 else "")
+                               + "; ".join(held[:5]) + (f"; and {len(held) - 5} more (⚙ → Rules)" if len(held) > 5 else ""))
 
     # ------------------------------------------------------------ owners
     def _owner_ok(self, r):
         """Whether its creator is still there: for a session, the same session (sessions.json's stable id, and in
-        the daemon's list), followed through renames (creator.session is updated). Can't tell: yes."""
+        the daemon's list), followed through renames (creator.session is updated). Can't tell (sessions.json
+        unreadable): None, and the caller acts on nothing (never a guess)."""
         c = r.creator or {}
         if c.get("principal") != "session":
             return True
+        if c.get("gone"):
+            return False
         try:
             got = _session_ident(c.get("session"))
         except (OSError, ValueError):
-            return True
+            return None
         if got is None or (c.get("sid") is not None and got[1] != c.get("sid")):
             return False
         with self.store.lock:
@@ -299,11 +336,14 @@ class Rules:
         self._set_state(r, "disabled", f"{(r.creator or {}).get('session')}, the session that made it, is gone",
                         tell=True)
 
-    def forgotten(self, name):
-        """A session was forgotten (Store.forget): its rules are disabled now, before a new one can take its name."""
+    def forgotten(self, name, keep=None):
+        """A session was forgotten (Store.forget, or grovy forget seen by reconcile): its rules are disabled now,
+        before a new one can take its name. `keep`: the stable id of a new session that already has the name (its
+        own rules stay)."""
         with self.lock:
             todo = [r for r in self.rules.values() if not r.removed and (r.creator or {}).get("principal") == "session"
-                    and (r.creator or {}).get("session") == name]
+                    and (r.creator or {}).get("session") == name
+                    and (keep is None or (r.creator or {}).get("sid") != keep)]
         for r in todo:
             with self.lock:
                 r.creator = dict(r.creator, gone=True)
@@ -322,10 +362,22 @@ class Rules:
                 self._changed(r)
 
     def authority_ok(self, rid):
-        """Whether rule `rid` may still act (its handles included): it exists and isn't disabled."""
+        """Whether rule `rid` may still act (its handles included): it exists, isn't disabled, and its creating
+        session is the same one (stable id; sessions.json unreadable: no)."""
         with self.lock:
             r = self.rules.get(rid)
-            return r is not None and not r.removed and r.state != "disabled" and not (r.creator or {}).get("gone")
+            if r is None or r.removed or r.state == "disabled":
+                return False
+            c = dict(r.creator or {})
+        if c.get("gone"):
+            return False
+        if c.get("principal") != "session" or c.get("sid") is None:
+            return True
+        try:
+            got = _session_ident(c.get("session"))
+        except (OSError, ValueError):
+            return False
+        return got is not None and got[1] == c.get("sid")
 
     # ------------------------------------------------------------ running
     def start(self):
@@ -374,7 +426,12 @@ class Rules:
                 r.wake.wait(5)
                 r.wake.clear()
                 continue
-            if not self._owner_ok(r):
+            ok = self._owner_ok(r)
+            if ok is None:   # can't tell now: wait, act on nothing
+                r.wake.wait(RETRY)
+                r.wake.clear()
+                continue
+            if not ok:
                 self._disable_gone(r)
                 continue
             try:
@@ -393,11 +450,17 @@ class Rules:
 
     def _follow_watch(self, r):
         sub = watches.open_spec(self.store, r.caller(), r.watch, checked=True)
+        held = None   # a deferred run: (value, cause, fp, when to try again)
         try:
             while self._alive(r):
                 m = sub.next(timeout=1.0)
                 if m is None:
                     self.flush()
+                    if held is not None and time.monotonic() >= held[3]:
+                        v, cause, fp, _ = held
+                        held = None
+                        if fp != r.fp and self._run(r, v, cause, fp=fp) == "deferred":
+                            held = (v, cause, fp, time.monotonic() + DEFER_RETRY)
                     continue
                 if m.get("end"):
                     raise CmdError("unavailable", "its watch ended")
@@ -406,8 +469,11 @@ class Rules:
                 v = watches.value_of(m)
                 fp = _fp(_stable(v, r.volatile))
                 if fp == r.fp:   # acted on this very value already (before a restart, a resume, a re-subscription)
+                    held = None
                     continue
-                self._run(r, v, getattr(sub, "cause", None), fp=fp)
+                held = None   # (a newer value replaces a deferred one: a watch is about the current value)
+                if self._run(r, v, getattr(sub, "cause", None), fp=fp) == "deferred":
+                    held = (v, getattr(sub, "cause", None), fp, time.monotonic() + DEFER_RETRY)
         finally:
             sub.close()
 
@@ -442,7 +508,10 @@ class Rules:
                     return
                 if sees is not True and rec.get("session") != sees:
                     rec = dict({k: v for k, v in rec.items() if k != "text"}, limited=True)
-                self._run(r, rec, cause, offset=rec["n"] + 1)
+                if self._run(r, rec, cause, offset=rec["n"] + 1) == "deferred":   # from this record again, later
+                    r.wake.wait(DEFER_RETRY)
+                    r.wake.clear()
+                    break
 
     def _sees(self, r):
         c = r.creator or {}
@@ -470,7 +539,12 @@ class Rules:
             if key != "user":
                 others = {k: len(q) for k, q in self.runs_by.items() if k != "user" and q}
                 if sum(others.values()) >= NONUSER_MAX:
-                    heaviest = max(others, key=others.get)
+                    top = max(others.values())
+                    tied = [k for k, n in others.items() if n == top]
+                    if len(tied) > 1:   # a tie: the one that ran last, else (still tied) nobody is paused
+                        last = max(self.runs_by[k][-1] for k in tied)
+                        tied = [k for k in tied if self.runs_by[k][-1] == last]
+                    heaviest = tied[0] if len(tied) == 1 else None
                     if heaviest == key:
                         return "pause", (f"all sessions' rules together ran more than {NONUSER_MAX} times in a "
                                          "minute, its maker's the most")
@@ -480,10 +554,14 @@ class Rules:
         return None
 
     def _run(self, r, value, cause, fp=None, offset=None):
-        """One evaluation, and its actions if it returns any. Marks the input acted on before acting."""
+        """One evaluation, and its actions if it returns any. Marks the input acted on before acting. Returns
+        "deferred" when it neither ran nor marked the input (its caller tries the same input again later)."""
         chain = tuple(cause or ()) + (r.id,)
         r.evals += 1
         out = fns.run(r.fn, value, {"now": time.time(), "rule": r.id}, fns.FUEL_RULE, fns.budget_key(r.caller()))
+        if fns.is_err(out) and out["$err"]["code"] == "budget":   # its creator's twig budget: later, not never
+            self._log(r, "deferred", message=out["$err"]["message"])
+            return "deferred"
         try:
             actions = _callables(out)
         except ValueError as e:
@@ -495,7 +573,11 @@ class Rules:
             self._save(now=False)
             self._changed(r)
             return
-        if not self._owner_ok(r):   # gone since its source last said something: it never acts for a new owner
+        ok = self._owner_ok(r)
+        if ok is None:   # can't tell whether its maker is still there: act on nothing now, try again
+            self._log(r, "deferred", message="can't read sessions.json to check who made it")
+            return "deferred"
+        if not ok:   # gone since its source last said something: it never acts for a new owner
             self._disable_gone(r)
             return
         if len(chain) > CHAIN_MAX:
@@ -505,12 +587,12 @@ class Rules:
             return
         got = self._take(r)
         if got:
-            self._mark(r, fp, offset)
             if got[0] == "pause":
+                self._mark(r, fp, offset)
                 self._set_state(r, "paused", got[1], tell=True)
-            else:
-                self._log(r, "deferred", message=got[1], input=core.clip(value, 500))
-            return
+                return
+            self._log(r, "deferred", message=got[1], input=core.clip(value, 500))
+            return "deferred"   # (not marked: the same input is tried again)
         acts = [{"cmd": c, "args": a} for c, a in actions]
         with self.lock:
             self._mark(r, fp, offset)

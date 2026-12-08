@@ -39,6 +39,8 @@ class Case(StoreCase):
         super().setUp()
         if hasattr(fns, "_budgets"):
             fns._budgets.clear()   # (a module-wide budget: each test starts with a full one)
+        if hasattr(fns, "_sids"):
+            fns._sids.update(at=0.0, map={})
         drop_grants()
         self.addCleanup(drop_grants)
 
@@ -831,6 +833,143 @@ class TestReviewFixesOther(Case):
         e = self.refuse("session.list", {}, S("a"), "denied")
         self.assertNotIn("secret-word", e.message)
         self.assertIn("condition", e.message)
+
+
+# ------------------------------------------------------------------ second review (each failed on 9f0d975)
+class TestSecondReview(RulesCase):
+    def registry_is(self, reg):
+        self.reg.stop()
+        self.reg = mock.patch.object(sessions, "registry", lambda: reg)
+        self.reg.start()
+        if hasattr(fns, "_sids"):
+            fns._sids.update(at=0.0, map={})
+
+    def test_a_session_forgotten_and_made_again_gets_a_new_version(self):
+        o = self.store.objects
+        self.idle("a")
+        self.live.pop("a")
+        self.store.reconcile()
+        old = o.version_of("session:a")
+        self.registry_is({"b": {"cwd": "/b"}})   # grovy forget a (the CLI edits sessions.json)
+        self.store.reconcile()
+        self.registry_is({"a": {"cwd": "/a"}, "b": {"cwd": "/b"}})   # grovy new a
+        self.live["a"] = "%9"
+        self.store.reconcile()
+        with self.store.lock:
+            self.assertIsNotNone(o.check_version(old, "session:a"))
+
+    def test_an_ok_for_one_session_never_runs_on_another_of_the_same_name(self):
+        ran = []
+        self.store.registry.define("test.stop", lambda c: ran.append(1) or "ok",
+                                   {"type": "object", "required": ["session"],
+                                    "properties": {"session": {"$ref": "grovy:session"}}})
+        self.registry_is({"a": {"cwd": "/a", "created": 1}, "b": {"cwd": "/b", "created": 2}})
+        write_grants({"ask": ["test.stop"]})
+        out = {}
+
+        def run():
+            try:
+                out["r"] = self.call("test.stop", {"session": "a"}, registry.Caller("session", "b", wait=10))
+            except registry.CmdError as e:
+                out["e"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        a = until(lambda: self.store.asks())[0]
+        self.registry_is({"a": {"cwd": "/a", "created": 3}, "b": {"cwd": "/b", "created": 2}})   # another a
+        self.store.ask_answer(a["id"], "allow")
+        a2 = until(lambda: [x for x in self.store.asks() if x["id"] != a["id"]])
+        self.assertTrue(a2)
+        self.store.ask_answer(a2[0]["id"], "deny")
+        t.join(5)
+        self.assertEqual(ran, [])
+
+    def test_cli_forget_disables_its_rules_and_their_handles(self):
+        self.registry_is({"a": {"cwd": "/a", "created": 1}, "b": {"cwd": "/b", "created": 2}})
+        r = self.new(S("a"), watch={"every": 3600}, fn='t => [{cmd: "stream.new", args: {text: "x"}}]')
+        until(lambda: self.log(r["id"], "run"))
+        sid = self.log(r["id"], "run")[0]["actions"][0]["result"]["id"]
+        self.store.objects.access(sid)
+        self.registry_is({"a": {"cwd": "/a", "created": 3}, "b": {"cwd": "/b", "created": 2}})   # forget + new
+        with self.assertRaises(registry.CmdError):   # the new a's grants never stand in for the old one's
+            self.store.objects.access(sid)
+        self.registry_is({"b": {"cwd": "/b", "created": 2}})   # grovy forget a, seen by reconcile
+        self.live.pop("a")
+        self.store.reconcile()
+        self.assertEqual(until(lambda: self.get(r["id"])["state"] == "disabled", 3), True)
+
+    def test_a_deferred_run_happens_later(self):
+        with mock.patch.object(rules, "DEFER_RETRY", 0.2, create=True):
+            r = self.new(S("a"), stream="notification", fn='n => [{cmd: "test.send", args: {n: n.n}}]')
+            other = json.dumps(["session", "zz"])
+            with self.rules.lock:
+                self.rules.runs_by[other] = collections.deque([time.monotonic()] * rules.NONUSER_MAX)
+            n = self.store.notifications.read(None, 1)["next"]
+            self.store._notify("b", "done", "x")
+            until(lambda: self.log(r["id"], "deferred"))
+            with self.rules.lock:
+                self.rules.runs_by[other].clear()
+            self.assertTrue(until(lambda: any(x["n"] == n for x in self.ran), 3))
+
+    def test_ties_pause_nobody_who_didnt_run_last(self):
+        mk = lambda s, sid: rules.Rule({"creator": {"principal": "session", "session": s, "sid": sid}})  # noqa: E731
+        me, x, y = mk("a", 1), mk("x", 5), mk("y", 6)
+        t = time.monotonic()
+        third = rules.NONUSER_MAX // 3
+        with self.rules.lock:
+            self.rules.runs_by[me.creator_key()] = collections.deque([t - 2] * third)
+            self.rules.runs_by[x.creator_key()] = collections.deque([t - 1] * third)
+            self.rules.runs_by[y.creator_key()] = collections.deque([t] * third)
+        self.assertEqual(self.rules._take(me)[0], "defer")
+
+    def test_every_rule_a_session_makes_is_announced(self):
+        with mock.patch.object(rules, "NOTICE_GAP", 0.4):
+            ids = [self.new(S("a"), watch={"every": 3600}, fn="t => []")["id"] for _ in range(3)]
+            time.sleep(1.2)
+        text = " ".join(n.get("text", "") for n in self.store.notifications.read(1, 100)["records"])
+        for rid in ids:
+            self.assertIn(rid, text)
+
+    def test_notification_numbers_a_rule_read_past_are_never_reused(self):
+        core.atomic_write_json(os.path.join(self.dir, "rules.json"), [{"id": "abcd1234", "stream": "notification",
+                                                                        "offset": 50, "state": "paused"}])
+        st2 = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
+        st2._notify("a", "done", "x")
+        self.assertGreaterEqual(st2.notifications.read(None, 1)["records"][-1]["n"], 50)
+
+    def test_budgets_follow_the_session_and_split_local_callers(self):
+        heavy = "s => range(0, 90000).len() > 0"
+        self.registry_is({"a": {"cwd": "/a", "created": 1}, "b": {"cwd": "/b", "created": 2}})
+
+        def spend(caller):
+            for _ in range(12):
+                try:
+                    self.call("session.list", {"where": heavy}, caller)
+                except registry.CmdError as e:
+                    return e.code
+        self.assertEqual(spend(S("a")), "unavailable")
+        self.registry_is({"z": {"cwd": "/a", "created": 1, "aliases": ["a"]}, "b": {"cwd": "/b", "created": 2}})
+        with self.assertRaises(fns.BudgetError):   # renamed: the same budget, still spent
+            fns.apply_list([{}], twig.compile(heavy), who=fns.budget_key(S("z")))
+        fns._budgets.clear()
+        l1 = registry.Caller("local", conn=object())
+        l2 = registry.Caller("local", conn=object())
+        self.assertEqual(spend(l1), "unavailable")
+        self.call("session.list", {"where": heavy}, l2)   # another program: its own budget
+
+    def test_a_rule_acts_on_nothing_when_its_maker_cant_be_checked(self):
+        self.idle("a")
+        r = self.new(S("a"), watch={"every": 1}, fn='t => [{cmd: "test.send", args: {n: t}}]')
+
+        def broken():
+            raise OSError("unreadable")
+        self.reg.stop()
+        self.reg = mock.patch.object(sessions, "registry", broken)
+        self.reg.start()
+        time.sleep(2.5)
+        before = len(self.log(r["id"], "run"))
+        time.sleep(1.5)
+        self.assertEqual(len(self.log(r["id"], "run")), before)
+        self.assertNotEqual(self.get(r["id"])["state"], "disabled")
 
 
 class TestRulesPage(unittest.TestCase):

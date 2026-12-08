@@ -6,6 +6,7 @@ import threading
 from collections import deque
 
 from . import core, corecmds, identity, manage, objects, perms, projects, records, sessions, states, tasks, tmuxctl
+from . import rules as rules_mod
 from .asks import Asks
 from .tasks import Tasks
 from .perms import Permissions
@@ -99,6 +100,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         # needs-you / finished / failed, as a stream of JSON records (records.py): notification.list, rules
         self.notifications = records.RecordLog(os.path.join(sdir, "notifications.jsonl"),
                                                on_append=lambda: self.objects.invalidate("notification"))
+        self.notifications.reserve(rules_mod.read_offsets(sdir))   # never a number a rule has read past
         self.rules = None       # rules.Rules once grovyd starts them (rule.* commands; None: not running)
         self.grant_asks = {}    # id -> a call held for the user's OK (asks.py): in memory only, never across a restart
         self.ask_pushed = {}    # (principal, session) -> when an ask of theirs last sent a push (asks.NOTIFY_GAP)
@@ -211,6 +213,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             s = self.sessions[name] = {"name": name, "state": "starting", "cwd": None,
                                        "claude_session_id": None, "last_event": None, "activity": "",
                                        "last_error": None, "background": 0, "injecting": None}
+            self.objects.touch("session:" + name)   # a new session of this name: no older version matches it
         return s
 
     def _record(self, name, etype, data, sid=None):
@@ -454,6 +457,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s.pop("tx", None)   # where the transcript is read: the daemon's business
         s.pop("transcript", None)   # the conversation's path (for side questions): also the daemon's business
         s.pop("injecting", None)   # which prompt is being typed right now: internal to the delivery gate
+        s.pop("sid", None)   # its sessions.json id, as last seen: the daemon's (a new session of the same name)
         mine = [p for p in self.prompts if p["session"] == name]
         s["pending_permissions"] = len(self._pending(name))
         s["queued_prompts"] = sum(p["status"] in ("queued", "injected") for p in mine)
