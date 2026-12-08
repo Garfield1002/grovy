@@ -122,7 +122,7 @@ grovy.extension("worktrees", grovy => {
         recent: w => w.mtime, placeholder: "Filter worktrees…", onPick: w => confirmRemoval(folder, w, ctx)}));
   }
 
-  async function confirmRemoval(folder, w, ctx) {
+  async function confirmRemoval(folder, w, ctx, back = () => reshow(folder, ctx)) {
     let c;
     try { c = await api("worktrees.remove", "remove", {path: w.path, check: true}, true); } catch (e) { return grovy.say(e.message); }
     const lost = [];
@@ -151,10 +151,13 @@ grovy.extension("worktrees", grovy => {
             return;
           }
         }
-        for (const s of c.sessions) await grovy.api(`/api/sessions/${encodeURIComponent(s)}/kill`, {});
+        for (const s of c.sessions) await grovy.call("session.stop", {session: s}).catch(e => {   // (an older grovyd: the route)
+          if (!noCmd(e)) throw e;
+          return grovy.api(`/api/sessions/${encodeURIComponent(s)}/kill`, {});
+        });
         const r = await api("worktrees.remove", "remove", {path: w.path, confirm: c.risks, seen: c.seen, delete_branch: canDelete && tick.checked}, true);
         grovy.say(`Removed ${w.name}.` + (canDelete && tick.checked && r.branch_kept ? ` The branch ${r.branch} was kept: ${r.branch_kept}` : ""));
-        reshow(folder, ctx);
+        back();
       } catch (e) { go.disabled = false; note.className = "errline"; note.textContent = e.message; }
     };
     grovy.sheet(h("h2", {}, `Remove ${w.name}?`),
@@ -162,6 +165,10 @@ grovy.extension("worktrees", grovy => {
       lost.length ? h("div", {class: "warnline"}, ...lost.flatMap((t, i) => i ? [h("br"), t] : [t]))
         : h("p", {style: "margin:0 0 12px"}, "Nothing is lost: no uncommitted work, no ignored files, and every commit is in another branch."),
       canDelete ? h("label", {class: "toggle"}, tick, `Also delete the branch ${c.branch} if it is fully merged`) : null,
-      note, h("div", {class: "row"}, h("button", {class: "btn", onclick: () => reshow(folder, ctx)}, "Cancel"), go));
+      note, h("div", {class: "row"}, h("button", {class: "btn", onclick: back}, "Cancel"), go));
   }
+  // The palette's worktrees.remove: this confirmation, which looks up what would be lost (the confirm and seen the
+  // command needs) and removes nothing without a tap on Remove
+  grovy.interactive("worktrees.remove", (a, {form}) => a.path
+    ? confirmRemoval(null, {path: a.path, name: base(a.path)}, null, () => grovy.closeSheet()) : form());
 }, {about: "Git worktrees: choose or make one when starting a session; a repository's sessions listed together."});

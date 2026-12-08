@@ -22,6 +22,14 @@ grovy.extension("issues", grovy => {
   const base = p => p.replace(/\/+$/, "").split("/").pop() || p;
   const buttons = (...b) => h("div", {style: "display:flex;gap:10px;flex-wrap:wrap"}, ...b);
   const btn = (label, cls, run) => h("button", {class: "btn " + cls, onclick: run}, label);
+  // grovy's commands (issue.new/finish/set/remove); the older route for another machine's session, or for a grovyd
+  // older than the command (the page reloads at once, grovyd only when restarted)
+  const noCmd = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
+  async function run(cmd, args, path, body, session) {
+    if (session && session.includes(":")) return grovy.api(path, body);
+    try { return await grovy.call(cmd, args); } catch (e) { if (!noCmd(e)) throw e; }
+    return grovy.api(path, body);
+  }
   function home(msg) {   // the home screen closes any open sheet as it opens: say msg once it's there
     if (location.hash === "#/" || location.hash === "") { if (msg) grovy.say(msg); return; }
     if (msg) addEventListener("hashchange", () => grovy.say(msg), {once: true});
@@ -67,7 +75,8 @@ grovy.extension("issues", grovy => {
       busy = true; valid(); note.className = "note"; note.textContent = "Making the worktree, starting Claude…";
       const words = box.outgoingText();   // the words plus any "Attached: <path>" lines, as the message box composes them
       try {
-        const r = await grovy.api("/api/issues", {path: picked.path, text: words, ask: ask.checked});
+        const r = await run("issue.new", {path: picked.path, text: words, ask: ask.checked}, "/api/issues",
+                            {path: picked.path, text: words, ask: ask.checked});
         grovy.closeSheet();
         // couldn't be queued: once the session is open, put it in the message box to send yourself
         if (!r.queued) addEventListener("hashchange", () => grovy.draft(words), {once: true});
@@ -133,7 +142,7 @@ grovy.extension("issues", grovy => {
       fix = btn(`Rebase onto ${st.base}`, "allow", async () => {
         fix.disabled = true; fix.textContent = "Rebasing…";
         try {
-          await grovy.api(`/api/issues/${encodeURIComponent(session)}/rebase`, {});
+          await run("issue.set", {issue: session, rebase: true}, `/api/issues/${encodeURIComponent(session)}/rebase`, {}, session);
           // now caught up with the base: reopen with the Merge button, unless the user left the sheet meanwhile
           if (fix.isConnected) finishSheet(session);
         } catch (e) {   // couldn't do it on its own (a conflict, usually): hand it to Claude
@@ -148,7 +157,7 @@ grovy.extension("issues", grovy => {
         "deleted, commits and uncommitted changes included.", "Discard", {danger: true});
       if (!sure) return;
       try {
-        const r = await grovy.api(`/api/issues/${encodeURIComponent(session)}/discard`, {});
+        const r = await run("issue.remove", {issue: session}, `/api/issues/${encodeURIComponent(session)}/discard`, {}, session);
         home(r.message === "discarded" ? "" : "Issue discarded, but " + r.message.replace(/^discarded; /, ""));
       } catch (e) { grovy.say(e.message); }
     });
@@ -161,7 +170,8 @@ grovy.extension("issues", grovy => {
       all.forEach(b => { b.disabled = true; }); merge.textContent = "Merging…";
       try {
         // only the commits shown here: if Claude committed again since, grovy refuses and you look again
-        const r = await grovy.api(`/api/issues/${encodeURIComponent(session)}/finish`, {tip: st.tip});
+        const r = await run("issue.finish", {issue: session, tip: st.tip}, `/api/issues/${encodeURIComponent(session)}/finish`,
+                            {tip: st.tip}, session);
         home("Issue finished: " + r.message + ".");
       } catch (e) { grovy.say(e.message); }
     });
@@ -172,6 +182,10 @@ grovy.extension("issues", grovy => {
   }
   grovy.menu("Finish issue", finishSheet,
     {where: "session", section: "Session", when: state => !!(state && state.issue && !state.issue.tag)});
+  // The palette's issue.* commands open these sheets: what they need (the commit you reviewed) is what they show
+  grovy.interactive("issue.new", () => newIssue());
+  for (const name of ["issue.finish", "issue.set", "issue.remove"])
+    grovy.interactive(name, (a, {form}) => a.issue || grovy.session ? finishSheet(a.issue || grovy.session) : form());
 
   // When Claude's last answer in an issue session reads like it's wrapped up, offer two shortcuts just above the
   // message box: a review pass before merging, and the Finish-issue sheet itself. The "looks finished" test is a

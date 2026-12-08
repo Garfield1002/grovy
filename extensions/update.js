@@ -55,7 +55,12 @@ grovy.extension("updates", grovy => {
       style: "margin-top:12px"}, i.behind ? "View release" : "Releases on GitHub"));
     const check = h("button", {class: "btn allow", onclick: async () => {
       check.disabled = true; check.textContent = "Checking…";
-      try { info = await grovy.api("/api/update", {}); } catch (e) { grovy.say("Couldn't check: " + e.message); }
+      try { info = await grovy.call("grovy.update.get", {check: true}); }   // the older route for a grovyd from before it
+      catch (e) {
+        if (!((e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message))))
+          grovy.say("Couldn't check: " + e.message);
+        else try { info = await grovy.api("/api/update", {}); } catch (e2) { grovy.say("Couldn't check: " + e2.message); }
+      }
       sheet();
     }}, "Check now");
     out.push(h("div", {style: "display:flex;gap:10px;margin-top:12px"}, check));

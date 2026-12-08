@@ -167,7 +167,7 @@ def project_start(call):
 
 def project_remove(call):
     a = call.args
-    return {"path": a["path"], "status": _err(*call.store.discard_project(a["path"], a["token"]))}
+    return {"path": a["path"], "message": _err(*call.store.discard_project(a["path"], a["token"]))}
 
 
 # ------------------------------------------------------------------ issues
