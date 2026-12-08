@@ -566,7 +566,7 @@ class TestTrust(WorktreesCase):
         self.assertEqual(projects._main_repo(wt), self.repo)
 
 
-class TestPage(unittest.TestCase):
+class TestPage(StoreCase):
     def test_grouping_and_the_new_session_step(self):
         """tests/worktrees_check.js: orderSessions with the extension's sessionGroup, and the step, in plain node."""
         if not shutil.which("node"):
@@ -574,6 +574,14 @@ class TestPage(unittest.TestCase):
         r = subprocess.run(["node", os.path.join(ROOT, "tests", "worktrees_check.js")], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("PASS clustered", r.stdout)
+        # each command the extension called, with arguments its schema takes
+        from grovylib import schema
+        cmds = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("CMDS "))[5:])
+        self.assertTrue(cmds)
+        with mock.patch("sys.stderr", io.StringIO()):
+            plugins.Plugins(self.store, "/nonexistent", builtin=plugins.BUILTIN_DIR).load()
+        for name, args in cmds:
+            schema.validate(self.store.registry.get(name).args, args)
 
 
 class TestReviewFixes(WorktreesCase):
@@ -684,6 +692,38 @@ class TestWorktreeCommands(WorktreesCase):
         with self.assertRaises(registry.CmdError) as c:
             self.cmd("worktrees.list", {"path": TMP})
         self.assertEqual(c.exception.code, "invalid")
+
+
+class TestWorktreeCommandFixes(WorktreesCase):
+    """Second review: option-like names, and a repository's hooks and filters never run for anyone but the user."""
+
+    def cmd(self, name, args, caller=None):
+        from grovylib import registry
+        return self.store.registry.call(self.store, name, args, caller or registry.Caller.user())
+
+    def test_a_base_like_an_option_is_refused(self):
+        self.git("update-ref", "refs/heads/--force", "HEAD")
+        code, res = self.call("POST", "create", {"path": self.repo, "name": "nb", "base": "--force"})
+        self.assertEqual(code, 400, res)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".claude", "worktrees", "nb")))
+
+    def test_no_hooks_or_filters_for_a_session(self):
+        from grovylib import registry
+        marker = os.path.join(TMP, f"hook-ran-{os.getpid()}-{id(self)}")
+        hook = os.path.join(self.repo, ".git", "hooks", "post-checkout")
+        with open(hook, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {marker}\n")
+        os.chmod(hook, 0o755)
+        self.git("config", "core.hooksPath", os.path.dirname(hook))   # (over a global hooksPath of the machine's)
+        s = registry.Caller("session", "a")
+        self.cmd("worktrees.new", {"path": self.repo, "name": "mine"}, s)
+        self.assertFalse(os.path.exists(marker))   # a session's worktree: the repository's hook didn't run
+        self.cmd("worktrees.new", {"path": self.repo, "name": "yours"})
+        self.assertTrue(os.path.exists(marker))    # the user's, as any checkout of a trusted repo
+        self.git("config", "filter.x.smudge", "cat")
+        with self.assertRaises(registry.CmdError) as c:
+            self.cmd("worktrees.new", {"path": self.repo, "name": "filtered"}, s)
+        self.assertEqual(c.exception.code, "conflict")
 
 
 if __name__ == "__main__":

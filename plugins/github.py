@@ -152,6 +152,7 @@ def _env(git=False):
     return env
 
 
+WHO = threading.local()   # .user: whether the route or command running on this thread is the user's (the phone)
 DEADLINE = threading.local()   # .at: when the route running on this thread must have answered (time.monotonic())
 ROUTE_BUDGET = 27              # seconds of a route's 30 that its commands may use together
 
@@ -454,6 +455,7 @@ def setup(grovy):
         with open(p + ".tmp", "w") as f:
             json.dump(value, f)
         os.replace(p + ".tmp", p)
+        grovy.invalidate("github")   # drafts, reviews, prefs: whoever changed them (a route, a command, grovy x github)
 
     def gh(repo, *args, stdin=None, limit=OUT_MAX, as_json=True, allow_cut=False, with_cut=False):
         exe = shutil.which("gh")
@@ -574,6 +576,9 @@ def setup(grovy):
             if not light and not busy.acquire(blocking=False):
                 return 503, {"error": f"github: {BUSY_MAX} GitHub requests are still running: try again in a moment"}
             DEADLINE.at = time.monotonic() + ROUTE_BUDGET
+            # a route is the phone's (behind the login); a command says who calls. Only the user viewing ends the
+            # review sessions of merged or closed PRs (deleting their worktrees): never a session or a watch.
+            WHO.user = getattr(getattr(request, "caller", None), "is_user", True)
             try:
                 r = None if session_only else parse_repo(args.get("repo")) if args.get("repo") else None
                 if r is None and not session_only and args.get("repo"):
@@ -639,7 +644,7 @@ def setup(grovy):
             None, "search", "prs", "--state=open", f"--limit={SEARCH_MAX}", "--json", SEARCH_FIELDS,
             *[f"--repo={r['owner']}/{r['name']}" for r in chunk]) or [] for i in range(0, len(repos), SEARCH_CHUNK)]
         _, asked, *results = together(
-            check_reviews, lambda: gh(None, "search", "prs", "--review-requested=@me", "--state=open",
+            check_reviews if WHO.user else (lambda: None), lambda: gh(None, "search", "prs", "--review-requested=@me", "--state=open",
                                       f"--limit={LIST_MAX}", "--json", SEARCH_FIELDS) or [], *searches)
         review_requested = [short_pr(p) for p in asked if isinstance(p, dict)]
         seen = {(x["repo"] or "").lower() + f"#{x['number']}" for x in review_requested}
@@ -693,7 +698,7 @@ def setup(grovy):
         comments = p.get("comments") or []
         state = p.get("state")
         closed = []
-        if state in ("MERGED", "CLOSED"):   # the lazy check, for this PR
+        if state in ("MERGED", "CLOSED") and WHO.user:   # the lazy check, for this PR (the user viewing it)
             closed, _ = close_reviews(r, n)
         draft = read_draft(key(r, n))
         with lock:
@@ -1186,7 +1191,9 @@ def setup(grovy):
             "files Claude Code loads and runs answers {risky} first: start it with confirm = that list.")
     grovy.define("review.get", review_of, one_session("the session"), **reads,
                  doc="Which pull request a review session reviews ({review_of: {repo, number}}, or null).")
-    grovy.define("review.stop", posts(close), one_session("the review session"), user_only=True, destructive=True,
+    grovy.define("review.stop", posts(close), {"type": "object", "required": ["session"], "properties": {
+        "session": {"type": "string", "maxLength": 64, "description": "the review session (one of this plugin's, "
+                    "even if its session is already gone)"}}}, user_only=True, destructive=True,
                  doc="End a review session: its session and worktree go; the draft review stays. Yours alone.")
     grovy.define("link.get", resolve, {"type": "object", "required": ["session", "numbers"], "properties": {
         "session": {"$ref": "grovy:session", "description": "the session whose repository it is"},

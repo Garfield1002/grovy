@@ -15,11 +15,14 @@ grovy.extension("worktrees", grovy => {
     const s = Math.max(0, Date.now() / 1000 - t);
     return s < 90 ? "now" : s < 5400 ? Math.round(s / 60) + "m" : s < 129600 ? Math.round(s / 3600) + "h" : Math.round(s / 86400) + "d";
   };
+  // The daemon has no such command: a plugin of your own replacing grovy's, or a daemon from before commands (it
+  // answers a bare "not found") while the page is newer. Then the route.
+  const noCmd = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
   // the command (worktrees.list, .new, .remove); the older route when the daemon has no such command (a worktrees.py
   // of your own). A GET route takes its arguments in the query string.
   const api = async (cmd, route, args, post) => {
     try { return await grovy.call(cmd, args); }
-    catch (e) { if (!(e.code === "not_found" && /^no command/.test(e.message))) throw e; }
+    catch (e) { if (!noCmd(e)) throw e; }
     return grovy.api("/api/x/worktrees/" + (post ? route : route + "?" + new URLSearchParams(args)), post ? args : undefined);
   };
   // sessions running in a place: for the main checkout by the session's repo (a worktree nested in it isn't "in main"),

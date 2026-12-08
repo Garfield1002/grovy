@@ -62,7 +62,8 @@ def setup(grovy):
     # Its answer is the widget itself (put it in a ```widget block of a reply); the path is relative to where it runs.
     def new(call):
         try:
-            return offer(call.args["path"], call.args.get("caption"), call.caller.self_name)
+            # the identified calling session, never one a caller only claims to be in
+            return offer(call.args["path"], call.args.get("caption"), call.session)
         except OSError as e:
             raise grovy.Error("not_found", f"share: can't read {call.args['path']}: {e.strerror or e}")
         except ValueError:

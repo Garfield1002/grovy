@@ -37,8 +37,11 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              read=True for one that changes nothing; depends: the invalidation keys a watch over it is
                              recomputed on ("worktime", "worktime:{session}"); user_only=True for what is the user's
                              own decision (only the phone may run it: grovy's github plugin posts and merges this way);
-                             destructive=True asks "are you sure?" on the phone. Runs like a route: a thread of its
-                             own, 30s, never under grovy's lock. Who else may call it is up to the user's grants.
+                             destructive=True asks "are you sure?" on the phone; every=SECONDS: a watch over a costly
+                             read is recomputed at most that often. Runs like a route: a thread of its own, 30s, never
+                             under grovy's lock (2 of the 8 slots are kept for the phone; any other caller gets 3 at
+                             most). Who else may call it is up to the user's grants; call.caller says who it is (from
+                             your own terminal you are "local", not the user: user_only commands are the phone's).
     grovy.type(name, schema, resolve, complete)   a domain type PLUGIN:NAME for {"$ref": "PLUGIN:NAME"} arguments:
                              resolve(value, call) gives the canonical value or raises grovy.Error("not_found", ...);
                              complete(prefix, call) lists candidates for pickers and tab completion.

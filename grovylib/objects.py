@@ -241,6 +241,7 @@ class Derived:
         self.n = self.changes = 0
         self.dirty, self.computing, self.computed, self.gone = False, False, 0.0, None
         self.subs, self.volatile, self.independent = set(), [], False
+        self.every = RECOMPUTE_EVERY   # at most this often (a costly read command may ask for less: Command.every)
 
     def snapshot(self):
         return self.value
@@ -526,6 +527,7 @@ class Objects:
                     raise CmdError("unavailable", f"too many different watches ({DERIVED_MAX})")
                 d = self.derived[key] = Derived(key, name, rargs, self._deps(cmd, rargs))
                 d.volatile, d.independent = cmd.volatile, independent
+                d.every = max(RECOMPUTE_EVERY, float(getattr(cmd, "every", 0) or 0))
                 d.value, d.hash, d.n, d.changes, d.computed = value, h, n0, 1, time.monotonic()
                 for k in d.deps:
                     self.by_dep.setdefault(k, set()).add(d)
@@ -580,11 +582,11 @@ class Objects:
                         return
                     now = time.monotonic()
                     due = [d for d in self.derived.values() if d.dirty and d.subs and not d.computing]
-                    ready = [d for d in due if now - d.computed >= RECOMPUTE_EVERY]
+                    ready = [d for d in due if now - d.computed >= d.every]
                     if ready and self.running < POOL:
                         break
                     wait = None if ready or not due else \
-                        min(RECOMPUTE_EVERY - (now - d.computed) for d in due)
+                        min(d.every - (now - d.computed) for d in due)
                     self.cond.wait(wait)
                 d = ready[0]
                 d.dirty, d.computing, d.computed = False, True, now

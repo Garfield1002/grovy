@@ -121,13 +121,16 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 
   // ---- data
   let pluginOff = 0;   // the doc plugin said it isn't there: wait a minute before asking again (it may be loading)
+  // The daemon has no such command: a plugin of your own replacing grovy's, or a daemon from before commands (it
+  // answers a bare "not found") while the page is newer. Then the route.
+  const noCmd = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
   // cmd: the command (grovy.call) doing what the route does, used for a session on this machine (commands don't
   // reach other machines yet); the route when it is on another, or the daemon has no such command (a doc.py of yours).
   async function viaCmd(cmd, args) {
     if (!cmd || String(args.session || "").includes(":")) return null;
     const {_, ...rest} = args;   // the route's cache-buster: a command is a POST, never cached
     try { const r = await grovy.call(cmd, rest); pluginOff = 0; return {r}; }
-    catch (e) { if (!(e.code === "not_found" && /^no command/.test(e.message))) throw e; return null; }
+    catch (e) { if (!noCmd(e)) throw e; return null; }
   }
   async function call(path, body, cmd) {
     const got = body && await viaCmd(cmd, body);

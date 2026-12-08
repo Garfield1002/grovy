@@ -900,5 +900,42 @@ class TestGithubCommands(GithubCase):
                          {"5": {"title": "T", "state": "OPEN"}})
 
 
+class TestGithubReviewFixes(GithubCase):
+    """Second review of the github commands."""
+    cmd = TestGithubCommands.cmd
+
+    def start_review(self):
+        sha = self.push_pr({"app.py": "z\n"})
+        self.pr_view(sha)
+        return self.cmd("github.review.start", repo="acme/widget", number=7, head=sha)["started"]
+
+    def test_only_the_user_viewing_ends_review_sessions(self):
+        """A read (github.pr.get, github.inbox.get) ended the review sessions of a merged PR, deleting their
+        worktrees, for any caller: a session, a watch's recompute."""
+        from grovylib import registry
+        name = self.start_review()
+        self.store.ingest(name, ev("SessionStart", sid="R"))   # idle: a lazy close would end it at once
+        self.store.ingest(name, ev("Stop", sid="R", last_assistant_message="done"))
+        self.pr_view(HEAD, state="MERGED")
+        self.rule(["pr", "view", "7", "--json"], {"number": 7, "state": "MERGED"})
+        self.rule(["repo", "view"], {})
+        self.rule(["api", "--hostname"], [])
+        for who in (registry.Caller("session", "a"), registry.Caller("grovy")):
+            self.assertEqual(self.cmd("github.pr.get", who, repo="acme/widget", number=7)["closed_sessions"], [])
+            self.rule(["search", "prs"], [])
+            self.cmd("github.inbox.get", who)
+            self.assertIn(name, self.store.issues, who.principal)
+        self.assertEqual(self.cmd("github.pr.get", repo="acme/widget", number=7)["closed_sessions"], [name])
+        self.assertNotIn(name, self.store.issues)
+
+    def test_review_stop_needs_only_the_review_list(self):
+        """The session itself may be gone already: only the review list matters (as for the route)."""
+        name = self.start_review()
+        with self.store.lock:
+            self.store.sessions.pop(name)
+        self.cmd("github.review.stop", session=name)
+        self.assertNotIn(name, self.store.issues)
+
+
 if __name__ == "__main__":
     unittest.main()

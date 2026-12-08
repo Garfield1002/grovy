@@ -68,6 +68,15 @@ class PluginCmdCase(StoreCase):
         self.log = err.getvalue()
         return host
 
+    @staticmethod
+    def wait(cond, t=5):
+        end = time.monotonic() + t
+        while time.monotonic() < end:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return False
+
     def call(self, name, args=None, caller=U):
         return self.store.registry.call(self.store, name, args or {}, caller)
 
@@ -86,7 +95,7 @@ class TestPluginApi(PluginCmdCase):
     def test_define_and_call(self):
         self.assertEqual(self.host.loaded, ["demo"])
         c = self.store.registry.get("demo.thing.get")   # the plugin's name is put in front
-        self.assertEqual((c.owner, c.read, c.doc), ("demo", True, "A thing."))
+        self.assertEqual((c.owner, c.read, c.doc), ("plugin:demo", True, "A thing."))
         self.assertIsNotNone(self.store.registry.get("demo.boom"))   # already in front: not doubled
         self.assertEqual(self.call("demo.thing.get", {"n": 3}), {"n": 3, "who": "user", "session": None, "v": 0})
         self.assertEqual(self.call("demo.thing.get", {"n": 3}, S)["session"], "a")
@@ -116,6 +125,29 @@ class TestPluginApi(PluginCmdCase):
         self.mod.GATE.set()
         # the function runs on a worker thread of its own (with the route slots and deadline)
         self.assertTrue(self.call("demo.where").startswith("grovy-call-demo"))
+
+    def test_sessions_cant_take_the_users_slots(self):
+        """Review: sessions (or watches) could hold all 8 plugin slots, and the phone's routes answered 503."""
+        gate = self.mod.GATE
+        threads = [threading.Thread(target=lambda c=c: self.store.registry.call(self.store, "demo.hang", {}, c))
+                   for c in [S] * 3 + [registry.Caller("session", "b")] * 3]
+        for t in threads:
+            t.start()
+        try:
+            self.assertTrue(PluginCmdCase.wait(lambda: self.host.others == 6))
+            e = self.err("demo.where", {}, S)              # a fourth for session a: refused at once
+            self.assertEqual(e.code, "unavailable")
+            self.assertIn("kept for the phone", e.message)
+            e = self.err("demo.where", {}, registry.Caller("local"))   # every other caller: the last 2 are the phone's
+            self.assertEqual(e.code, "unavailable")
+            self.assertTrue(self.call("demo.where").startswith("grovy-call-demo"))   # the user still gets one
+            code, _ = self.host.handle("GET", "demo", "old", {"x": "1"}, None)       # and the routes
+            self.assertEqual(code, 200)
+        finally:
+            gate.set()
+            for t in threads:
+                t.join(10)
+        self.assertEqual((self.host.others, self.host.per_caller), (0, {}))
 
     def test_user_only_and_grovy_call(self):
         self.assertEqual(self.call("demo.zap"), "z")
@@ -209,6 +241,21 @@ class TestPluginLoadRules(PluginCmdCase):
         self.assertEqual(sorted(host.failed), ["badopt", "badschema", "session"])
         with self.assertRaises(RuntimeError):   # only inside setup()
             sys.modules["grovy_plugin_late"].API.define("x.list", lambda c: 1)
+
+    def test_a_plugin_named_grovy_never_takes_grovys_commands(self):
+        """Review: a plugin named grovy (or session, ...) that failed or unloaded removed every core command."""
+        core = set(self.store.registry.names())
+        types = set(self.store.registry.types)
+        host = self.load({"grovy.py": "def setup(grovy):\n    raise RuntimeError('x')\n",
+                          "session.py": "def setup(grovy):\n    pass\n",
+                          "ok.py": "def setup(grovy):\n    grovy.type('t')\n    grovy.define('x.list', lambda c: 1)\n"})
+        self.assertIn("grovy", host.failed)
+        host.unload("session")
+        host.unload("ok")
+        self.assertEqual(set(self.store.registry.names()), core)
+        self.assertEqual(set(self.store.registry.types), types)
+        with self.assertRaises(ValueError):
+            self.store.registry.remove_owner("grovy")
 
     def test_no_plugins_no_list(self):
         self.store.plugins = None
@@ -374,7 +421,60 @@ class TestGitCommands(BuiltinCase):
             self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), theirs)
 
 
+@unittest.skipUnless(shutil.which("git"), "git not installed")
+class TestGitFetchYields(BuiltinCase):
+    def test_a_sessions_fetch_never_blocks_your_push(self):
+        """Review: git.fetch (open to sessions) held the push lock, so a session fetching in a loop made the user's
+        Push and Pull fail "already running"."""
+        bare = tempfile.mkdtemp(dir=TMP)
+        git("init", "-q", "--bare", "-b", "main", cwd=bare)
+        git("remote", "add", "origin", bare, cwd=self.repo)
+        mod = sys.modules["grovy_plugin_git"]
+        i, j = mod.PUSH_GIT.index("protocol.file.allow=never"), mod.SYNC_GIT.index("protocol.file.allow=never")
+        real, inside, go = mod.git, threading.Event(), threading.Event()
+
+        def slow(cwd, *args, **kw):
+            if args and args[0] == "fetch":
+                inside.set()
+                go.wait(10)
+            return real(cwd, *args, **kw)
+        with mock.patch.object(mod, "PUSH_GIT", mod.PUSH_GIT[:i - 1] + mod.PUSH_GIT[i + 1:]), \
+                mock.patch.object(mod, "SYNC_GIT", mod.SYNC_GIT[:j - 1] + mod.SYNC_GIT[j + 1:]), \
+                mock.patch.object(mod, "local_url", lambda url: False), mock.patch.object(mod, "git", slow):
+            out = {}
+            t = threading.Thread(target=lambda: out.setdefault("r", self.call("git.fetch", {"session": "a"}, S)))
+            t.start()
+            try:
+                self.assertTrue(inside.wait(5))
+                d = self.call("git.graph.get", {"session": "a"})
+                r = self.call("git.push", {"session": "a", "branch": "main", "head": d["head"], "to": d["push_to"],
+                                           "url": d["push_url"]})
+                self.assertEqual(r["dest"], "main")
+            finally:
+                go.set()
+                t.join(10)
+            self.assertEqual(out["r"]["remotes"], ["origin"])
+            e = self.err("git.fetch", {"session": "a"}, S)   # a session: one fetch a minute
+            self.assertEqual(e.code, "conflict")
+            self.assertEqual(self.call("git.fetch", {"session": "a"})["remotes"], ["origin"])   # you: whenever
+
+
 class TestDocCommands(BuiltinCase):
+    def test_a_watch_follows_every_writer(self):
+        """Review: doc reads depended on a key only the new commands invalidated: a note added through the route
+        (or grovy x doc note) left watches stale."""
+        with open(os.path.join(self.repo, "plan.md"), "w") as f:
+            f.write("# Plan\n")
+        sub = self.store.objects.subscribe(U, "doc.get", {"session": "a", "path": "plan.md"})
+        self.assertEqual(sub.next(5)["result"]["comments"], [])
+        self.route("doc", "POST", "comment", {"session": "a", "path": "plan.md", "body": "hm"})
+        m = sub.next(5)
+        self.assertEqual(len(m["result"]["comments"]), 1)
+        code, res = self.host.command("doc", ["note", "plan.md", "--body", "x"], "a", self.repo)
+        self.assertEqual(code, 200, res)
+        self.assertEqual(len(sub.next(5)["result"]["comments"]), 2)
+        sub.close()
+
     def test_notes_by_who_calls(self):
         with open(os.path.join(self.repo, "plan.md"), "w") as f:
             f.write("# Plan\n\nShip it.\n")
@@ -443,12 +543,15 @@ class TestShareCommand(BuiltinCase):
         self.assertEqual(self.err("share.new", {"path": os.path.join(self.repo, "nope")}).code, "not_found")
         self.assertEqual(self.err("share.new", {"path": self.repo}).code, "invalid")
         self.assertEqual(self.err("share.new", {"path": "report.csv"}).code, "invalid")   # relative, from the phone
+        # a caller that isn't identified (your terminal: local) is credited to no session, whatever it claims
+        spec = self.call("share.new", {"path": p}, registry.Caller("local", claimed="a"))
+        self.assertIsNone(self.host.download_entry(spec["url"].rsplit("/", 1)[1])["session"])
 
 
 class TestBuiltinCommandSet(BuiltinCase):
     def test_every_builtin_command_and_what_the_extensions_call(self):
         names = set(self.store.registry.names())
-        mine = {n for n in names if self.store.registry.get(n).owner != "grovy"}
+        mine = {n for n in names if self.store.registry.get(n).owner.startswith("plugin:")}
         self.assertEqual(mine, {
             "git.link.get", "git.file.get", "git.graph.get", "git.ahead.get", "git.commit.get", "git.push", "git.fetch",
             "git.pull", "github.inbox.get", "github.pr.list", "github.pr.get", "github.pr.diff.get", "github.pr.merge",
@@ -471,6 +574,68 @@ class TestBuiltinCommandSet(BuiltinCase):
             used |= {"overleaf." + k for k in ("pull", "push")} if ext == "overleaf.js" else set()
             self.assertTrue(used, ext)
             self.assertEqual(used - names, set(), ext)
+
+    def test_the_extensions_arguments_fit_each_commands_schema(self):
+        """Every object literal an extension passes with a command name: its fields are that command's arguments (a
+        misspelt or extra field is refused by the command; the route took anything)."""
+        import re
+        checked = 0
+        for ext in ("git.js", "github.js", "doc.js", "overleaf.js", "worktrees.js"):
+            with open(os.path.join(ROOT, "extensions", ext)) as f:
+                js = f.read()
+            for m in re.finditer(r'"((?:git|github|doc|overleaf|worktrees)\.[a-z.]+)"', js):
+                cmd = self.store.registry.get(m.group(1))
+                start = js.rfind("(", 0, m.start())   # the helper call it is an argument of
+                depth, i = 0, start
+                while True:   # its whole argument list
+                    c = js[i]
+                    depth += c in "({[" and 1 or 0
+                    depth -= c in ")}]" and 1 or 0
+                    i += 1
+                    if depth == 0:
+                        break
+                for keys in object_literals(js[start + 1:i - 1]):
+                    props = set(cmd.args.get("properties") or {})
+                    self.assertEqual(set(keys) - props - {"_"}, set(), f"{ext}: {m.group(1)} given {keys}")
+                    checked += 1
+        self.assertGreater(checked, 20)
+
+
+def object_literals(text):
+    """The field names of each {...} object literal in a JS expression (shorthand, key: value; spreads skipped)."""
+    out, i = [], 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            return out
+        depth, j, parts, cur = 0, i, [], ""
+        while j < len(text):
+            c = text[j]
+            if c in "({[":
+                depth += 1
+                if depth == 1:
+                    j += 1
+                    continue
+            elif c in ")}]":
+                depth -= 1
+                if depth == 0:
+                    break
+            if depth == 1 and c == ",":
+                parts.append(cur)
+                cur = ""
+            elif depth >= 1:
+                cur += c
+            j += 1
+        parts.append(cur)
+        keys = []
+        for p in (x.strip() for x in parts):
+            if not p or p.startswith("..."):
+                continue
+            k = p.split(":", 1)[0].strip()
+            if k.isidentifier():
+                keys.append(k)
+        out.append(keys)
+        i = i + 1   # nested literals are found too (their keys belong to a field's value: none here)
 
 
 if __name__ == "__main__":

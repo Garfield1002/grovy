@@ -81,13 +81,16 @@ button.gref { cursor:pointer; background:none; }
     try { const r = await grovy.api("/api/x/git/" + path, body); pluginOff = 0; return r; }
     catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
   }
+  // The daemon has no such command: a plugin of your own replacing grovy's, or a daemon from before commands (it
+  // answers a bare "not found") while the page is newer. Then the route.
+  const noCmd = e => (e.code === "not_found" && /^no command/.test(e.message)) || (!e.code && /^not found$/i.test(e.message));
   // A command (grovy.call: git.graph.get, git.push, ...) for a session on this machine; the older route for one on
   // another machine (commands don't reach other machines yet), or when the daemon has no such command (a git.py of your
   // own). raw: the route through grovy.api, so a missing route doesn't switch the links off.
   async function run(cmd, route, args, post, raw) {
     if (!String(args.session || "").includes(":")) {
       try { const r = await grovy.call(cmd, args); pluginOff = 0; return r; }
-      catch (e) { if (!(e.code === "not_found" && /^no command/.test(e.message))) throw e; }
+      catch (e) { if (!noCmd(e)) throw e; }
     }
     const q = Object.entries(args).filter(([, v]) => v !== undefined && v !== null);
     const path = post ? route : route + "?" + new URLSearchParams(q);

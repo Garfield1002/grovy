@@ -972,16 +972,18 @@ const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.appen
 const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [], cmds = [];
 let session = null, cur = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
 let gate = null;   // a promise the next review_of answer waits on, so a test can change things mid-lookup
+let oldDaemon = false;
+const answer = () => { const r = reply, g = gate; gate = null;
+  return (g || Promise.resolve()).then(() => r instanceof Error ? Promise.reject(r) : r); };
 const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); },
   get session() { return session; }, get state() { return cur; }, slot: n => slots[n], on(n, fn) { (on[n] ||= []).push(fn); },
   api(path) { calls.push(path);
     if (!path.startsWith("/api/x/github/review_of")) return Promise.reject(new Error("no"));
-    const r = reply, g = gate; gate = null;
-    return (g || Promise.resolve()).then(() => r instanceof Error ? Promise.reject(r) : r); },
-  // a command, as the routes it stands for (github.js uses the command for a session on this machine)
-  call(name, args) { cmds.push(name); const route = {"github.review.get": "review_of", "github.pr.get": "pr"}[name];
-    return route ? grovy.api("/api/x/github/" + route + "?" + new URLSearchParams(args))
-      : Promise.reject(new Error("no command " + name)); },
+    return answer(); },
+  // the commands (github.js uses them for a session on this machine); oldDaemon: a daemon from before commands
+  call(name, args) { cmds.push(name + " " + JSON.stringify(args));
+    if (oldDaemon) return Promise.reject(new Error("not found"));
+    return name === "github.review.get" ? answer() : Promise.reject(new Error("no")); },
   extension(name, setup) { setup(grovy); }};
 const top = () => slots.header.kids[0], quick = () => slots.composer.kids[0];
 const go = name => { session = name; on.route.forEach(f => f(name)); };
@@ -1003,20 +1005,21 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
   const out = {};
   // a plain session: nothing asked, nothing shown
   go("plain"); await update({name: "plain", accepts_input: true, issue: null});
-  out.plain = [top().hidden, quick().hidden, calls.length];
+  out.plain = [top().hidden, quick().hidden, calls.length + cmds.length];
   // a review session, Claude working: the PR button, no quick actions yet; asked once only
   go("review-widget-4");
   const rv = {name: "review-widget-4", accepts_input: false, issue: {tag: "github"}};
   await update(rv); await update(rv);
-  out.busy = [top().hidden, top().text, quick().hidden, calls.length];
+  out.busy = [top().hidden, top().text, quick().hidden, calls.length + cmds.length];
+  out.lookup = cmds.slice();
   // Claude idle: Post review and Merge show
   await update(Object.assign({}, rv, {accepts_input: true}));
   out.idle = [quick().hidden, quick().kids.map(b => b.text)];
   // each opens the PR of this session
-  calls.length = 0;
+  cmds.length = 0;
   top().click(); quick().kids[1].click();
   await new Promise(r => setTimeout(r, 0));
-  out.opened = calls.slice();
+  out.opened = cmds.filter(c => c.startsWith("github.pr.get "));
   // leaving hides them; a tagged session that isn't a review shows nothing
   go("other"); reply = {review_of: null};
   await update({name: "other", accepts_input: true, issue: {tag: "github"}});
@@ -1024,12 +1027,11 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
   console.log(JSON.stringify(out));""")
         self.assertEqual(r["plain"], [True, True, 0])
         self.assertEqual(r["busy"], [False, "#4", True, 1])
+        self.assertEqual(r["lookup"], ['github.review.get {"session":"review-widget-4"}'])   # the command, not the route
         self.assertEqual(r["idle"], [False, ["Post review", "Merge"]])
         self.assertEqual(len(r["opened"]), 2, r["opened"])
-        for path in r["opened"]:
-            self.assertIn("/api/x/github/pr?", path)
-            self.assertIn("number=4", path)
-            self.assertIn("session=review-widget-4", path)
+        for c in r["opened"]:   # the command, with the PR's number and the session
+            self.assertEqual(json.loads(c.split(" ", 1)[1]), {"number": "4", "session": "review-widget-4"})
         self.assertEqual(r["other"], [True, True])
 
     def test_lookup_races_and_failures(self):
@@ -1065,13 +1067,17 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
   await update(rv("review-f"));
   out.nextSessionAsked = !top().hidden && top().text === "#5";
   go("review-d"); await update(rv("review-d"));
-  calls.length = 0; top().click(); await tick();
-  out.prCalled = calls.some(c => c.startsWith("/api/x/github/pr?"));
-  out.cmds = [...new Set(cmds)].sort();
+  cmds.length = 0; top().click(); await tick();
+  out.prCalled = cmds.some(c => c.startsWith("github.pr.get "));
+  out.cmds = [...new Set(cmds.map(c => c.split(" ")[0]))].sort();
   // another machine's session: the route, never the command (commands don't reach other machines yet)
   cmds.length = 0; calls.length = 0;
   go("pc:review-g"); await update(rv("pc:review-g"));
   out.remote = [cmds.length, calls.some(c => c.startsWith("/api/x/github/review_of?") && c.includes("pc%3Areview-g"))];
+  // a daemon from before commands (the page reloaded first): its bare "not found" falls back to the route
+  oldDaemon = true; calls.length = 0; clock += 60000;
+  go("review-h"); await update(rv("review-h"));
+  out.oldDaemon = [!top().hidden, calls.some(c => c.startsWith("/api/x/github/review_of?") && c.includes("review-h"))];
   console.log(JSON.stringify(out));""")
         self.assertFalse(r["idleDuringLookup"])
         self.assertFalse(r["lateShown"])
@@ -1080,8 +1086,9 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
         self.assertTrue(r["retriedLater"])
         self.assertTrue(r["nextSessionAsked"])
         self.assertTrue(r["prCalled"])
-        self.assertEqual(r["cmds"], ["github.pr.get", "github.review.get"])   # this machine's sessions: the commands
+        self.assertEqual(r["cmds"], ["github.pr.get"])   # this machine's sessions: the commands
         self.assertEqual(r["remote"], [0, True])
+        self.assertEqual(r["oldDaemon"], [True, True])
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

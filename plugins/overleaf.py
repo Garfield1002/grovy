@@ -321,11 +321,11 @@ def setup(grovy):
             try:
                 return fn(call)
             finally:
-                grovy.invalidate(f"git:{call.args['session']}", f"doc:{call.args['session']}")
+                grovy.invalidate(f"git:{call.args['session']}", "doc")
         return run
 
     grovy.define("get", status, ol_args(), read=True, depends=["session:{session}", "git:{session}"],
-                 caller_independent=True,
+                 caller_independent=True, every=5,
                  doc="The repository's branch, upstream, ahead/behind (as of the last fetch), uncommitted files and "
                      "remote (and whether it is Overleaf).")
     grovy.define("pull", syncs(pull), ol_args(), user_only=True,

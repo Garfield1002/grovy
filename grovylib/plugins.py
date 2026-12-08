@@ -30,6 +30,8 @@ QUEUE_MAX = 1000
 SETUP_TIMEOUT = 10        # seconds for one plugin's setup(); past that it is skipped (and its thread left behind)
 ROUTE_TIMEOUT = 30        # seconds a route (or a `grovy x` command) may take before it gets 504
 ROUTES_RUNNING = 8        # routes/commands running at once (hung ones included); more get 503, so they can't use up the server
+USER_RESERVED = 2         # of those, kept for the user (the phone's routes and commands): sessions can't take them all
+OTHER_PER_CALLER = 3      # at most this many at once for one caller other than the user (a session, a watch, ...)
 ANSWER_MAX = 4 * 1024 * 1024
 DOWNLOADS_MAX = 4000      # file offers kept at once (grovy.download); the oldest are dropped past this
 BUILTIN_DIR = os.path.join(core.HERE, "plugins")
@@ -43,7 +45,7 @@ CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "pro
 # A route's (status, value) answer from a command function: the error code each status becomes.
 STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
 DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "handles", "depends", "caller_independent",
-               "columns", "positional", "files", "volatile"}
+               "columns", "positional", "files", "volatile", "every"}
 
 
 def log(msg):
@@ -179,7 +181,7 @@ class Api:
             return host.run_command(plugin, full, fn, call, returns)
 
         def add():
-            host.store.registry.define(full, run, args, owner=plugin, **meta)
+            host.store.registry.define(full, run, args, owner=f"plugin:{plugin}", **meta)
             verb = full.rsplit(".", 1)[1]
             if verb not in registry.VERBS and verb not in QUIET_VERBS:
                 host.warn(plugin, f"{full}: {verb!r} isn't one of grovy's verbs ({', '.join(registry.VERBS)})")
@@ -207,7 +209,8 @@ class Api:
         def complete_(prefix, call):
             return host.run_complete(plugin, complete, prefix, call)
         self._register("type", lambda: host.store.registry.type(full, schema, resolve_ if resolve else None,
-                                                                 complete_ if complete else None, doc))
+                                                                 complete_ if complete else None, doc,
+                                                                 owner=f"plugin:{plugin}"))
         return full
 
     def call(self, name, args=None, caller=None):
@@ -447,6 +450,8 @@ class Plugins:
         self.dropped = 0
         self.thread = None
         self.running = threading.BoundedSemaphore(ROUTES_RUNNING)
+        self.slot_lock = threading.Lock()
+        self.others, self.per_caller = 0, {}   # slots held by callers other than the user, in all and per caller
         self.reg_lock = threading.Lock()
         self.dl_lock = threading.Lock()
 
@@ -525,7 +530,7 @@ class Plugins:
         self.warnings.pop(name, None)
         reg = getattr(self.store, "registry", None)
         if reg is not None:
-            reg.remove_owner(name)
+            reg.remove_owner(f"plugin:{name}")   # its own namespace: never grovy's commands, whatever its name
         with self.dl_lock:   # download() bypasses reg_lock: its offers are dropped here
             self.downloads = {t: e for t, e in self.downloads.items() if e.get("plugin") != name}
 
@@ -550,8 +555,8 @@ class Plugins:
         cmds = {}
         for n in (reg.names() if reg else []):
             c = reg.get(n)
-            if c is not None and c.owner != "grovy":
-                cmds.setdefault(c.owner, []).append(n)
+            if c is not None and c.owner.startswith("plugin:"):
+                cmds.setdefault(c.owner[len("plugin:"):], []).append(n)
         return ([{"name": n, "state": "loaded", "commands": cmds.get(n, []), "warnings": list(self.warnings.get(n, []))}
                  for n in self.loaded] +
                 [{"name": n, "state": "failed", "error": why, "commands": [], "warnings": []}
@@ -579,12 +584,41 @@ class Plugins:
                 except BaseException as e:   # SystemExit included: the worker must outlive any plugin
                     log(f"plugin {name} ({event}): {type(e).__name__}: {e}")
 
-    def _bounded(self, plugin, label, fn, *args):
+    def _take(self, key):
+        """A slot for a run: key None is the user's (any free slot), else another caller's (not the USER_RESERVED
+        ones, and at most OTHER_PER_CALLER for that caller). An error message, or None once taken."""
+        with self.slot_lock:
+            if key is not None and (self.others >= ROUTES_RUNNING - USER_RESERVED
+                                    or self.per_caller.get(key, 0) >= OTHER_PER_CALLER):
+                return (f"too many plugin requests of this caller are still running (at most {OTHER_PER_CALLER}, and "
+                        f"{USER_RESERVED} are kept for the phone)")
+            if not self.running.acquire(blocking=False):
+                return f"too many plugin requests are still running (at most {ROUTES_RUNNING})"
+            if key is not None:
+                self.others += 1
+                self.per_caller[key] = self.per_caller.get(key, 0) + 1
+        return None
+
+    def _give(self, key):
+        with self.slot_lock:
+            self.running.release()
+            if key is not None:
+                self.others -= 1
+                n = self.per_caller.get(key, 1) - 1
+                if n:
+                    self.per_caller[key] = n
+                else:
+                    self.per_caller.pop(key, None)
+
+    def _bounded(self, plugin, label, fn, *args, caller=None):
         """Run fn(*args) on a thread of its own with the route deadline, in one of the ROUTES_RUNNING slots, so one
-        that never returns costs a thread, not one of the server's connection slots. Returns ("ok", its result),
-        ("exc", what it raised), or (503 | 504, why)."""
-        if not self.running.acquire(blocking=False):
-            return 503, f"too many plugin requests are still running (at most {ROUTES_RUNNING})"
+        that never returns costs a thread, not one of the server's connection slots. caller: who asks (None or the
+        user: the phone; anyone else gets the slots left after USER_RESERVED, OTHER_PER_CALLER at most). Returns
+        ("ok", its result), ("exc", what it raised), or (503 | 504, why)."""
+        key = None if caller is None or caller.is_user else json.dumps([caller.principal, caller.session])
+        why = self._take(key)
+        if why:
+            return 503, why
         out = {}
 
         def run():
@@ -593,13 +627,13 @@ class Plugins:
             except BaseException as e:   # SystemExit included: a plugin must never stop the daemon
                 out["exc"] = e
             finally:
-                self.running.release()
+                self._give(key)
 
         t = threading.Thread(target=run, name=f"grovy-{label}-{plugin}", daemon=True)
         try:
             t.start()
         except RuntimeError as e:   # no thread to run it: give the slot back
-            self.running.release()
+            self._give(key)
             return 503, f"can't run plugin {plugin} now: {e}"
         t.join(ROUTE_TIMEOUT)
         if t.is_alive():
@@ -645,7 +679,8 @@ class Plugins:
         if fn is None:
             have = ", ".join(sorted(self.commands)) or "none"
             return 404, {"error": f"no plugin command {plugin!r} (plugins offering one: {have})"}
-        kind, res = self._bounded(plugin, "cmd", fn, Cmd(args, session, cwd))
+        kind, res = self._bounded(plugin, "cmd", fn, Cmd(args, session, cwd),
+                                  caller=registry.Caller("session", session) if session else registry.Caller("local"))
         if kind == 504:
             log(f"plugin {plugin} (command): no answer after {ROUTE_TIMEOUT}s")
         if kind in (503, 504):
@@ -684,11 +719,11 @@ class Plugins:
         """A plugin's command (Api.define), called by the registry: fn(PluginCall) like a route (_bounded), never under
         Store's lock; its answer checked (_answer). Raises CmdError."""
         pc = PluginCall(call, time.monotonic() + ROUTE_TIMEOUT)
-        return _answer(plugin, name, self._called(plugin, name, *self._bounded(plugin, "call", fn, pc)), returns)
+        return _answer(plugin, name, self._called(plugin, name, *self._bounded(plugin, "call", fn, pc, caller=call.caller)), returns)
 
     def run_type(self, plugin, name, resolve, value, call):
         pc = PluginCall(call, time.monotonic() + ROUTE_TIMEOUT)
-        res = self._called(plugin, name, *self._bounded(plugin, "type", resolve, value, pc))
+        res = self._called(plugin, name, *self._bounded(plugin, "type", resolve, value, pc, caller=call.caller))
         try:
             json.dumps(res, allow_nan=False)
         except (TypeError, ValueError):
@@ -697,7 +732,7 @@ class Plugins:
 
     def run_complete(self, plugin, complete, prefix, call):
         pc = PluginCall(call, time.monotonic() + ROUTE_TIMEOUT)
-        kind, res = self._bounded(plugin, "complete", complete, prefix, pc)
+        kind, res = self._bounded(plugin, "complete", complete, prefix, pc, caller=call.caller)
         return [x for x in res if isinstance(x, str)] if kind == "ok" and isinstance(res, (list, tuple)) else []
 
     def download_entry(self, token):

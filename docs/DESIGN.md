@@ -382,7 +382,8 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     included) or overruns is skipped whole: nothing it registered stays, and `on`/`route` refuse calls once `setup` is
     over (`define` and `type` too). Two files that map to the same module name (`a-b.py`, `a_b.py`): the second is
     skipped.
-  * A route runs on its own thread with a 30s deadline (504). At most 8 run at once, hung ones included (503), so they
+  * A route runs on its own thread with a 30s deadline (504). At most 8 run at once (2 of them kept for the phone, 3 at
+    most for any other caller: see "Plugin commands"), hung ones included (503), so they
     can't use up the server's connections. An answer must be JSON (no NaN), at most 4 MB, with a status that can carry
     a body. A `command` runs the same way, sharing those 8 slots and the deadline; its answer is text (≤ 4 MB), and a
     non-zero status prints it on stderr with that exit code.
@@ -1681,8 +1682,9 @@ Plugins define commands and domain types through their `Api` (`grovylib/plugins.
 it), and grovy's built-in plugins offer their actions this way.
 
 * **`grovy.define(name, fn, args=, doc=, read=, depends=, caller_independent=, volatile=, destructive=, user_only=,
-  handles=, returns=, columns=, positional=, files=)`** (also a decorator) defines `PLUGIN.NAME` on `Store.registry`,
-  owned by the plugin: its name is put in front unless it is there already, so a plugin's names can't collide with
+  handles=, returns=, columns=, positional=, files=, every=)`** (also a decorator) defines `PLUGIN.NAME` on
+  `Store.registry`, owned by `plugin:NAME` (never grovy's own owner, so unloading a plugin, whatever its name, can't
+  remove a core command: `Registry.remove_owner` refuses anything but a `plugin:` owner): its name is put in front unless it is there already, so a plugin's names can't collide with
   another's or grovy's. A plugin named after one of grovy's nouns (`plugins.CORE_NOUNS`: `session`, `page`, ...) or
   starting with a digit can't define any (its load fails). A verb outside `registry.VERBS` loads, with a warning in the
   log and in `plugin.list` (`Plugins.warnings`); `plugins.QUIET_VERBS` (`pull push fetch merge`, what a remote does:
@@ -1691,7 +1693,11 @@ it), and grovy's built-in plugins offer their actions this way.
   watch machinery); other options as `registry.Command`. Only inside `setup()`; a bad schema or an unknown option fails
   the load.
 * **Running one.** `fn(call)` runs like a route (`Plugins._bounded`): a thread of its own, one of the 8 shared slots
-  (none free: `unavailable`), the 30 s deadline (`unavailable` after it), never under `Store.lock`. It gets a
+  (none free: `unavailable`), the 30 s deadline (`unavailable` after it), never under `Store.lock`. Two slots are kept
+  for the user (`USER_RESERVED`: the phone's routes and commands), and any other caller (a session, `local`, a
+  watch's recompute as `grovy`, a session's `grovy x`) holds at most 3 at once (`OTHER_PER_CALLER`), so sessions and
+  hung threads can't lock the phone out. A read may set `every` (seconds): a watch over it is recomputed at most that
+  often (the git reads: 5 s, since they depend on `session:S`, touched at every hook event; doc: 2 s). It gets a
   `PluginCall`: `args`, `caller`, `session` (the identified calling session), `cwd`, `deadline`, and `method` "CALL",
   `query` and `body` both the arguments, so **a route's function serves as a command's unchanged**: the built-in plugins
   define each command on the very function their older route runs, so the two can't drift apart. It returns a JSON
@@ -1727,9 +1733,30 @@ the daemon has no such command, e.g. a plugin of the user's own replacing the bu
 | git | `git.link.get` (which names are refs, commits, files), `git.file.get`, `git.graph.get`, `git.ahead.get`, `git.commit.get` (on `session:S`, `git:S`) | `git.fetch` | `git.push`, `git.pull` |
 | github | `github.inbox.get`, `github.pr.list`, `github.pr.get`, `github.pr.diff.get`, `github.review.get`, `github.link.get` (on `github`) | | `github.pr.merge` (destructive), `github.draft.set`, `github.draft.send` (post the review), `github.review.start`, `github.review.stop` (destructive) |
 | worktrees | `worktrees.list` (on `worktrees`) | `worktrees.new` | `worktrees.remove` (destructive) |
-| doc | `doc.list`, `doc.get` (on `doc:S`) | `doc.comment.new`, `doc.reply.new` | `doc.set`, `doc.comment.remove` (destructive) |
+| doc | `doc.list`, `doc.get` (on `doc`, `session:S`) | `doc.comment.new`, `doc.reply.new` | `doc.set`, `doc.comment.remove` (destructive) |
 | overleaf | `overleaf.get` (on `session:S`, `git:S`) | | `overleaf.pull`, `overleaf.push` |
 | share | | `share.new` (the `file` widget for a path) | |
+
+**What runs for whom.** The plugins learn who calls (a route is always the phone; a command's `call.caller`):
+* Only the user viewing a PR (`github.pr.get`, `github.inbox.get` from the phone) ends the review sessions of merged
+  or closed PRs (the lazy close, which deletes their worktrees): never a session or a watch's recompute.
+* `git.fetch` from anyone but the user never takes the Push/Pull lock (its own lock, and a repository at most every
+  60 s: `conflict` sooner), so a session fetching in a loop can't make your Push or Pull fail.
+* `worktrees.new` for anyone but the user runs git with `core.hooksPath=/dev/null` and refuses a repository whose
+  own config defines a filter: the repository's hooks and filters never run inside the daemon, outside Claude Code's
+  prompts. A name or base starting with `-` is refused, and every path and branch goes after `--`.
+* Reads stay fresh whoever writes: doc reads depend on `doc` (invalidated by every note or document write: route,
+  command or `grovy x doc note`) and `session:S`; github reads on `github` (invalidated whenever the plugin saves a
+  draft, review or preference).
+
+**From your own terminal** you are not the user: a command there is `local` (see "Who is calling"). So a `doc` note
+you add with `grovy doc comment new` is authored "claude", and every `user_only` plugin command (`git.push`/`pull`,
+`doc.set`, `doc.comment.remove`, `worktrees.remove`, `overleaf.pull`/`push`, `github.pr.merge`, `github.draft.*`,
+`github.review.start`/`stop`) is refused: those are on the phone only.
+
+**A page newer than its daemon** (the page and extensions reload at once; the daemon only when restarted): an
+extension falls back to the route when the command is unknown (`not_found` "no command ...") or the daemon answers a
+bare `not found` (one from before commands).
 
 What is `user_only` follows one rule: what publishes with the user's credentials, changes their working tree or their
 words, or posts as them ("Claude drafts, the user posts", see "GitHub") is the user's decision. A session runs as the
