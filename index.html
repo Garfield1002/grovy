@@ -800,10 +800,74 @@ function widget(src) {
   try { spec = JSON.parse(src); } catch (e) { throw new Error("not valid JSON (" + e.message + ")"); }
   return widgetNode(spec);
 }
+// The widget types' schemas (extensions/widgets.json and ~/.config/grovy/widgets/*.json, grovylib/widgets.py), put in
+// the page by grovyd.load_index(): a block is checked against its type's before the renderer sees it.
+const WIDGET_SCHEMAS = (() => { try { const m = document.querySelector('meta[name="grovy-widgets"]');
+  const s = m && JSON.parse(m.content); return s && typeof s === "object" ? s : {}; } catch (e) { return {}; } })();
+// grovylib/schema.py's validate() for what a page can check alone (widgets use no $ref or fn): the value with
+// defaults filled in (a copy), or an Error saying where and what was expected.
+function wcheck(s, v, path = "", depth = 0) {
+  const fail = m => { throw new Error((path ? path + ": " : "") + m); };
+  if (depth > 32) fail("nested too deeply");
+  if (s === true || !s || typeof s !== "object" || !Object.keys(s).length) return v;
+  const jt = x => x === null ? "null" : Array.isArray(x) ? "array" : typeof x === "number" ? (Number.isInteger(x) ? "integer" : "number")
+    : typeof x === "object" ? "object" : typeof x;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const show = x => JSON.stringify(x);
+  const join = k => path ? path + "." + k : String(k);
+  if (s.type != null) {
+    const want = [].concat(s.type), got = jt(v);
+    if (!(want.includes(got) || (got === "integer" && want.includes("number")))) fail(`expected ${want.join(" or ")}, got ${got}`);
+  }
+  if ("const" in s && !same(v, s.const)) fail("must be " + show(s.const));
+  if (s.enum && !s.enum.some(e => same(v, e))) fail("must be one of " + s.enum.filter(e => e !== null).map(show).join(", "));
+  if (typeof v === "string") {
+    if (v.length < (s.minLength || 0)) fail(`at least ${s.minLength} characters`);
+    if (s.maxLength != null && v.length > s.maxLength) fail(`at most ${s.maxLength} characters`);
+  }
+  if (typeof v === "number") {
+    if (s.minimum != null && v < s.minimum) fail("at least " + s.minimum);
+    if (s.maximum != null && v > s.maximum) fail("at most " + s.maximum);
+  }
+  if (s.oneOf) {
+    if (jt(v) !== "object" || typeof v.tag !== "string") fail("expected an object with a 'tag'");
+    const b = s.oneOf.find(b => b.properties.tag.const === v.tag);
+    if (!b) fail(`unknown tag ${show(v.tag)}: one of ` + s.oneOf.map(b => b.properties.tag.const).join(", "));
+    return wcheck(b, v, path, depth + 1);
+  }
+  if (Array.isArray(v)) {
+    if (v.length < (s.minItems || 0)) fail(s.minItems === 1 ? "can't be empty" : `at least ${s.minItems} items`);
+    if (s.maxItems != null && v.length > s.maxItems) fail(`at most ${s.maxItems} items`);
+    const pre = s.prefixItems || [];
+    if (v.length < pre.length) fail(`a tuple of ${pre.length}`);
+    return v.map((x, i) => { const sub = i < pre.length ? pre[i] : "items" in s ? s.items : !pre.length;
+      if (sub === false) throw new Error(`${path}[${i}]: a tuple of ${pre.length}`);
+      return wcheck(sub, x, `${path}[${i}]`, depth + 1); });
+  }
+  if (jt(v) === "object") {
+    const props = s.properties || {}, ap = "additionalProperties" in s ? s.additionalProperties : !Object.keys(props).length;
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      let sub = Object.prototype.hasOwnProperty.call(props, k) ? props[k] : null;
+      if (sub === null) {
+        if (ap === false) { const known = Object.keys(props).filter(p => p !== "type");
+          throw new Error(`${join(k)}: unknown field` + (known.length ? " (" + known.join(", ") + ")" : "")); }
+        sub = ap;
+      }
+      out[k] = wcheck(sub, x, join(k), depth + 1);
+    }
+    for (const k of s.required || []) if (!(k in out)) throw new Error(`${join(k)}: required`);
+    for (const [k, sub] of Object.entries(props))
+      if (!(k in out) && sub && typeof sub === "object" && "default" in sub) out[k] = JSON.parse(JSON.stringify(sub.default));
+    return out;
+  }
+  return v;
+}
 function widgetNode(spec, live) {   // live: a Live event's data (status, created, updated) for widgets a script shows
   wobj(spec, "widget");
   const make = WIDGETS[spec.type];
   if (!make) throw new Error(`unknown type ${JSON.stringify(spec.type)} (${Object.keys(WIDGETS).join(", ")})`);
+  if (Object.prototype.hasOwnProperty.call(WIDGET_SCHEMAS, spec.type)) spec = wcheck(WIDGET_SCHEMAS[spec.type], spec);   // else: its renderer checks
   return h("div", {class: "wg wg-" + spec.type + (tone(spec.tone) ? " " + spec.tone : "")},
     [make(spec, live)].flat(Infinity));
 }

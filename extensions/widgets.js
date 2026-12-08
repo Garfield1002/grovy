@@ -1,12 +1,15 @@
 // The built-in widgets: what draws the ```widget blocks Claude puts in its replies (chart, stats, progress, note,
-// image, log, checklist, choices, form, diagram), and the cards scripts show with `import grovy` (live widgets).
-// Claude learns these types from WIDGET_GUIDE in grovylib/claude.py: change both together.
+// image, log, checklist, choices, form, diagram, file), and the cards scripts show with `import grovy` (live widgets).
+// Each type is declared, with its JSON Schema, a one-line doc and an example, in extensions/widgets.json: that is what
+// Claude reads (`grovy help widget TYPE`) and what the page checks a block against before its renderer here sees it.
+// Change both together.
 //
 // A built-in extension: grovy loads every extensions/*.js before your ~/.config/grovy/custom.js, and they use only
-// window.grovy, exactly like your own code can. Each renderer gets the widget's JSON (untrusted: it comes from Claude)
-// and returns DOM built with h(), never HTML; bad input throws an Error with a readable message, which grovy shows in
-// place of the widget. To replace one type, call grovy.widget("chart", ...) in custom.js; to turn them all off,
-// grovy.disable("widgets").
+// window.grovy, exactly like your own code can. Each renderer gets the widget's JSON (untrusted: it comes from Claude),
+// already checked against its schema (types, required fields, list sizes, the allowed words), and returns DOM built
+// with h(), never HTML. What a schema can't say (a series as long as its labels, an edge naming a known node) it checks
+// itself, throwing an Error with a readable message, which grovy shows in place of the widget. To replace one type,
+// call grovy.widget("chart", ...) in custom.js; to turn them all off, grovy.disable("widgets").
 grovy.extension("widgets", grovy => {
   const {h, md} = grovy;
   // "pc:" while showing another machine's session (grovylib/peers.py): its images and files are served by that machine
@@ -73,13 +76,9 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
     for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
     return e;
   }
-  // checks: each throws a readable Error on bad input
+  // The spec's shape is checked by its schema (widgets.json); these only cut text to a length and read the live data.
   const wtext = (v, max = 400) => { if (v == null) return ""; if (typeof v === "object") throw new Error("expected text, got " + JSON.stringify(v).slice(0, 40)); return String(v).slice(0, max); };
-  const wnum = (v, what) => { const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v;
-    if (typeof n !== "number" || !isFinite(n)) throw new Error(what + " must be a number"); return n; };
-  const warr = (v, what, max) => { if (!Array.isArray(v) || !v.length) throw new Error(what + " must be a non-empty list");
-    if (v.length > max) throw new Error(what + `: at most ${max}`); return v; };
-  const wobj = (v, what) => { if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(what + " must be an object"); return v; };
+  const wnum = (v, what) => { if (typeof v !== "number" || !isFinite(v)) throw new Error(what + " must be a number"); return v; };
   const TONES = new Set(["ok", "warn", "bad"]);
   const tone = t => TONES.has(t) ? t : "";
   const fmt = n => Math.abs(n) >= 1e6 || (Math.abs(n) < 1e-3 && n) ? n.toPrecision(3) : String(+n.toFixed(Math.abs(n) < 10 ? 2 : Math.abs(n) < 1000 ? 1 : 0));
@@ -92,10 +91,9 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
 
   const WIDGETS = {
     chart(s) {
-      const labels = warr(s.labels, "labels", 60).map(l => wtext(l, 60));
-      const series = warr(s.series, "series", 6).map((x, i) => {
-        wobj(x, "series item");
-        const values = warr(x.values, "series values", 60).map(v => wnum(v, "values"));
+      const labels = s.labels.map(l => wtext(l, 60));
+      const series = s.series.map((x, i) => {
+        const values = x.values;
         if (values.length !== labels.length) throw new Error(`series ${i + 1} has ${values.length} values for ${labels.length} labels`);
         return {name: wtext(x.name, 60), values, c: "c" + (i % 6 + 1)};
       });
@@ -152,15 +150,15 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
     },
 
     stats(s) {
-      return [wtitle(s.title), h("div", {class: "tiles"}, warr(s.items, "items", 12).map(it => { wobj(it, "item");
+      return [wtitle(s.title), h("div", {class: "tiles"}, s.items.map(it => {
         return h("div", {class: "tile"}, h("div", {class: "tv " + tone(it.tone)}, wtext(it.value, 30)),
           h("div", {class: "tl"}, wtext(it.label, 60)), it.note ? h("div", {class: "wn"}, wtext(it.note, 120)) : null); }))];
     },
 
     progress(s, live) {
       let eta = null;
-      const items = warr(s.items, "items", 20).map(it => { wobj(it, "item");
-        const v = wnum(it.value, "value"), ind = it.indeterminate === true, max = it.max == null || ind ? 100 : wnum(it.max, "max");
+      const items = s.items.map(it => {
+        const v = it.value, ind = it.indeterminate === true, max = it.max == null || ind ? 100 : it.max;
         const pct = max > 0 ? Math.max(0, Math.min(100, v / max * 100)) : 0;
         if (eta === null && !ind && it.max != null && max > 0) eta = [v, max];
         const running = live && live.status === "running";
@@ -198,7 +196,7 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
         throw new Error("url must be what `grovy x share FILE` printed");
       const url = "/xfile/" + encodeURIComponent(peerOf()) + given.slice(7);   // served by the session's own machine
       const name = wtext(s.name, 120) || "file";
-      const meta = s.size == null ? "Download" : hsize(wnum(s.size, "size")) + " · Download";
+      const meta = s.size == null ? "Download" : hsize(s.size) + " · Download";
       const card = h("a", {class: "wfile", href: url, download: name, rel: "noopener"},
         h("span", {class: "wf-ic"}, "↓"),
         h("span", {class: "wf-b"}, h("div", {class: "wf-n"}, name), h("div", {class: "wn"}, meta)));
@@ -206,21 +204,20 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
     },
 
     log(s) {
-      const lines = Array.isArray(s.lines) ? s.lines : (() => { throw new Error("lines must be a list"); })();
-      if (lines.length > 200) throw new Error("lines: at most 200");
+      const lines = s.lines;
       return [wtitle(s.title), h("div", {class: "wlog"}, h("pre", {}, lines.map(l => wtext(l, 500)).join("\n") || "(no output yet)"))];
     },
 
     checklist(s) {
       const ICON = {done: "✓", todo: "○", running: "◐", failed: "✕", skipped: "–"};
-      return [wtitle(s.title), h("div", {class: "ck"}, warr(s.items, "items", 60).map(it => { wobj(it, "item");
+      return [wtitle(s.title), h("div", {class: "ck"}, s.items.map(it => {
         const st = ICON[it.status] ? it.status : "todo";
         return h("div", {class: "ci " + st}, h("span", {class: "ic"}, ICON[st]),
           h("div", {}, h("div", {}, wtext(it.label, 200)), it.note ? h("div", {class: "wn"}, wtext(it.note, 300)) : null)); }))];
     },
 
     choices(s) {
-      const opts = warr(s.options, "options", 12).map(o => { wobj(o, "option");
+      const opts = s.options.map(o => {
         const label = wtext(o.label, 120); if (!label) throw new Error("every option needs a label");
         return {label, desc: wtext(o.description, 300), msg: wtext(o.message, 4000) || label}; });
       const q = wtext(s.question, 400);
@@ -237,11 +234,12 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
 
     form(s) {
       const id = "wf" + (++widgetSeq);
-      const fields = warr(s.fields, "fields", 12).map((f, i) => { wobj(f, "field");
+      const fields = s.fields.map((f, i) => {
         const label = wtext(f.label || f.name, 100), kind = f.kind || "text", def = f.default;
         let el;
         if (kind === "select") {
-          const opts = warr(f.options, `options of "${label}"`, 30).map(o => wtext(o, 100));
+          if (!f.options) throw new Error(`select "${label}" needs its options`);
+          const opts = f.options.map(o => wtext(o, 100));
           el = h("select", {}, opts.map(o => h("option", {}, o))); if (def != null && opts.includes(String(def))) el.value = String(def);
         } else if (kind === "toggle") { el = h("input", {type: "checkbox"}); el.checked = !!def; }
         else if (kind === "textarea") { el = h("textarea", {rows: 3}); el.value = def == null ? "" : wtext(def, 4000); }
@@ -263,12 +261,11 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
     },
 
     diagram(s) {
-      const nodes = warr(s.nodes, "nodes", 40).map(n => { wobj(n, "node");
+      const nodes = s.nodes.map(n => {
         return {id: wtext(n.id, 60), label: wtext(n.label == null ? n.id : n.label, 80), tone: tone(n.tone)}; });
       const byId = new Map();
       for (const n of nodes) { if (!n.id) throw new Error("every node needs an id"); if (byId.has(n.id)) throw new Error(`duplicate node id "${n.id}"`); byId.set(n.id, n); }
-      const edges = (s.edges == null ? [] : Array.isArray(s.edges) ? s.edges : (() => { throw new Error("edges must be a list"); })())
-        .slice(0, 80).map(e => { wobj(e, "edge");
+      const edges = (s.edges || []).map(e => {
           const a = byId.get(wtext(e.from, 60)), b = byId.get(wtext(e.to, 60));
           if (!a || !b) throw new Error(`edge ${JSON.stringify(e.from)} -> ${JSON.stringify(e.to)} names an unknown node`);
           return {a, b, label: wtext(e.label, 40)}; });

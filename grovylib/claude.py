@@ -174,40 +174,76 @@ def session_pythonpath():
     return os.pathsep.join(have + ([core.HERE] if core.HERE not in have else []))
 
 
-WIDGET_GUIDE = """\
-grovy: the user may read your final message of each turn on a phone, which renders markdown, LaTeX math \
-($..$ inline, $$..$$ on lines of its own) and ```widget blocks (one JSON object each; grovy draws them, no HTML). The terminal shows the raw JSON, so state key facts in \
-text too. Use a widget only when it clearly beats text, usually at most one per reply.
-- chart: {"type":"chart","kind":"bar|line|pie","title":"..","labels":["a","b"],"series":[{"name":"..","values":[1,2]}],"unit":"ms"}
-- stats: {"type":"stats","title":"..","items":[{"label":"Tests","value":"88/88","note":"..","tone":"ok|warn|bad"}]}
-- progress: {"type":"progress","title":"..","items":[{"label":"..","value":3,"max":10}]}
-- checklist: {"type":"checklist","title":"..","items":[{"label":"..","status":"done|todo|running|failed|skipped","note":".."}]}
-- choices: {"type":"choices","question":"..","multi":false,"options":[{"label":"..","description":"..","message":"text to send if picked"}]}
-- form: {"type":"form","title":"..","submit":"..","fields":[{"name":"k","label":"..","kind":"text|textarea|number|select|toggle","options":[".."],"default":".."}]}
-- image: run `GROVY image FILE [--caption T]` (png/jpg/gif/webp, e.g. a plot or screenshot you made) and put the ```widget block it prints in your reply.
-- file: to share any file for the user to download (a report, csv, zip, log), run `GROVY x share FILE [--caption T]` and put the ```widget block it prints in your reply. The file isn't copied; grovy serves it from its path, so leave it in place.
-- diagram: {"type":"diagram","direction":"down|right","nodes":[{"id":"a","label":"..","tone":"ok|warn|bad"}],"edges":[{"from":"a","to":"b","label":".."}]}
-choices/form only prefill the user's message box; they review and send it. Limits: ~12 bars, 8 pie slices, 30 nodes.
-Only when the user asks for a page (they may say "local page": that means this), or the result is too big for \
-widgets, make one: a self-contained HTML file \
-(phone-first, light/dark; inline JS/CSS, pinned libraries from cdnjs/jsdelivr/unpkg, Google Fonts, data: images; \
-no fetch, storage or cookies, so embed the data; `grovy.send(text)` prefills the message box), then run \
-`GROVY page publish FILE --title T` as a command of its own (same file name updates it; `page ls`, `page rm NAME`). Mention it in your reply.
-Commands you run that take more than ~30s (training, builds, long test runs, batch jobs) can show live cards on the \
-phone as they go. Python: `import grovy` (on PYTHONPATH; does nothing outside grovy): `for x in grovy.track(xs, "T")`; \
-`p = grovy.progress("T", total=N)` then `p.set(n, note="..")` or `p.advance()`; `grovy.note("markdown")`; \
-`lg = grovy.log("T")` then `print(.., file=lg)`; `w = grovy.show(widget_dict)` then `w.update(d)`, `w.done()`. \
-Shell: `cmd | GROVY tail --title T`, `GROVY progress KEY N --max M [--done]`, `GROVY note TEXT`. Use these in \
-scripts you write to run, not in the user's code unless asked.
-Document review: if the user asks you to comment on, review or leave notes in a Markdown or LaTeX file (NAME.md or \
-NAME.tex), don't edit the file — they write it. Add each note with `GROVY x doc note NAME.tex --body "the note" \
-[--quote "the passage it is about, quoted as it reads, without Markdown/LaTeX punctuation it isn't shown with"]`; \
-grovy stores it beside the file in NAME.notes.json, where the user reads and replies to it (⋯ → Document notes). \
-Read NAME.notes.json (plain JSON) to see the user's own notes. (A `.tex` file is shown as its raw source, so quote \
-it verbatim; Markdown is rendered, so quote the rendered text.)"""
-
 GROVY_BIN = os.path.join(core.HERE, "grovy")
-WIDGET_GUIDE = WIDGET_GUIDE.replace("GROVY ", shlex.quote(GROVY_BIN) + " ")
+
+
+# ---------------------------------------------------------------- the SessionStart hint (docs/commands.md, "Surfaces")
+# A line or two, generated: the widget types (the registry, grovylib/widgets.py) and grovy's nouns (the commands the
+# daemon has, saved by it in $STATE/hint.json), each capped; names only, so a plugin can't add words of its own. The
+# rest is `grovy help` on demand (grovylib/helptopics.py, and each command's own doc). Built in the hook process from
+# files alone: no daemon round trip.
+HINT_WIDGETS_MAX = 12
+HINT_NOUNS_MAX = 8
+HINT_WIDGETS_FALLBACK = ("chart", "stats", "progress", "checklist", "choices", "form", "diagram", "image", "file")
+HINT_NOUNS_FALLBACK = ("session", "page", "stream", "rule")   # the daemon hasn't said yet
+HINT_NOUN_ORDER = ("session", "page", "doc", "git", "github", "share", "worktrees", "stream", "rule")
+HINT_NOUNS_HIDDEN = frozenset({"command", "plugin", "ask", "widget", "notification"})   # (widget: said already)
+NOUN_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+
+
+def hint_path():
+    return os.path.join(core.state_dir(), "hint.json")
+
+
+def save_hint_nouns(command_names):
+    """The daemon, once its commands are known (and plugins loaded): the nouns the hint names."""
+    nouns = sorted({n.split(".", 1)[0] for n in command_names if isinstance(n, str)})
+    try:
+        core.atomic_write_json(hint_path(), {"nouns": nouns})
+    except OSError as e:
+        print(f"grovyd: couldn't save {hint_path()}: {e}", file=sys.stderr)
+
+
+def hint_nouns():
+    """The nouns to name, in a fixed order (grovy's best known first), capped."""
+    data = core.read_json(hint_path(), {})
+    nouns = data.get("nouns") if isinstance(data, dict) else None
+    if not isinstance(nouns, list):
+        nouns = HINT_NOUNS_FALLBACK
+    ok = {n for n in nouns if isinstance(n, str) and NOUN_RE.fullmatch(n) and n not in HINT_NOUNS_HIDDEN}
+    rank = {n: i for i, n in enumerate(HINT_NOUN_ORDER)}
+    return sorted(ok, key=lambda n: (rank.get(n, len(rank)), n))
+
+
+def grovy_word():
+    """How a session runs grovy: `grovy` when that is on PATH and is this one, else its full path."""
+    import shutil
+    found = shutil.which("grovy")
+    try:
+        if found and os.path.realpath(found) == os.path.realpath(GROVY_BIN):
+            return "grovy"
+    except OSError:
+        pass
+    return shlex.quote(GROVY_BIN)
+
+
+def _capped(names, cap):
+    names = list(names)
+    return ", ".join(names[:cap]) + (", …" if len(names) > cap else "")
+
+
+def session_hint():
+    """What every session is told at SessionStart (with GROVY_WIDGETS=0: nothing)."""
+    try:
+        from . import widgets
+        types = widgets.names() or list(HINT_WIDGETS_FALLBACK)
+    except Exception:   # never cost the session its hint (or the hook its output)
+        types = list(HINT_WIDGETS_FALLBACK)
+    g = grovy_word()
+    where = "" if g == "grovy" else f" (run it as `{g}`)"
+    return (f"grovy: the user may read your replies on a phone, which renders Markdown, $LaTeX$ and ```widget blocks "
+            f"of JSON ({_capped(types, HINT_WIDGETS_MAX)}). The `grovy` command{where} and `import grovy` in Python "
+            f"control grovy ({_capped(hint_nouns(), HINT_NOUNS_MAX)}): `grovy help`, `grovy help widget TYPE`.")
 
 
 INSTRUCTIONS_MAX = 16 * 1024
@@ -226,10 +262,3 @@ def user_instructions():
         print(f"grovy hook: ignoring {path}: over {INSTRUCTIONS_MAX // 1024} KB", file=sys.stderr)
         return ""
     return text.strip()
-
-
-def widget_guide():
-    """Hooks inherit Claude's environment: a session started before PYTHONPATH was set needs the path spelled out."""
-    if core.HERE in os.environ.get("PYTHONPATH", "").split(os.pathsep):
-        return WIDGET_GUIDE
-    return WIDGET_GUIDE.replace("(on PYTHONPATH; ", f"(first `sys.path.insert(0, {core.HERE!r})`; ")

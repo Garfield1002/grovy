@@ -11,6 +11,7 @@ result on one line, and an error as `{"error": {...}}` on stdout too, so scripts
 Exit codes: 0, or the error's (invalid 2, not_found 3, denied 4, conflict 5, unavailable 6, failed 1).
 """
 import json
+import os
 import sys
 
 from . import tui
@@ -31,7 +32,7 @@ def _fail(e, as_json):
 BOOL_WORDS = {"true": True, "yes": True, "1": True, "on": True, "false": False, "no": False, "0": False, "off": False}
 # Nouns grovy itself defines: with grovyd down, `grovy session list` says so; any other unknown word gets argparse's
 # own "invalid choice" (a typo like `grovy kil t1` must not read as "grovyd is down").
-CORE_NOUNS = {"session", "page", "command", "stream", "rule", "notification"}
+CORE_NOUNS = {"session", "page", "command", "stream", "rule", "notification", "widget"}
 
 
 def _prop(props, k):
@@ -238,9 +239,111 @@ def _usage(d):
     return " ".join(words)
 
 
-def cmd_help(a):
-    """`grovy help` (every command, by noun), `grovy help NOUN`, `grovy help NOUN.VERB` (or NOUN VERB)."""
+def _label(s):
+    """A field's type for a person: type_label without the null an optional field allows."""
     from .schema import type_label
+    if isinstance(s, dict) and isinstance(s.get("type"), list) and "null" in s["type"] and len(s["type"]) > 1:
+        s = dict(s, type=[t for t in s["type"] if t != "null"] if len(s["type"]) > 2 else
+                 next(t for t in s["type"] if t != "null"))
+    if isinstance(s, dict) and isinstance(s.get("enum"), list) and None in s["enum"]:
+        s = dict(s, enum=[e for e in s["enum"] if e is not None])
+    if isinstance(s, dict) and s.get("type") == "array" and isinstance(s.get("items"), dict):
+        return "list of " + _label(s["items"])
+    return type_label(s)
+
+
+def _fields(s, prefix="", out=None):
+    """(path, what, doc) lines for an object schema's fields, nested objects and lists of them included."""
+    out = [] if out is None else out
+    props = (s or {}).get("properties") or {}
+    req = set((s or {}).get("required") or [])
+    for k, sub in props.items():
+        if not prefix and k == "type":
+            continue
+        sub = sub if isinstance(sub, dict) else {}
+        bits = [_label(sub)]
+        if k in req:
+            bits.append("required")
+        lo, hi = sub.get("minItems"), sub.get("maxItems")
+        if hi is not None:
+            bits.append(f"{lo or 0}-{hi} items")
+        elif lo:
+            bits.append(f"at least {lo}")
+        if "default" in sub:
+            bits.append(f"default {json.dumps(sub['default'])}")
+        out.append((prefix + k, ", ".join(bits), sub.get("description", "")))
+        inner = sub.get("items") if sub.get("type") == "array" else sub
+        if isinstance(inner, dict) and inner.get("properties"):
+            _fields(inner, prefix + k + ("[]." if inner is not sub else "."), out)
+    return out
+
+
+def _widgets_data(name=None):
+    """widget.list / widget.get from grovyd, else read from the files here (the same ones, on this machine)."""
+    try:
+        return call("widget.get", name=name, timeout=5.0) if name else call("widget.list", timeout=5.0)
+    except CommandError as e:
+        if e.code != "unavailable":
+            raise
+    from . import widgets
+    got = widgets.load()
+    if name:
+        w = got["widgets"].get(name)
+        if w is None:
+            raise CommandError("not_found", f"no widget type {name!r}: " + ", ".join(got["widgets"]))
+        return w
+    return [{"name": n, "doc": w["doc"]} for n, w in got["widgets"].items()] + [
+        {"name": os.path.basename(e["file"]), "doc": "not loaded: " + e["error"], "error": e["error"]}
+        for e in got["errors"]]
+
+
+def widget_help(rest, as_json=False):
+    """`grovy help widget` (the types) and `grovy help widget TYPE` (its fields, schema and an example)."""
+    from . import helptopics
+    try:
+        if rest:
+            w = _widgets_data(rest[0])
+            if as_json:
+                print(json.dumps(w, ensure_ascii=False))
+                return 0
+            print(f"{w['name']}: {w['doc']}")
+            rows = _fields(w["schema"])
+            if rows:
+                print()
+                width = min(24, max(len(r[0]) for r in rows))
+                for path, what, doc in rows:
+                    print(f"  {path:<{width}} {what}" + (f"  {doc}" if doc else ""))
+            print()
+            print("```widget\n" + json.dumps(w["example"], ensure_ascii=False) + "\n```")
+            print()
+            print(f"The JSON Schema: grovy help widget {w['name']} --json (or grovy widget get {w['name']}).")
+            return 0
+        got = _widgets_data()
+    except CommandError as e:
+        return _fail(e, as_json)
+    if as_json:
+        print(json.dumps(got, ensure_ascii=False))
+        return 0
+    print(helptopics.widget_intro())
+    for w in got:
+        print(f"  {w['name']:<10} {w['doc']}")
+    print()
+    print("grovy help widget TYPE: its fields and an example. Your own types: ~/.config/grovy/widgets/*.json.")
+    return 0
+
+
+def cmd_help(a):
+    """`grovy help` (every command, by noun), `grovy help NOUN`, `grovy help NOUN.VERB` (or NOUN VERB), and the
+    topics (grovylib/helptopics.py): `grovy help widget [TYPE]`, `grovy help live`, ..."""
+    from . import helptopics
+    from .schema import type_label
+    what = list(a.what or [])
+    as_json = getattr(a, "json", False)
+    if what and what[0] == "widget" and not (len(what) > 1 and what[1] in ("list", "get")):
+        return widget_help(what[1:], as_json)
+    topic = helptopics.text(what[0]) if len(what) == 1 and not as_json else None
+    if topic:
+        print(topic)
     target = ".".join(a.what) if a.what else None
     try:
         if target and "." in target:
@@ -273,13 +376,22 @@ def cmd_help(a):
             return 0
         got = call("command.list", noun=target, timeout=5.0) if target else call("command.list", timeout=5.0)
     except CommandError as e:
-        return _fail(e, False)
+        if topic:
+            return 0
+        code = _fail(e, False)
+        if not target:   # the topics don't need grovyd
+            print(helptopics.footer(), file=sys.stderr)
+        return code
     if getattr(a, "json", False):
         print(json.dumps(got, ensure_ascii=False))
         return 0
     if not got:
+        if topic:
+            return 0
         print(f"no commands on {target!r}" if target else "no commands")
         return 3 if target else 0
+    if topic:
+        print("Commands:")
     nouns = {}
     for c in got:
         nouns.setdefault(c["name"].rsplit(".", 1)[0], []).append(c)
@@ -289,6 +401,8 @@ def cmd_help(a):
             print(f"  {c['name'].rsplit('.', 1)[1]:<10} {c['doc']}")
     print()
     print("grovy NOUN VERB [args] runs one (grovy session list); grovy help NOUN.VERB for its arguments; --json for data.")
+    if not target:
+        print(helptopics.footer())
     return 0
 
 
