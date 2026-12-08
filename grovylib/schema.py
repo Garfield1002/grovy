@@ -16,6 +16,9 @@ bug at start-up, not a silently ignored constraint).
     oneOf            the one union form: a TAGGED union, each branch an object whose `tag` property is a const
     $ref             only to a named domain type, "grovy:session" or "PLUGIN:NAME" (see registry.DomainType), alone
                      (with documentation and a default at most): the domain type has its own schema
+    fn               a function: {"fn": {"input": SCHEMA, "env": SCHEMA}} (both optional), alone like $ref. The value is
+                     twig source (a string) or core (an array), compiled and checked against `input` at the boundary
+                     (grovylib/fns.py); the command gets the core
 
 A const, default or enum value that could never validate against its own schema is refused too.
 
@@ -25,7 +28,7 @@ import json
 
 KEYWORDS = {"type", "enum", "const", "properties", "required", "additionalProperties", "items", "prefixItems",
             "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "default", "description",
-            "title", "examples", "oneOf", "$ref"}
+            "title", "examples", "oneOf", "$ref", "fn"}
 TYPES = {"string", "integer", "number", "boolean", "array", "object", "null"}
 TAG = "tag"
 MAX_DEPTH = 32   # values nested deeper than this are refused (a stack, not a recursion bomb)
@@ -97,6 +100,17 @@ def check_schema(s, path="schema", refs=None):
                              + ", ".join(sorted(mixed)))
         if refs is not None:
             refs.add(s["$ref"])
+    if "fn" in s:
+        f = s["fn"]
+        if not isinstance(f, dict) or set(f) - {"input", "env"}:
+            raise ValueError(f"{path}.fn: an object with input and env schemas (both optional)")
+        mixed = set(s) - {"fn", "description", "title", "examples"}
+        if mixed:
+            raise ValueError(f"{path}: fn stands alone (a function is source text or core), not with "
+                             + ", ".join(sorted(mixed)))
+        for k in ("input", "env"):
+            if k in f:
+                check_schema(f[k], f"{path}.fn.{k}", refs)
     if "enum" in s and (not isinstance(s["enum"], list) or not s["enum"]):
         raise ValueError(f"{path}.enum: a non-empty list")
     for k in ("minItems", "maxItems", "minLength", "maxLength"):
@@ -153,6 +167,9 @@ def validate(s, v, path="", resolve=None, _depth=0):
         raise SchemaError(path, "nested too deeply")
     if s is True or s == {}:
         return v
+    if "fn" in s:   # a function: compiled and checked here, at the boundary (grovylib/fns.py)
+        from . import fns
+        return fns.compile_fn(v, s["fn"].get("input"), s["fn"].get("env"), path or "fn")
     if "$ref" in s:
         if resolve is None:
             if not isinstance(v, str):
@@ -243,6 +260,8 @@ def type_label(s):
         return "any"
     if "$ref" in s:
         return s["$ref"].split(":", 1)[1] if s["$ref"].startswith("grovy:") else s["$ref"]
+    if "fn" in s:
+        return "function (twig)"
     if "enum" in s:
         return " | ".join(json.dumps(e) for e in s["enum"])
     if "oneOf" in s:

@@ -375,6 +375,8 @@ class Registry:
             data = {"path": e.path, "args": cmd.args}
             if e.schema is not None:
                 data["expected"] = e.schema
+            if getattr(e, "errors", None):   # a function argument's parse/type errors, with line and column (fns.py)
+                data["errors"] = e.errors
             raise CmdError("invalid", f"{name}: {e}", data)
         return c, resources
 

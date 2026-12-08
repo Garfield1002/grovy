@@ -7,7 +7,7 @@ asks (`ask.list`, `ask.answer`): user_only, so only you answer them.
 import difflib
 import os
 
-from . import core, objects, registry
+from . import core, fns, objects, registry, states
 from .registry import CmdError, unwrap
 
 SESSION = {"$ref": "grovy:session"}
@@ -99,9 +99,44 @@ def public_page(p):
     return p
 
 
+# What `where` / `sort_by` get (twig at the boundary, grovylib/fns.py): one item of the list. A session's summary
+# has more fields than these (open: a field it lacks is an error when the function runs); a page's is exact.
+SESSION_ITEM = {"type": "object", "additionalProperties": True, "properties": {
+    "name": {"type": "string"}, "state": {"enum": sorted(states.STATE_RANK)}, "cwd": {"type": ["string", "null"]},
+    "activity": {"type": ["string", "null"]}, "last_event": {"type": ["number", "null"]},
+    "last_error": {"type": ["string", "null"]}, "background": {"type": "integer"},
+    "pending_permissions": {"type": "integer"}, "queued_prompts": {"type": "integer"},
+    "accepts_input": {"type": "boolean"}, "goal": True, "tasks": {"type": "array"}, "repo": True, "issue": True,
+    "meta": {"type": ["object", "null"], "properties": {
+        "model": {"type": ["string", "null"]}, "effort": {"type": ["string", "null"]}, "fast": {"type": "boolean"},
+        "context": {"type": ["integer", "null"]}}}}}
+PAGE_ITEM = {"type": "object", "additionalProperties": False, "properties": {
+    "id": {"type": "string"}, "session": {"type": "string"}, "name": {"type": "string"},
+    "title": {"type": "string"}, "version": {"type": "integer"}, "updated": {"type": "number"},
+    "size": {"type": "integer"}, "shared": {"type": "boolean"}, "at": {"type": "string"}}}
+
+
+def _where_args(item, what):
+    return {"where": fns.fn_schema(item, doc=f"only the {what} for which this twig gives true, e.g. "
+                                            + ("'_.state == \"idle\"'" if what == "sessions" else "'_.session == \"t1\"'")),
+            "sort_by": fns.fn_schema(item, doc="order by this twig's value (all numbers or all strings), e.g. "
+                                               "'-_.updated'")}
+
+
+def _filtered(call, items, label):
+    """The command's list, through its `where` and `sort_by` (evaluated here: never under Store.lock)."""
+    a = call.args
+    if a.get("where") is None and a.get("sort_by") is None:
+        return items
+    try:
+        return fns.apply_list(items, a.get("where"), a.get("sort_by"), label)
+    except ValueError as e:
+        raise CmdError("invalid", f"{call.name}: {e}")
+
+
 # ------------------------------------------------------------------ commands
 def session_list(call):
-    return call.store.list_sessions()
+    return _filtered(call, call.store.list_sessions(), lambda s: s.get("name"))
 
 
 def session_get(call):
@@ -134,8 +169,9 @@ def session_rename(call):
 def page_list(call):
     st = call.store
     with st.lock:   # each page's `at` read in the same critical section as the page itself
-        return [dict(public_page(p), at=st.objects.version_of("page:" + p["id"]))
-                for p in st.list_pages(call.args.get("session"))]
+        out = [dict(public_page(p), at=st.objects.version_of("page:" + p["id"]))
+               for p in st.list_pages(call.args.get("session"))]
+    return _filtered(call, out, lambda p: f"{p.get('session')}/{p.get('name')}")
 
 
 def page_get(call):
@@ -245,7 +281,8 @@ def build(reg):
         "type": "object", "required": list(req),
         "properties": {"session": dict(SESSION, description="the session"), **(extra or {})}}
 
-    reg.define("session.list", session_list, read=True, columns=["name", "state", "cwd"],
+    reg.define("session.list", session_list, {"type": "object", "properties": _where_args(SESSION_ITEM, "sessions")},
+               read=True, columns=["name", "state", "cwd"],
                depends=["session"], caller_independent=True,
                doc="This machine's sessions: name, state, folder, and what the phone shows for each.")
     reg.define("session.get", session_get, one(), read=True, depends=["session:{session}"], volatile=["now"],
@@ -259,7 +296,7 @@ def build(reg):
                one({"name": {"type": "string", "maxLength": 64, "description": "the new name"}}, ("session", "name")),
                doc="Rename a session (live or stopped); everything grovy keeps for it follows.")
     reg.define("page.list", page_list, {"type": "object", "properties": {
-                   "session": dict(SESSION, description="only this session's pages")}},
+                   "session": dict(SESSION, description="only this session's pages"), **_where_args(PAGE_ITEM, "pages")}},
                read=True, columns=["id", "session", "name", "title", "version"], depends=["page"],
                caller_independent=True,
                doc="Pages Claude published, newest first.")
