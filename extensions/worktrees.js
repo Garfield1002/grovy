@@ -15,7 +15,13 @@ grovy.extension("worktrees", grovy => {
     const s = Math.max(0, Date.now() / 1000 - t);
     return s < 90 ? "now" : s < 5400 ? Math.round(s / 60) + "m" : s < 129600 ? Math.round(s / 3600) + "h" : Math.round(s / 86400) + "d";
   };
-  const api = (route, body) => grovy.api("/api/x/worktrees/" + route, body);
+  // the command (worktrees.list, .new, .remove); the older route when the daemon has no such command (a worktrees.py
+  // of your own). A GET route takes its arguments in the query string.
+  const api = async (cmd, route, args, post) => {
+    try { return await grovy.call(cmd, args); }
+    catch (e) { if (!(e.code === "not_found" && /^no command/.test(e.message))) throw e; }
+    return grovy.api("/api/x/worktrees/" + (post ? route : route + "?" + new URLSearchParams(args)), post ? args : undefined);
+  };
   // sessions running in a place: for the main checkout by the session's repo (a worktree nested in it isn't "in main"),
   // for a worktree by folder
   const live = (all, path, main) => all.filter(s => s.state !== "exited" && s.cwd && !s.machine &&
@@ -33,7 +39,7 @@ grovy.extension("worktrees", grovy => {
 
   // ---- ＋ New session: where in the repository?
   async function load(folder) {
-    const [info, sessions] = await Promise.all([api("list?path=" + encodeURIComponent(folder.path)), grovy.api("/api/sessions")]);
+    const [info, sessions] = await Promise.all([api("worktrees.list", "list", {path: folder.path}), grovy.api("/api/sessions")]);
     return {info, all: sessions.sessions};
   }
   grovy.newSessionStep(async (folder, ctx) => {
@@ -92,7 +98,7 @@ grovy.extension("worktrees", grovy => {
     go.onclick = async () => {
       go.disabled = true; note.className = "note"; note.textContent = "Making the worktree…";
       try {
-        const r = await api("create", {path: info.repo, name: name.value, base: exists() ? undefined : baseSel.value});
+        const r = await api("worktrees.new", "create", {path: info.repo, name: name.value, base: exists() ? undefined : baseSel.value}, true);
         if (r.problems.length) grovy.say(`${r.copied} file${r.copied === 1 ? "" : "s"} copied from .worktreeinclude; not copied: ${r.problems.join("; ")}`);
         ctx.done(r.path);
       } catch (e) { note.className = "errline"; note.textContent = e.message; check(); }
@@ -115,7 +121,7 @@ grovy.extension("worktrees", grovy => {
 
   async function confirmRemoval(folder, w, ctx) {
     let c;
-    try { c = await api("remove", {path: w.path, check: true}); } catch (e) { return grovy.say(e.message); }
+    try { c = await api("worktrees.remove", "remove", {path: w.path, check: true}, true); } catch (e) { return grovy.say(e.message); }
     const lost = [];
     const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
     const k = c.risks;
@@ -136,14 +142,14 @@ grovy.extension("worktrees", grovy => {
       go.disabled = true; note.className = "note"; note.textContent = "Removing…";
       try {
         if (c.sessions.length) {   // look again before stopping anything: a refused removal must not cost the sessions
-          const again = await api("remove", {path: w.path, check: true});
+          const again = await api("worktrees.remove", "remove", {path: w.path, check: true}, true);
           if (again.seen !== c.seen || JSON.stringify(again.risks) !== JSON.stringify(c.risks)) {
             go.disabled = false; note.className = "errline"; note.textContent = "What would be lost has changed: look again.";
             return;
           }
         }
         for (const s of c.sessions) await grovy.api(`/api/sessions/${encodeURIComponent(s)}/kill`, {});
-        const r = await api("remove", {path: w.path, confirm: c.risks, seen: c.seen, delete_branch: canDelete && tick.checked});
+        const r = await api("worktrees.remove", "remove", {path: w.path, confirm: c.risks, seen: c.seen, delete_branch: canDelete && tick.checked}, true);
         grovy.say(`Removed ${w.name}.` + (canDelete && tick.checked && r.branch_kept ? ` The branch ${r.branch} was kept: ${r.branch_kept}` : ""));
         reshow(folder, ctx);
       } catch (e) { go.disabled = false; note.className = "errline"; note.textContent = e.message; }

@@ -306,3 +306,31 @@ def setup(grovy):
             st = status_of(cwd)
         steps.append(pout or ("Pushed." if pcode == 0 else "git push failed"))
         return {"ok": pcode == 0, "output": "\n".join(steps), "status": st}
+
+    # ---- The same, as commands (docs/commands.md): `grovy overleaf get t1`, grovy.call("overleaf.pull", {session}).
+    # Each runs the route's own function (a command's call has .query and .body = its arguments). Pull and push change
+    # your working tree or publish it, with your credentials: yours alone, as with the git plugin. They invalidate
+    # "git:SESSION" (the git plugin's reads, and this status, depend on it).
+    def ol_args(props=None):
+        return {"type": "object", "required": ["session"], "properties": dict(
+            {"session": {"$ref": "grovy:session", "description": "the session whose folder is the repository"}},
+            **(props or {}))}
+
+    def syncs(fn):
+        def run(call):
+            try:
+                return fn(call)
+            finally:
+                grovy.invalidate(f"git:{call.args['session']}", f"doc:{call.args['session']}")
+        return run
+
+    grovy.define("get", status, ol_args(), read=True, depends=["session:{session}", "git:{session}"],
+                 caller_independent=True,
+                 doc="The repository's branch, upstream, ahead/behind (as of the last fetch), uncommitted files and "
+                     "remote (and whether it is Overleaf).")
+    grovy.define("pull", syncs(pull), ol_args(), user_only=True,
+                 doc="git pull --ff-only: fetch and fast-forward (never a merge commit). Yours alone.")
+    grovy.define("push", syncs(push), ol_args({"message": {"type": "string", "maxLength": 2000,
+                                                          "description": "the commit message (default: a dated one)"}}),
+                 user_only=True,
+                 doc="Stage everything, commit it (if anything changed), then git push. Yours alone.")

@@ -53,13 +53,27 @@ grovy.extension("overleaf", grovy => {
 .ol-file .cnt { flex:none; font-size:11.5px; color:var(--acc); }`);
 
   let pluginOff = 0;   // the plugin said it isn't there: wait a minute before asking again (it may be loading)
-  async function call(path, body) {
+  // cmd: the command (grovy.call) doing what the route does, used for a session on this machine (commands don't
+  // reach other machines yet); the route when it is on another, or the daemon has no such command.
+  async function viaCmd(cmd, args) {
+    if (!cmd || String(args.session || "").includes(":")) return null;
+    const {_, ...rest} = args;   // the route's cache-buster: a command is a POST, never cached
+    try { return {r: await grovy.call(cmd, rest)}; }
+    catch (e) { if (!(e.code === "not_found" && /^no command/.test(e.message))) throw e; return null; }
+  }
+  async function call(path, body, cmd) {
+    const got = body && await viaCmd(cmd, body);
+    if (got) { pluginOff = 0; return got.r; }
     try { const r = await grovy.api("/api/x/overleaf/" + path, body); pluginOff = 0; return r; }
     catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
   }
   // status is a GET route: its args go in the query string. A body would make grovy.api send a POST, which 404s (the
   // same bug the doc extension had); pull/push are POST and keep using call() with a body.
-  const get = (path, args) => call(path + "?" + new URLSearchParams(args));
+  const get = async (path, args, cmd) => {
+    const got = await viaCmd(cmd, args);
+    if (got) { pluginOff = 0; return got.r; }
+    return call(path + "?" + new URLSearchParams(args));
+  };
 
   const note = (msg, cls = "ol-dim") => h("p", {class: cls}, msg);
   let session = null, st = null, lastOut = null, files = [];   // lastOut: {text, bad} from the last pull/push; files: .tex list
@@ -71,7 +85,8 @@ grovy.extension("overleaf", grovy => {
     // The .tex files come from the doc plugin's listing (it already walks the folder and counts notes). Best-effort:
     // if the doc plugin isn't there, just show none.
     try {
-      const r = await grovy.api("/api/x/doc/list?" + new URLSearchParams({session, _: Date.now()}));
+      const got = await viaCmd("doc.list", {session});
+      const r = got ? got.r : await grovy.api("/api/x/doc/list?" + new URLSearchParams({session, _: Date.now()}));
       files = (r.files || []).filter(f => isTex(f.path));
     } catch (e) { files = []; }
   }
@@ -127,7 +142,7 @@ grovy.extension("overleaf", grovy => {
     lastOut = null;
     render({working: kind === "pull" ? "Pulling from Overleaf…" : "Pushing to Overleaf…"});
     let r;
-    try { r = await call(kind, body); }
+    try { r = await call(kind, body, "overleaf." + kind); }
     catch (e) { lastOut = {text: e.message, bad: true}; inflight = false; return render({}); }
     inflight = false;
     if (r.status) st = r.status;
@@ -171,7 +186,7 @@ grovy.extension("overleaf", grovy => {
     if (Date.now() < pluginOff) return grovy.sheet(h("h2", {}, "Overleaf"), note("The Overleaf plugin isn't available."));
     grovy.sheet(h("h2", {}, "Overleaf"), note("Loading…"));
     let r;
-    try { r = await get("status", {session: s, _: Date.now()}); }
+    try { r = await get("status", {session: s, _: Date.now()}, "overleaf.get"); }
     catch (e) { return grovy.sheet(h("h2", {}, "Overleaf"), note(/not found/i.test(e.message) ? "The Overleaf plugin isn't loaded." : e.message, "ol-warn")); }
     if (r.repo === null) return grovy.sheet(h("h2", {}, "Overleaf"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
     if (r.repo === false) return grovy.sheet(h("h2", {}, "Overleaf"),

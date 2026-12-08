@@ -374,5 +374,104 @@ class TestGitCommands(BuiltinCase):
             self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), theirs)
 
 
+class TestDocCommands(BuiltinCase):
+    def test_notes_by_who_calls(self):
+        with open(os.path.join(self.repo, "plan.md"), "w") as f:
+            f.write("# Plan\n\nShip it.\n")
+        self.assertEqual(self.host.warnings.get("doc"), None)
+        files = self.same("doc.list", "doc", "GET", "list", {"session": "a"})["files"]
+        self.assertEqual([x["path"] for x in files], ["plan.md"])
+        d = self.same("doc.get", "doc", "GET", "read", {"session": "a", "path": "plan.md"})
+        self.assertFalse(d["editable"])
+        mine = self.call("doc.comment.new", {"session": "a", "path": "plan.md", "quote": "Ship it.", "body": "When?"})
+        self.assertEqual(mine["comment"]["author"], "you")
+        theirs = self.call("doc.comment.new", {"session": "self", "path": "plan.md", "body": "Friday."}, S)
+        self.assertEqual(theirs["comment"]["author"], "claude")
+        r = self.call("doc.reply.new", {"session": "a", "path": "plan.md", "id": mine["comment"]["id"], "body": "ok"}, S)
+        self.assertEqual(r["comment"]["replies"][-1]["author"], "claude")
+        # clearing a note, and overwriting the document, are yours alone
+        e = self.err("doc.comment.remove", {"session": "a", "path": "plan.md", "id": mine["comment"]["id"]}, S)
+        self.assertEqual(e.code, "denied")
+        self.call("doc.comment.remove", {"session": "a", "path": "plan.md", "id": mine["comment"]["id"]})
+        self.assertEqual(len(self.call("doc.get", {"session": "a", "path": "plan.md"})["comments"]), 1)
+        self.assertEqual(self.err("doc.get", {"session": "a", "path": "../x.md"}).code, "invalid")
+
+    def test_set_a_tex_document(self):
+        with open(os.path.join(self.repo, "main.tex"), "w") as f:
+            f.write("\\section{A}\n")
+        d = self.call("doc.get", {"session": "a", "path": "main.tex"})
+        self.assertTrue(d["editable"])
+        args = {"session": "a", "path": "main.tex", "text": "\\section{B}\n", "base_sha": d["sha"]}
+        self.assertEqual(self.err("doc.set", args, S).code, "denied")
+        self.call("doc.set", args)
+        e = self.err("doc.set", args)   # the file changed since that sha
+        self.assertEqual(e.code, "conflict")
+        self.assertIn("changed on disk", e.message)
+
+
+@unittest.skipUnless(shutil.which("git"), "git not installed")
+class TestOverleafCommands(BuiltinCase):
+    def test_status_pull_push(self):
+        bare = tempfile.mkdtemp(dir=TMP)
+        git("init", "-q", "--bare", "-b", "main", cwd=bare)
+        git("remote", "add", "origin", bare, cwd=self.repo)
+        git("push", "-q", "-u", "origin", "main", cwd=self.repo)
+        git("config", "user.name", "T", cwd=self.repo)
+        git("config", "user.email", "t@x", cwd=self.repo)
+        st = self.same("overleaf.get", "overleaf", "GET", "status", {"session": "a"})
+        self.assertEqual((st["branch"], st["upstream"]), ("main", "origin/main"))
+        for name in ("overleaf.pull", "overleaf.push"):
+            self.assertEqual(self.err(name, {"session": "a"}, S).code, "denied", name)
+        with open(os.path.join(self.repo, "a.txt"), "a") as f:
+            f.write("three\n")
+        r = self.call("overleaf.push", {"session": "a", "message": "Edit"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(git("log", "-1", "--format=%s", "main", cwd=bare), "Edit")
+        self.assertTrue(self.call("overleaf.pull", {"session": "a"})["ok"])
+
+
+class TestShareCommand(BuiltinCase):
+    def test_share_new(self):
+        p = os.path.join(self.repo, "report.csv")
+        with open(p, "w") as f:
+            f.write("a,b\n")
+        spec = self.call("share.new", {"path": "report.csv", "caption": "here"},
+                         registry.Caller("session", "a", cwd=self.repo))
+        self.assertEqual((spec["type"], spec["name"], spec["size"], spec["caption"]), ("file", "report.csv", 4, "here"))
+        entry = self.host.download_entry(spec["url"].rsplit("/", 1)[1])
+        self.assertEqual((entry["path"], entry["session"]), (os.path.realpath(p), "a"))
+        self.assertEqual(self.err("share.new", {"path": os.path.join(self.repo, "nope")}).code, "not_found")
+        self.assertEqual(self.err("share.new", {"path": self.repo}).code, "invalid")
+        self.assertEqual(self.err("share.new", {"path": "report.csv"}).code, "invalid")   # relative, from the phone
+
+
+class TestBuiltinCommandSet(BuiltinCase):
+    def test_every_builtin_command_and_what_the_extensions_call(self):
+        names = set(self.store.registry.names())
+        mine = {n for n in names if self.store.registry.get(n).owner != "grovy"}
+        self.assertEqual(mine, {
+            "git.link.get", "git.file.get", "git.graph.get", "git.ahead.get", "git.commit.get", "git.push", "git.fetch",
+            "git.pull", "github.inbox.get", "github.pr.list", "github.pr.get", "github.pr.diff.get", "github.pr.merge",
+            "github.draft.set", "github.draft.send", "github.review.start", "github.review.get", "github.review.stop",
+            "github.link.get", "worktrees.list", "worktrees.new", "worktrees.remove", "doc.list", "doc.get", "doc.set",
+            "doc.comment.new", "doc.reply.new", "doc.comment.remove", "overleaf.get", "overleaf.pull",
+            "overleaf.push", "share.new"})
+        self.assertEqual({k: v for k, v in self.host.warnings.items() if v}, {})   # built-ins load without warnings
+        for n in mine:
+            c = self.store.registry.get(n)
+            self.assertTrue(c.doc, n)
+            if c.read:
+                self.assertTrue(c.depends, n)
+        # every command name an extension calls exists (a typo would fall back to the route silently)
+        import re
+        for ext in ("git.js", "github.js", "doc.js", "overleaf.js", "worktrees.js"):
+            with open(os.path.join(ROOT, "extensions", ext)) as f:
+                js = f.read()
+            used = set(re.findall(r'"((?:git|github|doc|overleaf|worktrees)\.[a-z.]+)"', js))
+            used |= {"overleaf." + k for k in ("pull", "push")} if ext == "overleaf.js" else set()
+            self.assertTrue(used, ext)
+            self.assertEqual(used - names, set(), ext)
+
+
 if __name__ == "__main__":
     unittest.main()

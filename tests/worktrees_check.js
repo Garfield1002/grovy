@@ -22,6 +22,12 @@ const reg = {groups: [], steps: []}, fakeApi = {};
 const h = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat()});
 const calls = [];
 const grovy = {h, api: async (p, body) => { calls.push(p); if (!(p in fakeApi)) throw new Error("no route " + p); return fakeApi[p]; },
+  // a command, answered from the route it stands for (worktrees.list -> list?path=...)
+  call: async (name, args) => {
+    const p = "/api/x/worktrees/" + name.split(".").pop() + "?" + new URLSearchParams(args);
+    calls.push(name);
+    if (!(p in fakeApi)) throw Object.assign(new Error("no command " + name), {code: "not_found"});
+    return fakeApi[p]; },
   sessionGroup: fn => reg.groups.push(fn), newSessionStep: fn => reg.steps.push(fn),
   picker: o => ({picker: o}), sheet: (...n) => { grovy.sheeted = n; }, closeSheet() {}, say: m => { grovy.said = m; }};
 let setup;

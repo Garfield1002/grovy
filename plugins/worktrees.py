@@ -491,3 +491,41 @@ def setup(grovy):
                     except Fail as e:
                         kept = str(e)
         return {"removed": path, "branch": row["branch"], "branch_kept": kept}
+
+    # ---- The same, as commands (docs/commands.md): `grovy worktrees list ~/dev/app`, grovy.call("worktrees.new", ..).
+    # Each runs the route's own function (a command's call has .query and .body = its arguments). Removing one is
+    # yours alone: what it would lose is shown to you, and your yes covers exactly that.
+    def wt_args(props, required):
+        return {"type": "object", "required": list(required), "properties": props}
+
+    repo_path = {"$ref": "grovy:path", "description": "the repository's main checkout (a folder grovy trusts)"}
+
+    def changes(fn):   # a write: watches over the listing are recomputed after it, whatever happened
+        def run(call):
+            try:
+                return fn(call)
+            finally:
+                grovy.invalidate("worktrees")
+        return run
+
+    grovy.define("list", list_, wt_args({"path": repo_path}, ["path"]), read=True, depends=["worktrees"],
+                 caller_independent=True, volatile=[],
+                 doc="A repository's linked worktrees (wherever git says they are), its branches, and where a new one "
+                     "would go.")
+    grovy.define("new", changes(create), wt_args({
+        "path": repo_path,
+        "name": {"type": "string", "maxLength": 64, "description": "the worktree's (and its branch's) name"},
+        "base": {"type": "string", "maxLength": 255, "description": "the branch a new branch starts from (default: the "
+                 "repository's default branch)"}}, ["path", "name"]),
+        doc="Make a worktree: a new branch NAME from base (or an existing branch NAME), where worktrees.json says, "
+            "with the git-ignored files .worktreeinclude lists copied in.")
+    grovy.define("remove", changes(remove), wt_args({
+        "path": {"$ref": "grovy:path", "description": "the worktree's folder"},
+        "check": {"type": "boolean", "default": False,
+                  "description": "only say what removing it would put at risk (risks, seen), changing nothing"},
+        "confirm": {"type": "object", "additionalProperties": True, "description": "the risks you were shown"},
+        "seen": {"type": "string", "maxLength": 64, "description": "the `seen` you were shown with them"},
+        "delete_branch": {"type": "boolean", "default": False, "description": "delete its branch too (git branch -d)"}},
+        ["path"]), user_only=True, destructive=True,
+        doc="Remove a linked worktree (refused while a session runs in it, or for an issue's). With uncommitted, "
+            "ignored or unmerged work, only with confirm and seen as check gave them. Yours alone.")

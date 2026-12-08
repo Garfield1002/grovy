@@ -652,5 +652,39 @@ class TestPeerSummary(unittest.TestCase):
         self.assertEqual(odd["repo"], {"root": "/r", "wt": False, "name": None})
 
 
+class TestWorktreeCommands(WorktreesCase):
+    """worktrees.list / .new / .remove: the routes' own functions, as commands; removing is yours alone."""
+
+    def cmd(self, name, args, caller=None):
+        from grovylib import registry
+        return self.store.registry.call(self.store, name, args, caller or registry.Caller.user())
+
+    def test_list_new_remove(self):
+        from grovylib import registry
+        self.assertNotIn("worktrees", self.host.warnings)
+        made = self.cmd("worktrees.new", {"path": self.repo, "name": "feat"}, registry.Caller("session", "a"))
+        self.assertTrue(os.path.isdir(made["path"]))
+        listed = self.cmd("worktrees.list", {"path": self.repo})
+        code, old = self.call("GET", "list", {"path": self.repo})
+        self.assertEqual((code, listed), (200, old))
+        self.assertEqual([w["name"] for w in listed["worktrees"]], ["feat"])
+        # relative to where the command runs, like any path argument
+        rel = registry.Caller("session", "a", cwd=os.path.dirname(self.repo))
+        self.assertEqual(self.cmd("worktrees.list", {"path": os.path.basename(self.repo)}, rel)["repo"], self.repo)
+        self.write("new.txt", "wip", root=made["path"])
+        with self.assertRaises(registry.CmdError) as c:   # yours alone, whatever the grants say
+            self.cmd("worktrees.remove", {"path": made["path"], "check": True}, registry.Caller("session", "a"))
+        self.assertEqual(c.exception.code, "denied")
+        with self.assertRaises(registry.CmdError) as c:   # what would be lost comes back as the error's data
+            self.cmd("worktrees.remove", {"path": made["path"]})
+        self.assertEqual((c.exception.code, c.exception.data["risks"]), ("conflict", {"uncommitted": 1}))
+        look = self.cmd("worktrees.remove", {"path": made["path"], "check": True})
+        self.cmd("worktrees.remove", {"path": made["path"], "confirm": look["risks"], "seen": look["seen"]})
+        self.assertFalse(os.path.exists(made["path"]))
+        with self.assertRaises(registry.CmdError) as c:
+            self.cmd("worktrees.list", {"path": TMP})
+        self.assertEqual(c.exception.code, "invalid")
+
+
 if __name__ == "__main__":
     unittest.main()

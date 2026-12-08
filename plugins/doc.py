@@ -498,22 +498,20 @@ def setup(grovy):
             raise BadRequest(f"{what} is too long (over {limit} characters)")
         return v
 
-    @grovy.route("POST", "comment")
-    @answer
-    def add_comment(cwd, args):
+    def comment_by(cwd, args, author):
         rel = doc_rel(args.get("path"))
         quote = args.get("quote") if isinstance(args.get("quote"), str) else ""
         prefix = args.get("prefix") if isinstance(args.get("prefix"), str) else ""
         body = text_arg(args, "body", BODY_MAX, "the note")
         fresh = not sidecar_exists(cwd, rel)
-        out = mutate(cwd, rel, lambda cs: append(cs, "you", quote, prefix, body))
+        out = mutate(cwd, rel, lambda cs: append(cs, author, quote, prefix, body))
         if fresh:
             ensure_excluded(cwd)   # off the write lock: it shells out to git
         return {"comment": clean_comment(out)}
 
-    @grovy.route("POST", "reply")
-    @answer
-    def add_reply(cwd, args):
+    grovy.route("POST", "comment", answer(lambda cwd, args: comment_by(cwd, args, "you")))
+
+    def reply_by(cwd, args, author):
         rel = doc_rel(args.get("path"))
         body = text_arg(args, "body", BODY_MAX, "the reply")
 
@@ -524,9 +522,11 @@ def setup(grovy):
                 raise BadRequest("that note's replies aren't a list")
             if len(replies) >= REPLIES_MAX:
                 raise BadRequest(f"that note already has {REPLIES_MAX} replies")
-            replies.append({"author": "you", "body": body, "created": int(time.time())})
+            replies.append({"author": author, "body": body, "created": int(time.time())})
             return c
         return {"comment": clean_comment(mutate(cwd, rel, change))}
+
+    grovy.route("POST", "reply", answer(lambda cwd, args: reply_by(cwd, args, "you")))
 
     @grovy.route("POST", "remove")
     @answer
@@ -583,3 +583,55 @@ def setup(grovy):
         n = note_count(base, rel)
         return (f"Added a note to {rel} (id {c['id']}; {n} note{'s' if n != 1 else ''} now). "
                 f"The user reads and replies to it in grovy under ⋯ → Document notes.")
+
+    # ---- The same, as commands (docs/commands.md): `grovy doc list t1`, grovy.call("doc.get", {session, path}).
+    # Each runs the route's own function (a command's call has .query and .body = its arguments). A note or reply is
+    # yours when you add it (the phone), Claude's when anyone else does (a session). Overwriting the document and
+    # removing a note are yours alone. Reads depend on "doc:SESSION", which every write invalidates.
+    def doc_args(props=None, required=("session",)):
+        return {"type": "object", "required": list(required), "properties": dict(
+            {"session": {"$ref": "grovy:session", "description": "the session whose folder the document is in"}},
+            **(props or {}))}
+
+    path_ = {"type": "string", "maxLength": 4096, "description": "the document, relative to the session's folder"}
+    note_id = {"type": "string", "maxLength": 32, "description": "the note's id"}
+    reads = dict(read=True, depends=["doc:{session}"], caller_independent=True)
+
+    def edits(fn):   # a write: watches over the reads are recomputed after it, whatever happened
+        def run(call):
+            try:
+                return fn(call)
+            finally:
+                grovy.invalidate(f"doc:{call.args['session']}")
+        return run
+
+    def as_caller(fn):   # the author is who calls: you on the phone, Claude anywhere else
+        return lambda call: answer(lambda cwd, args: fn(cwd, args, "you" if call.caller.is_user else "claude"))(call)
+
+    grovy.define("list", list_docs, doc_args(), **reads,
+                 doc="The Markdown and LaTeX documents under the session's folder, with how many notes each has.")
+    grovy.define("get", read_doc, doc_args({"path": path_}, ("session", "path")), **reads,
+                 doc="A document's text (capped), its hash (sha, for doc.set's base_sha), whether it can be edited "
+                     "here (LaTeX), and its notes.")
+    grovy.define("set", edits(write_doc), doc_args({
+        "path": path_, "text": {"type": "string", "maxLength": DOC_MAX, "description": "the whole new text"},
+        "base_sha": {"type": "string", "maxLength": 128, "description": "the sha doc.get gave: refused if the file "
+                     "changed since"}}, ("session", "path", "text")), user_only=True,
+        doc="Overwrite an editable (.tex/.latex) document with your text, only if it hasn't changed since you read it. "
+            "Yours alone.")
+    grovy.define("comment.new", edits(as_caller(comment_by)), doc_args({
+        "path": path_,
+        "quote": {"type": "string", "maxLength": DOC_MAX, "default": "",
+                  "description": f"the passage it is about (kept up to {QUOTE_MAX} characters)"},
+        "prefix": {"type": "string", "maxLength": DOC_MAX, "default": "",
+                   "description": "a little of the text just before the passage (tells a repeated one apart)"},
+        "body": {"type": "string", "maxLength": BODY_MAX, "description": "the note (Markdown)"}},
+        ("session", "path", "body")),
+        doc="Add a note to a document, anchored to a quoted passage (yours from the phone, Claude's otherwise).")
+    grovy.define("reply.new", edits(as_caller(reply_by)), doc_args({
+        "path": path_, "id": note_id, "body": {"type": "string", "maxLength": BODY_MAX, "description": "the reply"}},
+        ("session", "path", "id", "body")),
+        doc="Reply to a note (yours from the phone, Claude's otherwise).")
+    grovy.define("comment.remove", edits(remove_comment), doc_args({"path": path_, "id": note_id},
+                                                                    ("session", "path", "id")),
+                 user_only=True, destructive=True, doc="Clear a note (addressed, or not wanted). Yours alone.")
