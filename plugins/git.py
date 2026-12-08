@@ -846,3 +846,58 @@ def setup(grovy):
                 "s": meta[4], "body": meta[5].strip(),
                 "refs": labels, "files": files[:FILES_MAX], "more_files": max(0, len(files) - FILES_MAX),
                 "diff": diff, "truncated": cut}
+
+    # ---- The same, as commands (docs/commands.md): `grovy git graph get t1`, grovy.call("git.graph.get", {..}).
+    # Each runs the route's own function (a command's call has .query and .body = its arguments), so the two can't
+    # drift apart; the answers are the routes' ({"repo": None} before any hook said where it works, {"repo": False}
+    # outside a repository). Reads depend on "git:SESSION", which push, fetch and pull invalidate.
+    def args(props=None, required=("session",)):
+        return {"type": "object", "required": list(required), "properties": dict(
+            {"session": {"$ref": "grovy:session", "description": "the session whose folder is the repository"}},
+            **(props or {}))}
+
+    text = lambda n, d: {"type": "string", "maxLength": n, "description": d}  # noqa: E731
+    sha = text(40, "a commit hash, as the graph showed it")
+    read = dict(read=True, depends=["session:{session}", "git:{session}"], caller_independent=True)
+
+    def writes(fn):   # a write: watches over this repository's reads are recomputed after it, whatever happened
+        def run(call):
+            try:
+                return fn(call)
+            finally:
+                grovy.invalidate(f"git:{call.args['session']}")
+        return run
+
+    grovy.define("link.get", resolve, args({"names": {"type": "array", "maxItems": 1000, "items": text(
+        200, "a branch, tag, commit hash or file name")}}, ("session", "names")), **read,
+        doc="Which of these names are branches, tags, commits or files of the session's repository (what links in "
+            "replies are made from). Ref names and hex only: never a revision expression.")
+    grovy.define("file.get", file, args({"path": text(4096, "relative to the repository's top")}, ("session", "path")),
+                 **dict(read, volatile=["download"]),
+                 doc=f"A tracked (or untracked, not ignored) file's current contents (at most {FILE_MAX // 1024} KB), "
+                     "and a download URL for all of it. Never a file through a symlink.")
+    grovy.define("graph.get", graph, args({
+        "ref": text(255, "only this branch or tag's history (one of the repository's own ref names)"),
+        "limit": {"type": "integer", "minimum": 1, "default": 80,
+                  "description": f"commits shown (at most {LIMIT_MAX})"}}), **read,
+        doc="Recent commits with parents and refs, HEAD, its upstream, what a push or pull would do, uncommitted "
+            "changes and the remote (the ⋯ → Git graph).")
+    grovy.define("ahead.get", ahead, args(), **read,
+                 doc="HEAD's commits ahead of and behind origin's default branch (as of the last fetch).")
+    grovy.define("commit.get", commit, args({"hash": sha}, ("session", "hash")), **read,
+                 doc="One commit: message, author, the files it changed and its diff (capped).")
+    grovy.define("push", writes(push), args({
+        "branch": text(255, "the branch, checked out"), "head": sha,
+        "to": text(512, "REMOTE/BRANCH it goes to, as the graph showed it (push_to)"),
+        "url": text(4096, "the remote's URL, as the graph showed it (push_url)")},
+        ("session", "branch", "head", "to", "url")), user_only=True,
+        doc="Push the branch, at exactly that commit, to where the graph showed it would go (never forced; no "
+            "hooks). Refused if any of it changed since. Yours alone: it publishes with your credentials.")
+    grovy.define("fetch", writes(fetch), args(),
+                 doc="Fetch the branch's remote and origin: remote-tracking refs only, never a local branch.")
+    grovy.define("pull", writes(pull), args({
+        "branch": text(255, "the branch, checked out"), "head": sha,
+        "onto": text(40, "its upstream's tip, as the graph showed it (pull_onto)")},
+        ("session", "branch", "head", "onto")), user_only=True,
+        doc="Fast-forward the branch, at exactly that commit, to that upstream commit (nothing of its own is lost). "
+            "Refused if any of it changed since. Yours alone, as you confirmed it.")

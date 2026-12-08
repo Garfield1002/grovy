@@ -819,5 +819,86 @@ class TestGithubExtensionRoutes(unittest.TestCase):
             self.assertEqual(routes.get(path), method, f"github.js calls {path} with {method}")
 
 
+class TestGithubCommands(GithubCase):
+    """The same actions as commands (github.*): the routes' own functions, the user's decisions user_only."""
+    U = None
+
+    def cmd(self, name, caller=None, **args):
+        from grovylib import registry
+        return self.store.registry.call(self.store, name, args, caller or registry.Caller.user())
+
+    def cmd_err(self, name, caller=None, **args):
+        from grovylib import registry
+        with self.assertRaises(registry.CmdError) as c:
+            self.cmd(name, caller, **args)
+        return c.exception
+
+    def test_names_and_who_may_run_them(self):
+        from grovylib import registry
+        names = [n for n in self.store.registry.names() if n.startswith("github.")]
+        self.assertEqual(sorted(names), sorted([
+            "github.inbox.get", "github.pr.list", "github.pr.get", "github.pr.diff.get", "github.pr.merge",
+            "github.draft.set", "github.draft.send", "github.review.start", "github.review.get", "github.review.stop",
+            "github.link.get"]))
+        self.assertNotIn("github", self.host.warnings)
+        mine = {n for n in names if self.store.registry.get(n).user_only}
+        self.assertEqual(mine, {"github.pr.merge", "github.draft.set", "github.draft.send", "github.review.start",
+                                "github.review.stop"})
+        s = registry.Caller("session", "a")
+        for n in mine:   # refused before anything runs: no gh call at all
+            self.assertEqual(self.cmd_err(n, s, repo="acme/widget", number=7).code, "denied", n)
+        self.assertEqual(self.calls(), [])
+
+    def test_reads_answer_as_the_routes_do(self):
+        self.rule(["repo", "view", "github.com/acme/widget"], {"url": "https://github.com/acme/widget"})
+        self.rule(["pr", "list"], [{"number": 3, "title": "T", "author": {"login": "bo"}, "statusCheckRollup": []}])
+        self.assertEqual(self.cmd("github.pr.list", session="a"), self.ok("GET", "prs", session="a"))
+        self.assertEqual(self.cmd("github.pr.list", session="b")["repo"], False)
+        self.assertEqual(self.cmd_err("github.pr.list", session="zz").code, "not_found")
+        self.rule(["pr", "diff"], "diff --git a/x b/x\n")
+        self.assertEqual(self.cmd("github.pr.diff.get", repo="acme/widget", number=7),
+                         self.ok("GET", "diff", repo="acme/widget", number="7"))
+        e = self.cmd_err("github.pr.get", repo="acme/../x", number=1)
+        self.assertEqual(e.code, "invalid")
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            e = self.cmd_err("github.pr.diff.get", repo="acme/widget", number="1")
+        self.assertEqual(e.code, "failed")
+        self.assertIn("isn't installed", e.message)
+
+    def test_draft_and_post_as_the_user(self):
+        d = self.cmd("github.draft.set", repo="acme/widget", number=7, op="body", body="LGTM")["draft_review"]
+        self.assertEqual(self.cmd_err("github.draft.send", repo="acme/widget", number=7, event="approve",
+                                      head=HEAD, version="stale").code, "conflict")
+        self.rule(["api", "--method", "POST"], {"state": "APPROVED"})
+        r = self.cmd("github.draft.send", repo="acme/widget", number=7, event="approve", head=HEAD,
+                     version=d["version"], body="LGTM")
+        self.assertEqual(r["state"], "APPROVED")
+        self.assertEqual(self.cmd_err("github.draft.send", repo="acme/widget", number=7, event="nope", head=HEAD,
+                                      version=1).code, "invalid")
+
+    def test_merge_and_review_sessions(self):
+        self.rule(["pr", "merge"], "")
+        self.pr_view(HEAD, state="MERGED")
+        r = self.cmd("github.pr.merge", repo="acme/widget", number=7, method="merge", head=HEAD)
+        self.assertTrue(r["merged"])
+        sha = self.push_pr({"app.py": "z\n"})
+        self.pr_view(sha)
+        name = self.cmd("github.review.start", repo="acme/widget", number=7, head=sha)["started"]
+        self.assertEqual(self.cmd("github.review.get", session=name)["review_of"],
+                         {"repo": "github.com/acme/widget", "number": "7"})
+        from grovylib import registry
+        self.assertEqual(self.cmd("github.review.get", registry.Caller("session", name), session="self")["review_of"]
+                         ["number"], "7")
+        self.cmd("github.review.stop", session=name)
+        self.assertNotIn(name, self.store.issues)
+        self.assertEqual(self.cmd_err("github.review.stop", session="a").code, "not_found")
+
+    def test_link_get(self):
+        self.rule(["api", "graphql"], {"data": {"repository": {"n5": {"__typename": "PullRequest", "title": "T",
+                                                                       "state": "OPEN"}}}})
+        self.assertEqual(self.cmd("github.link.get", session="a", numbers=[5, "6"])["found"],
+                         {"5": {"title": "T", "state": "OPEN"}})
+
+
 if __name__ == "__main__":
     unittest.main()

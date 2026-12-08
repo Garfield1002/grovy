@@ -267,5 +267,112 @@ class TestPluginSocket(unittest.TestCase):
         self.assertEqual((r["result"]["who"], r["result"]["session"]), ("session", "a"))
 
 
+def git(*args, cwd):
+    env = dict(os.environ, GIT_AUTHOR_NAME="Ada", GIT_AUTHOR_EMAIL="a@x", GIT_COMMITTER_NAME="Ada",
+               GIT_COMMITTER_EMAIL="a@x")
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class BuiltinCase(PluginCmdCase):
+    """The built-in plugins loaded, with session a working in a fresh git repository."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = tempfile.mkdtemp(dir=TMP)
+        git("init", "-q", "-b", "main", cwd=self.repo)
+        with open(os.path.join(self.repo, "a.txt"), "w") as f:
+            f.write("one\ntwo\n")
+        git("add", ".", cwd=self.repo)
+        git("commit", "-q", "-m", "First", cwd=self.repo)
+        self.first = git("rev-parse", "HEAD", cwd=self.repo)
+        with self.store.lock:
+            self.store.sessions["a"]["cwd"] = self.repo
+            self.store.sessions["b"]["cwd"] = TMP          # not a repository
+        self.host = self.load({}, builtin=plugins.BUILTIN_DIR)
+
+    def route(self, plugin, method, path, args):
+        code, body = self.host.handle(method, plugin, path, args if method == "GET" else {},
+                                      args if method == "POST" else None)
+        return code, json.loads(body) if isinstance(body, bytes) else body
+
+    def same(self, cmd, plugin, method, path, args, drop=()):
+        """The command answers what the older route does (it runs the route's own function)."""
+        res = self.call(cmd, args)
+        code, old = self.route(plugin, method, path, args)
+        self.assertEqual(code, 200, old)
+        for k in drop:
+            res.pop(k, None)
+            old.pop(k, None)
+        self.assertEqual(res, old)
+        return res
+
+
+@unittest.skipUnless(shutil.which("git"), "git not installed")
+class TestGitCommands(BuiltinCase):
+    def test_reads(self):
+        self.assertEqual(self.host.warnings.get("git"), None)   # every verb approved (or a remote's own)
+        f = self.same("git.link.get", "git", "POST", "resolve", {"session": "a", "names": ["main", "a.txt", "zz"]})
+        self.assertEqual(sorted(f["found"]), ["a.txt", "main"])
+        d = self.same("git.graph.get", "git", "GET", "graph", {"session": "a", "limit": 5}, drop=("fetched",))
+        self.assertEqual((d["branch"], d["head"], d["limit"]), ("main", self.first, 5))
+        self.same("git.ahead.get", "git", "GET", "ahead", {"session": "a"})
+        c = self.same("git.commit.get", "git", "GET", "commit", {"session": "a", "hash": self.first})
+        self.assertEqual(c["s"], "First")
+        d = self.same("git.file.get", "git", "GET", "file", {"session": "a", "path": "a.txt"}, drop=("download",))
+        self.assertEqual(d["text"], "one\ntwo\n")
+        self.assertEqual(self.call("git.graph.get", {"session": "b"}), {"repo": False})
+        self.assertEqual(self.err("git.graph.get", {"session": "zz"}).code, "not_found")
+        self.assertEqual(self.err("git.graph.get", {"session": "a", "limit": 0}).code, "invalid")
+        e = self.err("git.commit.get", {"session": "a", "hash": "deadbeef"})
+        self.assertEqual((e.code, e.message), ("not_found", "git: no such commit: deadbeef"))
+        self.assertEqual(self.err("git.graph.get", {"session": "a", "ref": "HEAD~1"}).code, "not_found")
+        c = self.store.registry.get("git.graph.get")
+        self.assertTrue(c.read and c.caller_independent)
+        # a session may read (the defaults are permissive)
+        self.assertEqual(self.call("git.ahead.get", {"session": "self"}, S)["branch"], "main")
+
+    def test_push_and_pull_are_yours_fetch_is_not(self):
+        for name in ("git.push", "git.pull"):
+            self.assertTrue(self.store.registry.get(name).user_only, name)
+        self.assertFalse(self.store.registry.get("git.fetch").user_only)
+        e = self.err("git.push", {"session": "a", "branch": "main", "head": self.first, "to": "origin/main",
+                                  "url": "x"}, S)
+        self.assertEqual(e.code, "denied")
+        # no remote: the route's own refusal, as the matching error
+        e = self.err("git.fetch", {"session": "a"})
+        self.assertEqual(e.code, "invalid")
+        self.assertIn("no remote", e.message)
+
+    def test_push_fetch_pull(self):
+        bare = tempfile.mkdtemp(dir=TMP)
+        git("init", "-q", "--bare", "-b", "main", cwd=bare)
+        git("remote", "add", "origin", bare, cwd=self.repo)
+        mod = sys.modules["grovy_plugin_git"]
+        i, j = mod.PUSH_GIT.index("protocol.file.allow=never"), mod.SYNC_GIT.index("protocol.file.allow=never")
+        with mock.patch.object(mod, "PUSH_GIT", mod.PUSH_GIT[:i - 1] + mod.PUSH_GIT[i + 1:]), \
+                mock.patch.object(mod, "SYNC_GIT", mod.SYNC_GIT[:j - 1] + mod.SYNC_GIT[j + 1:]), \
+                mock.patch.object(mod, "local_url", lambda url: False):
+            sub = self.store.objects.subscribe(U, "git.graph.get", {"session": "a"})
+            self.assertEqual(sub.next(5)["result"]["sets_upstream"], True)
+            d = self.call("git.graph.get", {"session": "a"})
+            r = self.call("git.push", {"session": "a", "branch": "main", "head": d["head"], "to": d["push_to"],
+                                       "url": d["push_url"]})
+            self.assertEqual((r["remote"], r["dest"]), ("origin", "main"))
+            self.assertEqual(git("rev-parse", "main", cwd=bare), self.first)
+            m = sub.next(5)   # the push invalidated the repository's watches: the graph now has an upstream
+            self.assertEqual(m["result"]["upstream"], "origin/main")
+            sub.close()
+            other = tempfile.mkdtemp(dir=TMP)
+            git("clone", "-q", bare, other, cwd=TMP)
+            git("commit", "-q", "--allow-empty", "-m", "Theirs", cwd=other)
+            git("push", "-q", "origin", "main", cwd=other)
+            theirs = git("rev-parse", "HEAD", cwd=other)
+            self.assertEqual(self.call("git.fetch", {"session": "a"}, S)["remotes"], ["origin"])
+            pull = {"session": "a", "branch": "main", "head": self.first, "onto": theirs}
+            self.assertEqual(self.err("git.pull", dict(pull, onto=self.first)).code, "invalid")
+            self.assertEqual(self.call("git.pull", pull), {"ok": True, "head": theirs, "repo": True})
+            self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), theirs)
+
+
 if __name__ == "__main__":
     unittest.main()

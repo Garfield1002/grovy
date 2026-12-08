@@ -978,6 +978,10 @@ const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sh
     if (!path.startsWith("/api/x/github/review_of")) return Promise.reject(new Error("no"));
     const r = reply, g = gate; gate = null;
     return (g || Promise.resolve()).then(() => r instanceof Error ? Promise.reject(r) : r); },
+  // a command, as the routes it stands for (github.js uses the command for a session on this machine)
+  call(name, args) { const route = {"github.review.get": "review_of", "github.pr.get": "pr"}[name];
+    return route ? grovy.api("/api/x/github/" + route + "?" + new URLSearchParams(args))
+      : Promise.reject(new Error("no command " + name)); },
   extension(name, setup) { setup(grovy); }};
 const top = () => slots.header.kids[0], quick = () => slots.composer.kids[0];
 const go = name => { session = name; on.route.forEach(f => f(name)); };

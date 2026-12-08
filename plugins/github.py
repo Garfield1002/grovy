@@ -1114,3 +1114,82 @@ def setup(grovy):
         c["commit"] = sha   # the line numbers are this commit's: the page warns if the PR has moved on since
         change_draft(k, lambda d: d["comments"].append(c))
         return f"Comment {c['id']} added on {path}:{line}."
+
+    # ---- The same, as commands (docs/commands.md): `grovy github pr list t1`, grovy.call("github.pr.get", {..}).
+    # Each runs the route's own function (a command's call has .query and .body = its arguments), so the two can't
+    # drift apart. "Claude drafts, the user posts": posting a review, merging, editing your draft and starting or
+    # ending a review session are user_only (only the phone runs them); a session's Claude drafts with
+    # `grovy x github`, inside its review session. Reads depend on "github", which every write invalidates.
+    def pr_args(props=None, required=("number",)):
+        return {"type": "object", "required": list(required), "properties": dict({
+            "session": {"$ref": "grovy:session", "description": "the session whose repository it is (or repo)"},
+            "repo": {"type": "string", "maxLength": 300, "description": "HOST/OWNER/NAME, or OWNER/NAME on github.com"},
+            "number": {"type": ["integer", "string"], "description": "the pull request's number"}}, **(props or {}))}
+
+    def one_session(desc):
+        return {"type": "object", "required": ["session"],
+                "properties": {"session": {"$ref": "grovy:session", "description": desc}}}
+
+    sha_ = {"type": "string", "maxLength": 40, "description": "the PR's head commit, as you were shown it (head_sha)"}
+    reads = dict(read=True, depends=["github"], caller_independent=True)
+
+    def posts(fn):   # a write: watches over the reads are recomputed after it, whatever happened
+        def run(call):
+            try:
+                return fn(call)
+            finally:
+                grovy.invalidate("github")
+        return run
+
+    grovy.define("inbox.get", inbox, **reads,
+                 doc="Pull requests waiting on your review, and the open ones on your projects' GitHub repositories.")
+    grovy.define("pr.list", prs, one_session("the session whose repository it is"), **reads,
+                 doc="The session's GitHub repository and its open pull requests (and which one, if it is a review "
+                     "session).")
+    grovy.define("pr.get", pr, pr_args(), **reads,
+                 doc="One pull request: body, checks, reviews, files, comments, its diff, your draft review, merge "
+                     "methods and its review sessions.")
+    grovy.define("pr.diff.get", diff, pr_args(), **reads, doc=f"A pull request's diff (at most {DIFF_MAX // 1024} KB).")
+    grovy.define("pr.merge", posts(merge), pr_args({
+        "method": {"enum": list(METHODS), "description": "how GitHub merges it"},
+        "head": sha_,
+        "delete_branch": {"type": "boolean", "default": False, "description": "delete the PR's branch on GitHub"},
+        "auto": {"type": "boolean", "default": False, "description": "merge once the checks pass"}},
+        ("number", "method", "head")), user_only=True, destructive=True,
+        doc="Merge a pull request, only if it is still at the commit you were shown; then fast-forward your local "
+            "base branch when that is safe, and close its review sessions. Yours alone.")
+    grovy.define("draft.set", posts(draft), pr_args({
+        "op": {"enum": ["body", "add", "remove"], "description": "set the summary, add a line comment, remove one"},
+        "body": {"type": "string", "maxLength": BODY_MAX, "description": "the summary (op body)"},
+        "comment": {"type": "object", "additionalProperties": True,
+                    "description": "{path, line, side: RIGHT or LEFT, body} (op add)"},
+        "commit": {"type": "string", "maxLength": 40, "description": "the commit the line number is from (op add)"},
+        "id": {"type": "string", "maxLength": 64, "description": "the comment to remove (op remove)"}},
+        ("number", "op")), user_only=True,
+        doc="One change to your draft review of a pull request; the draft as it now stands. Yours alone: Claude "
+            "drafts with `grovy x github` in its review session.")
+    grovy.define("draft.send", posts(review), pr_args({
+        "event": {"enum": list(EVENTS), "description": "approve, comment or request_changes"},
+        "head": sha_,
+        "version": {"type": ["string", "integer"], "description": "the draft's version you were shown"},
+        "body": {"type": "string", "maxLength": BODY_MAX, "description": "the summary on your screen"},
+        "stale_ok": {"type": "boolean", "default": False,
+                     "description": "post line comments written on an older commit too"}},
+        ("number", "event", "head", "version")), user_only=True,
+        doc="Post the draft review, exactly as you were shown it, on that commit. Yours alone.")
+    grovy.define("review.start", posts(ask), pr_args({
+        "head": sha_,
+        "confirm": {"type": "array", "maxItems": 1000, "items": {"type": "string", "maxLength": 4096},
+                    "description": "the risky files you were shown and said yes to"}},
+        ("number", "head")), user_only=True,
+        doc="Start a review session: Claude in a worktree at the PR's head, writing a draft review. A PR that changes "
+            "files Claude Code loads and runs answers {risky} first: start it with confirm = that list.")
+    grovy.define("review.get", review_of, one_session("the session"), **reads,
+                 doc="Which pull request a review session reviews ({review_of: {repo, number}}, or null).")
+    grovy.define("review.stop", posts(close), one_session("the review session"), user_only=True, destructive=True,
+                 doc="End a review session: its session and worktree go; the draft review stays. Yours alone.")
+    grovy.define("link.get", resolve, {"type": "object", "required": ["session", "numbers"], "properties": {
+        "session": {"$ref": "grovy:session", "description": "the session whose repository it is"},
+        "numbers": {"type": "array", "maxItems": 1000, "items": {"type": ["integer", "string"]}}}}, **reads,
+        doc="Which of these #numbers are pull requests of the session's repository (what links in replies are made "
+            "from): their titles and states.")
