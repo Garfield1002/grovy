@@ -1705,9 +1705,37 @@ files it under); it is the same record as in the TUI. A `/clear` changes the ses
 `claude_session_id` current, as for the TUI. `can_use_tool` requests (what would be a terminal dialog) are turned into a
 PermissionRequest payload and go through the same `handle`, in a worker thread each; allow answers `updatedInput` (the
 original input, or the answers to an AskUserQuestion), anything else (a deny, a request that ended with no decision) is a
-deny: never an allow. They wait for the user as long as it takes; if claude withdraws one (`control_cancel_request`, after an
-interrupt) it is not answered, and the daemon's connection is closed so its card goes away. A permission request is sent only
-once the outbox is empty, so an older event can't land after it and undo `needs_input`.
+deny: never an allow. A permission request is sent only once the outbox is empty, so an older event can't land after it
+and undo `needs_input`.
+
+**SDK permission cards.** Claude waits without a timeout for a `can_use_tool` answer (verified: 260 s), and there is no
+terminal to fall back to, so the daemon gives an SDK session's request no expiry (`expires` is null, the card has
+`sdk: true`) and no `PERM_TIMEOUT` park/terminal fallback (`wait_permission`, `decide` and `choose_plan` skip the
+expiry checks): it stays until the user answers, interrupts, or the session ends, and nothing is ever auto-approved or
+auto-declined. The runner's own wait has no timeout either (`ask_permission` ignores the hook's). TUI behaviour is unchanged.
+What ends a card early, each with a note that does not say "terminal": claude withdraws it (`control_cancel_request`: the
+runner closes the daemon's connection, the card expires; the session is then `working` until the turn's result frame ends
+it, never `unknown`, because claude is no longer blocked and the result frame is coming); the turn ends
+(`Store.turn_ended`); the session ends. After a daemon restart the runner asks again, so the card comes back once (the
+daemon's requests are in memory only); a new request with the `tool_use_id` of a pending one replaces it ("asked again"),
+so a reconnect can't leave two cards. A decision already delivered is not asked again (the runner answers claude once,
+then forgets the request). A decision lost with the daemon (written, never received) is asked again: the user decides
+twice, never zero times with an effect.
+*Interrupt.* `Store.interrupt` of an SDK session is allowed with a card open (the TUI refuses: there it is answered in the
+UI). It sends claude the interrupt; claude cancels the request itself, and the card is expired too. The ■ button shows
+while a card is open. The tool is denied by claude's own interrupt (no answer is sent to a withdrawn request).
+*Too large to show.* A request over `MAX_REVIEW` still can't be approved, as in the TUI, but for an SDK session the card
+says so and offers only Deny (the TUI card points at the terminal); Claude is told the denial and can do it in smaller steps.
+*Questions.* AskUserQuestion is the existing question card; its answers go back as `updatedInput` (the original `questions`
+plus `answers` keyed by question text), free text included (verified in a real run).
+*Plans.* ExitPlanMode is answered through the permission response, not by pressing a number in a dialog:
+`Store.choose_plan` (what the plan-mode extension calls, unchanged) replies `allow` with
+`updatedPermissions: [{"type":"setMode","mode":M,"destination":"session"}]`, M = `perms.SDK_PLAN_MODES`: "auto" (the
+option "use auto mode") is mode `auto`, "manual" ("manually approve edits") is `default`. Without `setMode` claude drops
+to `default`. A plain allow of a plan is refused (400); a reject with feedback is a deny carrying the words, Claude revises
+and asks again. The reply reaches the hook output as `updatedPermissions` (`hook.permission_output`, only ever set for SDK).
+*Suggestions.* The card has no "always allow" options in the TUI either, so `permission_suggestions` are passed in the
+request payload but not shown or applied.
 
 **Outbox.** Everything the runner tells the daemon (hook records, status line, turn ends) goes through one ordered queue
 that retries until the daemon answers (it is away for about a second when restarted); each message carries `"ack": true` and
@@ -1742,8 +1770,7 @@ result the context percentage of `get_context_usage` (`mode: "summary"`, no mode
 **Limitations.** No SessionStart context after `/clear`: the system prompt keeps it, and adding it again would duplicate it,
 so an edit of `instructions.md` reaches a running SDK session on Update. Queued messages are never typed (steering is the way
 a message reaches a working session, as for the TUI). Subagent hooks, background tasks and the steps view work as for the TUI
-(they only need the hook payloads and the transcript). Task 2-4 of this feature (plan cards, replay after restart, commands,
-the UI) are not part of this section yet.
+(they only need the hook payloads and the transcript). Tasks 3-4 of this feature (commands and pickers, the UI) are not part of this section yet.
 
 ## Other machines (peers)
 

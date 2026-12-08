@@ -67,14 +67,16 @@ class Prompts:
     def interrupt(self, name):
         """Press Esc for the user: to interrupt Claude while it is working, or to dismiss a terminal
         dialog grovy can't answer from the phone (a `needs_input` with no phone-answerable request).
-        Never into a pending permission or question -- that is answered in the UI, not escaped."""
+        Never into a pending permission or question -- that is answered in the UI, not escaped (an SDK session's
+        interrupt is not a key press: it stops the turn and claude withdraws the request, so it is allowed there)."""
         with self.lock:  # held across the key press, so no permission can be registered in between
             s = self.sessions.get(name)
             if not s:
                 return 404, "unknown session"
-            if s["state"] not in ("working", "needs_input") or self._pending(name):
-                return 409, f"nothing to interrupt (Claude is {s['state']})"
             sdk = s.get("kind") == "sdk"
+            # (An SDK session's pending request is withdrawn by the interrupt: claude cancels it itself.)
+            if s["state"] not in ("working", "needs_input") or (self._pending(name) and not sdk):
+                return 409, f"nothing to interrupt (Claude is {s['state']})"
             if not sdk:
                 try:
                     self.key(name, "Escape")
@@ -93,6 +95,7 @@ class Prompts:
                 return 409, str(e)
             with self.lock:
                 self._record(name, "Interrupted", {})
+                self._expire_perms(name, "interrupted from the phone")   # (claude cancelled them; usually already gone)
                 # The result frame says when the turn really ended (store.turn_ended): until then it is still
                 # working. Not if it ended meanwhile (a Stop hook): nothing would ever end "interrupting".
                 if s["state"] in ("working", "needs_input"):

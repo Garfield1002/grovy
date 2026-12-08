@@ -2,7 +2,7 @@
 (tests/fake_claude_sdk.py), the real runner in a subprocess and the real daemon socket in front of a Store."""
 from _base import *  # noqa: F401,F403
 from _base import TMP, ROOT, StoreCase, ev  # noqa: F401
-from grovylib import sdkrun
+from grovylib import perms, sdkrun
 
 FAKE = os.path.join(ROOT, "tests", "fake_claude_sdk.py")
 
@@ -247,6 +247,53 @@ class TestLifecycleKind(StoreCase):
         self.assertEqual(self.store.sessions["a"]["state"], "idle")
 
 
+class TestNoTimeout(StoreCase):
+    """An SDK request waits as long as it takes; a TUI one still parks at the timeout."""
+
+    def wait(self, name, p):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        res = {}
+        t = threading.Thread(target=lambda: (res.update(r=self.store.wait_permission(p, b)),
+                                             self.store.complete_permission(p, delivered=True)))
+        t.start()
+        return t, res
+
+    def test_an_sdk_request_outlives_the_timeout_and_a_tui_one_parks(self):
+        self.store.sessions["a"]["kind"] = "sdk"
+        with mock.patch.object(perms, "PERM_TIMEOUT", 0.3):
+            sdk = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+            tui = self.store.open_permission("b", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+            t1, r1 = self.wait("a", sdk)
+            t2, r2 = self.wait("b", tui)
+            t2.join(5)
+            time.sleep(0.8)
+            self.assertEqual(r2["r"]["decision"], "deny")   # parked (the TUI as before)
+            self.assertTrue(t1.is_alive())
+            self.assertEqual((sdk["status"], sdk["expires"], sdk["sdk"]), ("pending", None, True))
+            self.assertEqual(self.store.decide(sdk["id"], "allow")[0], 200)   # not "expired"
+            t1.join(5)
+        self.assertEqual(r1["r"], {"decision": "allow"})
+        self.assertFalse(self.store.perms[tui["id"]].get("sdk"))
+        self.assertIsNotNone(tui["expires"])
+
+    def test_an_sdk_plan_card_survives_other_main_agent_events(self):
+        self.store.sessions["a"]["kind"] = "sdk"   # claude stays blocked on its request: only withdrawal ends it
+        plan = self.store.open_permission("a", ev("PermissionRequest", tool_name="ExitPlanMode", tool_input={"plan": "x"}))
+        self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        self.store.ingest("a", ev("PostToolUse", tool_name="Read"))
+        self.assertEqual(plan["status"], "pending")
+
+    def test_a_request_asked_again_replaces_the_old_card(self):
+        self.store.sessions["a"]["kind"] = "sdk"
+        first = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_use_id="t1"))
+        other = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_use_id="t2"))
+        again = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_use_id="t1"))
+        self.assertEqual((first["status"], other["status"], again["status"]), ("expiring", "pending", "pending"))
+        self.assertEqual(len(self.store.permissions()), 2)
+
+
 class TestRunner(SdkCase):
     def test_startup_registers_hooks_and_synthesizes_session_start(self):
         self.up()
@@ -403,6 +450,105 @@ class TestRunner(SdkCase):
         self.assertTrue(wait(lambda: self.store._pending(self.NAME)), self.diag())   # asked again
         self.assertEqual(self.store.decide(self.store._pending(self.NAME)[0]["id"], "allow")[0], 200)
         self.assertEqual(self.answer_to_claude()["behavior"], "allow")
+
+    def test_a_permission_after_a_restart_is_one_card_and_one_answer(self):
+        self.permission()
+        self.stop_daemon()
+        self.store = store.Store(self.sdir, tmux_live=lambda: {self.NAME: "%1"})
+        self.store.reconcile()
+        self.serve()
+        self.assertTrue(wait(lambda: self.store._pending(self.NAME)), self.diag())
+        time.sleep(1.5)   # a duplicate would have shown by now
+        (p,) = self.store._pending(self.NAME)
+        self.assertEqual(len(self.store.perms), 1)
+        self.assertEqual(len(self.store.permissions()), 1)
+        self.assertEqual(self.store.decide(p["id"], "allow")[0], 200)
+        self.answer_to_claude()
+        self.assertTrue(wait(lambda: self.state() == "idle"), self.diag())
+        self.assertEqual(self.store.permissions(), [])
+        self.assertEqual(len([m for m in self.fake_in() if m.get("in", {}).get("response", {}).get("request_id") == "fake-2"]), 1)
+
+    def test_a_decision_made_before_a_restart_is_not_asked_or_applied_again(self):
+        p = self.permission()
+        self.assertEqual(self.store.decide(p["id"], "deny")[0], 200)
+        self.answer_to_claude()
+        self.stop_daemon()
+        self.store = store.Store(self.sdir, tmux_live=lambda: {self.NAME: "%1"})
+        self.store.reconcile()
+        self.serve()
+        time.sleep(1.5)
+        self.assertEqual(self.store.permissions(), [])
+        self.assertEqual(len([m for m in self.fake_in() if m.get("in", {}).get("response", {}).get("request_id") == "fake-2"]), 1)
+
+    def test_interrupting_with_a_card_open_stops_the_turn_and_the_card_goes(self):
+        self.up()
+        self.say("permint")
+        self.assertTrue(wait(lambda: self.state() == "needs_input"), self.diag())
+        (p,) = self.store._pending(self.NAME)
+        self.assertEqual(self.store.interrupt(self.NAME), (200, "interrupted"))
+        self.assertTrue(wait(lambda: self.state() == "idle"), self.diag())   # the result frame confirmed it
+        self.assertEqual(self.store.permissions(), [])
+        self.assertIn(p["status"], ("expiring", "expired"))
+        self.assertTrue(wait(lambda: p["status"] == "expired"))
+        # claude withdrew the request: nothing was answered to it
+        self.assertFalse([m for m in self.fake_in() if m.get("in", {}).get("response", {}).get("request_id") == "fake-2"])
+        self.say("again")   # usable afterwards
+        self.assertTrue(wait(lambda: "Stop" in self.types()), self.diag())
+
+    def test_a_request_claude_withdraws_expires_its_card_and_the_turns_end_still_counts(self):
+        self.up()
+        self.say("cancel it")
+        self.assertTrue(wait(lambda: "PermissionRequest" in self.types()), self.diag())
+        self.assertTrue(wait(lambda: not self.store._pending(self.NAME)), self.diag())   # before the result (1.5 s later)
+        self.assertEqual(self.state(), "working")   # not "unknown": the turn ends by its result
+        self.assertTrue(wait(lambda: self.state() == "idle", 8), self.diag())
+
+    def test_a_question_is_answered_with_the_questions_and_the_answers(self):
+        self.up()
+        self.say("ask me")
+        self.assertTrue(wait(lambda: self.state() == "needs_input"), self.diag())
+        (p,) = self.store._pending(self.NAME)
+        self.assertEqual(p["kind"], "question")
+        self.assertEqual(self.store.decide(p["id"], "answer", answers={"Which color?": "a deep teal, please"})[0], 200)
+        r = self.answer_to_claude()
+        self.assertEqual(r["behavior"], "allow")
+        self.assertEqual(r["updatedInput"]["answers"], {"Which color?": "a deep teal, please"})
+        self.assertEqual(r["updatedInput"]["questions"][0]["question"], "Which color?")
+        self.assertTrue(wait(lambda: self.state() == "idle"), self.diag())
+
+    def plan(self):
+        self.up()
+        self.say("plan it")
+        self.assertTrue(wait(lambda: self.state() == "needs_input"), self.diag())
+        (p,) = self.store._pending(self.NAME)
+        self.assertEqual(p["tool_name"], "ExitPlanMode")
+        return p
+
+    def approve(self, choice, mode):
+        p = self.plan()
+        self.assertEqual(self.store.decide(p["id"], "allow")[0], 400)   # only the plan card approves
+        self.assertEqual(self.store.choose_plan(p["id"], choice), (200, "sent to Claude"))
+        self.assertEqual(self.store.choose_plan(p["id"], choice)[0], 409)
+        r = self.answer_to_claude()
+        self.assertEqual(r["behavior"], "allow")
+        self.assertEqual(r["updatedInput"], p["_input"])
+        self.assertEqual(r["updatedPermissions"], [{"type": "setMode", "mode": mode, "destination": "session"}])
+        self.assertTrue(wait(lambda: self.state() == "idle"), self.diag())
+        self.assertEqual(p["status"], "delivered")
+
+    def test_approving_a_plan_with_auto_mode_sets_that_mode_in_the_answer(self):
+        self.approve("auto", "auto")
+
+    def test_approving_a_plan_to_review_edits_goes_on_in_the_default_mode(self):
+        self.approve("manual", "default")
+
+    def test_rejecting_a_plan_denies_with_the_feedback(self):
+        p = self.plan()
+        self.assertEqual(self.store.decide(p["id"], "deny", message="one step only")[0], 200)
+        r = self.answer_to_claude()
+        self.assertEqual((r["behavior"], r["interrupt"]), ("deny", False))
+        self.assertIn("one step only", r["message"])
+        self.assertNotIn("updatedPermissions", r)
 
     def test_the_runner_ends_with_claude_and_a_dead_runner_is_an_error(self):
         p = self.up()

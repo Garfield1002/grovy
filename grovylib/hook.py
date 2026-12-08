@@ -38,10 +38,12 @@ def cmd_statusline(name):
     return 0
 
 
-def permission_output(behavior, message=None, updated_input=None):
+def permission_output(behavior, message=None, updated_input=None, updated_permissions=None):
     decision = {"behavior": behavior}
     if behavior == "allow" and isinstance(updated_input, dict):
         decision["updatedInput"] = updated_input  # e.g. AskUserQuestion answers from the phone
+    if behavior == "allow" and isinstance(updated_permissions, list):
+        decision["updatedPermissions"] = updated_permissions   # SDK sessions: a plan's approval sets the mode
     if behavior == "deny":
         decision["message"] = message or "Denied from the grovy web interface."
     return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
@@ -118,7 +120,8 @@ def handle(name, payload, post=_post, ask=_ask, context=True):
         return None
     behavior = (reply or {}).get("decision")
     if behavior in ("allow", "deny"):
-        return permission_output(behavior, reply.get("message"), reply.get("updated_input"))
+        return permission_output(behavior, reply.get("message"), reply.get("updated_input"),
+                                 reply.get("updated_permissions"))
     return None
 
 

@@ -1277,7 +1277,8 @@ function eventNode(e, isLatestReply, turn) {
         : "⏳ no answer in time — declined so the chat isn't left waiting; send a message to continue");
       if (d.kind === "question") return sysLine(d.status === "delivered"
         ? (d.decision === "answer" ? "✓ answered from phone: " + Object.values(d.answers || {}).join(" · ") : "skipped from phone")
-        : d.status === "timeout" ? "question timed out: answer it in the terminal" : "answered in the terminal");
+        : d.status === "timeout" ? "question timed out: answer it in the terminal"
+        : cur && cur.kind === "sdk" ? (d.note || d.status) : "answered in the terminal");   // (an SDK session has no terminal)
       const n = d.status === "delivered" ? (d.decision === "allow" ? "✓ allowed from phone" : "✕ denied from phone" + (d.message ? ": " + d.message : ""))
         : d.status === "timeout" ? "permission timed out: answer it in the terminal"
         : /terminal|went away/.test(d.note || "") ? "answered in the terminal" : (d.note || d.status);
@@ -1440,7 +1441,7 @@ function permNode(p) {
     };
     // decide("allow"|"deny", message?) and choose("auto"|"manual") (a numbered option of Claude Code's own dialog)
     const decide = (d, message) => send("decision", {decision: d, message}, "Sent, waiting for Claude…")();
-    const choose = choice => send("choose", {choice}, "Sent to the terminal…")();
+    const choose = choice => send("choose", {choice}, p.sdk ? "Sent, waiting for Claude…" : "Sent to the terminal…")();
     try {
       card = h("div", {class: "perm"}, PERM_RENDER[p.tool_name](structuredClone(p), {decide, choose, deciding}), note);
       return card;
@@ -1458,7 +1459,8 @@ function permNode(p) {
   allow.disabled = deny.disabled = deciding;
   if (p.truncated && !deciding) {   // never let the user approve input the page can't show in full
     allow.disabled = true;
-    note.textContent = "Too large to show completely here. Review and allow it in the terminal, or deny.";
+    note.textContent = p.sdk ? "Too large to show completely here, so it can't be allowed from here. Deny it and ask Claude to do it in smaller steps."
+      : "Too large to show completely here. Review and allow it in the terminal, or deny.";
   }
   const input = p.tool_input || {}, what = typeof input.command === "string" ? ["Copy command", input.command]
     : typeof input.file_path === "string" ? ["Copy path", input.file_path] : ["Copy input", JSON.stringify(input, null, 2)];
@@ -1594,7 +1596,8 @@ async function renderDetail(name) {
   $("quick").replaceChildren(...(asks ? ["Yes", "No", "Go ahead"].map(t => h("button", {class: "chip", onclick: () => quickSend(t)}, t)) : []));
   // ■ (stop) presses Esc: to interrupt a working turn, or to dismiss a terminal dialog grovy can't
   // answer from the phone (needs_input with no phone-answerable permission above).
-  canStop = (s.state === "working" || s.state === "needs_input") && !d.permissions.length; syncSend();
+  // (an SDK session's ■ also withdraws the open request: the interrupt cancels it)
+  canStop = (s.state === "working" || s.state === "needs_input") && (!d.permissions.length || s.kind === "sdk"); syncSend();
 
   // scrolling: stick to the bottom if we were there (`stuck`, kept by the scroll handler and the ResizeObserver below)
   const maxId = d.events.length ? d.events[d.events.length - 1].id : 0;
@@ -2112,7 +2115,7 @@ function syncSend() {
   const mode = canStop && !typed ? "stop" : cur && cur.state === "working" ? "steer" : "send";
   const b = $("send");
   b.classList.toggle("stop", mode === "stop"); b.classList.toggle("steer", mode === "steer");
-  const stopLbl = cur && cur.state === "needs_input" ? "Dismiss the terminal dialog" : "Interrupt Claude";
+  const stopLbl = cur && cur.state === "needs_input" && cur.kind !== "sdk" ? "Dismiss the terminal dialog" : "Interrupt Claude";
   b.setAttribute("aria-label", mode === "stop" ? stopLbl : mode === "steer" ? "Steer: Claude gets this at its next step" : "Send");
   const lbl = b.getAttribute("aria-label");   // the shortcut sends (not stop/interrupt), and only a keyboard has it
   b.title = mode !== "stop" && finePointer.matches ? lbl + " (" + comboLabel("Ctrl+Enter") + ")" : lbl;
@@ -2167,9 +2170,11 @@ async function askSide(question) {
 
 async function interrupt() {
   if (!view) return;
-  const dialog = cur && cur.state === "needs_input";   // dismissing a terminal dialog, not stopping a turn
+  const sdk = cur && cur.kind === "sdk";   // no terminal: the stop is Claude's own interrupt
+  const dialog = !sdk && cur && cur.state === "needs_input";   // dismissing a terminal dialog, not stopping a turn
   const ok = await ask(dialog
       ? "Dismiss the terminal dialog? Same as pressing Esc in the terminal; Claude's state then becomes uncertain."
+      : sdk ? "Interrupt Claude? The turn stops, and a request waiting for your answer is withdrawn."
       : "Interrupt Claude? (Same as pressing Esc in the terminal.)",
     dialog ? "Dismiss" : "Interrupt", {danger: true});
   if (!ok) return;

@@ -352,7 +352,9 @@ class Runner:
             return
         decision = ((out or {}).get("hookSpecificOutput") or {}).get("decision") or {}
         if decision.get("behavior") == "allow":
-            self.respond(rid, {"behavior": "allow", "updatedInput": decision.get("updatedInput", req.get("input") or {})})
+            self.respond(rid, {"behavior": "allow", "updatedInput": decision.get("updatedInput", req.get("input") or {}),
+                               **({"updatedPermissions": decision["updatedPermissions"]}
+                                  if isinstance(decision.get("updatedPermissions"), list) else {})})
         else:   # an explicit deny, or no decision at all (the request ended with nobody answering): never an allow
             self.respond(rid, {"behavior": "deny", "interrupt": False,
                                "message": decision.get("message") or "No decision was made from the grovy web interface."})
