@@ -35,17 +35,19 @@ class Asks:
         a = {"id": uuid.uuid4().hex, "session": caller.session, "who": caller.describe(), "command": name,
              "args": core.clip(shown), "resources": [[t, v] for t, v in resources], "why": str(why)[:500],
              "created": core.now(), "expires": core.now() + wait, "status": "pending",
-             "_ev": threading.Event(), "_conn": caller.conn}
+             "_ev": threading.Event(), "_conn": caller.conn,
+             # whose bucket (cap, pushes): the identified principal, never what a local caller claims to be
+             "_key": (caller.principal, caller.session)}
         with self.lock:
             for k in [k for k, x in self.grant_asks.items()
                       if x["status"] != "pending" and core.now() - x["created"] > KEEP]:
                 del self.grant_asks[k]
-            if sum(x["status"] == "pending" and x["who"] == a["who"] for x in self.grant_asks.values()) >= MAX_PENDING:
+            if sum(x["status"] == "pending" and x["_key"] == a["_key"] for x in self.grant_asks.values()) >= MAX_PENDING:
                 return None
             self.grant_asks[a["id"]] = a
-            push = core.now() - self.ask_pushed.get(a["who"], 0) >= NOTIFY_GAP
+            push = core.now() - self.ask_pushed.get(a["_key"], 0) >= NOTIFY_GAP
             if push:
-                self.ask_pushed[a["who"]] = core.now()
+                self.ask_pushed[a["_key"]] = core.now()
         self.publish(caller.session, ask=a["id"])
         if push:
             target = ", ".join(str(v) for _, v in resources)

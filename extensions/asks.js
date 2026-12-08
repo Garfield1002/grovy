@@ -2,15 +2,16 @@
 // docs/DESIGN.md "Commands"), grovyd holds the call and this shows it: who asks, the command and what it names, with
 // Allow (that one call only) and Deny. Unanswered, the call is refused when its caller stops waiting.
 //
-// A new ask never replaces a sheet you have open (it could swap the call under your thumb): it waits, counted in a
-// small badge, and shows once no sheet is open. Allow only works a second after a card appears.
+// A new ask never replaces a sheet you have open (it could swap the call under your thumb): it waits and shows once no
+// sheet is open. One you dismissed stays counted in a small badge (hidden while a sheet is open). Allow only works a
+// second after a card appears.
 //
 // A built-in extension (window.grovy only, like your own custom.js). Only the phone can answer (ask.answer is
 // yours alone, and no terminal counts as you): turned off, asks wait unanswered until their callers give up.
 grovy.extension("asks", grovy => {
   const {h} = grovy;
   const shown = new Set();   // asks already put in front of you (a dismissed one stays in the menu)
-  let pending = [], open = null;   // open: the id of the ask whose card is up
+  let pending = [], card_ = null;   // card_: {id, el} of the last card put up (on screen while el is in the page)
 
   grovy.css(`
     .ask-what { font-weight:650; margin:4px 0 8px; overflow-wrap:anywhere; }
@@ -18,7 +19,7 @@ grovy.extension("asks", grovy => {
                 border-radius:8px; padding:8px; max-height:40vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
     .ask-why { opacity:.7; font-size:13px; margin:6px 0 12px; overflow-wrap:anywhere; }
     .ask-row { display:flex; gap:8px; margin-top:12px; }
-    .ask-badge { position:fixed; right:12px; bottom:calc(84px + env(safe-area-inset-bottom)); z-index:50;
+    .ask-badge { position:fixed; right:12px; bottom:calc(84px + env(safe-area-inset-bottom)); z-index:39;
                  border-radius:999px; padding:8px 14px; font-weight:650; border:1px solid var(--line);
                  background:var(--card); box-shadow:0 2px 10px rgba(0,0,0,.2); }
   `);
@@ -29,9 +30,9 @@ grovy.extension("asks", grovy => {
   const next = () => pending.find(a => !shown.has(a.id));
 
   function sync() {
-    if (open && !grovy.sheetOpen) open = null;   // its card was closed (answered or dismissed)
-    const waiting = pending.filter(a => a.id !== open).length;
-    badge.hidden = !waiting;
+    const up = card_ && card_.el.isConnected && grovy.sheetOpen ? card_.id : null;   // grovy empties a sheet it closes
+    const waiting = pending.filter(a => a.id !== up).length;
+    badge.hidden = !waiting || grovy.sheetOpen;   // under a sheet it would cover the sheet and do nothing
     badge.textContent = waiting + (waiting === 1 ? " call waits" : " calls wait") + " for your OK";
     const a = next();
     if (a && !grovy.sheetOpen) show(a);   // never over a sheet that is open, ours included
@@ -51,7 +52,6 @@ grovy.extension("asks", grovy => {
       allow.disabled = deny.disabled = true;
       try { await grovy.call("ask.answer", {ask: a.id, decision}); }
       catch (e) { grovy.say("Couldn't answer: " + e.message); }
-      open = null;
       grovy.closeSheet();
       load();
     };
@@ -68,8 +68,8 @@ grovy.extension("asks", grovy => {
 
   function show(a) {
     shown.add(a.id);
-    open = a.id;
-    grovy.sheet(card(a));
+    card_ = {id: a.id, el: card(a)};
+    grovy.sheet(card_.el);
     sync();
   }
 

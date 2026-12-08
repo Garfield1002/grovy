@@ -134,28 +134,35 @@ def cmd_ls(a):
     return 0
 
 
-def take_grant_flags(a):
+def take_grant_flags(a, argv):
     """`grovy new NAME PATH --ask RULE ...`: argparse hands everything after PATH to claude, so grovy's own grant
-    flags written there (before any `--`) are taken back out here; after `--` everything is claude's."""
-    rest, out, i = list(a.claude_args), [], 0
-    while i < len(rest):
-        x = rest[i]
+    flags written there are taken back out here, up to the first `--` of the command line as typed (`argv`: argparse
+    drops a `--` right after PATH). After `--` everything is claude's; write claude's own arguments there, so one
+    whose value happens to be "--deny" stays claude's."""
+    for k in ("allow", "ask", "deny"):   # our own lists: argparse's append shares its default between parses
+        setattr(a, k, list(getattr(a, k, None) or []))
+    rest = list(a.claude_args)
+    theirs = len(argv) - argv.index("--") - 1 if "--" in argv else 0   # typed after the first `--`: claude's
+    mine, tail = rest[:len(rest) - theirs], rest[len(rest) - theirs:]
+    out, i = [], 0
+    while i < len(mine):
+        x = mine[i]
         if x == "--":
-            out += rest[i:]
+            out += mine[i:]
             break
         k, eq, v = x.partition("=")
         if k in ("--allow", "--ask", "--deny"):
             if not eq:
-                if i + 1 >= len(rest) or rest[i + 1] == "--":
+                if i + 1 >= len(mine) or mine[i + 1] == "--":
                     core.die(f"{k} needs a rule, e.g. {k} 'session.stop(self)'")
-                v, i = rest[i + 1], i + 1
+                v, i = mine[i + 1], i + 1
             getattr(a, k[2:]).append(v)
         elif x == "--strict":
             a.strict = True
         else:
             out.append(x)
         i += 1
-    a.claude_args = out
+    a.claude_args = out + tail
 
 
 def new_grants(a):
@@ -543,7 +550,7 @@ def main(argv=None):
         return code
     a = parser.parse_args(argv)
     if a.cmd == "new":
-        take_grant_flags(a)
+        take_grant_flags(a, argv)
     if a.cmd in remote.COMMANDS and remote.split(getattr(a, "name", None))[0]:
         return remote.run(a)   # MACHINE:NAME: another machine's session
     if a.cmd in remote.COMMANDS and a.cmd != "new" and not here(a.name):

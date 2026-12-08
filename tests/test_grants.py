@@ -3,6 +3,7 @@
 from _base import *  # noqa: F401,F403
 import stat
 from grovylib import asks, grants, identity, registry
+from grovylib import install, setupflow, update
 
 
 def write_grants(obj):
@@ -292,6 +293,29 @@ class TestAsks(StoreCase):
         for t in threads:
             t.join(5)
 
+    def test_local_callers_share_one_bucket(self):
+        """Review fix: the cap and the push limit were keyed on the description, which for a local caller holds the
+        session it claims: one invented name per call meant no cap and a push each."""
+        pushed = []
+        self.store._notify = lambda name, kind, text: pushed.append(name)
+        threads = []
+        for i in range(asks.MAX_PENDING):
+            threads.append(self.start(wait=10, caller=registry.Caller("local", claimed=f"x{i}", wait=10))[0])
+            time.sleep(0.05)
+        for _ in range(200):
+            if len(self.store.asks()) == asks.MAX_PENDING:
+                break
+            time.sleep(0.01)
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.registry.call(self.store, "x.stop", {"session": "b"},
+                                     registry.Caller("local", claimed="another", wait=10))
+        self.assertIn("too many", c.exception.message)
+        self.assertEqual(len(pushed), 1)
+        for a in self.store.asks():
+            self.store.ask_answer(a["id"], "deny")
+        for t in threads:
+            t.join(5)
+
     def test_an_ask_from_outside_any_session_notifies_without_a_session(self):
         """Review fix: _notify(None, ...) broke GROVY_NOTIFY_CMD (None in its environment) and linked #/s/None."""
         pushed = []
@@ -559,22 +583,75 @@ class TestSessionSockets(unittest.TestCase):
             c.connect(socks.path("a"))
             idle.append(c)
         time.sleep(0.1)
-        extra = socket.socket(socket.AF_UNIX)
-        extra.settimeout(2)
+        extra = socket.socket(socket.AF_UNIX)   # over the cap: waits for a slot, never dropped
+        extra.settimeout(5)
         extra.connect(socks.path("a"))
-        self.assertEqual(extra.recv(1), b"")   # over the cap: closed at once
-        extra.close()
-        for c in idle:   # they sent nothing within READ_TIMEOUT: closed
+        extra.sendall(json.dumps({"type": "cmd", "name": "session.list"}).encode() + b"\n")
+        for c in idle:   # they sent nothing within READ_TIMEOUT: closed, which frees the slots
             c.settimeout(2)
             self.assertEqual(c.recv(1), b"")
             c.close()
-        time.sleep(0.1)
-        c = socket.socket(socket.AF_UNIX)   # the slots came back
-        c.settimeout(5)
-        c.connect(socks.path("a"))
-        c.sendall(json.dumps({"type": "cmd", "name": "session.list"}).encode() + b"\n")
-        self.assertIn(b"result", c.recv(65536))
+        self.assertIn(b"result", extra.recv(65536))
+        extra.close()
+
+    def test_hooks_are_never_dropped_under_load(self):
+        """Review fix: over the cap a connection was closed at once, losing wait_reply=False hooks (Stop,
+        Notification) and sending PermissionRequest to the terminal."""
+        socks = grovyd.SessionSocks(self.main, tempfile.mkdtemp(dir=TMP))
+        os.chmod(socks.dir, 0o700)
+        socks.MAX_CONNECTIONS = 2
+        socks.sync({"a"})
+        self.addCleanup(socks.close_all)
+
+        def hook(i):
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(20)
+            s.connect(socks.path("a"))
+            s.sendall(json.dumps({"type": "hook", "session": "a", "event": ev(
+                "Notification", message=f"load {i}", sid="S1")}).encode() + b"\n")
+            s.close()   # wait_reply=False: sent, gone
+        threads = [threading.Thread(target=hook, args=(i,)) for i in range(64)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        for _ in range(300):
+            got = {r.get("data", {}).get("message") for r in self.store.events.get("a", [])}
+            if all(f"load {i}" in got for i in range(64)):
+                break
+            time.sleep(0.05)
+        self.assertEqual({f"load {i}" for i in range(64)} - got, set())
+
+    def test_the_shared_socket_has_a_read_timeout_too(self):
+        """Review fix: the cap and read timeout were the session sockets' only, so a hostile session just used the
+        shared one."""
+        self.assertTrue(0 < grovyd.SockServer.read_timeout <= 30)
+        self.assertTrue(0 < grovyd.SockServer.MAX_CONNECTIONS <= 1024)
+        self.main.read_timeout = 0.3
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
+            path = core.sock_path()
+        c = socket.socket(socket.AF_UNIX)
+        c.settimeout(3)
+        c.connect(path)
+        self.assertEqual(c.recv(1), b"")   # sent nothing in time: closed
         c.close()
+        self.assertIn("pid", self.send(None, {"type": "status"}))   # a prompt one is served as ever
+
+    def test_status_keeps_the_daemons_own_facts_under_any_grants(self):
+        """Review fix: cleanup, update, setup, doctor and `grovy url` read pid/url/tls from `status`, which a
+        restrictive grants.json turned into an error for the (now `local`) terminal."""
+        self.main.tls_cert = None
+        for g in ({"defaults": False}, {"deny": ["session.list"]}, {"ask": ["session.list"]}):
+            write_grants(g)
+            with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
+                for st in (update._status(), setupflow.daemon_status(), client.sock_request({"type": "status"})):
+                    self.assertEqual((st.get("pid"), st.get("url")), (os.getpid(), "http://grovy.test/"), g)
+                    self.assertNotIn("sessions", st)
+                    self.assertIn("error", st)
+                links = install.login_links()
+                self.assertTrue(links[1], g)   # the bases come from the daemon's URL
+        drop_grants()
+        self.assertIn("sessions", self.send(None, {"type": "status"}))
 
     def test_no_session_sockets_in_a_folder_that_isnt_ours(self):
         d = tempfile.mkdtemp(dir=TMP)
@@ -650,6 +727,12 @@ class TestCliAndPage(unittest.TestCase):
         self.assertEqual(seen["extra"], ["--model", "m", "--ask", "for-claude"])
         with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
             cli.main(["new", "t1", "/tmp", "--ask"])
+        # `--` right after PATH (argparse drops that one): everything after it is claude's
+        with mock.patch.object(sessions, "start_session", lambda n, p, extra, grants=None: seen.update(
+                extra=extra, grants=grants)), mock.patch.object(sessions, "check_started", lambda *a: None), \
+                mock.patch.object(projects, "folder_trusted", lambda p: True), redirect_stdout(io.StringIO()):
+            cli.main(["new", "t1", "/tmp", "--", "--allow", "X", "--append-system-prompt", "--deny"])
+        self.assertEqual((seen["grants"], seen["extra"]), (None, ["--allow", "X", "--append-system-prompt", "--deny"]))
 
     def test_session_socket_folder_is_never_in_tmp(self):
         long_state = os.path.join(TMP, "x" * 90)
@@ -671,14 +754,19 @@ class TestCliAndPage(unittest.TestCase):
         with open(os.path.join(ROOT, "extensions", "asks.js")) as f:
             src = f.read()
         harness = """
-const timers = []; globalThis.setTimeout = (f, ms) => timers.push(f); globalThis.setInterval = (f) => timers.push(f);
-const el = (tag, attrs, ...kids) => { const e = {tag, attrs: attrs || {}, kids, hidden: false, disabled: 'disabled' in (attrs || {}),
+const timers = [], intervals = []; globalThis.setTimeout = (f, ms) => timers.push(f);
+globalThis.setInterval = (f) => intervals.push(f);
+const tick = () => { for (const t of timers.splice(0)) t(); for (const f of intervals) f(); };
+const el = (tag, attrs, ...kids) => { const e = {tag, attrs: attrs || {}, kids, hidden: false, isConnected: false, disabled: 'disabled' in (attrs || {}),
   append() {}, set textContent(t) { this.text = t; } }; if ('hidden' in (attrs || {})) e.hidden = true; return e; };
-globalThis.document = {body: {append() {}}};
-let sheetOpen = true, sheets = [], pending = [];
+globalThis.document = {body: {append(b) { badge = b; }}};
+let sheetOpen = true, sheets = [], pending = [], badge = null;
 const handlers = {};
-const grovy = {h: el, css() {}, menu() {}, on(n, f) { handlers[n] = f; }, say() {}, closeSheet() { sheetOpen = false; },
-  get sheetOpen() { return sheetOpen; }, sheet(n) { sheets.push(n); sheetOpen = true; },
+const shown = () => sheets[sheets.length - 1];
+const grovy = {h: el, css() {}, menu() {}, on(n, f) { handlers[n] = f; }, say() {},
+  closeSheet() { sheetOpen = false; if (shown()) shown().isConnected = false; },
+  get sheetOpen() { return sheetOpen; },
+  sheet(n) { if (shown()) shown().isConnected = false; sheets.push(n); n.isConnected = true; sheetOpen = true; },
   call: async (name) => name === "ask.list" ? pending : "ok",
   extension: (n, setup) => setup(grovy)};
 """ + src + """
@@ -688,20 +776,29 @@ const grovy = {h: el, css() {}, menu() {}, on(n, f) { handlers[n] = f; }, say() 
   await new Promise(r => globalThis.setImmediate(r));
   const before = sheets.length;            // a sheet of grovy's was open: nothing shown over it
   sheetOpen = false;                        // it closed
-  for (const t of timers.splice(0)) t();   // the 1 s check
+  tick();   // the 1 s check
   const card = sheets[sheets.length - 1];
   const row = card.kids[card.kids.length - 1], allow = row.kids[1];
   const disabledAtFirst = allow.disabled;
   pending.push({id: "2", who: "session a", command: "x.stop", resources: [], args: {}});
   handlers.event({ask: "2"});
   await new Promise(r => globalThis.setImmediate(r));
-  for (const t of timers.splice(0)) t();   // a second ask arrives while the card is up; and Allow's 1 s passes
-  console.log(JSON.stringify({before, after: sheets.length, disabledAtFirst, enabledLater: !allow.disabled}));
+  tick();   // a second ask arrives while the card is up; and Allow's 1 s passes
+  const after = sheets.length;
+  const hiddenUnderCard = badge.hidden;    // a sheet is up: the badge would cover it
+  grovy.closeSheet();                      // the card dismissed...
+  grovy.sheet(el("div", {}));              // ...and another sheet opened within the second
+  tick();
+  console.log(JSON.stringify({before, after, disabledAtFirst, enabledLater: !allow.disabled, hiddenUnderCard,
+    hiddenUnderOther: badge.hidden, count: badge.text}));
 })();
 """
         out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=20)
         self.assertEqual(json.loads(out.stdout or "null"), {"before": 0, "after": 1, "disabledAtFirst": True,
-                                                             "enabledLater": True}, out.stderr)
+                                                             "enabledLater": True, "hiddenUnderCard": True,
+                                                             "hiddenUnderOther": True,
+                                                             "count": "2 calls wait for your OK"}, out.stderr)
+        self.assertIn("z-index:39", src)   # under grovy's sheet (40), never over it
 
     def test_the_page_asks(self):
         html = grovyd.load_index()[0]

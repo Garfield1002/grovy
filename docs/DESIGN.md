@@ -1565,8 +1565,9 @@ apart while both exist.
   opens one per registered session and per old name a renamed session still answers to (`grovyd.SessionSocks`,
   synced from sessions.json at every reconcile, rename and forget; a thread blocked in `accept()` each, woken by
   `shutdown` on close; stale ones cleared at start), and closes them when the session is forgotten (all of them when
-  grovyd stops). Each takes at most 32 connections at once (more are closed at once) and 10 s to send its request
-  line. A session started now gets `GROVY_SOCK` in its environment; `core.client_sock_path()` uses it when it is in
+  grovyd stops). Each takes at most 32 connections at once, the shared socket 128 (one over the cap waits for a
+  slot, up to 60 s, queued in a 128-deep backlog: a hook is never dropped for load), and every connection gets 10 s to
+  send its request line (only that: a PermissionRequest hook then waits as long as you take). A session started now gets `GROVY_SOCK` in its environment; `core.client_sock_path()` uses it when it is in
   this state dir's socket folder, else the socket of the `GROVY_SESSION` it runs in if one is open (sessions started
   before this, hooks included: hooks run the code on disk; so `SESSION_ENV_VERSION` wasn't bumped and they aren't
   shown as outdated), else the shared socket; a session socket that isn't open yet falls back to the shared one.
@@ -1593,20 +1594,22 @@ apart while both exist.
   crossing it, `?`, and a leading `self` = the caller's own session (made for paths, when a path type comes).
   Sources: built-in defaults (`allow: ["*"]`, permissive) → `~/.config/grovy/grants.json` (`allow`/`ask`/`deny`,
   plus `"sessions": {NAME: {...}}`, where a section under a session's old name keeps applying after a rename) → the
-  session's own, given at `grovy new --allow/--ask/--deny/--strict` (before or after NAME PATH, but before a `--`;
-  everything after `--` is claude's) and kept in sessions.json for its resumes. Any source with `"defaults": false` (`--strict`) drops the
+  session's own, given at `grovy new --allow/--ask/--deny/--strict` (before or after NAME PATH, up to the first `--`
+  as typed, read from the raw command line since argparse drops a `--` right after PATH; everything after `--` is
+  claude's, so a claude option whose value is "--deny" belongs there) and kept in sessions.json for its resumes. Any source with `"defaults": false` (`--strict`) drops the
   allow-all, so what no rule matches is denied. Per resource deny > ask > allow > unmatched (deny); a call naming
   several: any deny denies, any ask asks once listing them all; a call naming none is matched by rules without a
   resource only. grants.json binds every caller but the user, your terminal's `local` included. A grants.json that
   can't be read, or holds a bad rule, denies every call but the user's, saying why
   (fail closed); it is re-read when it changes (mtime, size, inode).
 * **Ask** (`grovylib/asks.py`, `Store.grant_asks`, in memory only): the call is held and the phone is told (an SSE
-  message carrying `ask`, and a push notification, at most one per caller every 30 s, with no session link for a
-  caller outside one); the built-in extension `extensions/asks.js` (on `grovy.on("event")`, `grovy.sheetOpen` and
+  message carrying `ask`, and a push notification, with no session link for a caller outside one); the built-in extension `extensions/asks.js` (on `grovy.on("event")`, `grovy.sheetOpen` and
   `grovy.call("ask.list")`) shows who asks, the command, what it names, its arguments and the rule, with Allow once /
   Deny (`ask.answer`, user-only: only the phone answers). A new ask never replaces an open sheet (it waits, counted
-  in a badge, until no sheet is open), and Allow works only a second after its card appears. At most 5 asks wait at
-  once per caller; more are refused at once without bothering the phone. The answer covers that one call; first answer
+  until no sheet is open; a dismissed one stays counted in a badge, hidden while any sheet is open and drawn under
+  the sheet layer), and Allow works only a second after its card appears. At most 5 asks wait at once per caller, and
+  one push per caller every 30 s: a caller is its principal and identified session, so every `local` caller shares one
+  bucket whatever session it claims. More are refused at once without bothering the phone. The answer covers that one call; first answer
   wins. On approval the grants are checked again before it runs (a deny meanwhile refuses it). Binding the consent to
   the versions of what was shown comes with versions (phase 3, a TODO in `Registry._clear`). The caller waits as long
   as it said (`timeout` in a socket `cmd`, less a second so the answer arrives before it gives up; at most
@@ -1614,7 +1617,9 @@ apart while both exist.
   (`denied`). When grovyd stops, every waiting ask is refused (`refuse_asks`; killed outright, the callers' connections
   close and their calls fail unrun), and none is ever restored.
 * **Older socket messages** (`grovyd.SESSION_MESSAGES`; no socket caller is the user, so this is every socket
-  caller): `cmd` (the dispatcher), `hook` and `statusline` (see Hooks), `status` (checked as `session.list`), `rename`
+  caller): `cmd` (the dispatcher), `hook` and `statusline` (see Hooks), `status` (always the daemon's pid, URL,
+  certificate and claude path, which cleanup, update, setup, doctor and `grovy url` rely on; the session list only
+  when `session.list` is allowed, else an `error` beside them), `rename`
   (`session.rename`), `page` (`page.new`/`page.list`/`page.remove`; no session given means the caller's own), `live`
   (a session's cards go to its own view, whatever the message names), `plugin` (the plugin is told the identified
   session, None for `local`, never what the message says), `refresh`, `peers`. Any other type is refused, so nothing

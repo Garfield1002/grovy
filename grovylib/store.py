@@ -96,7 +96,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.peers = None       # peers.Peers in grovyd: other machines' sessions (empty without peers.json)
         self.registry = corecmds.new_registry()   # every command grovy offers (registry.py, docs/commands.md)
         self.grant_asks = {}    # id -> a call held for the user's OK (asks.py): in memory only, never across a restart
-        self.ask_pushed = {}    # who -> when an ask of theirs last sent a push notification (asks.NOTIFY_GAP)
+        self.ask_pushed = {}    # (principal, session) -> when an ask of theirs last sent a push (asks.NOTIFY_GAP)
         self.panes = identity.Panes(sdir)   # which session a process on the shared socket belongs to (identity.py)
         self.socks = None       # grovyd's per-session sockets (grovyd.SessionSocks): sync(names) after reconcile
         self.issues_path = os.path.join(sdir, "issues.json")

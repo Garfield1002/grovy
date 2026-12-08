@@ -133,13 +133,16 @@ class SockHandler(socketserver.StreamRequestHandler):
                     except OSError:
                         pass   # the hook gave up waiting; the message was marked steered but may not have arrived
         elif t == "status":
+            # The daemon's own facts always: cleanup, update, setup, doctor and `grovy url` need its pid, URL and
+            # certificate, whatever the grants say. Only the session list is checked (as session.list).
+            st = {"url": self.server.url, "tls": self.server.tls_cert, "claude": shutil.which(claude.claude_cmd()),
+                  "pid": os.getpid()}
             why = None if caller.is_user else self._gate(store, caller, "session.list", {})
             if why:
-                self._reply({"error": why})
-                return
-            self._reply({"sessions": {s["name"]: s for s in store.list_sessions()}, "url": self.server.url,
-                         "tls": self.server.tls_cert,
-                         "claude": shutil.which(claude.claude_cmd()), "pid": os.getpid()})
+                st["error"] = why
+            else:
+                st["sessions"] = {s["name"]: s for s in store.list_sessions()}
+            self._reply(st)
         elif t == "refresh":
             store.reconcile()
         elif t == "peers":   # `grovy peer ls`
@@ -238,9 +241,38 @@ class SockHandler(socketserver.StreamRequestHandler):
             store.complete_permission(p, delivered=False, error=str(e))
 
 
+SLOT_WAIT = 60   # seconds a connection over a socket's cap waits for a free slot (hooks are never dropped for load)
+
+
 class SockServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """The shared socket. Like a session's own: a cap on connections at once (one over it waits for a slot, up to
+    SLOT_WAIT, rather than being dropped) and READ_TIMEOUT to send the request line (only that: a PermissionRequest
+    hook then waits as long as the user takes)."""
     daemon_threads = True
     tls_cert = None   # the certificate the HTTP side serves, for `grovy tls init` / `grovy url`
+    MAX_CONNECTIONS = 128
+    request_queue_size = 128   # the listen backlog: callers queued while the cap is reached
+    read_timeout = 10
+
+    def server_activate(self):
+        super().server_activate()
+        self.slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(timeout=SLOT_WAIT):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 class SessionSocks:
@@ -248,7 +280,7 @@ class SessionSocks:
     core.session_sock_path(NAME), mode 0600. Whatever arrives on one is that session's: SockHandler with
     `server.session_name` set. Opened and closed by Store._sync_socks from sessions.json (each reconcile)."""
 
-    MAX_CONNECTIONS = 32   # at once, per session socket: a session can't take the daemon's threads
+    MAX_CONNECTIONS = 32   # at once, per session socket: a session can't take the daemon's threads (more wait)
     READ_TIMEOUT = 10      # seconds to send its one request line
 
     def __init__(self, main, folder=None):
@@ -318,7 +350,7 @@ class SessionSocks:
             raise
         finally:
             os.umask(old)
-        s.listen(16)
+        s.listen(128)   # callers queue here while the cap is reached
         self.open[name] = s
         view = types.SimpleNamespace(store=self.main.store, session_name=name, read_timeout=self.READ_TIMEOUT,
                                      slots=threading.BoundedSemaphore(self.MAX_CONNECTIONS),
@@ -344,8 +376,8 @@ class SessionSocks:
                 conn, _ = s.accept()
             except OSError:
                 return   # closed
-            if not view.slots.acquire(blocking=False):
-                conn.close()   # at the cap: refused, not queued
+            if not view.slots.acquire(timeout=SLOT_WAIT):   # at the cap: wait for a slot (never drop a hook)
+                conn.close()
                 continue
             threading.Thread(target=SessionSocks._serve, args=(conn, view), daemon=True).start()
 
