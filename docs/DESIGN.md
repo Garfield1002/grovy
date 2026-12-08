@@ -1730,11 +1730,16 @@ apart while both exist.
   `conflict`. The versions also go to the command (`Call.bound_version`), which checks them in its own critical
   section where it can: `page.remove` deletes only if the page is still the version you saw (and the caller's own
   `if_version` holds too: one never replaces the other), `session.rename` renames only if the session's is. For
-  `session.stop/resume` (they act on tmux, outside grovy's state) the check is the one just before they run. The caller waits as long
+  `session.stop/resume` (they act on tmux, outside grovy's state) the check is the one just before they run
+  (`kill` holds `Store.lock` from the check across the bounded tmux kill; `forget` checks again in the critical
+  section that removes the session). The caller waits as long
   as it said (`timeout` in a socket `cmd`, less a second so the answer arrives before it gives up; at most
   `PERMISSION_TIMEOUT`; 30 s when it didn't say); then, or when its connection closes, the call is refused
-  (`denied`). When grovyd stops, every waiting ask is refused (`refuse_asks`; killed outright, the callers' connections
-  close and their calls fail unrun), and none is ever restored.
+  (`denied`). When grovyd stops (Ctrl-C, SIGTERM from systemd, SIGHUP from `tmux respawn-pane -k`: the handler only
+  starts a thread that ends `serve_forever`, so it takes no lock), every waiting ask is refused (`refuse_asks`; killed
+  outright, the callers' connections close and their calls fail unrun), and none is ever restored. A decided ask
+  stays listed an hour (`asks.KEEP`) with its arguments cut to 200 characters each, at most 20 per caller and 500 in
+  all (oldest dropped first), so a caller that hangs up at once can't grow the table.
 * **Older socket messages** (`grovyd.SESSION_MESSAGES`; no socket caller is the user, so this is every socket
   caller): `cmd` (the dispatcher), `hook` and `statusline` (see Hooks), `status` (always the daemon's pid, URL,
   certificate and claude path, which cleanup, update, setup, doctor and `grovy url` rely on; the session list only
@@ -2138,8 +2143,9 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   **origin** (the caller, the command, the resources that made it): every access (a read, a watch message, a write)
   asks `registry.authorize` again whether that origin is still allowed; if not, `denied`, for every holder. Its write
   side (a stream's **writer**, a promise's **resolver**, a cell's id) goes only to the creator and is stored only
-  as a SHA-256. A handle lives until its TTL (default 24 h after its last change, at most 30 days; a persistent cell
-  has none), or until it is removed (`stream.remove` with the writer, `objects.revoke`); the daemon's loop sweeps.
+  as a SHA-256. A handle lives until its TTL (default 24 h after its last change, at most 30 days, at most 7 for a stream
+  not made by you; a persistent cell has none), or until it is removed (`stream.remove` with the writer, or, yours
+  alone, `stream.remove --stream ID` for any stream `stream.list` shows; `objects.revoke`); the daemon's loop sweeps.
 * **Versions** are `EPOCH:N`: the epoch is new at every daemon start, so a version from before a restart never
   matches; N is one counter for everything in the daemon. `objects.touch(key)` bumps a key's version and is called
   **under `Store.lock`, in the critical section that makes the change** (today: `page:ID`, by `publish_page`,
@@ -2149,7 +2155,9 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   exist. Keys only invalidated (below) are bumped outside the lock: they are not usable for `if_version`.
 * **Derived watches** over read commands. A command declares `depends` (invalidation keys formatted with its
   resolved arguments: `session.get` → `session:{session}`, `session.list` → `session`, `page.*` → `page`,
-  `stream.get` → `stream:{stream}`), `caller_independent` and `volatile` (result fields that aren't state, like
+  `stream.get` → `stream:{stream}`, `ask.list` → `ask`, `command.*` → `command`, `plugin.list` → `plugin`,
+  `theme.get`/`extension.list` → `appearance`, `model.get` → `model`, `widget.*` → `widget`, `stream.list` →
+  `streams`), `caller_independent` and `volatile` (result fields that aren't state, like
   `session.get`'s `now`, left out of the change hash). `Store.publish(name)` invalidates `session`, `session:NAME`
   and `page` (`publish(None)`: everything). A watcher subscribes by calling the command once (so arguments, existence
   and authorization are checked then; a failure refuses the watch); watchers with the same command, resolved
@@ -2157,7 +2165,8 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   across principals only for a `caller_independent` command, which is then recomputed as `grovy` itself (so one
   watcher's denied grant can't poison the others; each is authorized on its own). A worker hands dirty watches to at
   most 4 recomputation threads at once, each watch at most every 0.1 s, outside every lock (a slow read command
-  delays only its own watchers); a version never goes back. An invalidation that lands while a watch's first value is
+  delays only its own watchers; of the watches ready, the one computed longest ago goes first, so watches slower than
+  their interval can't take every slot for good); a version never goes back. An invalidation that lands while a watch's first value is
   being computed marks it dirty (a global invalidation counter), so a quiet session's watch can't stay stale. A watch
   may not pass `wait` (`stream.get`'s long poll): the watch itself waits. Limits: 512 distinct derived watches, 32
   live watches per caller other than the user (a session's per session; a session-less socket caller, all "local",
@@ -2166,7 +2175,12 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   (`failed`); the change hash never raises, and a recomputation that fails in any way still gives back its slot. A watcher hears only when the value's hash changed, the first message at once, changes it didn't read
   coalesced into one, at most one per its chosen `min` interval. Every message re-checks the watcher's authorization;
   `objects.grants_changed()` (for phase 2) wakes every watcher to do so: one no longer allowed gets a last message
-  whose reading is `denied`, then the end. A read command without `depends` only recomputes on `publish(None)`.
+  whose reading is `denied`, then the end. A read command without `depends` only recomputes on `invalidate("*")`
+  (`publish(None)`, which only peers' changes call) or a grants change: whatever its answer reads must have a key,
+  invalidated where it changes (`ask_open`/`_ask_end`/`ask_answer`/`refuse_asks` → `ask`; the registry's
+  `on_change` → `command`; plugin load/unload/warn → `plugin`; the theme/extension/model setters, HTTP and command
+  alike, → `appearance`/`model`; edited theme, extension or widget files, noticed by `refresh_index` on a page load
+  or the daemon's 10 s loop → `appearance`, `widget`).
   The version of a derived value is the counter taken when its computation began, so a change racing the
   computation gives a spurious conflict, never a lost one.
 * **Cells and promises** (Python API for now: `cell_new/cell_set`, `promise_new/promise_settle`; plugins get them in
@@ -2178,7 +2192,9 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   atomically) and 1 MB segments `ID.NNNNNN`; the size is what the segments hold, so a torn append is kept, never
   lost track of. An open stream keeps at least its last 16 MB, dropping whole segments; reading before what is kept is
   **`gone`** (a new error code: HTTP 410, exit 7) with `data.earliest`. 100 MB per stream, 1 GB for all, 10 000
-  streams: past those, `invalid` / `unavailable`, never silent loss. **From a path** (`stream.new {path}`,
+  streams; and per caller other than you (a session; a rule counts as its creator) 500 streams and 256 MB: past
+  those, `invalid` / `unavailable`, never silent loss. `stream.list` (yours) shows every stream, who made it and what
+  it keeps on disk. **From a path** (`stream.new {path}`,
   `grovy:path`: made absolute against the caller's cwd and canonical before any grant sees it): served from disk,
   not copied; device, inode, size and mtime are recorded and checked before and during every read, so it is the
   original bytes or a `conflict` (a download that changes midway is cut short of its Content-Length). Recorded:
@@ -2196,7 +2212,9 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   written; a failed `stream.new` leaves no file. A stream's state is set before its first byte, so a closed one
   never drops the start of what it was given. Cells' and promises' values: 32 MB in all.
 * **Persistence** (`$STATE/objects/`): closed streams survive until their TTL (an open stream's appends refresh it
-  without rewriting its meta; at start it is taken from its last segment's mtime); an open stream whose writer is
+  without rewriting its meta; at start it is taken from its last segment's mtime; the window unlinks segments before
+  rewriting the meta, so at start `earliest` is at least the first segment still there, and the bytes counted are
+  the segments' own); an open stream whose writer is
   outside (a CLI pipe, a script) stays open and its writer continues; one whose writer was the daemon's own
   (`inside`, a plugin's) is marked failed `interrupted`, its bytes kept. Promises are kept in `promises.json`:
   pending ones are rejected `interrupted` at start (never resurrected); persistent cells in `cells.json`; other

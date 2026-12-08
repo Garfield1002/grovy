@@ -271,7 +271,8 @@ class TestCoreCommands(StoreCase):
         # consents (trusting a folder, merging into your branch), the phone's own settings, grovy itself
         yours = {"ask.list", "ask.answer", "permission.answer", "model.set", "theme.set", "extension.set",
                  "project.conversation.list", "project.new", "project.start", "project.remove", "issue.new",
-                 "issue.finish", "issue.set", "issue.remove", "grovy.report.new", "grovy.restart", "login.get"}
+                 "issue.finish", "issue.set", "issue.remove", "grovy.report.new", "grovy.restart", "login.get",
+                 "stream.list"}
         for name in self.store.registry.names():
             noun, verb = name.split(".", 1)[0], name.rsplit(".", 1)[1]
             self.assertIn(verb, registry.VERBS, name)

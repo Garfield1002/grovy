@@ -217,6 +217,7 @@ class Registry:
         self.lock = threading.Lock()
         self.commands = {}
         self.types = {}
+        self.on_change = None   # called (outside the lock) when commands come or go: command.list's watchers
 
     # ------------------------------------------------------------ definitions
     def define(self, name, fn, args=None, **meta):
@@ -240,7 +241,12 @@ class Registry:
             if name in self.commands:
                 raise ValueError(f"{name}: already defined")
             self.commands[name] = cmd
+        self._defs_changed()
         return cmd
+
+    def _defs_changed(self):
+        if self.on_change is not None:
+            self.on_change()
 
     def type(self, name, schema_=None, resolve=None, complete=None, doc="", grant_names=None, version_key=None,
              owner="grovy"):
@@ -265,6 +271,7 @@ class Registry:
                 del self.commands[k]
             for k in [k for k, t in self.types.items() if getattr(t, "owner", None) == owner]:
                 del self.types[k]
+        self._defs_changed()
 
     def get(self, name):
         with self.lock:

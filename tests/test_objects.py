@@ -940,5 +940,168 @@ class TestLongLivedSlots(unittest.TestCase):
             c.close()
 
 
+
+class TestReviewFixes(StoreCase):
+    """Regressions from the adversarial review of the objects layer."""
+
+    def test_slow_watches_cannot_starve_the_rest(self):
+        # Six watches each slower than their interval, invalidated all the time: with POOL slots, picking the first
+        # ready one let four of them take every slot for good and the last two never recomputed.
+        reg = self.store.registry
+        counts = collections.Counter()
+
+        def mk(i):
+            def fn(call):
+                counts[i] += 1
+                time.sleep(0.15)
+                return {"i": i, "t": time.time()}
+            return fn
+        for i in range(6):
+            reg.define(f"slow.r{i}", mk(i), read=True, depends=["slowkey"], caller_independent=True)
+        subs = [self.store.objects.subscribe(U, f"slow.r{i}", {}) for i in range(6)]
+        try:
+            counts.clear()
+            stop = time.monotonic() + 1.5
+            while time.monotonic() < stop:
+                self.store.objects.invalidate("slowkey")
+                time.sleep(0.03)
+            self.assertGreaterEqual(min(counts[i] for i in range(6)), 1, dict(counts))
+        finally:
+            for x in subs:
+                x.close()
+
+    def test_a_session_has_its_own_share_of_streams(self):
+        reg, o = self.store.registry, self.store.objects
+        with mock.patch.object(objects, "STREAMS_PER_CALLER", 3):
+            mine = [reg.call(self.store, "stream.new", {"text": "x"}, S) for _ in range(3)]
+            with self.assertRaises(registry.CmdError) as c:
+                reg.call(self.store, "stream.new", {"text": "x"}, S)
+            self.assertEqual(c.exception.code, "unavailable")
+            reg.call(self.store, "stream.new", {"text": "x"}, registry.Caller("session", "b"))   # another's share
+            reg.call(self.store, "stream.new", {"text": "x"}, U)                                # yours: no share
+            # counted again after a restart
+            again = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
+            with self.assertRaises(registry.CmdError):
+                again.registry.call(again, "stream.new", {"text": "x"}, S)
+            reg.call(self.store, "stream.remove", {"writer": mine[0]["writer"]}, S)
+            reg.call(self.store, "stream.new", {"text": "x"}, S)   # room again
+        with mock.patch.object(objects, "DISK_PER_CALLER", 100):
+            got = reg.call(self.store, "stream.new", {"text": "y" * 60, "open": True}, registry.Caller("session", "c"))
+            with self.assertRaises(registry.CmdError) as c:
+                reg.call(self.store, "stream.new", {"text": "y" * 60}, registry.Caller("session", "c"))
+            self.assertEqual(c.exception.code, "unavailable")
+            with self.assertRaises(registry.CmdError):
+                o.stream_send(got["writer"], b"z" * 60)
+            o.stream_send(got["writer"], b"z" * 30)
+            reg.call(self.store, "stream.remove", {"writer": got["writer"]}, registry.Caller("session", "c"))
+            self.assertNotIn(objects._caller_key(registry.Caller("session", "c")), o.quota)   # all given back
+
+    def test_a_sessions_stream_lives_at_most_a_week(self):
+        reg = self.store.registry
+        with self.assertRaises(registry.CmdError) as c:
+            reg.call(self.store, "stream.new", {"text": "x", "ttl": objects.TTL_MAX}, S)
+        self.assertEqual(c.exception.code, "invalid")
+        reg.call(self.store, "stream.new", {"text": "x", "ttl": objects.TTL_MAX_OTHERS}, S)
+        reg.call(self.store, "stream.new", {"text": "x", "ttl": objects.TTL_MAX}, U)
+
+    def test_you_list_and_remove_any_stream(self):
+        reg = self.store.registry
+        got = reg.call(self.store, "stream.new", {"text": "hello", "name": "h.txt"}, S)
+        (row,) = [r for r in reg.call(self.store, "stream.list", {}, U) if r["id"] == got["id"]]
+        self.assertEqual((row["who"], row["size"], row["disk"], row["name"]), ("session a", 5, 5, "h.txt"))
+        with self.assertRaises(registry.CmdError) as c:   # yours alone
+            reg.call(self.store, "stream.list", {}, S)
+        self.assertEqual(c.exception.code, "denied")
+        with self.assertRaises(registry.CmdError) as c:
+            reg.call(self.store, "stream.remove", {"stream": got["id"]}, S)
+        self.assertEqual(c.exception.code, "denied")
+        reg.call(self.store, "stream.remove", {"stream": got["id"]}, U)
+        self.assertEqual(reg.call(self.store, "stream.list", {}, U), [])
+        self.assertEqual(self.store.objects.disk, 0)
+
+    def test_restart_after_a_crash_between_unlink_and_meta(self):
+        # The window unlinks a segment, then rewrites the meta: a crash in between left the old earliest in the meta.
+        # At start, a reader told `gone` with that earliest read from it and was told the same again, for ever.
+        with mock.patch.object(objects, "SEG", 1024), mock.patch.object(objects, "OPEN_WINDOW", 4096):
+            o = self.store.objects
+            sid, w = o.stream_new(U, data=b"", open_=True)
+            for _ in range(8):
+                o.stream_send(w, b"z" * 1024)
+            s = o.streams[sid]
+            self.assertGreater(s.earliest, 0)
+            path = os.path.join(o.sdir, sid + ".json")
+            with open(path) as f:
+                meta = json.load(f)
+            meta["earliest"] = s.earliest - 1024   # the crash
+            with open(path, "w") as f:
+                json.dump(meta, f)
+            o2 = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None).objects
+            s2 = o2.streams[sid]
+            self.assertEqual(s2.earliest, s.earliest)
+            self.assertEqual(o2.disk, s.size - s.earliest)   # what the segments hold, not more
+            got = o2.stream_read(sid, s2.earliest)
+            self.assertEqual(len(got["data"]), s.size - s.earliest)
+
+    def test_watches_on_ask_list_hear_new_asks(self):
+        sub = self.store.objects.subscribe(U, "ask.list", {})
+        try:
+            self.assertEqual(sub.next(1)["result"], [])
+            a = self.store.ask_open(S, "session.stop", {"session": "b"}, [("grovy:session", "b")], "test")
+            m = sub.next(2)
+            self.assertIsNotNone(m, "a watch on ask.list never heard of the new ask")
+            self.assertEqual([x["id"] for x in m["result"]], [a["id"]])
+            self.store.ask_answer(a["id"], "deny")
+            m = sub.next(2)
+            self.assertIsNotNone(m)
+            self.assertEqual(m["result"], [])
+        finally:
+            sub.close()
+
+    def test_watches_on_settings_and_commands_hear_changes(self):
+        reg, o = self.store.registry, self.store.objects
+        # (settings are files shared by the whole run: put them back)
+        self.addCleanup(reg.call, self.store, "theme.set", {"theme": None}, U)
+        self.addCleanup(reg.call, self.store, "extension.set", {"name": "push", "on": True}, U)
+        self.addCleanup(reg.call, self.store, "model.set", {"model": None}, U)
+        for cmd, change in [
+                ("theme.get", lambda: reg.call(self.store, "theme.set", {"theme": "nature"}, U)),
+                ("extension.list", lambda: reg.call(self.store, "extension.set", {"name": "push", "on": False}, U)),
+                ("model.get", lambda: reg.call(self.store, "model.set", {"model": "opus"}, U)),
+                ("command.list", lambda: reg.define("zzz.ping", lambda c: 1)),
+                ("plugin.list", lambda: self.store.plugins.warn("p", "w"))]:
+            with self.subTest(cmd=cmd):
+                if cmd == "plugin.list":
+                    self.store.plugins = plugins.Plugins(self.store, folder="/nonexistent")
+                    self.store.plugins.loaded.append("p")
+                    self.addCleanup(setattr, self.store, "plugins", None)
+                sub = o.subscribe(U, cmd, {})
+                try:
+                    self.assertIsNotNone(sub.next(1))
+                    change()
+                    self.assertIsNotNone(sub.next(2), f"a watch on {cmd} never heard of the change")
+                finally:
+                    sub.close()
+
+    def test_widget_list_hears_an_edited_widget_file(self):
+        srv = grovyd.HttpServer.__new__(grovyd.HttpServer)
+        srv.index_mtime, srv.store = None, self.store
+        srv.refresh_index()
+        sub = self.store.objects.subscribe(U, "widget.list", {})
+        try:
+            self.assertIsNotNone(sub.next(1))
+            d = os.path.join(core.config_dir(), "widgets")
+            os.makedirs(d, exist_ok=True)
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+            with open(os.path.join(d, "zz.json"), "w") as f:
+                json.dump({"name": "zz", "doc": "a test widget", "schema": {"type": "object", "properties": {}},
+                           "example": {"type": "zz"}}, f)
+            srv.refresh_index()   # (the daemon's loop, or a page load)
+            m = sub.next(2)
+            self.assertIsNotNone(m, "a watch on widget.list never heard of the new file")
+            self.assertIn("zz", [w["name"] for w in m["result"]])
+        finally:
+            sub.close()
+
+
 if __name__ == "__main__":
     unittest.main()

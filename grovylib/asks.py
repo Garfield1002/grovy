@@ -5,6 +5,7 @@ and never outlives the daemon: asks live in memory only, and the ones still wait
 The caller waits as long as it said it would (its own timeout, at most PERMISSION_TIMEOUT); a caller that hangs up
 takes its ask with it.
 """
+import collections
 import json
 import select
 import socket
@@ -14,6 +15,9 @@ import uuid
 from . import core
 
 KEEP = 3600   # seconds a decided ask stays listed (as decided), for the phone to see what became of it
+KEEP_PER_CALLER = 20   # decided asks kept per caller (a caller hanging up at once can't fill the table)...
+KEEP_MAX = 500         # ...and in all
+DECIDED_ARGS = 200     # characters of each argument a decided ask keeps (a waiting one: core.clip's)
 MAX_PENDING = 5      # asks waiting at once per caller; more are refused, without bothering the phone
 NOTIFY_GAP = 30      # seconds between push notifications for one caller's asks (the sheet still shows each)
 
@@ -41,15 +45,14 @@ class Asks:
              # whose bucket (cap, pushes): the identified principal, never what a local caller claims to be
              "_key": (caller.principal, caller.session)}
         with self.lock:
-            for k in [k for k, x in self.grant_asks.items()
-                      if x["status"] != "pending" and core.now() - x["created"] > KEEP]:
-                del self.grant_asks[k]
+            self._ask_prune()   # (the table holds at most KEEP_MAX decided asks: counting below stays cheap)
             if sum(x["status"] == "pending" and x["_key"] == a["_key"] for x in self.grant_asks.values()) >= MAX_PENDING:
                 return None
             self.grant_asks[a["id"]] = a
             push = core.now() - self.ask_pushed.get(a["_key"], 0) >= NOTIFY_GAP
             if push:
                 self.ask_pushed[a["_key"]] = core.now()
+        self.objects.invalidate("ask")   # (ask.list's watchers)
         self.publish(caller.session, ask=a["id"])
         if push:
             target = ", ".join(str(v) for _, v in resources)
@@ -75,8 +78,8 @@ class Asks:
         with self.lock:
             if a["status"] != "pending":
                 return
-            a["status"], a["decided"] = status, core.now()
-            a["_ev"].set()
+            self._ask_decided(a, status)
+        self.objects.invalidate("ask")
         self.publish(a["session"], ask=a["id"])
 
     def ask_answer(self, aid, decision):
@@ -91,8 +94,8 @@ class Asks:
                 return 409, f"already {a['status']}"
             if core.now() > a["expires"]:
                 return 409, "too late: the caller stopped waiting"
-            a["status"], a["decided"] = ("allowed" if decision == "allow" else "denied"), core.now()
-            a["_ev"].set()
+            self._ask_decided(a, "allowed" if decision == "allow" else "denied")
+        self.objects.invalidate("ask")
         self.publish(a["session"], ask=aid)
         return 200, a["status"]
 
@@ -106,10 +109,41 @@ class Asks:
         with self.lock:
             open_ = [a for a in self.grant_asks.values() if a["status"] == "pending"]
             for a in open_:
-                a["status"], a["decided"] = status, core.now()
-                a["_ev"].set()
+                self._ask_decided(a, status)
+        if open_:
+            self.objects.invalidate("ask")
         for a in open_:
             self.publish(a["session"], ask=a["id"])
+
+    def _ask_decided(self, a, status):
+        """Under self.lock: ask `a` is decided. It stays listed a while (KEEP), with less of its arguments, among at
+        most KEEP_PER_CALLER of its caller's and KEEP_MAX in all."""
+        a["status"], a["decided"] = status, core.now()
+        a["_ev"].set()
+        a["args"], a["_conn"] = core.clip(a["args"], DECIDED_ARGS), None
+        self.ask_done.append(a["id"])
+        mine = self.ask_done_by.setdefault(a["_key"], collections.deque())
+        mine.append(a["id"])
+        while len(mine) > KEEP_PER_CALLER:
+            self.grant_asks.pop(mine.popleft(), None)
+        self._ask_prune()
+
+    def _ask_prune(self):
+        """Under self.lock: forget decided asks past KEEP, or beyond KEEP_MAX, oldest first."""
+        done, by = self.ask_done, self.ask_done_by
+        while done:
+            a = self.grant_asks.get(done[0])
+            if a is not None and len(done) <= KEEP_MAX and core.now() - a["decided"] <= KEEP:
+                break
+            aid = done.popleft()
+            if a is None:   # (already dropped: its caller's own cap)
+                continue
+            del self.grant_asks[aid]
+            mine = by.get(a["_key"])
+            if mine and mine[0] == aid:
+                mine.popleft()
+            if not mine:
+                by.pop(a["_key"], None)
 
 
 def _hung_up(conn):

@@ -168,6 +168,7 @@ grovy session list --json      # any command; --json for scripts
 grovy call session.get '{"session": "api"}'
 grovy watch session get api    # a line each time it changes
 make | grovy stream new --name build.log   # prints an id: grovy stream get ID shows the output so far
+grovy stream list                          # every stream kept, who made it; grovy stream remove --stream ID
 grovy session list --where '_.state == "idle"'          # filters and watches take small twig functions
 grovy watch session get api --map '_.session.state'     # a line only when its state changes
 grovy notification list                                 # needs you / finished / failed, numbered

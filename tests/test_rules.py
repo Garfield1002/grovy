@@ -256,6 +256,14 @@ class TestNotifications(Case):
         st2._notify("a", "done", "again")
         self.assertEqual(st2.notifications.read(4)["records"][0]["n"], 4)
 
+    def test_a_local_caller_never_reads_notices_of_no_session(self):
+        # `r.get("session") == sees` was None == None for a session-less caller: it read every such notice's text
+        self.store._notify("", "error", "rule r1 (yours) failed: secret")
+        self.store._notify("a", "done", "finished")
+        write_grants({"allow": ["notification.list"]})
+        got = self.call("notification.list", {"from": 1}, registry.Caller("local"))["records"]
+        self.assertEqual([("text" in r) for r in got], [False, False])
+
     def test_gone_before_what_is_kept(self):
         log = records.RecordLog(os.path.join(self.dir, "r.jsonl"), keep=3)
         for i in range(10):
