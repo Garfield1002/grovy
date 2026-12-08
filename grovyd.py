@@ -1399,8 +1399,10 @@ class Http(http.server.BaseHTTPRequestHandler):
             if fwd is None:
                 return 400, self._bad_principal()
             try:
-                if m.group(1) == "resolve":
-                    return 200, {"result": store.registry.resolve(store, m.group(2), body, fwd)}
+                if m.group(1) == "resolve":   # with what this machine decides for that caller (it never asks one)
+                    info = {}
+                    res = store.registry.resolve(store, m.group(2), body, fwd, info)
+                    return 200, {"result": res, "decision": list(info["decision"])}
                 return 200, {"result": store.registry.call(store, m.group(2), body, fwd)}
             except registry.CmdError as e:
                 return e.http_status, e.to_json()

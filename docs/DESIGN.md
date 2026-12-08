@@ -2072,7 +2072,11 @@ multiplexer.
   rule (`rule:ID@CREATOR`) is decided twice, with its own sections and with its creator's (`HUB/CREATOR`), the
   stricter winning; never a user-only or `NEVER` command, nor what would act later on its behalf
   (`grants.NOT_FORWARDED`: `rule.new`, `rule.set`, `session.new/resume/restart/rename`, `prompt.send`, `prompt.side.send`); never an ask (`registry._clear`: the phone the caller watches
-  isn't the peer's), so `ask` is `denied` there; no `self`; `session.get` gives it the limited view. A call a hub
+  isn't the peer's), so `ask` is `denied` there. So that you're never asked for what the peer then refuses (the
+  defaults' cross-session asks, `session.cancel`/`prompt.cancel` on another session, apply there too: a forwarded
+  caller is in no session there), `/api/peer/resolve` also answers the peer's own `decision` for the caller, and a
+  call the hub would ask about is `denied` upfront unless the peer allows it (asked for that decision alone when
+  nothing in the call names something there); the hub also checks `user_only_args` first, as `registry.call`; no `self`; `session.get` gives it the limited view. A call a hub
   forwarded is never forwarded on (`denied`), nor one made on such a caller's authority (`peercmds.forwarded` follows
   a rule's creator). **Fail closed against an older peer**: every forwarded call, the user's included,
   goes to the new `/api/peer/...` routes, never to `/api/cmd`: a grovyd from before this answers them 404, so a

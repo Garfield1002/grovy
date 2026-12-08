@@ -316,17 +316,22 @@ def _clear_within(reg, store, caller, name, resources, call, end, p, **kw):
         caller.wait = old
 
 
-def resolve(store, p, name, args, caller, resources, end=None):
+def resolve(store, p, name, args, caller, resources, end=None, info=None, need=False):
     """Ask the peer what the call's arguments name, canonically (a renamed session's old name, a page by id or by
     SESSION/NAME), so the hub's grants decide on what it really is: (resources, {(type, value): grant names}).
-    The user is never subject to grants: no round trip for them."""
-    if caller.is_user or not any(ref in ROUTED for ref, _ in resources):
+    The user is never subject to grants: no round trip for them. `info` (a dict) gets the peer's own decision for
+    the caller ("decision": [allow|ask|deny, why]; absent from an older peer); `need`: ask even when nothing in the
+    arguments names something there (only for that decision)."""
+    if caller.is_user or not (need or any(ref in ROUTED for ref, _ in resources)):
         return resources, {}
     code, obj = _send(p, f"/api/peer/resolve/{quote(name)}", args or {}, caller,
                       _left(deadline(caller) if end is None else end, p))
     got = obj.get("result") if code == 200 else None
     if not isinstance(got, list):
         raise _error(p, code, obj)
+    d = obj.get("decision")
+    if info is not None and isinstance(d, list) and len(d) == 2 and d[0] in ("allow", "ask", "deny"):
+        info["decision"] = (d[0], _clean(d[1], 500))
     out, names = [(ref, v) for ref, v in resources if ref not in ROUTED], {}
     for x in got:
         if not (isinstance(x, list) and len(x) == 3 and x[0] in ROUTED and isinstance(x[1], str)
@@ -383,13 +388,29 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
                                  "on its own): only you can, from the phone")
     if args is not None and not isinstance(args, dict):
         raise CmdError("invalid", f"{name}: arguments are one JSON object of named fields")
+    if not caller.is_user and cmd is not None and cmd.user_only_args and args:   # as registry.call does
+        given = [k for k in cmd.user_only_args if args.get(k) not in (None, False)]
+        if given:
+            raise CmdError("denied", f"{name} {given[0]} is yours alone: it can only be given on the phone")
     for px in used:
         check_origin(store, px)
     typed_deny(reg, store, caller, name, args, resources)
-    resources, names = resolve(store, p, name, new, caller, resources, end)
+    info = {}
+    resources, names = resolve(store, p, name, new, caller, resources, end, info)
     c = registry.Call(store, name, args or {}, caller)
     c.resources, c.grant_names = list(resources), names
     handles = cmd is not None and cmd.handles
+    if not caller.is_user and reg.decide(store, caller, name, resources, c)[0] == "ask":
+        # The hub would ask you, but the peer never asks for a call from another machine: if it would refuse it
+        # (its own deny, or an ask of its own, e.g. the defaults' on another session), say so now, not after your OK.
+        if "decision" not in info:
+            resolve(store, p, name, new, caller, resources, end, info, need=True)
+        d, why = info.get("decision") or ("allow", "")
+        if d != "allow":
+            raise CmdError("denied", f"{name}: {p.name} would refuse it, so you aren't asked here ({p.name}: {why}"
+                                     + ("; it never asks for a call from another machine: it needs a grant there, in "
+                                        "grants.json's \"peers\" section, that allows it" if d == "ask" else "")
+                                     + ")")
     _clear_within(reg, store, caller, name, resources, c, end, p, ask=ask and not handles,
                no_ask=("but it makes a handle that is checked again on every use: it needs a grant that allows it"
                        if handles else no_ask or "and a watch can't ask: it needs a grant that allows it"))

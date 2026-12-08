@@ -1379,6 +1379,65 @@ class TestPeerCommands(PeerLink):
         code, d = self.get("/api/cmd-complete?type=grovy:session&prefix=&machine=pc")
         self.assertEqual(d["result"], ["pc:a"])
 
+    def ask_or_answer(self, fn):
+        """Run fn in a thread: ("ask", the hub's ask, which is then refused) if the hub asks you, else ("done", its
+        result or CmdError)."""
+        out = {}
+
+        def run():
+            try:
+                out["r"] = fn()
+            except registry.CmdError as e:
+                out["r"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        for _ in range(500):
+            if "r" in out or self.hub.asks():
+                break
+            time.sleep(0.01)
+        a = self.hub.asks()
+        if a:
+            self.hub.ask_answer(a[0]["id"], "deny")
+            t.join(5)
+            return "ask", a[0]
+        t.join(5)
+        return "done", out.get("r")
+
+    def test_never_asked_for_what_the_peer_would_refuse(self):
+        """Review: a session's session.cancel / prompt.cancel on another machine's session asks on both machines by
+        default; the peer never asks for a forwarded call, so it would refuse it after your OK: refused upfront."""
+        seen = self.sent()
+        for name, args in (("session.cancel", {"session": "pc:a"}),):
+            kind, r = self.ask_or_answer(lambda: self.call(name, args, caller=registry.Caller("session", "b", wait=5)))
+            self.assertEqual(kind, "done", r)
+            self.assertIsInstance(r, registry.CmdError)
+            self.assertEqual(r.code, "denied")
+            self.assertIn("pc would refuse it", r.message)
+            self.assertIn("peers", r.message)
+        self.assertNotIn("/api/peer/cmd/session.cancel", [x[1] for x in seen])   # never sent to run
+        # a machine= call (nothing in it names pc's): the peer is asked for its decision only when the hub would ask
+        write_grants({"ask": ["session.list"]})
+        seen.clear()
+        kind, r = self.ask_or_answer(lambda: self.call("session.list", caller=registry.Caller("session", "b", wait=5),
+                                                       machine="pc"))
+        self.assertEqual((kind, r.code), ("done", "denied"))
+        self.assertEqual([x[1] for x in seen], ["/api/peer/resolve/session.list"])
+        # where the peer allows it, you are asked here as before
+        write_grants({"peers": {"hub/session:b": {"defaults": False, "allow": ["*"]}}})
+        kind, a = self.ask_or_answer(lambda: self.call("session.cancel", {"session": "pc:a"},
+                                                       caller=registry.Caller("session", "b", wait=5)))
+        self.assertEqual(kind, "ask")
+        self.assertEqual(a["command"], "session.cancel")
+
+    def test_user_only_arguments_are_checked_before_forwarding(self):
+        self.hub.registry.define("test.forceful", lambda c: c.args, {"type": "object", "properties": {
+            "force": {"type": "boolean"}}}, user_only_args=["force"])
+        seen = self.sent()
+        e = self.err("test.forceful", {"force": True}, caller=S("a"), machine="pc")
+        self.assertEqual(e.code, "denied")
+        self.assertIn("yours alone", e.message)
+        self.assertEqual(seen, [])
+
     def test_completion_for_a_caller_is_what_it_may_list(self):
         """Review: a peer completes for a hub caller as that caller (never as the user), only what its listing
         command is allowed on both machines; the hub's lists of other machines' sessions are the user's."""

@@ -534,13 +534,16 @@ class Registry:
             raise CmdError("invalid", f"{name}: {e}", data)
         return c, resources
 
-    def resolve(self, store, name, args, caller):
+    def resolve(self, store, name, args, caller, info=None):
         """What a call's domain-type arguments name, without running it: [[type, canonical value, [the names a
-        grant may match it by]]]. A hub asks a peer this before deciding a call it forwards (peercmds.py)."""
+        grant may match it by]]]. A hub asks a peer this before deciding a call it forwards (peercmds.py). `info` (a
+        dict) gets "decision": (allow|ask|deny, why), what the grants here say about `caller` running it."""
         cmd = self.get(name) if isinstance(name, str) else None
         if cmd is None:
             raise CmdError("not_found", f"no command {name!r}")
         c, resources = self._prepare(store, cmd, {} if args is None else args, caller)
+        if info is not None:
+            info["decision"] = self.decide(store, caller, name, resources, c)
         out = []
         for ref, value in resources:
             t = self.types.get(ref)
