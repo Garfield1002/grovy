@@ -501,7 +501,7 @@ Each phase on its own branch, reviewed (parallel adversarial review for the big 
    keep the routes for other machines' sessions until commands are forwarded, phase 7.)*
 6. **twig and rules**: parser, core, both evaluators, conformance suite, derived watches, rules.
 7. **The rest**: remaining core routes (incl. `permission.answer` behind phase 2), peer forwarding, the generated
-   SessionStart hint, the widget registry, optional `grovy mcp`. *(7b done: the hint (~350 characters, ~85 tokens,
+   SessionStart hint, the widget registry, optional `grovy mcp`. *(7b done: the hint (~550 characters, ~135 tokens,
    from ~4000), `grovy help widget [TYPE]` and the topics `widget`, `live`, `page`, `doc` for what isn't a command;
    `extensions/widgets.json` + `~/.config/grovy/widgets/*.json` with `widget.list/get`, checked on the page before the
    renderer; a minimal `grovy mcp` (tools/list, tools/call). `grovy image` and `grovy x share` still print a block

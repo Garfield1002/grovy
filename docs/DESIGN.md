@@ -32,15 +32,20 @@ claude ──hooks──► grovy hook NAME ──unix socket──► grovyd �
 `grovy new` (and the phone) writes a per-session settings file (`$STATE/hooks/NAME.json`, see
 `examples/claude-hooks.json`) and starts `claude --settings THAT_FILE`. Hook arrays from `--settings` are *merged*
 with the user's settings, so existing hooks keep working. Claude processes not started by grovy are unaffected.
-The SessionStart hook adds a **generated hint** of one paragraph (`claude.session_hint`, about 350 characters, ~85
+The SessionStart hook adds a **generated hint** of one paragraph (`claude.session_hint`, about 550 characters, ~135
 tokens; the old `WIDGET_GUIDE` was about 4000 characters) as `additionalContext`, followed by the user's own
 `~/.config/grovy/instructions.md` if there is one (see "Making it yours"). The hint says the phone renders Markdown,
 LaTeX and ```` ```widget ```` blocks, names the widget types (the registry, see "Widgets"; at most 12, then "…") and
-grovy's nouns (at most 8, in a fixed order, then "…"), and points at `grovy help` and `grovy help widget TYPE`. Only
+grovy's nouns (at most 8, in a fixed order, then "…"), and points at `grovy help` and `grovy help widget TYPE`. Three
+fixed clauses stay up front because they matter before Claude would think to look: the terminal shows a widget's raw
+JSON (say key facts in text too), `choices`/`form` only prefill the message box, and a `.md`/`.tex` file it is asked to
+review or comment on is not to be edited (`grovy help doc`). Only
 names are generated, so a plugin or a user's widget file can't add words of its own. It is built in the hook process
 from files alone: the widget files, and `$STATE/hint.json`, the nouns grovyd writes once its plugins are loaded (no
-file yet: `session, page, stream, rule`). When `grovy` on `PATH` isn't this checkout, the hint gives its full path
-once. Everything the old guide said is on demand instead: each command's own doc (`grovy help NOUN.VERB`), the
+file yet: `session, page, stream, rule`). Those files, `instructions.md` and the widget files are read without ever
+blocking (`widgets.read_regular`: `O_NONBLOCK`, a regular file only, capped), so a FIFO in their place can't hang
+every hook. When `grovy` on `PATH` isn't this checkout, the hint gives its full path once, and the topics write it
+wherever they show a command. Everything the old guide said is on demand instead: each command's own doc (`grovy help NOUN.VERB`), the
 widget types (`grovy help widget [TYPE]`) and four topics for what isn't a command (`grovylib/helptopics.py`:
 `widget`, writing replies for the phone; `live`, live cards from scripts; `page`, making a page; `doc`, notes on the
 user's documents), listed at the end of `grovy help` and printed without the daemon. Describe, don't prescribe: they
@@ -1487,21 +1492,35 @@ you send it like any message. The terminal shows the raw JSON, so `grovy help wi
   `{"widgets": [...]}`; up to 100 files of 256 KB), and one of the user's replaces grovy's type of the same name. Every
   schema gets the frame's fields: `type` (the name, required) and `tone` (ok, warn, bad). A file is checked when
   loaded (`check_schema`, a one-line doc, the example valid against the schema): a bad one is left out and reported
-  (`widget.list`, `grovy help widget`, the daemon's log at start), never fatal. Loading is cached until a file
+  (`widget.list`, `grovy help widget`, the daemon's log at start), never fatal, whatever is wrong with it (any
+  exception, per file and per declaration). It is read without blocking (a FIFO is "not a regular file"), at most
+  256 KB, and refused past 40 levels of nesting, counted before parsing (`json.loads` recurses per level: 100k
+  brackets would otherwise raise RecursionError in the daemon's start and every page load). Loading is cached until a file
   changes (mtime, size, inode, and the folder's listing).
 * **Commands** `widget.list` (types, where each is from, and the files not loaded, with why) and `widget.get {name}`
   (doc, schema, example), read-only; `grovy widget list`, `grovy help widget [TYPE]` (fields, defaults, sizes and the
   example as a block; `--json` for the schema; read from the files when grovyd is down).
-* **The page checks each block before its renderer.** `load_index()` puts `{type: schema}` in a `grovy-widgets` meta
-  tag (the page reloads when a widget file changes, like extensions). `widgetNode` validates the spec with `wcheck`
-  (index.html: `schema.validate` for the subset, defaults filled in; a test runs both on the same cases) and the
-  renderer gets the checked copy. Renderers keep only what a schema can't say: a series as long as its labels, a pie
-  that adds up to more than 0, unique node ids and edges between known nodes, an image's `src` and a file's `url`
-  in the shape grovy prints, a select with options. Text is still cut to length there (a schema's `maxLength` would
-  refuse instead). A type with no schema (a `grovy.widget` of `custom.js` with no file) is passed as it is, and its
-  renderer checks it, as before. The checks are stricter than the old hand-written ones: an unknown field, an unknown
-  `tone` or `status`, or a number given as text is now refused with its path (`items[0].status: must be one of …`)
-  rather than ignored.
+* **The page checks each block before its renderer.** `load_index()` puts `{schemas: {type: schema}, user: [types the
+  user's files declare]}` in a `grovy-widgets` meta tag (the page reloads when a widget file changes, like
+  extensions). `widgetNode` checks the spec with `wcheck` and the renderer gets the checked copy, defaults filled in.
+  `wcheck` strict is `schema.validate` for the subset, with the same verdicts (a test runs both on the same cases:
+  lengths in code points, 1.0 an integer on both sides (`validate` turns it into 1), enum/const compared as canonical
+  JSON, only own keys: a `"__proto__"` key is an ordinary field, never the result's prototype, and `constructor`
+  never finds a renderer). **Blocks are drawn leniently**, as the renderers before the schemas read them, because old
+  replies are drawn again on every load and scripts' `grovy.show` predate the schemas: unknown fields are dropped,
+  numbers given as text read as numbers and scalars as text, an optional value that doesn't fit is dropped (its default
+  applies) after mapping known synonyms (`in_progress`→running, `pending`→todo, `LR`→right, `TB`/`TD`→down,
+  `good`/`success`→ok, `info`/`neutral`→none, ...), a missing or unusable required *scalar* is left to the renderer,
+  text over `maxLength` and lists over `maxItems` are cut. Only what a renderer can't use is refused, with its path:
+  not an object, a list or object missing or of the wrong kind, a list too short, a list item that doesn't fit
+  (`series[0].values[0]: expected number, got string`). The strict schemas stay what `grovy help`, the docs and the
+  hint describe. Renderers keep only what a schema can't say: a series as long as its labels, a pie that adds up to
+  more than 0, unique node ids (an edge naming an unknown node adds it, labelled with its id, as Graphviz does), a
+  progress value that is a number, an image's `src` and a file's `url` in the shape grovy prints, a select with
+  options. **Whose renderer:** grovy's schema for a type checks only grovy's own renderer (registered by the built-in
+  `widgets` extension, `WIDGET_BY`); a `grovy.widget` from `custom.js` that replaces it gets the spec as it is and
+  checks it itself, unless the user's `widgets/TYPE.json` declares the type, which then checks whatever draws it. A
+  type with no schema is passed as it is, as before.
 
 **Image widget.** `grovy image FILE [--caption T]` checks the file is a real png/jpg/gif/webp (extension and magic
 bytes, ≤ 20 MB), copies it to `STATE/images/SESSION/DATE-TIME-RAND-NAME` (mode 600, kept like pages, never pruned)
@@ -1623,8 +1642,11 @@ apart while both exist.
   ones is a tool named with `_` for `.` (`session_list`), its argument schema the input schema (a domain type is a
   string, a twig function its source), its doc the description, `read`/`destructive` as annotations. A call goes
   through the socket as `grovy call` does, so the caller and its grants are whoever runs it (inside a session, that
-  session). A command's failure is a tool result with `isError` and the error as JSON. Minimal on purpose: JSON-RPC
-  lines, `initialize`, `ping`, `tools/list`, `tools/call`; no change notifications (restart it after plugins change),
+  session). A command's failure is a tool result with `isError` and the error as JSON. It answers the client's
+  `protocolVersion` if it is one it knows (2025-06-18, 2025-03-26, 2024-11-05), else its own. Two commands whose
+  names map to one tool (`a.b_c`, `a_b.c`): the first wins, the other is named on stderr. A line it can't parse
+  (bad UTF-8, nesting too deep) is a parse error, and anything that goes wrong answering one is -32603: one bad line
+  never ends it. Minimal on purpose: JSON-RPC lines, `initialize`, `ping`, `tools/list`, `tools/call`; no change notifications (restart it after plugins change),
   no streams, watches, resources or prompts; results are JSON text.
 * **Who is calling** is decided by the credential, never by what a request says (`registry.Caller`). **The user is
   HTTP with the login cookie (or bearer token), and nothing else**: what only you may do (answering an ask) is on

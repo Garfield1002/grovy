@@ -110,8 +110,43 @@ class TestRegistry(WidgetFiles):
         m = re.search(r'<meta name="grovy-widgets" content="([^"]*)">', html)
         import html as h
         got = json.loads(h.unescape(m.group(1)))
-        self.assertEqual(set(got), set(widgets.names()))
-        self.assertEqual(got["todo"]["properties"]["items"]["minItems"], 1)
+        self.assertEqual(set(got["schemas"]), set(widgets.names()))
+        self.assertEqual(got["schemas"]["todo"]["properties"]["items"]["minItems"], 1)
+        self.assertEqual(got["user"], ["todo"])
+
+    def test_a_deep_file_is_a_bad_file_not_a_crash(self):
+        """Review of 7b: 100k nested brackets in a user widget file raised RecursionError out of load(), which
+        stopped grovyd's start (refresh_index), load_index and `grovy help widget`."""
+        self.put("deep.json", "[" * 100000 + "]" * 100000)
+        self.put("deepschema.json", dict(TODO, name="deep2", schema=json.loads(
+            '{"type": "object", "properties": {"x": ' + '{"type": "array", "items": ' * 50 + "{}" + "}" * 50 + "}}")))
+        self.put("todo.json", TODO)
+        got = widgets.load()
+        errs = {os.path.basename(e["file"]): e["error"] for e in got["errors"]}
+        self.assertIn("nested more than", errs["deep.json"])
+        self.assertIn("nested more than", errs["deepschema.json"])
+        self.assertIn("todo", got["widgets"])
+        self.assertIn(b"grovy-widgets", grovyd.load_index()[0])
+
+    def test_a_fifo_never_hangs_the_hook_or_the_page(self):
+        """Review of 7b: a FIFO named *.json in widgets/ (or as hint.json, instructions.md) blocked open() forever:
+        every SessionStart hook and page load hung."""
+        os.mkfifo(os.path.join(self.cfg, "widgets", "pipe.json"))
+        os.mkfifo(os.path.join(self.cfg, "instructions.md"))
+        state = tempfile.mkdtemp(dir=TMP)
+        os.mkfifo(os.path.join(state, "hint.json"))
+        done = []
+        def go():
+            with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": state}), mock.patch("sys.stderr", io.StringIO()):
+                done.append((widgets.load(), claude.session_hint(), claude.user_instructions()))
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(10)
+        self.assertTrue(done, "hung on a FIFO")
+        got, hint, instr = done[0]
+        self.assertIn("not a regular file", {os.path.basename(e["file"]): e["error"] for e in got["errors"]}["pipe.json"])
+        self.assertIn("(session, page, stream, rule)", hint)
+        self.assertEqual(instr, "")
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
@@ -124,23 +159,29 @@ globalThis.Node = El;
 const document = {createElementNS: (ns, t) => new El(t)};
 const h = (t, a, ...k) => { const e = new El(t); Object.assign(e.a, a || {}); e.append(...k.flat(Infinity)); return e; };
 const WIDGETS = {};
+// as the page's start-up does: a built-in extension's grovy.widget is recorded under its name
 const grovy = {h, md: t => h("div", {}, t), css() {}, draft() {}, session: "",
-  widget(t, r) { WIDGETS[t] = (s, l) => r(s, l); }, extension(n, f) { f(grovy); }};
+  widget(t, r) { addWidget(t, r, null); }, extension(n, f) { f(Object.assign(Object.create(grovy),
+    {widget: (t, r) => { addWidget(t, r, null); WIDGET_BY[t] = n; }})); }};
 const wobj = (v, what) => { if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(what + " must be an object"); return v; };
 const tone = t => ["ok", "warn", "bad"].includes(t) ? t : "";
 """
 
-    def run_js(self, body, schemas=None):
+    def run_js(self, body, meta=None):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             src = f.read()
-        fns = [re.search(r"^function %s\(.*?^\}" % n, src, re.S | re.M).group(0) for n in ("wcheck", "widgetNode")]
+        part = src[src.index("const ownKey ="):src.index("const dur = s => {")]   # the checks, widgetNode and friends
         with open(os.path.join(ROOT, "extensions", "widgets.js"), encoding="utf-8") as f:
             js = f.read()
-        prog = (self.PRELUDE + "const WIDGET_SCHEMAS = " + json.dumps(widgets.schemas() if schemas is None else schemas)
-                + ";\n" + "\n".join(fns) + "\n" + js + "\n" + body)
+        meta = widgets.page_meta() if meta is None else meta
+        prog = (self.PRELUDE + "const WIDGET_META = {schemas: " + json.dumps(meta["schemas"]) + ", user: new Set("
+                + json.dumps(meta["user"]) + ")};\n" + part + "\n" + js + "\n" + body)
         out = subprocess.run(["node", "-e", prog], capture_output=True, text=True, timeout=20)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
+
+    DRAW = r""";
+const draw = s => { try { widgetNode(s); return "drawn"; } catch (e) { return e.message; } };"""
 
     def test_every_example_draws_and_bad_blocks_say_why(self):
         examples = {n: w["example"] for n, w in widgets.load()["widgets"].items()}
@@ -148,17 +189,15 @@ const tone = t => ["ok", "warn", "bad"].includes(t) ? t : "";
             {"type": "chart", "labels": [], "series": [{"values": [1]}]},
             {"type": "chart", "labels": ["a"], "series": [{"values": [1, 2]}]},          # semantic: the renderer's
             {"type": "chart", "labels": ["a"], "series": [{"values": ["x"]}]},
-            {"type": "checklist", "items": [{"label": "x", "status": "ok"}]},
-            {"type": "stats", "items": [{"value": 1, "colour": "red"}]},
+            {"type": "chart", "labels": ["a"], "series": "nope"},
             {"type": "stats"},
-            {"type": "diagram", "nodes": [{"id": "a"}], "edges": [{"from": "a", "to": "b"}]},
+            {"type": "stats", "items": ["a"]},
             {"type": "image", "src": "/etc/passwd"},
-            {"type": "progress", "items": [{"value": 1}], "tone": "great"},
+            {"type": "progress", "items": [{"label": "x"}]},
         ]
-        got = self.run_js("const EX = " + json.dumps(examples) + ", BAD = " + json.dumps(bad) + r""";
-const out = {ok: {}, bad: []};
-for (const [n, ex] of Object.entries(EX)) { try { widgetNode(ex); out.ok[n] = "drawn"; } catch (e) { out.ok[n] = e.message; } }
-for (const s of BAD) { try { widgetNode(s); out.bad.push("drawn"); } catch (e) { out.bad.push(e.message); } }
+        got = self.run_js("const EX = " + json.dumps(examples) + ", BAD = " + json.dumps(bad) + self.DRAW + r"""
+const out = {ok: {}, bad: BAD.map(draw)};
+for (const [n, ex] of Object.entries(EX)) out.ok[n] = draw(ex);
 // defaults are filled in before the renderer: a chart without a kind is a bar chart
 let seen = null; const real = WIDGETS.chart; WIDGETS.chart = s => { seen = s.kind; return real(s); };
 widgetNode({type: "chart", labels: ["a"], series: [{values: [1]}]}); out.kind = seen;
@@ -168,37 +207,127 @@ console.log(JSON.stringify(out));""")
             "labels: can't be empty",
             "series 1 has 2 values for 1 labels",
             "series[0].values[0]: expected number, got string",
-            'items[0].status: must be one of "done", "todo", "running", "failed", "skipped"',
-            "items[0].colour: unknown field (label, value, note, tone)",
+            "series: expected array, got string",
             "items: required",
-            'edge "a" -> "b" names an unknown node',
+            "items[0]: expected object, got string",
             "src must be what `grovy image FILE` printed",
-            'tone: must be one of "ok", "warn", "bad"'])
+            "value must be a number"])
         self.assertEqual(got["kind"], "bar")
 
+    # Every example of the guide sessions were given before the registry (020124a: WIDGET_GUIDE), as written there.
+    OLD_GUIDE = [
+        {"type": "chart", "kind": "bar|line|pie", "title": "..", "labels": ["a", "b"],
+         "series": [{"name": "..", "values": [1, 2]}], "unit": "ms"},
+        {"type": "stats", "title": "..", "items": [{"label": "Tests", "value": "88/88", "note": "..", "tone": "ok|warn|bad"}]},
+        {"type": "progress", "title": "..", "items": [{"label": "..", "value": 3, "max": 10}]},
+        {"type": "checklist", "title": "..", "items": [{"label": "..", "status": "done|todo|running|failed|skipped", "note": ".."}]},
+        {"type": "choices", "question": "..", "multi": False, "options": [{"label": "..", "description": "..",
+                                                                          "message": "text to send if picked"}]},
+        {"type": "form", "title": "..", "submit": "..", "fields": [{"name": "k", "label": "..",
+                                                                    "kind": "text|textarea|number|select|toggle",
+                                                                    "options": [".."], "default": ".."}]},
+        {"type": "diagram", "direction": "down|right", "nodes": [{"id": "a", "label": "..", "tone": "ok|warn|bad"}],
+         "edges": [{"from": "a", "to": "b", "label": ".."}]},
+    ]
+    # ...and what replies and scripts wrote that drew on 020124a (old history is drawn again on every load).
+    OLD_VARIANTS = [
+        {"type": "chart", "labels": ["a", "b"], "series": [{"name": "s", "values": ["1", "2"]}]},
+        {"type": "chart", "subtitle": "x", "labels": ["a", "b"], "series": [{"values": [1, 2], "color": "red"}]},
+        {"type": "progress", "items": [{"label": "x", "value": "3", "max": "10"}]},
+        {"type": "progress", "items": [{"label": "x", "value": 3, "max": 10, "unit": "files"}]},
+        {"type": "image", "src": "t1/20261208-101500-a1b2-x.png", "alt": "x"},
+        {"type": "form", "fields": [{"name": "k", "placeholder": "x", "required": True}]},
+        {"type": "choices", "question": "q", "options": [{"label": "a", "value": "a"}]},
+        {"type": "diagram", "direction": "LR", "nodes": [{"id": "a", "shape": "box", "tone": "info"}]},
+        {"type": "stats", "tone": "info", "items": [{"label": "T", "value": 1, "tone": "good"}]},
+        {"type": "stats", "items": [{"label": "T", "value": "1", "tone": "neutral"}]},
+        {"type": "stats", "items": [{"label": "Tests"}, {"label": "x", "value": None}]},
+        {"type": "checklist", "items": [{"label": "x", "status": "pending"}, {"label": "y", "status": "in_progress"},
+                                        {"text": "z", "status": "done"}]},
+        {"type": "note", "text": "x", "tone": "info", "title": None},
+        {"type": "log", "title": None, "lines": ["a", "b"]},
+        {"type": "progress", "title": None, "items": [{"label": "", "value": 0, "indeterminate": True}], "eta": True},
+    ]
+
+    def test_old_replies_keep_rendering(self):
+        """Review of 7b: the strict check turned widgets that drew before the registry into "Widget not shown" boxes
+        (history is drawn again on every load, and scripts' grovy.show too). The page now checks leniently, as the
+        old renderers read: unknown fields dropped, numbers as text read, odd optional words dropped or mapped."""
+        cases = self.OLD_GUIDE + self.OLD_VARIANTS
+        got = self.run_js("const C = " + json.dumps(cases) + self.DRAW + r"""
+const seen = {};
+for (const t of ["checklist", "diagram", "stats", "chart"]) { const real = WIDGETS[t]; WIDGETS[t] = s => { (seen[t] ||= []).push(s); return real(s); }; }
+console.log(JSON.stringify({drawn: C.map(draw), seen}));""")
+        self.assertEqual(got["drawn"], ["drawn"] * len(cases), [c for c, d in zip(cases, got["drawn"]) if d != "drawn"])
+        ck = got["seen"]["checklist"][-1]["items"]
+        self.assertEqual([i.get("status") for i in ck], ["todo", "running", "done"])   # synonyms mapped
+        self.assertEqual(got["seen"]["diagram"][-1]["direction"], "right")              # LR
+        self.assertNotIn("shape", got["seen"]["diagram"][-1]["nodes"][0])               # unknown fields dropped
+        self.assertNotIn("tone", got["seen"]["diagram"][-1]["nodes"][0])                # info: no colour
+        self.assertEqual(got["seen"]["stats"][1]["items"][0]["tone"], "ok")             # good
+        self.assertEqual(got["seen"]["chart"][1]["series"][0]["values"], [1, 2])        # "1", "2"
+
+    def test_a_replaced_renderer_isnt_held_to_grovys_schema(self):
+        """Review of 7b: custom.js replacing "chart" got blocks checked against grovy's chart schema, which its own
+        format needn't follow. A user's widgets/chart.json still applies to whatever draws the type."""
+        body = self.DRAW + r"""
+grovy.widget("chart", s => h("b", {}, s.points.join(",")));   // custom.js: its own chart format
+console.log(JSON.stringify([draw({type: "chart", points: [1, 2]}), draw({type: "stats", items: [{value: 1}]})]));"""
+        self.assertEqual(self.run_js(body), ["drawn", "drawn"])
+        self.put("chart.json", dict(TODO, name="chart", schema={"type": "object", "required": ["points"], "properties": {
+            "points": {"type": "array", "items": {"type": "number"}}}}, example={"points": [1]}))
+        self.assertEqual(self.run_js(body.replace('points: [1, 2]', 'points: "x"')),
+                         ["points: expected array, got string", "drawn"])
+
     def test_a_type_without_a_schema_is_left_to_its_renderer(self):
-        got = self.run_js(r"""
+        got = self.run_js(self.DRAW + r"""
 grovy.widget("mine", s => { if (!s.x) throw new Error("x please"); return h("b", {}, s.x); });
+console.log(JSON.stringify([draw({type: "mine", x: "hi", extra: 1}), draw({type: "mine"}), draw({type: "nope"}),
+  draw({type: "constructor"}), draw({type: "toString"})]));""")
+        self.assertEqual(got[:2], ["drawn", "x please"])
+        for g in got[2:]:   # never a renderer found through Object.prototype
+            self.assertTrue(g.startswith("unknown type"), g)
+
+    def test_proto_keys_cant_bypass_the_check(self):
+        """Review of 7b: an own "__proto__" key replaced the result's prototype, and `k in out` saw inherited keys,
+        so a required field or a default could be skipped for an open-object schema."""
+        s = {"type": "object", "required": ["a"], "additionalProperties": True,
+             "properties": {"a": {"type": "string"}, "d": {"type": "string", "default": "z"}}}
+        got = self.run_js("const S = " + json.dumps(s) + r""";
 const out = [];
-for (const s of [{type: "mine", x: "hi", extra: 1}, {type: "mine"}, {type: "nope"}])
-  try { out.push(widgetNode(s).kids[0].t); } catch (e) { out.push(e.message); }
+for (const src of ['{"__proto__": {"a": "x", "d": "y"}}', '{"a": "x", "__proto__": {"d": "y"}}']) {
+  const v = JSON.parse(src);
+  for (const lenient of [false, true]) {
+    try { const r = wcheck(S, v, "", 0, lenient);
+      out.push([Object.getPrototypeOf(r) === Object.prototype, Object.prototype.hasOwnProperty.call(r, "d") ? r.d : null]); }
+    catch (e) { out.push(e.message); } } }
 console.log(JSON.stringify(out));""")
-        self.assertEqual(got[:2], ["b", "x please"])
-        self.assertTrue(got[2].startswith('unknown type "nope"'))
+        # strict: "a" is missing (not found through a replaced prototype); lenient leaves a missing scalar to the
+        # renderer. Either way the result keeps Object.prototype and gets its default.
+        self.assertEqual(got, ["a: required", [True, "z"], [True, "z"], [True, "z"]])
 
     def test_wcheck_matches_the_python_validator(self):
-        """The page's check is grovylib/schema.py's validate for the subset widgets use: same verdicts."""
+        """The page's strict check is grovylib/schema.py's validate: same verdicts, also where JS and Python differ
+        (1.0, key order, astral characters, inherited keys)."""
         s = {"type": "object", "required": ["a"], "properties": {
             "a": {"type": "integer", "minimum": 1, "maximum": 3},
             "b": {"type": "array", "maxItems": 2, "prefixItems": [{"type": "string"}], "items": {"type": "number"}},
             "c": {"oneOf": [{"type": "object", "required": ["tag"], "properties": {"tag": {"const": "x"}, "n": {"type": "number"}}}]},
             "d": {"type": "string", "minLength": 2, "maxLength": 3, "default": "zz"},
-            "e": {"type": "object", "additionalProperties": {"type": "boolean"}}}}
+            "e": {"type": "object", "additionalProperties": {"type": "boolean"}},
+            "f": {"enum": [{"x": 1, "y": 2}, [1, {"k": True}]]},
+            "g": {"const": {"p": 1, "q": [1, 2]}}}}
         schema.check_schema(s)
+        with self.assertRaises(ValueError):   # `items: false` is outside the subset: neither side ever sees it
+            schema.check_schema({"type": "array", "items": False})
         cases = [{"a": 2}, {"a": 0}, {"a": 4}, {"a": 1.5}, {}, {"a": 1, "z": 1}, {"a": 1, "b": ["s", 1]},
                  {"a": 1, "b": [1]}, {"a": 1, "b": ["s", 1, 2]}, {"a": 1, "c": {"tag": "x", "n": 1}},
                  {"a": 1, "c": {"tag": "y"}}, {"a": 1, "d": "q"}, {"a": 1, "d": "qqqq"}, {"a": 1, "e": {"k": True}},
-                 {"a": 1, "e": {"k": 1}}, {"a": True}, [1]]
+                 {"a": 1, "e": {"k": 1}}, {"a": True}, [1],
+                 {"a": 2.0}, {"a": 1, "f": {"y": 2, "x": 1}}, {"a": 1, "f": [1, {"k": 1}]},
+                 {"a": 1, "g": {"q": [1, 2], "p": 1}}, {"a": 1, "g": {"q": [2, 1], "p": 1}},
+                 {"a": 1, "d": "\U0001F600\U0001F600"}, {"a": 1, "d": "\U0001F600"}, {"a": 1, "d": "a\U0001F600bc"},
+                 {"a": 1, "toString": 1}, {"constructor": 1}]
         got = self.run_js("const S = " + json.dumps(s) + ", C = " + json.dumps(cases) + r""";
 console.log(JSON.stringify(C.map(c => { try { return {ok: wcheck(S, c)}; } catch (e) { return {err: e.message}; } })));""")
         for case, js in zip(cases, got):
@@ -221,7 +350,10 @@ class TestHint(unittest.TestCase):
 
     def test_short_generated_and_capped(self):
         hint = claude.session_hint()
-        self.assertLess(len(hint), 450)          # ~80-90 tokens; WIDGET_GUIDE was ~4000 characters
+        self.assertLess(len(hint), 650)          # ~135 tokens; WIDGET_GUIDE was ~4000 characters
+        # what still matters up front (review of 7b): reviewing a document, raw JSON in the terminal, prefill only
+        for needle in ("don't edit it, see `grovy help doc`", "say key facts in text too", "only prefill"):
+            self.assertIn(needle, hint)
         self.assertEqual(hint.count("\n"), 0)
         for t in claude.HINT_WIDGETS_FALLBACK:
             self.assertIn(t, hint)
@@ -245,9 +377,9 @@ class TestHint(unittest.TestCase):
                 json.dump(dict(TODO, name=f"mine{i:02}"), f)
         hint = claude.session_hint()
         self.assertIn("chart, stats", hint)
-        self.assertIn(", …)", hint)
+        self.assertIn(", mine00, …;", hint)
         self.assertNotIn("mine19", hint)
-        self.assertLess(len(hint), 450)
+        self.assertLess(len(hint), 650)
 
     def test_grovy_spelled_out_when_not_on_path(self):
         with mock.patch("shutil.which", lambda name: None):
@@ -269,6 +401,24 @@ class TestHint(unittest.TestCase):
 
 
 class TestHelp(WidgetFiles):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch("shutil.which", lambda name: claude.GROVY_BIN)   # this grovy is the one on PATH
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_topics_spell_out_grovy_when_it_isnt_on_path(self):
+        """Review of 7b: the topics said a bare `grovy`, which a session without it on PATH can't run."""
+        with mock.patch("shutil.which", lambda name: None):
+            page, foot, live = helptopics.text("page"), helptopics.footer(), helptopics.text("live")
+            g = claude.grovy_word()
+        self.assertNotEqual(g, "grovy")
+        self.assertIn(f"`{g} page publish FILE --title T`", page)
+        self.assertIn("`grovy.send(text)`", page)   # the page's own function stays as it is
+        self.assertTrue(foot.startswith(f"Topics: {g} help widget"))
+        self.assertIn(f"{g} tail --title T", live)
+        self.assertIn("grovy.track(", live)
+        self.assertIn("`import grovy`", live)
     def help(self, *what, json_=False, daemon=None):
         def fake(cmd, args=None, /, **kw):
             if daemon is None:
@@ -387,6 +537,38 @@ class TestMcp(unittest.TestCase):
         self.assertEqual(r[5]["error"]["code"], -32601)
         self.assertEqual(r[6]["error"]["code"], -32700)
         self.assertIn(("session.stop", {"session": "nope"}), self.calls)
+
+    def test_protocol_version_and_collisions(self):
+        """Review of 7b: an unsupported protocolVersion was echoed back as if spoken; two commands mapping to one
+        tool name (a.b_c, a_b.c) dropped one silently."""
+        r = self.run_server({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}},
+                            {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+        self.assertEqual([m["result"]["protocolVersion"] for m in r], [mcp.PROTOCOL, "2025-03-26"])
+        self.CMDS = dict(self.CMDS, **{"git.file_get": {"doc": "a", "args": {"type": "object"}},
+                                       "git_file.get": {"doc": "b", "args": {"type": "object"}}})
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            r = self.run_server({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        self.assertEqual([t["annotations"]["title"] for t in r[0]["result"]["tools"] if t["name"] == "git_file_get"],
+                         ["git.file_get"])
+        self.assertIn("git_file.get is left out", err.getvalue())
+
+    def test_a_bad_line_never_ends_the_server(self):
+        """Review of 7b: deep JSON (RecursionError), an odd reply from grovyd (KeyError) or bytes that aren't UTF-8
+        ended `grovy mcp` with a traceback instead of an error answer."""
+        def odd(name, args=None, /, *, timeout=None, **kw):
+            if name == "command.list":
+                return [{"nom": "x"}]   # no "name"
+            return {}
+        out = io.StringIO()
+        lines = [b"[" * 100000 + b"]" * 100000 + b"\n", b"\xff\xfe{\n",
+                 json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode() + b"\n",
+                 json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode() + b"\n"]
+        with mock.patch.object(cmdclient, "call", odd):
+            mcp.Server(out).serve(iter(lines))
+        r = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual([m.get("id") for m in r], [None, None, 1, 2])
+        self.assertEqual([m.get("error", {}).get("code") for m in r], [-32700, -32700, -32603, None])
+        self.assertEqual(r[3]["result"], {})
 
     def test_off_by_default(self):
         # nothing in a session's settings starts it: it runs only when an MCP client does

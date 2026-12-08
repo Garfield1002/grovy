@@ -6,6 +6,7 @@ how to make a page, reviewing a document) is a topic here. Plain text, read by t
 Describe, don't prescribe: what grovy can do and how, not when Claude must use it.
 """
 import os
+import re
 
 from . import core
 
@@ -34,7 +35,7 @@ def live():
 Live cards: a script you run (training, a build, a long test run, a batch job) can show cards on the phone while it
 runs, updated in place. Meant for scripts you write to run, not the user's code unless they ask.
 
-Python: `import grovy` ({_python_path()}; outside grovy every call does nothing):
+Python: `import grovy` ({_python_path()}; outside grovy's sessions every call does nothing):
   for x in grovy.track(xs, "Title"): ...          a progress bar, like tqdm
   p = grovy.progress("Title", total=N); p.set(n, note=".."); p.advance()
   grovy.note("markdown", tone="ok|warn|bad")      a note in the chat now
@@ -80,11 +81,21 @@ ABOUT = {"widget": "replies on the phone: Markdown, LaTeX, ```widget blocks (gro
          "doc": "notes on the user's Markdown and LaTeX documents"}
 
 
+COMMAND = re.compile(r"(?<![\w.])grovy (?=[a-z])")   # `grovy page ls`, not `grovy.track` or `import grovy`
+
+
+def _runnable(text):
+    """The command as this session runs it: its full path when `grovy` on PATH isn't this grovy."""
+    from . import claude
+    g = claude.grovy_word()
+    return text if g == "grovy" else COMMAND.sub(lambda m: g + " ", text)
+
+
 def text(name):
     fn = TOPICS.get(name)
-    return fn() if fn else None
+    return _runnable(fn()) if fn else None
 
 
 def footer():
-    return "Topics: " + ", ".join(f"grovy help {t}" for t in TOPICS) + "."
+    return _runnable("Topics: " + ", ".join(f"grovy help {t}" for t in TOPICS) + ".")
 

@@ -509,7 +509,7 @@ def load_index():
     html = html.replace(b"</head>", b'<meta name="grovy-theme" content="'
                         + html_escape(json.dumps({"theme": theme, "themes": appearance.themes()})).encode() + b'">\n</head>', 1)
     # the widget types' schemas (grovylib/widgets.py): the page checks each ```widget block before its renderer
-    wsch = html_escape(json.dumps(widgets.schemas(), separators=(",", ":"))).encode()
+    wsch = html_escape(json.dumps(widgets.page_meta(), separators=(",", ":"))).encode()
     html = html.replace(b"</head>", b'<meta name="grovy-widgets" content="' + wsch + b'">\n</head>', 1)
     css = custom_file("custom.css")
     if css:   # after the built-in styles, so the same selectors and tokens override them

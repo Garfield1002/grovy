@@ -23,7 +23,8 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
 - **A new kind of widget:** draw it in `custom.js` (`grovy.widget`), and describe it in
   `~/.config/grovy/widgets/NAME.json`: its name, a one-line description, the fields it takes (a JSON Schema) and an
   example (see [`examples/widget.json`](../examples/widget.json)). Claude then finds it in `grovy help widget`, every
-  session hears its name, and the phone checks what Claude writes against it. A file with a mistake is skipped and
+  session hears its name, and the phone checks what Claude writes against it. (Replacing a built-in widget in
+  `custom.js` works the same way: without a file of yours for it, your code gets the block as Claude wrote it.) A file with a mistake is skipped and
   `grovy widget list` says why.
 - **Telling Claude something in every session**: write it in `~/.config/grovy/instructions.md`.
 - **Behind the scenes:** a Python file in `~/.config/grovy/plugins/` can react to what your sessions do (log it,

@@ -603,7 +603,7 @@
        ]
       },
       "maxItems": 80,
-      "description": "each names two node ids"
+      "description": "each names two node ids (one not in nodes is added)"
      }
     },
     "required": [

@@ -801,73 +801,127 @@ function widget(src) {
   return widgetNode(spec);
 }
 // The widget types' schemas (extensions/widgets.json and ~/.config/grovy/widgets/*.json, grovylib/widgets.py), put in
-// the page by grovyd.load_index(): a block is checked against its type's before the renderer sees it.
-const WIDGET_SCHEMAS = (() => { try { const m = document.querySelector('meta[name="grovy-widgets"]');
-  const s = m && JSON.parse(m.content); return s && typeof s === "object" ? s : {}; } catch (e) { return {}; } })();
+// the page by grovyd.load_index(): {schemas: {type: schema}, user: [types declared in the user's files]}. A block is
+// checked against its type's before the renderer sees it, unless grovy's own renderer was replaced (WIDGET_BY).
+const WIDGET_META = (() => { try { const m = document.querySelector('meta[name="grovy-widgets"]');
+  const s = m && JSON.parse(m.content); return s && typeof s === "object" && s.schemas && typeof s.schemas === "object"
+    ? {schemas: s.schemas, user: new Set(Array.isArray(s.user) ? s.user : [])} : {schemas: {}, user: new Set()};
+  } catch (e) { return {schemas: {}, user: new Set()}; } })();
+const ownKey = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+// Words Claude used for a value an enum names otherwise (a reply written before the schemas, or by habit): only taken
+// when the synonym is one of the enum's values; null drops it (the default applies).
+const WIDGET_SYNONYMS = {in_progress: "running", "in-progress": "running", active: "running", pending: "todo",
+  complete: "done", completed: "done", error: "bad", failed: "bad", danger: "bad", warning: "warn", good: "ok",
+  success: "ok", lr: "right", rl: "right", tb: "down", td: "down", bt: "down", info: null, neutral: null};
 // grovylib/schema.py's validate() for what a page can check alone (widgets use no $ref or fn): the value with
-// defaults filled in (a copy), or an Error saying where and what was expected.
-function wcheck(s, v, path = "", depth = 0) {
+// defaults filled in (a copy), or an Error saying where and what was expected. Same verdicts as the Python one (a
+// test runs both): lengths in code points, 1.0 is an integer, values compared as canonical JSON.
+// lenient (how widget blocks are drawn: old replies keep rendering, as the renderers before the schemas did): unknown
+// fields are dropped, numbers given as text are read as numbers and scalars as text, an optional value that doesn't
+// fit is dropped (its default applies; known synonyms are mapped), a missing required scalar is left to the renderer,
+// a list over its size is cut. Only what a renderer can't use is refused: a list or object where it needs one.
+function wcheck(s, v, path = "", depth = 0, lenient = false, optional = false) {
   const fail = m => { throw new Error((path ? path + ": " : "") + m); };
+  const DROP = wcheck.DROP;
+  const soft = m => { if (lenient && optional) return DROP; fail(m); };
   if (depth > 32) fail("nested too deeply");
   if (s === true || !s || typeof s !== "object" || !Object.keys(s).length) return v;
   const jt = x => x === null ? "null" : Array.isArray(x) ? "array" : typeof x === "number" ? (Number.isInteger(x) ? "integer" : "number")
     : typeof x === "object" ? "object" : typeof x;
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const canon = x => Array.isArray(x) ? "[" + x.map(canon).join(",") + "]"
+    : x && typeof x === "object" ? "{" + Object.keys(x).sort().map(k => JSON.stringify(k) + ":" + canon(x[k])).join(",") + "}"
+    : JSON.stringify(x);
+  const same = (a, b) => canon(a) === canon(b);
   const show = x => JSON.stringify(x);
   const join = k => path ? path + "." + k : String(k);
+  const clen = x => { let n = 0; for (const _ of x) n++; return n; };   // code points, as Python's len
   if (s.type != null) {
-    const want = [].concat(s.type), got = jt(v);
-    if (!(want.includes(got) || (got === "integer" && want.includes("number")))) fail(`expected ${want.join(" or ")}, got ${got}`);
+    const want = [].concat(s.type);
+    const fits = x => { const got = jt(x); return want.includes(got) || (got === "integer" && want.includes("number")); };
+    if (!fits(v) && lenient) {
+      if ((want.includes("number") || want.includes("integer")) && typeof v === "string" && v.trim() !== "" && isFinite(Number(v))) v = Number(v);
+      else if (want.includes("string") && (typeof v === "number" || typeof v === "boolean")) v = String(v);
+    }
+    if (!fits(v)) { const r = soft(`expected ${want.join(" or ")}, got ${jt(v)}`); if (r === DROP) return DROP; }
   }
-  if ("const" in s && !same(v, s.const)) fail("must be " + show(s.const));
-  if (s.enum && !s.enum.some(e => same(v, e))) fail("must be one of " + s.enum.filter(e => e !== null).map(show).join(", "));
+  if (ownKey(s, "const") && !same(v, s.const)) fail("must be " + show(s.const));
+  if (s.enum && !s.enum.some(e => same(v, e))) {
+    const syn = lenient && typeof v === "string" && ownKey(WIDGET_SYNONYMS, v.toLowerCase()) ? WIDGET_SYNONYMS[v.toLowerCase()] : undefined;
+    if (syn !== undefined && syn !== null && s.enum.some(e => same(syn, e))) v = syn;
+    else { const r = soft("must be one of " + s.enum.filter(e => e !== null).map(show).join(", ")); if (r === DROP) return DROP; }
+  }
   if (typeof v === "string") {
-    if (v.length < (s.minLength || 0)) fail(`at least ${s.minLength} characters`);
-    if (s.maxLength != null && v.length > s.maxLength) fail(`at most ${s.maxLength} characters`);
+    const n = clen(v);
+    if (n < (s.minLength || 0)) { const r = soft(`at least ${s.minLength} characters`); if (r === DROP) return DROP; }
+    if (s.maxLength != null && n > s.maxLength) { if (lenient) v = [...v].slice(0, s.maxLength).join(""); else fail(`at most ${s.maxLength} characters`); }
   }
   if (typeof v === "number") {
-    if (s.minimum != null && v < s.minimum) fail("at least " + s.minimum);
-    if (s.maximum != null && v > s.maximum) fail("at most " + s.maximum);
+    if (s.minimum != null && v < s.minimum) { const r = soft("at least " + s.minimum); if (r === DROP) return DROP; }
+    if (s.maximum != null && v > s.maximum) { const r = soft("at most " + s.maximum); if (r === DROP) return DROP; }
   }
   if (s.oneOf) {
     if (jt(v) !== "object" || typeof v.tag !== "string") fail("expected an object with a 'tag'");
     const b = s.oneOf.find(b => b.properties.tag.const === v.tag);
     if (!b) fail(`unknown tag ${show(v.tag)}: one of ` + s.oneOf.map(b => b.properties.tag.const).join(", "));
-    return wcheck(b, v, path, depth + 1);
+    return wcheck(b, v, path, depth + 1, lenient, optional);
   }
   if (Array.isArray(v)) {
     if (v.length < (s.minItems || 0)) fail(s.minItems === 1 ? "can't be empty" : `at least ${s.minItems} items`);
-    if (s.maxItems != null && v.length > s.maxItems) fail(`at most ${s.maxItems} items`);
+    if (s.maxItems != null && v.length > s.maxItems) { if (lenient) v = v.slice(0, s.maxItems); else fail(`at most ${s.maxItems} items`); }
     const pre = s.prefixItems || [];
     if (v.length < pre.length) fail(`a tuple of ${pre.length}`);
-    return v.map((x, i) => { const sub = i < pre.length ? pre[i] : "items" in s ? s.items : !pre.length;
+    return v.map((x, i) => { const sub = i < pre.length ? pre[i] : ownKey(s, "items") ? s.items : !pre.length;
       if (sub === false) throw new Error(`${path}[${i}]: a tuple of ${pre.length}`);
-      return wcheck(sub, x, `${path}[${i}]`, depth + 1); });
+      const r = wcheck(sub, x, `${path}[${i}]`, depth + 1, lenient, false);
+      if (r === DROP) throw new Error(`${path}[${i}]: not usable`);
+      return r; });
   }
   if (jt(v) === "object") {
-    const props = s.properties || {}, ap = "additionalProperties" in s ? s.additionalProperties : !Object.keys(props).length;
-    const out = {};
-    for (const [k, x] of Object.entries(v)) {
-      let sub = Object.prototype.hasOwnProperty.call(props, k) ? props[k] : null;
+    const props = s.properties || {}, ap = ownKey(s, "additionalProperties") ? s.additionalProperties : !Object.keys(props).length;
+    const req = new Set(s.required || []);
+    const out = {}, put = (k, x) => Object.defineProperty(out, k, {value: x, enumerable: true, writable: true, configurable: true});
+    for (const k of Object.keys(v)) {
+      let sub = ownKey(props, k) ? props[k] : null;
       if (sub === null) {
-        if (ap === false) { const known = Object.keys(props).filter(p => p !== "type");
-          throw new Error(`${join(k)}: unknown field` + (known.length ? " (" + known.join(", ") + ")" : "")); }
+        if (ap === false) {
+          if (lenient) continue;
+          const known = Object.keys(props).filter(p => p !== "type");
+          throw new Error(`${join(k)}: unknown field` + (known.length ? " (" + known.join(", ") + ")" : ""));
+        }
         sub = ap;
       }
-      out[k] = wcheck(sub, x, join(k), depth + 1);
+      const t = sub && sub.type != null ? [].concat(sub.type) : [];
+      const scalar = !t.includes("array") && !t.includes("object") && !(sub && ownKey(sub, "const"));
+      const x = wcheck(sub, v[k], join(k), depth + 1, lenient, !req.has(k) || scalar);   // (lenient: see below)
+      if (x !== DROP) put(k, x);
     }
-    for (const k of s.required || []) if (!(k in out)) throw new Error(`${join(k)}: required`);
-    for (const [k, sub] of Object.entries(props))
-      if (!(k in out) && sub && typeof sub === "object" && "default" in sub) out[k] = JSON.parse(JSON.stringify(sub.default));
+    for (const k of req) if (!ownKey(out, k)) {
+      const sub = ownKey(props, k) ? props[k] : null, t = sub && sub.type != null ? [].concat(sub.type) : [];
+      // lenient: a missing scalar is the renderer's to handle (as before the schemas); a list or object is needed
+      if (!lenient || t.includes("array") || t.includes("object") || (sub && ownKey(sub, "const"))) throw new Error(`${join(k)}: required`);
+    }
+    for (const k of Object.keys(props)) { const sub = props[k];
+      if (!ownKey(out, k) && sub && typeof sub === "object" && ownKey(sub, "default")) put(k, JSON.parse(JSON.stringify(sub.default))); }
     return out;
   }
   return v;
 }
+wcheck.DROP = Object.freeze({dropped: true});
+const WIDGET_BY = {};   // type -> the extension that registered its renderer (null: custom.js or a page)
+function widgetSchema(type) {   // grovy's schema checks grovy's renderer; a user's file checks whatever draws the type
+  if (!ownKey(WIDGET_META.schemas, type)) return null;
+  return WIDGET_META.user.has(type) || WIDGET_BY[type] === "widgets" ? WIDGET_META.schemas[type] : null;
+}
+function addWidget(type, render, by) {
+  WIDGETS[type] = (spec, live) => render(spec, live);
+  WIDGET_BY[type] = by;   // (an extension's own grovy.widget sets its name right after)
+}
 function widgetNode(spec, live) {   // live: a Live event's data (status, created, updated) for widgets a script shows
   wobj(spec, "widget");
-  const make = WIDGETS[spec.type];
+  const make = ownKey(WIDGETS, spec.type) ? WIDGETS[spec.type] : null;
   if (!make) throw new Error(`unknown type ${JSON.stringify(spec.type)} (${Object.keys(WIDGETS).join(", ")})`);
-  if (Object.prototype.hasOwnProperty.call(WIDGET_SCHEMAS, spec.type)) spec = wcheck(WIDGET_SCHEMAS[spec.type], spec);   // else: its renderer checks
+  const sch = widgetSchema(spec.type);
+  if (sch) spec = wcheck(sch, spec, "", 0, true);   // else: its renderer checks
   return h("div", {class: "wg wg-" + spec.type + (tone(spec.tone) ? " " + spec.tone : "")},
     [make(spec, live)].flat(Infinity));
 }
@@ -3639,7 +3693,7 @@ window.grovy = Object.freeze({
   widget(type, render) {   // a ```widget type Claude can use: render(spec, live) returns a node (or an array of them)
     if (!/^[a-z][a-z0-9-]{0,30}$/.test(type)) throw new Error(`grovy.widget: bad type name "${type}"`);
     fnArg(render, "grovy.widget");
-    WIDGETS[type] = (spec, live) => render(spec, live);
+    addWidget(type, render, null);
     if (booted) { cache.clear(); refresh(); }   // registered later on: redraw the messages that use it
   },
   // a menu item; where: "session" (default, the open session's ⋯ menu), "home" (grovy's ⚙ Settings sheet), "new" (the
@@ -3757,7 +3811,8 @@ setInterval(() => {
 document.addEventListener("DOMContentLoaded", () => {
   // each extension gets grovy with its own define: the commands it makes are named after it
   const own = name => Object.freeze(Object.create(window.grovy, {define: {enumerable: true,
-    value: (n, run, opts) => definePage(name, n, run, opts)}}));
+    value: (n, run, opts) => definePage(name, n, run, opts)}, widget: {enumerable: true,
+    value: (t, render) => { window.grovy.widget(t, render); WIDGET_BY[t] = name; }}}));
   for (const x of ext.named) if (extRuns(x.name)) runExt("extension " + x.name, x.setup, own(x.name));
   booted = true; route(); connect(); migratePins();
 });

@@ -189,6 +189,7 @@ HINT_NOUNS_FALLBACK = ("session", "page", "stream", "rule")   # the daemon hasn'
 HINT_NOUN_ORDER = ("session", "page", "doc", "git", "github", "share", "worktrees", "stream", "rule")
 HINT_NOUNS_HIDDEN = frozenset({"command", "plugin", "ask", "widget", "notification"})   # (widget: said already)
 NOUN_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+HINT_FILE_MAX = 64 * 1024
 
 
 def hint_path():
@@ -206,7 +207,11 @@ def save_hint_nouns(command_names):
 
 def hint_nouns():
     """The nouns to name, in a fixed order (grovy's best known first), capped."""
-    data = core.read_json(hint_path(), {})
+    from . import widgets
+    try:   # (never blocks on a FIFO, never reads a huge file: this runs in every SessionStart hook)
+        data = json.loads(widgets.read_regular(hint_path(), HINT_FILE_MAX).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        data = None
     nouns = data.get("nouns") if isinstance(data, dict) else None
     if not isinstance(nouns, list):
         nouns = HINT_NOUNS_FALLBACK
@@ -242,8 +247,10 @@ def session_hint():
     g = grovy_word()
     where = "" if g == "grovy" else f" (run as `{g}`)"
     return (f"grovy: replies may be read on the user's phone, which renders Markdown, $LaTeX$ and ```widget JSON "
-            f"blocks ({_capped(types, HINT_WIDGETS_MAX)}). The `grovy` command{where} and `import grovy` in Python "
-            f"control grovy ({_capped(hint_nouns(), HINT_NOUNS_MAX)}): `grovy help`, `grovy help widget TYPE`.")
+            f"blocks ({_capped(types, HINT_WIDGETS_MAX)}; the terminal shows the raw JSON, so say key facts in text "
+            f"too; choices/form only prefill the user's message box). Asked to review or comment on a .md/.tex file: "
+            f"don't edit it, see `grovy help doc`. The `grovy` command{where} and `import grovy` in Python control "
+            f"grovy ({_capped(hint_nouns(), HINT_NOUNS_MAX)}): `grovy help`, `grovy help widget TYPE`.")
 
 
 INSTRUCTIONS_MAX = 16 * 1024
@@ -252,13 +259,15 @@ INSTRUCTIONS_MAX = 16 * 1024
 def user_instructions():
     """The user's ~/.config/grovy/instructions.md: their own notes for Claude in every grovy session (for example
     the widgets their custom.js adds). Read at each SessionStart, so an edit reaches a session after /clear."""
+    from . import widgets
     path = os.path.join(core.config_dir(), "instructions.md")
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read(INSTRUCTIONS_MAX + 1)
+    try:   # a regular file only, never blocking (a FIFO would hang every SessionStart)
+        text = widgets.read_regular(path, 4 * INSTRUCTIONS_MAX).decode("utf-8", errors="replace")
     except OSError:
         return ""
+    except ValueError:
+        text = "x" * (INSTRUCTIONS_MAX + 1)   # not a regular file, or far too big: ignored below
     if len(text) > INSTRUCTIONS_MAX:
-        print(f"grovy hook: ignoring {path}: over {INSTRUCTIONS_MAX // 1024} KB", file=sys.stderr)
+        print(f"grovy hook: ignoring {path}: not a file of at most {INSTRUCTIONS_MAX // 1024} KB", file=sys.stderr)
         return ""
     return text.strip()

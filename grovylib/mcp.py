@@ -17,7 +17,16 @@ import sys
 from . import cmdclient
 
 PROTOCOL = "2025-06-18"
+PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")   # what this server speaks (the same small subset in each)
 CALL_TIMEOUT = 600.0   # a call a grant holds for the user's OK waits on the phone
+
+
+class MethodNotFound(Exception):
+    pass
+
+
+class InvalidParams(Exception):
+    pass
 
 
 def tool_name(cmd):
@@ -55,8 +64,9 @@ def list_tools():
         if c.get("user_only"):
             continue   # the phone's alone: a call would only be refused
         name = tool_name(c["name"])
-        if name in names:
-            continue   # two commands that differ only by "." and "_": the first one wins
+        if name in names:   # two commands that differ only by "." and "_" (a.b_c, a_b.c): the first one wins
+            print(f"grovy mcp: {c['name']} is left out: its tool name {name} is {names[name]}'s", file=sys.stderr)
+            continue
         d = cmdclient.call("command.get", name=c["name"], timeout=10.0)
         schema_ = input_schema(d.get("args") or {"type": "object"})
         schema_.setdefault("type", "object")
@@ -86,9 +96,9 @@ class Server:
         mid, method, params = msg["id"], msg["method"], msg.get("params") or {}
         try:
             result = self.dispatch(method, params if isinstance(params, dict) else {})
-        except LookupError as e:
+        except MethodNotFound as e:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": str(e)}}
-        except ValueError as e:
+        except InvalidParams as e:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": str(e)}}
         except cmdclient.CommandError as e:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"{e.code}: {e.message}"}}
@@ -97,7 +107,7 @@ class Server:
     def dispatch(self, method, params):
         if method == "initialize":
             want = params.get("protocolVersion")
-            return {"protocolVersion": want if isinstance(want, str) and want else PROTOCOL,
+            return {"protocolVersion": want if want in PROTOCOLS else PROTOCOL,   # else ours: the client decides
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "grovy", "version": "1"},
                     "instructions": "grovy's commands (sessions, pages, ...). `grovy help` on the command line "
@@ -110,12 +120,12 @@ class Server:
         if method == "tools/call":
             name, args = params.get("name"), params.get("arguments") or {}
             if not isinstance(name, str) or not isinstance(args, dict):
-                raise ValueError("tools/call: a name and an object of arguments")
+                raise InvalidParams("tools/call: a name and an object of arguments")
             if self.names is None or name not in self.names:
                 self.names = list_tools()[1]
             cmd = self.names.get(name)
             if cmd is None:
-                raise ValueError(f"no tool {name!r}")
+                raise InvalidParams(f"no tool {name!r}")
             try:
                 res = cmdclient.call(cmd, args, timeout=CALL_TIMEOUT)
             except cmdclient.CommandError as e:   # the command's failure is the tool's result, for the model to read
@@ -123,21 +133,33 @@ class Server:
                 return {"content": [{"type": "text", "text": json.dumps({"error": err}, ensure_ascii=False)}],
                         "isError": True}
             return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}], "isError": False}
-        raise LookupError(f"method not found: {method}")
+        raise MethodNotFound(f"method not found: {method}")
 
     def serve(self, src=None):
-        for line in (src or sys.stdin):
+        """Lines from `src` (bytes or text; stdin's bytes by default) until it ends. One bad line never ends it."""
+        for line in (src if src is not None else sys.stdin.buffer):
+            if isinstance(line, bytes):
+                line = line.decode("utf-8", errors="replace")
             line = line.strip()
             if not line:
                 continue
             try:
                 msg = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 self.send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
                 continue
-            reply = self.handle(msg)
+            try:
+                reply = self.handle(msg)
+            except Exception as e:   # an odd reply from grovyd, a deep value...: answered, and the server goes on
+                mid = msg.get("id") if isinstance(msg, dict) and isinstance(msg.get("id"), (str, int)) else None
+                reply = {"jsonrpc": "2.0", "id": mid,
+                         "error": {"code": -32603, "message": f"internal error: {type(e).__name__}: {e}"}}
             if reply is not None:
-                self.send(reply)
+                try:
+                    self.send(reply)
+                except (ValueError, RecursionError, TypeError) as e:
+                    self.send({"jsonrpc": "2.0", "id": reply.get("id"),
+                               "error": {"code": -32603, "message": f"internal error: {type(e).__name__}"}})
         return 0
 
 

@@ -110,15 +110,58 @@ def check(decl, where="widget"):
     return {"name": name, "doc": doc.strip(), "schema": s, "example": ex}
 
 
+JSON_DEPTH_MAX = 40   # nesting levels a widget file may have (a schema of a list of objects is ~10)
+
+
+def read_regular(path, cap):
+    """A small file's bytes, safely: never blocks (a FIFO named *.json would hang every hook and page load), only a
+    regular file, at most `cap` bytes (ValueError beyond). Raises OSError or ValueError."""
+    import stat
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        raw = f.read(cap + 1)
+    if len(raw) > cap:
+        raise ValueError(f"over {cap // 1024} KB")
+    return raw
+
+
+def json_depth(text):
+    """How deeply `text` (JSON) nests, counted without parsing: json.loads recurses once per level, so a file of
+    100k brackets would raise RecursionError there (and every later walk over it)."""
+    depth = top = 0
+    in_str = esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            top = max(top, depth)
+        elif ch in "]}":
+            depth -= 1
+    return top
+
+
 def _read(path):
     """The declarations in one file (a list). Raises ValueError (or OSError)."""
-    with open(path, "rb") as f:
-        raw = f.read(FILE_MAX + 1)
-    if len(raw) > FILE_MAX:
-        raise ValueError(f"over {FILE_MAX // 1024} KB")
+    raw = read_regular(path, FILE_MAX)
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as e:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"not UTF-8: {e}")
+    if json_depth(text) > JSON_DEPTH_MAX:
+        raise ValueError(f"nested more than {JSON_DEPTH_MAX} levels deep")
+    try:
+        data = json.loads(text)
+    except ValueError as e:
         raise ValueError(f"not JSON: {e}")
     if isinstance(data, dict) and set(data) == {"widgets"}:
         data = data["widgets"]
@@ -151,15 +194,15 @@ def load():
         mine = path != BUILTIN
         try:
             decls = _read(path)
-        except (OSError, ValueError) as e:
-            errors.append({"file": path, "error": str(getattr(e, "strerror", None) or e)})
+        except Exception as e:   # anything at all: one bad file never costs the others (or the daemon its start)
+            errors.append({"file": path, "error": str(getattr(e, "strerror", None) or e) or type(e).__name__})
             continue
         seen = set()
         for i, d in enumerate(decls):
             try:
                 w = check(d, os.path.basename(path) + (f"[{i}]" if len(decls) > 1 else ""))
-            except ValueError as e:
-                errors.append({"file": path, "error": str(e)})
+            except Exception as e:   # ValueError mostly; anything else is reported the same way
+                errors.append({"file": path, "error": str(e) or type(e).__name__})
                 continue
             if w["name"] in seen:
                 errors.append({"file": path, "error": f"{w['name']}: declared twice in this file"})
@@ -184,6 +227,14 @@ def names():
 def schemas():
     """{name: schema}: what the page validates widget blocks against."""
     return {n: w["schema"] for n, w in load()["widgets"].items()}
+
+
+def page_meta():
+    """What load_index() gives the page: the schemas, and which types the user's files declare (those check any
+    renderer of the type; grovy's check only grovy's own renderer, not one custom.js put in its place)."""
+    got = load()["widgets"]
+    return {"schemas": {n: w["schema"] for n, w in got.items()},
+            "user": [n for n, w in got.items() if w["from"] != "grovy"]}
 
 
 # ---------------------------------------------------------------- commands

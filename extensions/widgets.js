@@ -158,7 +158,7 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
     progress(s, live) {
       let eta = null;
       const items = s.items.map(it => {
-        const v = it.value, ind = it.indeterminate === true, max = it.max == null || ind ? 100 : it.max;
+        const v = wnum(it.value, "value"), ind = it.indeterminate === true, max = it.max == null || ind ? 100 : it.max;
         const pct = max > 0 ? Math.max(0, Math.min(100, v / max * 100)) : 0;
         if (eta === null && !ind && it.max != null && max > 0) eta = [v, max];
         const running = live && live.status === "running";
@@ -265,10 +265,12 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
         return {id: wtext(n.id, 60), label: wtext(n.label == null ? n.id : n.label, 80), tone: tone(n.tone)}; });
       const byId = new Map();
       for (const n of nodes) { if (!n.id) throw new Error("every node needs an id"); if (byId.has(n.id)) throw new Error(`duplicate node id "${n.id}"`); byId.set(n.id, n); }
-      const edges = (s.edges || []).map(e => {
-          const a = byId.get(wtext(e.from, 60)), b = byId.get(wtext(e.to, 60));
-          if (!a || !b) throw new Error(`edge ${JSON.stringify(e.from)} -> ${JSON.stringify(e.to)} names an unknown node`);
-          return {a, b, label: wtext(e.label, 40)}; });
+      const node = id => {   // an edge may name a node the list doesn't have: it is drawn with its id (as Graphviz does)
+        if (!id) throw new Error("every edge needs a from and a to");
+        if (!byId.has(id)) { if (nodes.length >= 40) throw new Error(`edge to "${id}": at most 40 nodes`);
+          const n = {id, label: id, tone: ""}; nodes.push(n); byId.set(id, n); }
+        return byId.get(id); };
+      const edges = (s.edges || []).map(e => ({a: node(wtext(e.from, 60)), b: node(wtext(e.to, 60)), label: wtext(e.label, 40)}));
       // layers: longest path from the sources; edges that close a cycle are drawn but don't push layers
       const idx = new Map(nodes.map((n, i) => [n, i])), state = new Map(), forward = [];
       const visit = n => { state.set(n, 1);

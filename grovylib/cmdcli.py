@@ -324,7 +324,7 @@ def widget_help(rest, as_json=False):
     if as_json:
         print(json.dumps(got, ensure_ascii=False))
         return 0
-    print(helptopics.widget_intro())
+    print(helptopics.text("widget"))
     for w in got:
         print(f"  {w['name']:<10} {w['doc']}")
     print()
