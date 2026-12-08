@@ -162,9 +162,9 @@ On a wide screen, your sessions and pages stay in a sidebar beside the conversat
 ## Commands
 
 ```sh
-grovy new api ~/src/api        # start Claude in a folder (also from the phone: ＋)
+grovy new api ~/src/api        # start Claude in a folder (also from the phone: ＋); add --tui for Claude's terminal UI
 grovy ls                       # sessions and their state
-grovy attach api               # the real terminal
+grovy attach api               # the real terminal (a --tui session)
 grovy resume api               # continue an ended session
 grovy rename api backend       # rename it
 grovy kill api                 # stop it

@@ -20,6 +20,10 @@ class Lifecycle:
         sessions.check_started(name, path, extra, kind=kind)
 
     @staticmethod
+    def trust_folder(path):
+        projects.trust_folder(path)
+
+    @staticmethod
     def accept_trust(name, path):
         newproject.accept_trust(name, path)
 
@@ -66,11 +70,13 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="tui"):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk"):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
         With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
-        kind "sdk": the session runs claude headless under grovy's runner instead of its terminal UI (sdkrun.py)."""
+        kind "sdk" (the default; every way of starting a session gives it unless told "tui"): claude runs headless under grovy's
+        runner (sdkrun.py) instead of its terminal UI. Either way the folder must already be trusted: that is the consent
+        (an SDK session would run the folder's hooks and MCP servers without any dialog, so it is never started elsewhere)."""
         if kind not in ("tui", "sdk"):
             return 400, "kind must be tui or sdk"
         if not core.valid_name(name):
@@ -94,7 +100,7 @@ class SessionLifecycle:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
         try:
-            self.lifecycle.start(name, path, extra, **({"kind": kind} if kind != "tui" else {}))   # (test doubles take three)
+            self.lifecycle.start(name, path, extra, kind=kind)
         except (ValueError, RuntimeError) as e:
             # claude can die after the registry entry was written ("exited immediately"): the name was free above, so
             # whatever is held under it is this failed start, and it must not stay in the list, blocking the name.

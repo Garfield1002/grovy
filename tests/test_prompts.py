@@ -416,7 +416,7 @@ class TestLifecycle(StoreCase):
 
         class Fake:
             trusted_projects = staticmethod(lambda: ["/ok"])
-            start = staticmethod(lambda n, p, e: started.append((n, p, e)))
+            start = staticmethod(lambda n, p, e, kind=None: started.append((n, p, e)))
 
         self.store.lifecycle = Fake()
         self.assertEqual(self.store.create("bad name", "/ok", False)[0], 400)
@@ -436,7 +436,7 @@ class TestLifecycle(StoreCase):
     def test_a_failed_start_leaves_no_session_behind(self):
         """Regression: claude dying at once ("exited immediately") raised after sessions.start_session had written the
         registry entry, so every failed start left an ended session in the list that blocked its name."""
-        def boom(n, p, e):
+        def boom(n, p, e, kind=None):
             with sessions.registry_locked() as reg:
                 reg[n] = {"name": n, "cwd": p}
             raise RuntimeError("claude exited immediately; to see why run: ...")

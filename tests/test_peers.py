@@ -319,6 +319,15 @@ class TestPeerLink(PeerLink):
         self.life.resume.assert_called_with("a")
         self.assertEqual(self.post("/api/sessions", {"name": "pc:new", "path": "/x"})[0], 200)
         self.assertEqual(self.life.start.call_args[0][:2], ("new", "/x"))
+        self.assertEqual(self.life.start.call_args.kwargs["kind"], "sdk")   # the field's absence: the machine's own default
+        self.assertEqual(self.post("/api/sessions", {"name": "pc:new2", "path": "/x", "kind": "tui"})[0], 200)
+        self.assertEqual(self.life.start.call_args.kwargs["kind"], "tui")   # forwarded as sent
+        self.assertEqual(self.post("/api/sessions", {"name": "pc:new3", "path": "/x", "kind": "x"})[0], 400)
+
+    def test_a_peers_session_kind_survives_the_rewrite_and_is_never_anything_else(self):
+        for sent, want in (("sdk", "sdk"), ("tui", "tui"), (None, "tui"), ("x", "tui"), (5, "tui")):
+            got = peers.rewrite_summary("pc", {"name": "a", **({} if sent is None else {"kind": sent})})["kind"]
+            self.assertEqual(got, want, sent)
 
     def test_rename_stays_on_its_machine(self):
         with mock.patch.object(sessions, "rename_session"):
@@ -758,7 +767,7 @@ class TestInfo(PeerLink):
         self.assertEqual(res["plugins"], [{"name": "echo", "builtin": False}])
         self.assertIn({"name": "machines", "on": True}, res["extensions"])
         self.assertIsInstance(res["terminal"], bool)
-        self.assertEqual(res["features"], ["sdk-settings"])
+        self.assertEqual(res["features"], ["sdk-settings", "sdk-sessions"])
         self.assertEqual(self.req("/api/info")[0], 403)   # like the other API reads: X-Grovy
 
     def test_the_hub_learns_the_peers_info(self):
@@ -768,7 +777,7 @@ class TestInfo(PeerLink):
         self.assertEqual((st["api"], st["version"], st["skew"]), (1, core.version(), False))
         peers_ = self.get("/api/sessions")[1]["peers"]
         self.assertEqual(peers_[0]["plugins"], ["echo"])
-        self.assertEqual(peers_[0]["features"], ["sdk-settings"])   # the page gates the pickers on it
+        self.assertEqual(peers_[0]["features"], ["sdk-settings", "sdk-sessions"])   # the page gates the pickers (and New session's SDK choice) on it
 
     def test_an_older_peer_without_info_is_api_0_and_still_works(self):
         real = peers.Peer.call

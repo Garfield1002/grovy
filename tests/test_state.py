@@ -402,7 +402,7 @@ class TestConversations(StoreCase):
             trusted_projects = staticmethod(lambda: ["/ok"])
             conversations = staticmethod(lambda p: [{"id": self.ID1}, {"id": self.ID2}])
             live_conversations = staticmethod(lambda: {i: 1 for i in live_terminal})
-            start = staticmethod(lambda n, p, e: started.append(e))
+            start = staticmethod(lambda n, p, e, kind=None: started.append(e))
 
         self.store.lifecycle = Fake()
         self.assertEqual(self.store.create("x", "/ok", False, resume="../../etc")[0], 400)

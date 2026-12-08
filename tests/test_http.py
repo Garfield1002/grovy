@@ -40,6 +40,19 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(h["X-Frame-Options"], "DENY")
         self.assertNotIn("Access-Control-Allow-Origin", h)
 
+    def test_new_session_kind_is_sdk_unless_told(self):
+        """POST /api/sessions: no `kind` is an SDK session, "tui" a terminal one, anything else a 400."""
+        kinds = []
+        lc = mock.Mock()
+        lc.trusted_projects.return_value = ["/ok"]
+        lc.start.side_effect = lambda n, p, e, kind=None: kinds.append(kind)
+        with mock.patch.object(self.store, "lifecycle", lc):
+            for body, want in (({}, 200), ({"kind": "sdk"}, 200), ({"kind": "tui"}, 200), ({"kind": None}, 200),
+                               ({"kind": "x"}, 400), ({"kind": ["sdk"]}, 400), ({"kind": ""}, 400)):
+                code, raw, _ = self.req("/api/sessions", {"name": "k" + str(len(kinds)) + "x", "path": "/ok", **body}, {"X-Grovy": "1"})
+                self.assertEqual(code, want, (body, raw))
+        self.assertEqual(kinds, ["sdk", "sdk", "tui", "sdk"])
+
     def test_login_cookie_is_lax_not_strict(self):
         """Regression: scanning the setup QR (or opening the link from any other app) is an externally-initiated
         navigation, and a SameSite=Strict cookie is withheld on it. The browser followed the /?token= redirect to

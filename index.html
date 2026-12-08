@@ -687,6 +687,9 @@ const machineHas = (machine, plugin) => { const m = machine == null ? null : mac
 // than the code: it answers a missing plugin with a plain 404 and never says no-plugin)
 const isNoPlugin = (err, machine) => !!err && (err.code === "no-plugin" || (machine != null && /not found/i.test(err.message || "")
   && (machineList.find(x => x.name === machine) || {}).api === 0));
+// can that machine start an SDK session (POST /api/sessions `kind`)? This one always; a peer says so in its /api/info features
+// (an older one would ignore the field and start a terminal session, so it is neither offered nor sent)
+const machineSdk = machine => machine == null || ((machineList.find(x => x.name === machine) || {}).features || []).includes("sdk-sessions");
 const machineOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; };
 const localOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(i + 1) : n; };
 const nameNode = n => machineOf(n) ? [h("span", {class: "mach"}, machineOf(n)), localOf(n)] : [n];
@@ -970,7 +973,7 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
         h("span", {class: "when"}, ago(s.last_event))),
-      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state,
+      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
         s.meta && s.meta.context != null && s.state !== "exited" ? ` · context ${s.meta.context}%` : ""),
       s.activity ? h("div", {class: "prev"}, s.activity) : null),
@@ -2798,6 +2801,10 @@ async function newSession(state = {}) {
   if (picked && !name.value) name.value = unique(base(picked));   // back from an extension's step with a folder chosen
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
+  // Backend: SDK (headless Claude, web UI only) or Terminal (Claude Code's own UI in tmux, attachable). Not offered (and not
+  // sent) for a machine that can't start an SDK session: it starts a terminal one.
+  const canSdk = machineSdk(machine);
+  let kind = canSdk ? (state.kind === "tui" ? "tui" : "sdk") : "tui";
   // Model: ⋯ → Model's default (that machine's own), or one for this session only.
   let minfo = {model: null, choices: []};
   try { minfo = await api("/api/model", undefined, {machine}); } catch (e) { if (machine) minfo.model = undefined; /* the picker still offers the default (an older graft has no /api/model?peer=) */ }
@@ -2808,7 +2815,7 @@ async function newSession(state = {}) {
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
   let convsOpen = !!state.convsOpen;   // the conversations' fold: "‹ Back" from a preview brings it back as it was
-  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen});
+  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen, kind: canSdk ? kind : state.kind});
   const valid = () => { go_.disabled = !(picked && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name.value) && !taken.has(name.value)); };
   let convsSeq = 0;   // only the latest folder's answer is drawn (a slower one for the folder picked before must not replace it)
   const loadConvs = async () => {
@@ -2853,12 +2860,15 @@ async function newSession(state = {}) {
   name.oninput = () => { delete name.dataset.auto; valid(); };
   go_.onclick = async () => {
     go_.disabled = true; note.textContent = "Starting Claude…";
-    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(model.value ? {model: model.value} : {})});
+    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})});
           closeSheet(); go("#/s/" + full(name.value)); }
     catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
   };
   valid(); if (picked) loadConvs();
-  const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m}); };
+  const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m, kind: canSdk ? kind : state.kind}); };
+  const kindBtns = [["sdk", "SDK", "Headless Claude, in the web UI only"], ["tui", "Terminal", "Claude Code's terminal UI: grovy attach opens it"]].map(([k, label, tip]) =>
+    h("button", {class: "btn" + (k === kind ? " sel" : ""), title: tip, onclick: ev => { kind = k; kindBtns.forEach(b => b.classList.toggle("sel", b === ev.currentTarget)); kindNote.textContent = tip; }}, label));
+  const kindNote = h("div", {class: "note"}, kind === "sdk" ? "Headless Claude, in the web UI only" : "Claude Code's terminal UI: grovy attach opens it");
   const where = [...problemNodes(problems), ...(machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
     trunkOnly ? null : h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
@@ -2867,6 +2877,7 @@ async function newSession(state = {}) {
     h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
     startNote,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
+    ...(canSdk ? [h("div", {class: "lbl"}, "Runs as"), h("div", {class: "machines"}, kindBtns), kindNote] : []),
     h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_), convs);
 
   // ---- preview of one past conversation, then continue / fork / jump
@@ -2880,7 +2891,7 @@ async function newSession(state = {}) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(nm.value)) return fail("Name: letters, digits, - and _ only.");
       if (taken.has(nm.value)) return fail(`A session named "${nm.value}" already exists: pick another name.`);
       msg.className = "note"; msg.textContent = fork ? "Forking…" : "Starting Claude…";
-      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
+      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
       catch (e) { fail(e.message); }
     };
     const inCcs = c.open_in && c.open_in.startsWith("grovy:"), inTerm = c.open_in === "terminal";
@@ -2895,7 +2906,7 @@ async function newSession(state = {}) {
       h("div", {class: "sub", style: "color:var(--mut);font-size:13px;margin:-6px 0 12px"},
         `${base(st.picked)} · ${c.messages} message${c.messages === 1 ? "" : "s"} · last active ${ago(c.mtime) || "now"}`),
       inCcs ? h("div", {class: "warnline"}, "Already open in grovy session " + openName + ".")
-        : inTerm ? h("div", {class: "warnline"}, "Open in another terminal right now. A fork continues from here as a copy; the original stays untouched.") : null,
+        : inTerm ? h("div", {class: "warnline"}, "Open in another Claude (a terminal, say) right now. A fork continues from here as a copy; the original stays untouched.") : null,
       c.first ? h("div", {class: "lbl"}, "First message") : null, c.first ? h("div", {class: "u", style: "margin:0 0 12px auto"}, c.first) : null,
       c.last ? h("div", {class: "lbl"}, "Claude's last reply") : null,
       c.last ? h("div", {class: "a", style: "max-height:30vh;overflow-y:auto;border:1px solid var(--line);border-radius:12px;padding:8px 12px;margin-bottom:12px"}, md(c.last)) : null,

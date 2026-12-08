@@ -278,7 +278,7 @@ class TestApi(unittest.TestCase):
         self.assertIsNone(api.conversation("b"))   # Claude hasn't said anything yet
         self.assertIsNone(api.conversation("nope"))
         self.assertEqual(api.start_session("n", "/w", resume="r"), (200, "started"))
-        store.create.assert_called_once_with("n", "/w", False, resume="r", model=None)
+        store.create.assert_called_once_with("n", "/w", False, resume="r", model=None, kind="sdk")   # a new session: SDK
 
     def test_start_session_keeps_the_model_and_ask_first_mode_of_the_session_it_is_like(self):
         store = mock.Mock()
@@ -291,7 +291,20 @@ class TestApi(unittest.TestCase):
                                ("nope", (False, None)), (None, (False, None))):
                 store.create.reset_mock()
                 api.start_session("n", "/w", resume="r", like=like)
-                store.create.assert_called_once_with("n", "/w", want[0], resume="r", model=want[1])
+                store.create.assert_called_once_with("n", "/w", want[0], resume="r", model=want[1],
+                                                     kind="sdk" if like is None else "tui")   # (no kind in the registry: tui)
+
+    def test_a_derived_session_has_the_backend_of_the_session_it_is_like(self):
+        store = mock.Mock()
+        store.create.return_value = (200, "started")
+        api = plugins.Api(types.SimpleNamespace(store=store), "rewind")
+        reg = {"s": {"kind": "sdk", "args": []}, "t": {"args": []}}
+        with mock.patch.object(sessions, "registry", lambda: reg):
+            for like, kind, want in (("s", None, "sdk"), ("t", None, "tui"), ("s", "tui", "tui"), ("t", "sdk", "sdk"),
+                                     (None, "tui", "tui"), (None, None, "sdk")):
+                store.create.reset_mock()
+                api.start_session("n", "/w", like=like, kind=kind)
+                self.assertEqual(store.create.call_args.kwargs["kind"], want, (like, kind))
 
     def test_conversation_folder_is_where_the_session_started_not_where_claude_has_been(self):
         # `cwd` follows Claude's `cd`; the transcript (and so a resume of a copy of it) belongs to the start folder

@@ -716,6 +716,7 @@ def rewrite_summary(peer, s):
     s["state"] = st if isinstance(st, str) and st in states.STATE_RANK else "unknown"
     for k in ("pending_permissions", "queued_prompts", "background"):
         s[k] = s[k] if isinstance(s.get(k), int) and not isinstance(s.get(k), bool) and s[k] >= 0 else 0
+    s["kind"] = "sdk" if s.get("kind") == "sdk" else "tui"   # (an older peer sends none: a terminal session)
     s["last_event"] = _num(s.get("last_event"))
     for k in ("cwd", "last_error", "claude_session_id"):
         s[k] = _str(s.get(k))

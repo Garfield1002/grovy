@@ -1472,7 +1472,7 @@ the `NewProjects` part of `Store`; the page side is `extensions/projects.js`).
   starting or deleting it needs it, so if another tab makes the same name again (which deletes the first, left
   behind), the first tab's Trust is refused rather than trusting a clone it never saw. Closing that sheet, Delete
   the clone, or a failed start after the sheet closed deletes the folder (only one grovy made and that never got a
-  session: `fresh`, in memory). Answering: the session is started as any other, then `newproject.accept_trust`
+  session: `fresh`, in memory). Answering (a terminal session; an SDK one, the default, has no dialog: see "Trust" under SDK sessions): the session is started as any other, then `newproject.accept_trust`
   reads the visible screen (`capture-pane` without scrollback; the only other screen reading grovy does is the plan
   dialog's, see "Plan mode") and presses Down
   only while "No, exit" is the one highlighted line of that question, and Enter only while "Yes, I trust this
@@ -1687,7 +1687,7 @@ token streaming (the phone shows the same events as for a TUI session). It uses 
 **Process.** It is still a tmux session `grovy-NAME` with the same tags and environment, so liveness, reconcile, kill,
 rename, the OOM guard (it moves the runner and its child claude) and `import grovy` in scripts work unchanged. The pane runs
 `grovy sdk-run NAME -- ARGS` (`grovylib/sdkrun.py`) instead of claude; `sessions.start_session(..., kind="sdk")` picks that
-argv, and `SessionLifecycle.create(..., kind=)` takes the kind (default `"tui"`). The runner spawns
+argv, and `SessionLifecycle.create(..., kind=)` takes the kind (default `"sdk"`: see "Choosing the backend" below). The runner spawns
 `claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` with the
 session's own flags (`--resume`, `--fork-session`, `--model`, `--permission-mode`; the ⚙ → Model default as for the TUI),
 `--session-id UUID` for a new conversation or a fork (so the id is known at once; verified that claude accepts it with
@@ -1787,7 +1787,7 @@ read or forward is still only `Stop`. `/effort X` fires no hook, so the runner t
 (`Set effort level to X`) for the status line.
 
 **Settings from the phone.** `GET/POST /api/sessions/NAME/settings` (`grovylib/sdkset.py`; 409 for a terminal session or an
-exited one; proxied to peers; the machine's `/api/info` says `features: ["sdk-settings"]`, which the page checks for `pc:NAME`
+exited one; proxied to peers; the machine's `/api/info` says `features: ["sdk-settings", "sdk-sessions"]`, which the page checks for `pc:NAME`
 sessions). GET gives what the pickers show, from claude's own `initialize` answer: the models (value, name, description; not
 the `default` entry: `set_model` with null resets to the *account* default, not the launch model, so there is no "reset"),
 the efforts the current model supports, the permission modes, and the current values. POST takes exactly one of `model`,
@@ -1819,7 +1819,43 @@ differs: no fast mode; `/rename`, `/resume`, `/rewind`, `/permissions`, `/hooks`
 and the other terminal menus don't exist (see Commands); a model chosen with `/model X` or the picker applies from the next
 message; the effort is unknown until set or the first hook (the TUI's status line reports it from the start); `/focus`
 answers "isn't available here yet"; `/doctor`, `/init`, `/import` are skills that run a model turn (and may ask permissions).
-The backend choice in the UI/API (task 4) is not part of this section yet.
+
+**Choosing the backend.** The field is `kind`: `"sdk"` or `"tui"` (the registry's and the summary's own name for it).
+Every way of starting a session gives SDK unless told `tui`:
+* `POST /api/sessions` `{kind}`: missing or null is `sdk`, anything but the two strings is 400 (`Store.create`). The
+  new-session sheet has a "Runs as" choice (SDK / Terminal), SDK first; it is remembered only within the sheet (going back
+  from a conversation's preview, switching machine), a fresh sheet starts on SDK. It is offered, and `kind` sent, only for a
+  machine that says `"sdk-sessions"` in its `/api/info` `features` (this one always): an older peer would ignore the field and
+  start a terminal session, so for it the choice is hidden and nothing is sent (it starts what it always did). The same
+  daemon's `/api/projects`, `/api/issues` and `/api/projects/start` have no field: SDK.
+* `grovy new [--tui|--sdk] [--trust] NAME PATH`: SDK by default. The flags may follow NAME PATH (before any `--`; they are
+  taken out of the claude arguments, `remote.take_new_flags`). `grovy new --tui pc:NAME` / `trunk:NAME` forward the choice
+  (`--sdk`/`--tui` are sent as `kind`; without either the machine's own default applies). `grovy ls` shows no backend
+  column (its plain columns are parsed by trunks); the session list shows ` · terminal` on a terminal session.
+* Issues (`create_issue(kind=)`, and so the github plugin's review sessions via `Api.start_issue(kind="sdk")`), New project
+  (`start_project(kind=)`) and `Api.start_session(kind=None)`: SDK. `start_session(like=X)` with no `kind` takes X's backend, so
+  Rewind's copy of a conversation runs as the session it was made from. Resume, Update (`Store.restart`) and
+  `grovy resume` restart with the registry's own `kind`; nothing switches a session's backend.
+* `peers.rewrite_summary` keeps `kind` and reduces it to `"sdk"`/`"tui"` (an older peer sends none: `tui`, which is what it
+  runs). `POST /api/sessions` to a peer forwards the body, `kind` included.
+
+**Trust.** A TUI session in a folder Claude hasn't been told to trust stops at the workspace-trust dialog and its hooks wait.
+Headless claude has no dialog and runs the folder's hooks, MCP servers and settings at once, so for an SDK session grovy
+asks for the consent itself, only ever at the moment it is given (nothing is remembered but the trust Claude itself records):
+* The new-session sheet, `create` and `create_issue` only ever start in a folder `projects.trusted_projects()` lists (the
+  same rule as for the terminal: a git repo is its own boundary; an issue's worktree is a linked worktree of a trusted repo),
+  so the folder list *is* the consent, for either backend.
+* `grovy new` of an SDK session in a folder that isn't trusted (`projects.folder_trusted`) refuses unless `--trust` is given
+  or, on a terminal, the user answers yes to "Trust it and start?" (default no); without a terminal and without `--trust` it
+  refuses and names `--trust` and `--tui`. Then `projects.trust_folder` writes `hasTrustDialogAccepted` for the folder (its
+  git root) into `~/.claude.json`, as accepting the dialog does: it replaces the file atomically with every other key
+  untouched, never touches one it can't read, and isn't locked against Claude writing the file in the same instant (a write
+  of Claude's in that moment could be lost; trust is only added). `--trust` is refused for a peer (a folder is trusted there or
+  not). `--tui` keeps the old behaviour (the dialog, and the note about it).
+* New project: the consent is the existing one (the first session of a blank project, or a clone's "Trust" after its list of what
+  it would run). `Lifecycle.trust_folder` records the trust *before* the runner starts (claude rewrites `~/.claude.json` at start-up and would race
+  it; no dialog to press keys in: `accept_trust` is for `kind="tui"` only); a failure to write it starts nothing (409) and the
+  project stays to try again. `grovy new` records it after a successful start (a refused start leaves nothing trusted).
 
 ## Other machines (peers)
 

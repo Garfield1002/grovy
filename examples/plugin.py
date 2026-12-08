@@ -30,9 +30,10 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.send(session, text)               send a message, with the phone's rules (never forced)
     grovy.conversation(session)             {id, path, cwd} of a local session's Claude transcript (read only; cwd: the
                                             folder it was started in), or None (nothing said yet, ended, other computer)
-    grovy.start_session(name, folder, resume=None, like=None)   start a session like ＋ → New session; resume: a
-                                            saved conversation id of that folder; like: a session whose model and
-                                            "ask before tools" it keeps; (status, message)
+    grovy.start_session(name, folder, resume=None, like=None, kind=None)   start a session like ＋ → New session;
+                                            resume: a saved conversation id of that folder; like: a session whose model,
+                                            "ask before tools" and backend it keeps; kind: "sdk" (headless Claude, the
+                                            default) or "tui" (its terminal UI), instead of like's; (status, message)
     grovy.stop_if_quiet(session, seconds)   stop a session only if it is idle/error, has no background work, no pending
                                             request or prompt, and was quiet for `seconds`; (status, message)
     grovy.extension_on(name)                whether a page extension is switched on in ⚙ → Extensions
@@ -41,7 +42,7 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.trusted_projects()                 the folders a session may start in (main checkouts and worktrees), a list
     grovy.config_dir()                       the folder of your own grovy files (~/.config/grovy)
     grovy.projects()                         the projects an issue can start in: [{path, base, recent}] (runs git)
-    grovy.start_issue(folder, text, start=None, name=None, note=None)   start an issue of your own, like ＋ → New
+    grovy.start_issue(folder, text, start=None, name=None, note=None, kind="sdk")   start an issue of your own, like ＋ → New
                              issue: a session in a new worktree of `folder`, first message `text`; start: the commit to
                              branch from; note: what Claude is told at SessionStart. No Finish issue for it: you end it
                              with grovy.close_issue(name, idle_only=True) (refused while Claude works, by default).

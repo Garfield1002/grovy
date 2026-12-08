@@ -58,7 +58,7 @@ Then start Claude from the phone (＋) or the computer:
 ```sh
 grovy new api ~/src/api    # start Claude in a folder
 grovy ls                   # sessions and their state
-grovy attach api           # the real terminal (detach: Ctrl-b d)
+grovy attach api           # the real terminal (detach: Ctrl-b d); only for `grovy new --tui`
 ```
 
 **One thing to know:** Claude asks whether you trust a folder the first time it runs there, and grovy can't see a

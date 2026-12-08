@@ -145,8 +145,9 @@ class GithubCase(StoreCase):
             trusted_projects = staticmethod(lambda: [test.repo])
 
             @staticmethod
-            def start(name, path, extra):
+            def start(name, path, extra, kind=None):
                 test.started.append((name, path, extra))
+                test.__dict__.setdefault("kinds", []).append(kind)
                 test.live[name] = "%9"
 
             @staticmethod

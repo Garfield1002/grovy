@@ -300,8 +300,12 @@ class NewProjects:
             return None
         return f
 
-    def start_project(self, path, token, text="", ask=False, trust=False):
-        """The first session in a project new_project made; a clone's only once you've said to trust it."""
+    def start_project(self, path, token, text="", ask=False, trust=False, kind="sdk"):
+        """The first session in a project new_project made; a clone's only once you've said to trust it. An SDK
+        session (the default) has no trust dialog to answer: once it has started, grovy records the trust itself
+        (what accepting the dialog does), on that same say-so; a terminal one gets its dialog answered."""
+        if kind not in ("tui", "sdk"):
+            return 400, "kind must be tui or sdk"
         if not isinstance(text, str) or len(text) > MAX_TEXT:
             return 400, f"the first message: at most {MAX_TEXT} characters"
         if text.lstrip()[:1] in ("/", "!"):
@@ -321,7 +325,10 @@ class NewProjects:
             name = None
             try:
                 name = session_name(os.path.basename(path), taken)
-                self.lifecycle.start(name, path, ["--permission-mode", "default"] if ask is True else [])
+                if kind == "sdk":   # before the runner starts: claude rewrites ~/.claude.json at start-up, and would race this
+                    self.lifecycle.trust_folder(path)
+                self.lifecycle.start(name, path, ["--permission-mode", "default"] if ask is True else [],
+                                     kind=kind)
             except Exception as e:   # tmux timeouts too
                 there = name is not None and (name in self.tmux_live() or tmuxctl.tmux(
                     "has-session", "-t", "=" + tmuxctl.tmux_name(name), check=False).returncode == 0)
@@ -335,7 +342,8 @@ class NewProjects:
         self.reconcile()
         warning = None
         try:
-            self.lifecycle.accept_trust(name, path)
+            if kind != "sdk":
+                self.lifecycle.accept_trust(name, path)
         except Exception as e:   # the session is there either way: say so, and what to do
             warning = str(e) or "Claude's trust question didn't get answered: answer it in the terminal"
         queued = False

@@ -225,7 +225,9 @@ class TestLifecycleKind(StoreCase):
         self.store.lifecycle = lc
         self.assertEqual(self.store.create("n1", "/a", False)[0], 200)
         self.assertEqual(self.store.create("n2", "/a", False, kind="sdk")[0], 200)
-        self.assertEqual(calls, [(("n1", "/a", []), {}), (("n2", "/a", []), {"kind": "sdk"})])
+        self.assertEqual(self.store.create("n4", "/a", False, kind="tui")[0], 200)
+        self.assertEqual(calls, [(("n1", "/a", []), {"kind": "sdk"}), (("n2", "/a", []), {"kind": "sdk"}),
+                                 (("n4", "/a", []), {"kind": "tui"})])
         self.assertEqual(self.store.create("n3", "/a", False, kind="x")[0], 400)
 
     def test_kind_comes_from_the_registry_default_tui(self):

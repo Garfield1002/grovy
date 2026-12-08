@@ -5,7 +5,7 @@ import socket
 
 from . import appearance, core, plugins
 
-FEATURES = ["sdk-settings"]   # what a hub may rely on beyond the API number (a daemon without the key has none)
+FEATURES = ["sdk-settings", "sdk-sessions"]   # (sdk-sessions: POST /api/sessions takes `kind`) what a hub may rely on beyond the API number (a daemon without the key has none)
 API = 1   # bumped when a route or field a hub depends on changes incompatibly; a daemon without /api/info is api 0
 
 

@@ -159,11 +159,12 @@ class Api:
                 return None
             return {"id": s.get("claude_session_id"), "path": s["transcript"], "cwd": folder}
 
-    def start_session(self, name, folder, resume=None, like=None):
+    def start_session(self, name, folder, resume=None, like=None, kind=None):
         """Start a session in `folder` (one of trusted_projects()), as ＋ → New session does. resume: the id of a saved
         conversation of that folder to continue (it must be in the folder's Claude project dir). like: another session
         whose model and "ask before running tools" it keeps (other permission modes are not carried over: the new
-        session asks nothing it wasn't asked to, never less). (status, message)"""
+        session asks nothing it wasn't asked to, never less) and its backend. kind: "sdk" or "tui" (headless
+        claude, or its terminal UI); default: like's, else "sdk". (status, message)"""
         self._alive("start_session")
         from . import sessions   # here, not at the top: a trunk-only daemon loads plugins but no session module
         args = (sessions.registry().get(like) or {}).get("args") if like else None
@@ -171,8 +172,10 @@ class Api:
 
         def flag(f):
             return args[args.index(f) + 1] if f in args[:-1] else None
+        if kind is None:
+            kind = sessions.kind_of(sessions.registry().get(like)) if like else "sdk"
         return self._host.store.create(name, folder, flag("--permission-mode") == "default", resume=resume,
-                                       model=flag("--model"))
+                                       model=flag("--model"), kind=kind)
 
     def setting(self, key):
         """The value of one of this machine's settings (grovylib/settings.py: e.g. "idle.minutes"), the same one
@@ -212,17 +215,17 @@ class Api:
         code, out = self._host.store.issue_projects()
         return copy.deepcopy(out) if code == 200 else []
 
-    def start_issue(self, folder, text, start=None, name=None, note=None, ask=False, claude_args=None):
+    def start_issue(self, folder, text, start=None, name=None, note=None, ask=False, claude_args=None, kind="sdk"):
         """Start an issue owned by this plugin, like ＋ → New issue: a session in a new git worktree of `folder` (one
         of projects()), whose first message is `text`. start: a full commit hash to branch from (it must already be in
         that repository; default: the tip of its default branch). name: the session/branch name to start from
         (lowercase, digits, -). note: what Claude is told at SessionStart instead of grovy's issue note. The phone
         doesn't offer Finish issue for it: the plugin ends it with close_issue(). ask=True: Claude asks before acting
         (permission mode "default", whatever the user's own default is). claude_args: more arguments for claude (kept
-        for a resume). Returns (status, {name} or error)."""
+        for a resume). kind: "sdk" (default) or "tui". Returns (status, {name} or error)."""
         self._alive("start_issue")
         code, res = self._host.store.create_issue(folder, text, ask is True, start=start, stem=name, note=note,
-                                                  tag=self.name, extra=list(claude_args) if claude_args else None)
+                                                  tag=self.name, extra=list(claude_args) if claude_args else None, kind=kind)
         return code, copy.deepcopy(res)
 
     def close_issue(self, name, idle_only=True):
