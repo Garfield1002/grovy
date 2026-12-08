@@ -13,9 +13,10 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
   conversation there), a quick issue, or a new project. The folder list has a search box and a Recent ⇄ A–Z sort, so
   it stays quick with many projects. ⚙ holds grovy's own settings, and **Help** — short in-app guides to grovy's
   features, starting with the issue loop. ⋯ on a session pins it to the top of the list
-  (marked with a small pin), renames or stops it; an ended session can be resumed later.
+  (marked with a small pin, on every device), renames or stops it; an ended session can be resumed later.
 - **Command palette:** ⚡ on the session list (⋯ → Search commands in a session), or `Ctrl`/`⌘`+`K` on a keyboard,
   opens one searchable list of everything you can do here plus a jump to any session or page — start typing and press Enter.
+  Every grovy command is there too: type part of its name (or pick *All commands…*), fill in the short form, Run.
   *Restart grovy* there reloads grovy's daemon (after you change grovy itself); your sessions keep running.
 - **Background work:** subagents and commands Claude left running show as "idle · 2 running"; tap the strip above
   the message box to see each one, how long it has run and what it is doing.

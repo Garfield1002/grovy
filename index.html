@@ -2693,7 +2693,7 @@ function commandEntries() {
 function commandsSheet() {   // palette → All commands…: every command, by noun
   const all = commandEntries().map(c => ({...c, section: c.label.includes(".") ? c.label.split(".")[0] : "Page"}));
   openSheet(h("h2", {}, "Commands"), h("div", {class: "cmddoc"}, "Each runs as you, with a form for what it needs."),
-    ...grouped([], "Page", all.map(ctxEntry)));
+    ...grouped([], "Page", all.map(c => ({section: c.section, node: cmdRow({...c, section: ""}, false, runEntry)}))));
 }
 const allCmdsEntry = () => ({label: "All commands…", section: "grovy", sub: "Everything grovyd can do, by name",
   run: async () => { try { await loadCmdList(); } catch (e) { return say(e.message); } commandsSheet(); }});
@@ -2705,10 +2705,10 @@ async function runCommand(name, args = {}) {
   if (!cmdList) { try { await loadCmdList(); } catch (e) { if (!fn && !pageCmds.has(name)) return say(e.message); } }
   const desc = daemonCmd(name) || pageCmds.get(name);
   const form = () => desc ? cmdForm(desc, args) : say(`No command ${name}.`);
-  if (fn) return fn(structuredClone(args), {form});
+  if (fn) { closeSheet(); return fn(structuredClone(args), {form}); }   // (the palette it was picked in goes)
   if (!desc) return form();
   const props = Object.keys(desc.args.properties || {});
-  if (!props.length || (desc.page && (desc.args.required || []).every(k => k in args))) return submitCmd(desc, args);
+  if (!props.length || (desc.page && (desc.args.required || []).every(k => k in args))) { closeSheet(); return submitCmd(desc, args); }
   return form();
 }
 async function submitCmd(desc, args, again = null) {   // again: reopens the form (after a cancelled confirm, an error)

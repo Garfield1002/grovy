@@ -666,7 +666,12 @@ class TestPageCall(unittest.TestCase):
             html = f.read()
         self.assertIn('api("/api/cmd/" + encodeURIComponent(name)', html)
         with open(os.path.join(ROOT, "examples", "custom.js")) as f:
-            self.assertIn("grovy.call(name, args?)", f.read())
+            doc = f.read()
+        self.assertIn("grovy.call(name, args?)", doc)
+        for api in ("define(name, run, opts)", "interactive(name, fn)"):   # phase 4, documented beside call
+            self.assertIn(api, html)
+        self.assertIn("grovy.define(name, run, {doc, label, args})", doc)
+        self.assertIn("grovy.interactive(name, fn)", doc)
 
 
 if __name__ == "__main__":
