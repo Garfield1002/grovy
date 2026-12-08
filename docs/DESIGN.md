@@ -1725,7 +1725,9 @@ apart while both exist.
   (a domain type's `version_key`: `session:NAME`, which moves when the session stops or starts, is renamed or
   forgotten, not at every working/idle flip, so an OK about a busy session holds; and `page:ID`), and for a session
   its stable id too (`DomainType.ident`: its sessions.json `created`), so an OK given about one session never runs on
-  another that took its name since (`grovy forget` + `grovy new` between two looks); after the OK,
+  another that took its name since (`grovy forget` + `grovy new` between two looks; for another machine's `pc:t1`,
+  that machine's: its `/api/peer/resolve` also answers the `versions` there, and after an OK the hub asks again and
+  refuses `conflict` if they moved, `peercmds.forward`); after the OK,
   under `Store.lock`, any that moved means the call doesn't run on it: it is asked again (the new ask's `note` says
   it changed; `extensions/asks.js` doesn't show the note yet), at most `registry.ASK_ROUNDS` (3) times in all, then
   `conflict`. The versions also go to the command (`Call.bound_version`), which checks them in its own critical

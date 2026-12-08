@@ -335,6 +335,8 @@ def resolve(store, p, name, args, caller, resources, end=None, info=None, need=F
     d = obj.get("decision")
     if info is not None and isinstance(d, list) and len(d) == 2 and d[0] in ("allow", "ask", "deny"):
         info["decision"] = (d[0], _clean(d[1], 500))
+    if info is not None and isinstance(obj.get("versions"), dict):
+        info["versions"] = (got, obj["versions"])
     out, names = [(ref, v) for ref, v in resources if ref not in ROUTED], {}
     for x in got:
         if not (isinstance(x, list) and len(x) == 3 and x[0] in ROUTED and isinstance(x[1], str)
@@ -344,6 +346,10 @@ def resolve(store, p, name, args, caller, resources, end=None, info=None, need=F
         out.append((x[0], v))
         names[(x[0], v)] = [peers.join(p.name, n) for n in x[2] if isinstance(n, str)]
     return out, names
+
+
+def _unknown(versions):
+    return any(v == {"unknown": True} for v in versions.values())
 
 
 def typed_deny(reg, store, caller, name, args, resources):
@@ -414,9 +420,16 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
                                      + ("; it never asks for a call from another machine: it needs a grant there, in "
                                         "grants.json's \"peers\" section, that allows it" if d == "ask" else "")
                                      + ")")
+    c.bound = None   # (set by an ask)
     _clear_within(reg, store, caller, name, resources, c, end, p, ask=ask and not handles,
                no_ask=("but it makes a handle that is checked again on every use: it needs a grant that allows it"
                        if handles else no_ask or "and a watch can't ask: it needs a grant that allows it"))
+    if c.bound is not None and "versions" in info:   # you said OK: about what it named there then, the same ones now
+        again = {}
+        resolve(store, p, name, new, caller, resources, end, again)
+        if again.get("versions") != info["versions"] or _unknown(info["versions"][1]):
+            raise CmdError("conflict", f"{name}: what you were asked about changed on {p.name} meanwhile (another "
+                                       "session of that name, or a new version): call it again")
     code, obj = _send(p, f"/api/peer/cmd/{quote(name)}", new or {}, caller, _left(end, p, new))
     if code != 200 or "result" not in obj:
         raise _error(p, code, obj)

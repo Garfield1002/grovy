@@ -1437,6 +1437,35 @@ class TestPeerCommands(PeerLink):
         r = self.call("prompt.cancel", {"prompt": p["id"]})
         self.assertEqual(r, {"prompt": p["id"], "status": "cancelled"})
 
+    def test_an_ok_about_a_peers_session_is_about_that_one(self):
+        """Review: an OK given on the hub about pc:a runs only on the session pc had under that name when you were
+        asked (its stable id there), never on one that took the name since."""
+        write_grants({"sessions": {"b": {"ask": ["session.get"]}}})   # the hub asks; pc allows (its defaults)
+        for swap, want in ((False, None), (True, "conflict")):
+            out = {}
+
+            def run():
+                try:
+                    out["r"] = self.call("session.get", {"session": "pc:a"}, caller=registry.Caller("session", "b", wait=5))
+                except registry.CmdError as e:
+                    out["r"] = e
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            self.assertTrue(wait_for(lambda: self.hub.asks()))
+            if swap:   # pc's a forgotten and made again meanwhile: another stable id there
+                self.reg.stop()
+                self.reg = mock.patch.object(sessions, "registry", lambda: {"a": {"created": 12345}})
+                self.reg.start()
+            time.sleep(1.1)   # (Allow works only a second after the card appears)
+            self.hub.ask_answer(self.hub.asks()[0]["id"], "allow")
+            t.join(5)
+            if want is None:
+                self.assertEqual(out["r"]["session"]["name"], "pc:a")
+            else:
+                self.assertIsInstance(out["r"], registry.CmdError)
+                self.assertEqual(out["r"].code, want)
+                self.assertIn("changed on pc", out["r"].message)
+
     def test_user_only_arguments_are_checked_before_forwarding(self):
         self.hub.registry.define("test.forceful", lambda c: c.args, {"type": "object", "properties": {
             "force": {"type": "boolean"}}}, user_only_args=["force"])
