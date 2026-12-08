@@ -1599,7 +1599,8 @@ apart while both exist.
   the versions of what was shown comes with versions (phase 3, a TODO in `Registry._clear`). The caller waits as long
   as it said (`timeout` in a socket `cmd`, less a second so the answer arrives before it gives up; at most
   `PERMISSION_TIMEOUT`; 30 s when it didn't say); then, or when its connection closes, the call is refused
-  (`denied`). When grovyd stops, every waiting ask is refused (`refuse_asks`), and none is ever restored.
+  (`denied`). When grovyd stops, every waiting ask is refused (`refuse_asks`; killed outright, the callers' connections
+  close and their calls fail unrun), and none is ever restored.
 * **Older socket messages from anyone but the user** (`grovyd.SESSION_MESSAGES`): `cmd` (the dispatcher), `hook` and
   `statusline` (own session only), `status` (checked as `session.list`), `rename` (`session.rename`), `page`
   (`page.new`/`page.list`/`page.remove`; no session given means the caller's own), `live`, `plugin` (the plugin is told

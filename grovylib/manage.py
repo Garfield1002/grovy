@@ -147,6 +147,7 @@ class SessionLifecycle:
                 self._save_prompts()
         self.publish(old)
         self.publish(new)
+        self._sync_socks()   # its new name's socket (the old one stays, for the Claude that still says it)
         return 200, new
 
     def restart(self, name, force=False):
