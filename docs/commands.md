@@ -1,8 +1,9 @@
 # Everything is a command: design
 
-Status: **design agreed** (grill of 2026-12-08); **phases 1, 2 and 3 implemented** (see `DESIGN.md` → "Commands" and
-"Objects"; phase 2 without the tups part, which lives on its own branch; consent bound to versions and the live-card and
-download migrations still to do). Each phase moves its part into `DESIGN.md` as it
+Status: **design agreed** (grill of 2026-12-08); **phases 1, 2, 3 and 6a implemented** (see `DESIGN.md` →
+"Commands", "Objects" and "twig"; phase 2 without the tups part, which lives on its own branch; consent bound to versions
+and the live-card and download migrations still to do; twig is not yet wired into rules, watches or grants: phase 6b).
+Each phase moves its part into `DESIGN.md` as it
 lands; this file is the plan and the reasoning. Open points are marked **Open**.
 
 ## Why
@@ -307,9 +308,11 @@ let over = threshold.bind(50); tasks.filter(over)
 
 * Expression-only (`let … ; expr` at most): no statements, assignment or loops.
 * `_` is **syntactic** (Scala's placeholder rule, no help from the type checker): it expands at the innermost
-  enclosing **call argument**, or over the whole expression if it is in none. `_.tasks.filter(_.cpu > 50)` =
-  `s => s.tasks.filter(t => t.cpu > 50)`. To use an outer value inside, name it. Where a value was expected, the
-  resulting function is an ordinary type error.
+  enclosing place that takes a **function** (a built-in's function parameter, an applied function's argument, an
+  applied right side of `|>`), or over the whole expression. Value arguments are transparent:
+  `xs.filter(len(_.name) > 3)` filters on each element. `_.tasks.filter(_.cpu > 50)` =
+  `s => s.tasks.filter(t => t.cpu > 50)`. A `_` inside an explicit lambda's body or a `let` value is a parse error:
+  name the outer value instead. (Exact rule: `DESIGN.md` → "twig".)
 * `?.` and `??` treat **every** "no usable value" alike: `None`, `Unknown{…}`, `Err{…}`. `?.` **propagates the
   reason** (an Unknown stays Unknown, an Err keeps its error); `??` is where you deliberately collapse to a default;
   `match` / `is err|unknown|none` when you care which.
@@ -321,8 +324,9 @@ let over = threshold.bind(50); tasks.filter(over)
 
 ### Core and implementation
 
-* The **semantics are defined on the core**: JSON S-expressions, `["fn", ["t"], ["and", ["=", [".", "t", "state"],
-  "running"], …]]`. The text syntax desugars to it; the core is what is checked, stored and shipped.
+* The **semantics are defined on the core**: JSON S-expressions, `["fn", ["t"], ["and", ["==", [".", "t", "state"],
+  ["lit", "running"]], …]]` (as built: a bare string is a variable, a string literal is `["lit", …]`; the full list
+  of forms is in `DESIGN.md` → "twig"). The text syntax desugars to it; the core is what is checked, stored and shipped.
 * **One parser, in Python, in the daemon.** The page/TUI/peers get the core and only need an **evaluator** (Python
   and JS; realistically 600–1000 lines each with sum types, errors and accounting) with a **shared JSON conformance
   suite** both test suites run. The page's editor validates

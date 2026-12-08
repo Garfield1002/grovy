@@ -413,6 +413,47 @@ def cmd_progress(a):
     return _live_cli(a.key, {"type": "progress", "title": a.title, "items": [item], "eta": True}, status, message)
 
 
+def cmd_twig(a):
+    """Try a twig expression locally (no daemon): compile, check against a schema if given, run, print JSON."""
+    from . import twig
+
+    def arg(text, what):
+        try:
+            return json.loads(text)
+        except ValueError as e:
+            core.die(f"--{what}: not JSON ({e})")
+
+    src = a.expr
+    try:
+        maybe = json.loads(src)
+    except ValueError:
+        maybe = None
+    try:
+        if isinstance(maybe, list) and maybe[:1] == ["twig"]:   # a core, as stored or shipped
+            code, pos = maybe, None
+            twig.validate(code)
+        else:
+            code, pos = twig.parse(src)
+    except (twig.TwigError, twig.CoreError) as e:
+        core.die(str(e))
+    if a.core or a.print:
+        print(json.dumps(code, ensure_ascii=False) if a.core else twig.to_text(code))
+        return 0
+    if a.schema or a.env_schema:
+        errors = twig.check(code, input=arg(a.schema, "schema") if a.schema else None,
+                            env=arg(a.env_schema, "env-schema") if a.env_schema else None, positions=pos)
+        if errors:
+            core.die("; ".join((f"{e['line']}:{e['col']}: " if e["line"] else "") + e["message"] for e in errors))
+    kw = {"fuel": a.fuel}
+    if a.input is not None:
+        kw["input"] = arg(a.input, "input")
+    if a.env is not None:
+        kw["env"] = arg(a.env, "env")
+    out = twig.run(code, **kw)
+    print(json.dumps(out, ensure_ascii=False))
+    return 1 if isinstance(out, dict) and "$err" in out and len(out) == 1 else 0
+
+
 def cmd_tail(a):
     """Copy stdin to stdout unchanged, showing its last lines live on the phone."""
     w = scriptlib.Log(a.title, a.lines, a.key)
@@ -523,6 +564,17 @@ def build_parser():
     s = sub.add_parser("tail", help="copy stdin to stdout, showing its last lines live on the phone")
     s.add_argument("--title"), s.add_argument("--lines", type=int, default=40), s.add_argument("--key")
     s.set_defaults(fn=cmd_tail)
+    s = sub.add_parser("twig", help="try a twig expression locally: grovy twig '_.cpu > 50' --input '{\"cpu\": 60}'")
+    s.add_argument("expr", help="twig source, or a core as JSON")
+    s.add_argument("--input", help="JSON the expression (a function) is applied to")
+    s.add_argument("--env", help="a JSON object: the free variables")
+    s.add_argument("--schema", help="check against this input schema (JSON) first")
+    s.add_argument("--env-schema", help="check the free variables against this object schema (JSON)")
+    s.add_argument("--fuel", type=int, default=1_000_000, help="the evaluation budget (default 1000000)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--core", action="store_true", help="print the compiled core instead of running it")
+    g.add_argument("--print", action="store_true", help="print the core back as text instead of running it")
+    s.set_defaults(fn=cmd_twig)
     s = sub.add_parser("tls", help="optional HTTPS: make a certificate for the name grovy is opened by")
     ts = s.add_subparsers(dest="op", required=True)
     ti = ts.add_parser("init", help="create (or renew) the certificate; phones install it again each time")

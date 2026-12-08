@@ -1772,6 +1772,147 @@ state is invalidated from `publish()`, outside the lock, so it has no lock-held 
 local only (no `pc:`). A recomputation can't be interrupted: a read command that hangs holds one of the 4 threads.
 Outside Linux and macOS a file stream's symlink check is the weaker one above.
 
+## twig
+
+The pure expression language of [`commands.md`](commands.md) §5, phase 6a: the language only. One parser (Python,
+`grovylib/twig.py`) desugars text to a versioned JSON **core**; two evaluators run the core, `grovylib/twig.py` and
+`extensions/twig.js` (a plain library setting `window.grovyTwig`, not a `grovy.extension`; it evaluates core only),
+and must agree exactly: `tests/twig_conformance.json` (~510 cases: `src`/`core`, `input`, `env`, `fuel` → `expect`,
+a parse `error`, or `check` errors) runs through both (`tests/test_twig.py`, the JS side via `node
+tests/twig_check.js`), plus a seeded differential test of 4000 random cores with tight fuel (results and their `dumps()` text must match). The two evaluators are
+written line for line alike, fuel charged at the same places: change both, and add a case. `grovy twig EXPR [--input
+JSON] [--env JSON] [--schema JSON] [--fuel N] [--core | --print]` tries one locally (no daemon; exit 1 on an Err).
+Not yet wired into the daemon, the registry, grants or watches (phase 6b).
+
+**Syntax.** Literals (`1`, `2.5e3`, `"s"`/`'s'` with JSON escapes and `\u{1F600}`, `true false null`), lists, records
+(`{a: 1, "b c": 2, name}`), `.field`, `.0` (after a member `.` only an integer: `t.0.1` is two fields), `[i]`, `?.`,
+calls, `name(args)` and method sugar `x.name(args)` = `name(x, args)` for built-ins only (to call a function in a
+field: `(r.f)(x)`; a built-in can't be a value: `len(_)`), lambdas `x => e`, `(a, b) => e`, `() => e` with
+destructuring `([a, b]) =>`, `({name, age: a}) =>`, `let p = e; body`, `match e { ok(p) => …, err(e) => …,
+unknown(u) => …, none => …, _ => … }`, `e is err|unknown|none|ok`, `c ? a : b`, `x |> f` (a built-in name on the
+right gets x as its first argument: `xs |> take(5)`, `xs |> len`; anything else is applied: `x |> (y => …)`,
+`x |> (_.a)`; the right side is a postfix expression or a lambda), `//` comments. Precedence, loosest first: `let`
+and lambdas, `|>`, `?:`, `||`, `&&`, `== != is`, `< <= > >=`, `??` (right-assoc; tighter than comparisons, as in
+Swift/Kotlin, so `s.used ?? 0 > 90` is `(s.used ?? 0) > 90`), `+ -`, `* / %`, unary `! -`, postfix. Locals may
+shadow built-ins; a free variable comes from the `env` record (unbound → `Err unbound`).
+
+**The `_` rule** (syntactic: callee names are known when parsing): `_` turns the innermost enclosing **boundary** into
+`_ => …`. Boundaries are the places that take a function: the function parameter of a built-in that takes one
+(`twig.FN_PARAMS`: `map filter sort_by flat_map any all count group_by` their 2nd argument, `reduce` its 3rd,
+`bind` its 1st; the receiver or piped value counts as the 1st), every argument of an applied function (`f(…)`,
+`(x => …)(…)`), and the right side of `|>` when it is applied (`x |> (_.a)`); else the whole expression. A built-in's
+**value arguments are transparent**, as is a method's receiver: `xs.filter(len(_.name) > 3)`, `xs.map(round(_.cpu))`,
+`_.path.starts_with(_.root)`, `zip(_.a, _.b)`, `str(_.x)`, `x |> take(_.n)` all mean what they read
+(`_.tasks.filter(_.cpu > 50)` = `s => s.tasks.filter(t => t.cpu > 50)`). Parse errors, because they would silently
+mean something else: a `_` inside an explicit lambda's body (`_.o.keys().map(k => _.o[k])`: "inside `x => …`, name
+the outer value instead of `_`"; a boundary inside the body may use its own `_`: `x => x.items.map(_.a)`), a `_` in a
+`let`'s value (`let f = _ + 1; …`), and a bare `_` where a function is expected (`xs.sort_by(_)`, `xs.all(_)`,
+`xs |> _`). A bare `_` as an applied function's argument belongs to the boundary outside (`f(_)` = `x => f(x)`).
+Every `_` in one boundary is the same argument (`_ * _` squares). `_` can't be a parameter name.
+
+**Core** (`["twig", 1, expr]`; the semantics are defined here). A JSON string is a **variable**; a number, bool or
+null is itself; everything else is `[head, ...]`: `["lit", json]` (string literals and constant data), `["list",
+e...]`, `["record", [k, e]...]`, `["fn", [pattern...], body]` (pattern: a name, `["tuple", p...]`, `["fields", [k,
+p]...]`), `["call", builtin, e...]`, `["apply", f, e...]`, `[".", e, name | index]`, `["?.", e, tmp, chain]` (tmp is
+bound to e's value in chain, the rest of the postfix chain: `a?.b.c` short-circuits whole), `["index", e, i]`, `["??",
+a, b]`, `["and"|"or", a, b]`, `["not", e]`, `["neg", e]`, `[op, a, b]` for `+ - * / % == != < <= > >=`, `["if", c, a,
+b]`, `["let", pattern, value, body]`, `["match", e, [kind, pattern|null, body]...]` (kind `ok err unknown none _`),
+`["is", e, [kind...]]`. The parser's temporaries are `$1`, `$2`…, the placeholder parameter is `_`: neither can
+clash with a name written in source. `validate()` checks a core's shape (forms, built-in names and arities, depth,
+numbers that fit a double) in both evaluators; a bad one runs to `Err bad_core`. `to_text(core)` prints source that
+compiles back to the same core for everything the parser produces (a test round-trips every conformance case). A
+hand-written core may not have a text form that parses back identically (a `_` parameter that isn't used as the
+placeholder, a `_` function where no boundary is): it prints with a named parameter (`it`) instead, equivalent but
+not identical; `round_trips(core)` tells, and `to_text(core, exact=True)` raises then. A field that is a string but
+not a name (`[".", e, "0"]`, `[".", e, "a b"]`) has no text form at all: it prints as `e["0"]` (an `index`, the
+same value, a different error message on a list), which `round_trips` reports. A piped `-_ |> f` prints back as a
+pipe, so that `_` stays where it was read. Use the exact form before
+showing a core to a person as what will run.
+
+**Values and their JSON.** JSON values, plus three that JSON lacks: `null` is **None** (absent, and we know it);
+`{"$unknown": {"reason", "since"?}}` is **Unknown**; `{"$err": {"code", "message"}}` is **Err**; a function is
+returned as `{"$fn": arguments-it-still-takes}` and can't be passed in. A record whose only key is `$err`, `$unknown`
+or `$fn` would read back as one of these, so building one (literal, `group_by`, `pick`, `omit`, `merge`) is `Err arg`.
+Unknown and Err pass through every operation and built-in (the first, left to right, wins) except `??`, `?.`,
+`match`, `is`, `&&`/`||` (CEL's rule: a deciding `false`/`true` on either side wins over an Err or Unknown on the
+other), `any`/`all` (likewise, as CEL's `exists`/`all`: a `true` for `any`, a `false` for `all` wins wherever it is;
+otherwise the first Err or Unknown; a non-bool result counts as an Err) and a lambda's arguments (a function gets them as values; an Err inside a list stays there: `[1, 0].map(1 /
+_)` is `[1, Err]`). `.x` on None is `Err type`; `?.` returns None, Unknown or Err as they are. A missing field is
+`Err no_field` (CEL), which `??` collapses. `match` with no arm for None/Unknown/Err returns the value; for anything
+else `Err no_match`. Records are compared and iterated in code-point key order (`keys`, `values`, `entries` too),
+never in insertion order (JS reorders integer-like keys).
+
+**Numbers** are what JSON and JS have: IEEE doubles. An integer is a number that is integral and within ±(2⁵³−1);
+the Python side normalises (integral floats to int, larger ints to float, no -0) so both see one representation.
+Every result of `+ - * / %` (and `sum`) must lie within ±(2⁵³−1), else `Err overflow`: no silent rounding, no
+Infinity. Literals and input may be larger (`1e300` is a value; `1e300 + 1` is an overflow), and `neg`, `abs`,
+`round`/`floor`/`ceil` keep them. A number with no double at all (an integer of 2¹⁰²⁴ or more, a literal of over 400
+digits) is "number too large": a parse error, `bad_core`, or `bad_input`; `/` and `%` by zero are `Err div_zero` (no Infinity or NaN ever). `/` is real division
+(`7 / 2` = 3.5); `%` truncates toward zero (JS, CEL); `round` is half away from zero. `1 == 1.0`; cross-type `==` is
+`false` (CEL), and an Err or Unknown anywhere *inside* either side of `==`/`!=` (or in `contains`/`unique`) is the
+result, the first found (lists in order, records by key): errors are never compared as data; `<` etc. only between
+two numbers or two strings (code-point order). `str(x)` formats as JS's
+`String(x)` (`1e+21`, `1e-7`). Strings count code points; lone surrogates become U+FFFD on the way in.
+`encode` writes record keys sorted and integral floats below 10²¹ as integers; `dumps(json)` (both evaluators) is the
+canonical text, byte for byte the same on both sides (keys in code-point order, no spaces, numbers as JS writes
+them), for hashing or comparing results.
+
+**Built-ins** (`twig.ARITY`, only ever added to): lists `map filter reduce(xs, init, (acc, x) => …) sort_by sort
+reverse take drop zip flat_map any all count(xs, f?) sum min max group_by unique range(n | a, b) len`; records
+`keys values entries merge pick omit has`, field access and `[k]`; strings `+ len lower upper trim split join
+contains starts_with ends_with replace matches str`; numbers `round floor ceil abs clamp`; time `duration("1h30m")`
+(seconds; `now` is passed in as data); functions `bind(f, args…)` (`f.bind(a)`: explicit partial application, never
+automatic currying) and `|>`. `sort_by`/`sort`/`min`/`max` take all numbers or all strings; `group_by` keys are
+strings; `min`/`max` of `[]` is None; `contains` works on strings and (deep equality) lists; `trim` strips ASCII
+whitespace only. `matches` is a linear-time regex subset (literals, `.`, classes `[a-z]`/`[^…]`, `\d \w \s` and
+`\D \W \S`, `\n \t \r`, escaped punctuation, groups, `|`, `* + ?`, `^ $`; no `{n,m}`, backreferences or lookaround),
+compiled to a Thompson NFA and simulated without backtracking (`^(a+)+$` is fast), search semantics; the same code
+in both evaluators. Watch built-ins (`map`/`filter`/`zip` over a Watch, `time.every`) wait for phase 6b: there are no
+watches yet. `lower`/`upper` use each runtime's Unicode tables: a character newer than one side's tables could case
+differently.
+
+**Fuel and limits.** Fuel (default 1,000,000) is charged one per node evaluated, plus what is produced: one per
+element, field or character of every list, record or string built (literals, `+`, `map`, `range`, `join`, …), `zip`
+and `entries` 3 per pair, `sort`/`sort_by` n + n·⌈log₂ n⌉, `matches` (len(text)+1)·(len(pattern)+1), one per node
+scanned or compared by `==`/`contains`/`unique`, and string work at one per 64 characters (`==` and `<` on strings,
+record keys matched by `==` and `unique`, `contains`, `starts_with`, `ends_with`, `split`, `replace`, `trim`,
+`lower`, `upper`, `duration`, `has`, `pick`/`omit` keys, `[key]`, `group_by` keys, string sort keys per comparison
+round). A literal is decoded once per run and costs its size / 64 each time it's evaluated. Running out is fatal: the whole result is `Err fuel`; `??` can't catch it (nor `limit`).
+**Size**: every list or record built is measured, its total size (1 per value, plus the characters of strings and
+keys, and the code, message and reason of an Err or Unknown inside, nested, a part shared n times counted n
+times: what encoding it would write) memoised per object so a shared
+part costs once; over 1,000,000 is `Err limit` ("value too large"). So `let a1 = [a0, a0]; …` doubling and
+`range(2000).map(i => big)` stop early, and the encoded result is bounded. `join` and `replace` compute their
+result's length first and refuse before building. Input itself isn't capped, but wrapping or returning one over the
+limit is. User text quoted in an error message (a missing field's name, an unreadable duration, an unbound name) is
+cut to 200 characters plus "…", so an error never carries a copy of a huge string. A core is at most 1,000,000 in
+size (nodes plus characters, literals included: `bad core: too large`). Other limits:
+evaluation nested deeper than 200 (function calls included: there is no recursion, but `(x => x(x))(x => x(x))` is
+expressible and stops here), core deeper than 100 (also the parser's limit, so a 120-term `a + b + …` is refused),
+values deeper than 64 to compare, pass in or return, patterns over 1000 characters or 50 nested groups, source over
+64 KB. `range(10000) |> xs => xs.flat_map(x => xs.map(y => [x, y]))` runs out of fuel in ~1.5 s in Python, a few ms
+in node. Python's own recursion stays under ~5 frames per level, inside the default limit. `run` never raises: an
+unexpected exception in either evaluator is `Err internal`, JS's RangeError and Python's RecursionError/MemoryError
+are `Err limit`.
+
+**Type checking** (`twig.check(core, input=schema, env=schema, positions=)`, positions from `twig.parse`): types are
+grovy schemas (`schema.py`'s subset, checked with `check_schema` first: a bad schema or core is one error, never an
+exception; `$ref` domain types are "anything"). It never rejects valid code on a guess: record literals are open
+types (one function may be given differently shaped records), and a missing field under `??`, `?.` or a
+`has(x, "f") && …` guard is only a **warning** (`"severity": "warning"`; errors have no severity). It reports, with
+line/col: unknown fields on records with known properties (`additionalProperties` false, or absent with properties
+given: `schema.validate`'s rule) with the nearest name (transpositions first: `mpa` → `map`), tagged unions (a field in no branch), tuples
+(`.2` of a pair), fields of scalars and lists, unknown free variables against an env schema, what built-ins and
+operators expect against what they get when both sides are known single kinds, lambda arity (applied, or given to a
+built-in), a non-function applied to the input, a string literal compared (`==`/`!=`) with an enum- or const-typed value it
+can never equal (a typo in a deny rule would fail open), and, as a warning, `x.f is none` on a property that isn't
+required (a missing field is an Err, not none: use `has` or `??`). Functions are checked where applied, with that place's argument
+types (no recursion, so it terminates; capped at 50,000 steps). It doesn't check: anything typed "any", nullability
+(`.x` on a value that may be null), bodies of functions never applied (e.g. the result, unless an `input` schema is
+given), `match` exhaustiveness, `??` making sense. Optional fields: test with `has(r, "f")` or default with `r.f ?? d` (a
+missing field is `Err no_field`, never None). A variable's error points at the node around it (variables carry
+no position of their own).
+
 ## Other machines (peers)
 
 **How the CLI looks (`grovylib/tui.py`).** Commands people read (`ls`, `peer ls`, `page ls`, `doctor`, `url`, the

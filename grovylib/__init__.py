@@ -27,6 +27,8 @@ Commands (docs/commands.md: every action named, typed, documented, called the sa
   grants.py      grants: allow/ask/deny rules over command(resource), grants.json, never-grantable commands
   identity.py    who is on the shared socket: a session's pane process, a local caller, or you
   asks.py        calls a grant holds for the user's OK on the phone (Store feature, in memory only)
+  twig.py        twig, the pure expression language: parser, core, printer, type checker, evaluator (its twin for
+                 the page is extensions/twig.js; tests/twig_conformance.json keeps them in step)
   cmdclient.py   grovy.call for scripts and the CLI, over the socket
   cmdcli.py      `grovy NOUN VERB`, `grovy call`, `grovy help`: arguments from the schema, results formatted
 
