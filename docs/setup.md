@@ -28,9 +28,10 @@ Run it again to change your answers, show the login link, or remove grovy. On ma
 prints a command to start grovy yourself instead. `--dry-run` shows what it would do; `-y` takes the recommended
 answers without asking.
 
-**One-time per project:** Claude asks whether you trust a folder the first time it runs there, and grovy can't see a
-session until that's answered. So run `claude` once in a new project on the computer (or `grovy attach` the session
-and answer it). The phone only offers folders that are already trusted.
+**Trusted folders:** grovy only starts sessions in folders you've already trusted with Claude Code. The phone offers
+just those; `grovy new` on another folder asks whether to trust it (or take `--trust`). Terminal sessions
+(`grovy new --tui`) also need Claude's own trust question answered once: run `claude` in the folder, or `grovy attach`
+the session and answer it.
 
 ## Updating
 

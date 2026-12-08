@@ -580,6 +580,16 @@ class TestRunner(SdkCase):
         with self.assertRaises(RuntimeError):
             sdkrun.command(self.NAME, {"op": "interrupt"})
 
+    def test_a_finishing_runner_leaves_its_successors_socket(self):
+        p = self.up()
+        path = core.sdk_sock_path(self.NAME)
+        os.unlink(path)   # Update session: the next runner of this name has bound its own socket here
+        with open(path, "w"):
+            pass
+        p.terminate()
+        p.wait(10)
+        self.assertTrue(os.path.exists(path))
+
     def test_rename_moves_the_runner_socket(self):
         self.up()
         old, new = core.sdk_sock_path(self.NAME), core.sdk_sock_path("s2")
@@ -602,7 +612,7 @@ class TestSdkCommandsAndSettings(SdkCase):
 
     def test_the_runner_serves_claudes_commands_models_and_mode(self):
         self.up()
-        i = sdkrun.info(self.NAME, fresh=True)
+        i = sdkrun.info(self.NAME)
         self.assertEqual(i["mode"], "default")
         self.assertIn("context", [c["name"] for c in i["commands"]])
         self.assertEqual([c["hint"] for c in i["commands"] if c["name"] == "model"], ["[model]"])
@@ -725,7 +735,6 @@ class TestSdkCommandsAndSettings(SdkCase):
     def test_a_runner_that_does_not_answer_says_so(self):
         self.up()
         with mock.patch.object(sdkrun, "command", side_effect=RuntimeError("the session's runner isn't answering: x")):
-            sdkrun._info.clear()
             self.assertEqual(self.settings()[0], 409)
             self.assertEqual(self.store.enqueue(self.NAME, "/context")[0], 409)   # its commands aren't known
 
@@ -742,6 +751,12 @@ class TestSdkCommandsStore(StoreCase):
         with mock.patch.object(sdkrun, "info") as info:
             self.store.enqueue("b", "/clear")
         info.assert_not_called()
+
+    def test_the_command_list_is_never_stale(self):
+        lists = [[{"name": "clear"}], [{"name": "clear"}, {"name": "newskill"}]]   # e.g. after /reload-plugins
+        with mock.patch.object(sdkrun, "command", side_effect=lambda n, m, timeout: {"commands": lists.pop(0)}):
+            self.assertEqual(len(sdkrun.info("a")["commands"]), 1)
+            self.assertEqual(len(sdkrun.info("a")["commands"]), 2)   # what the picker shows: asked each time
 
     def test_the_picker_for_an_sdk_session_is_claudes_list_without_what_the_phone_refuses(self):
         got = commands.sdk_commands([{"name": "context", "description": "d", "hint": ""},

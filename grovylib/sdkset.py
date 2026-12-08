@@ -28,7 +28,7 @@ class SdkSettings:
         if code != 200:
             return code, why
         try:
-            i = sdkrun.info(name, fresh=True)
+            i = sdkrun.info(name)
         except RuntimeError as e:
             return 409, str(e)
         cur = next((m for m in i["models"] if m.get("resolvedModel") == i.get("model")), None)

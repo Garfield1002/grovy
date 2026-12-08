@@ -69,8 +69,8 @@ If `$GROVY_SESSION` (or `$CCS_SESSION`, for sessions started before the rename f
 ## Testing
 
 ```sh
-python3 -m unittest discover -s tests        # full suite: 828 tests, ~2 min, no API key, private tmux server
-GROVY_FAST=1 python3 -m unittest discover -s tests   # inner loop: skips the real tmux/TLS/browser/peer tests (~35s)
+python3 -m unittest discover -s tests        # full suite: 1086 tests, ~4 min, no API key, private tmux server
+GROVY_FAST=1 python3 -m unittest discover -s tests   # inner loop: skips the real tmux/TLS/browser/peer tests (~80s)
 ```
 
 Run the full suite before you commit or restart the daemon; `GROVY_FAST` is only for the edit loop. The tests are
@@ -136,5 +136,11 @@ Put scratch files in your scratchpad, not the repo.
 - (systemd 257) systemd-oomd watches `user@UID.service` and kills whole scopes; each tmux pane is one. A scope's
   `ManagedOOMPreference=avoid` is honoured only if given when the scope is created (`user.oomd_avoid` xattr), not via
   `set-property`. Killed scopes are garbage-collected; the reason stays in `journalctl --user -u SCOPE`.
+- Headless (`claude -p --input-format stream-json`, 2.1.335; see "SDK sessions" in DESIGN.md): `SessionStart` for startup/resume
+  is **not** delivered to `hook_callback`s (grovy synthesizes it; `/clear` and `/compact` are delivered), and `/clear` changes
+  the `session_id`. `can_use_tool` never times out (verified 260 s). Approving `ExitPlanMode` needs `updatedPermissions`
+  `setMode` or claude drops to `default`. Local built-ins (`/context`, `/usage`, `/model X`...) answer in `result.result` with no
+  `UserPromptSubmit`. Messages sent mid-turn merge at the next tool boundary. `set_model` with null resets to the account default,
+  not the launch model; an invalid `effortLevel` is answered success and ignored; fast mode can't be enabled.
 - A `--settings` file's `autoMode` block (`environment`/`allow`, prose, `"$defaults"` keeps the built-ins) reaches the
   auto-mode classifier: check with `claude --settings FILE auto-mode config`.

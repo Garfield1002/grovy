@@ -1770,7 +1770,7 @@ result the context percentage of `get_context_usage` (`mode: "summary"`, no mode
 
 **Commands.** An SDK session may be sent every command headless claude lists (`initialize`'s `commands`: built-ins, skills,
 plugins' commands, kept by the runner and refreshed by `system/commands_changed`; the daemon asks it with the socket op
-`{"op":"info"}`, cached 10 s, so a daemon restart loses nothing). `GET /api/sessions/NAME/commands` and `prompts.enqueue` use
+`{"op":"info"}`, every time: it answers from memory, and a daemon restart loses nothing). `GET /api/sessions/NAME/commands` and `prompts.enqueue` use
 that list, not the TUI's `PHONE_SAFE`; the TUI's rules are unchanged. If the runner doesn't answer, a slash command is
 refused with 409 (its commands aren't known). Not sent, with a message naming the grovy way (`commands.SDK_REFUSED`): what
 claude has no headless equivalent of or grovy does itself (`/resume` and `/continue` -> Continue a conversation, `/rewind`
@@ -1811,14 +1811,40 @@ could not be verified: POST `fast` is refused (409) and the sheet shows it disab
 message). The page's hints for a session that needs input, is starting or fails to deliver never send an SDK session to
 the terminal; `grovy attach` text stays for terminal sessions.
 
-**Limitations.** No SessionStart context after `/clear`: the system prompt keeps it, and adding it again would duplicate it,
-so an edit of `instructions.md` reaches a running SDK session on Update. Queued messages are never typed (steering is the way
-a message reaches a working session, as for the TUI). Subagent hooks, background tasks and the steps view work as for the TUI
-(they only need the hook payloads and the transcript). Differences from the TUI, by design or because claude's headless mode
-differs: no fast mode; `/rename`, `/resume`, `/rewind`, `/permissions`, `/hooks`, `/memory`, `/add-dir`, `/plugin`, `/login`
-and the other terminal menus don't exist (see Commands); a model chosen with `/model X` or the picker applies from the next
-message; the effort is unknown until set or the first hook (the TUI's status line reports it from the start); `/focus`
-answers "isn't available here yet"; `/doctor`, `/init`, `/import` are skills that run a model turn (and may ask permissions).
+**Differences from Terminal sessions.** The one list (the user-facing version is in `docs/guide.md`). *Inherent* = headless
+claude (2.1.335) does it that way; *grovy* = our choice, could be improved later. What is the same: hooks, permission cards, plans,
+questions, steering, subagents, background tasks, the steps view and Rewind work from the same payloads and transcript.
+
+| difference | |
+|---|---|
+| No terminal: `grovy attach`, `grovy logs`, the screen and `POST .../terminal` say so (409); the page never points an SDK session at a terminal. No live token streaming | inherent |
+| Fast mode can't be verified headless: the state is shown, the toggle is disabled, `POST fast` is 409 (see "Fast mode" above) | inherent |
+| `/model X` and the model picker apply from the next message | inherent |
+| The effort is unknown until set or the first hook payload (the TUI's status line reports it from the start) | inherent |
+| Terminal-only commands are refused with a pointer to the grovy way (`commands.SDK_REFUSED`: `/resume` `/continue` `/rewind` `/fork` `/exit` `/quit` `/export` `/rename` `/permissions` `/allowed-tools` `/approved-tools` `/hooks` `/memory` `/add-dir` `/plugin` `/plugins` `/login` `/logout` `/status` `/cost` `/theme` `/vim` `/statusline` `/terminal-setup` `/ide` `/keybindings`); any name claude doesn't list is refused as unknown (an unknown `/x` would reach the model as text); `/focus` and `/color` are terminal-only in claude's own list, and what it answers is shown as the reply | inherent (the list) / grovy (the pointers) |
+| `/rename` is refused: it would rename only claude's conversation title; use Rename | grovy |
+| `/mcp` prints only a count of servers, `/agents` (the wizard) doesn't exist | inherent |
+| `/doctor`, `/init`, `/import` are skills that run a model turn (and may ask permissions) | inherent |
+| A user skill named like a refused built-in is not offered or sent: the filter is by name | grovy |
+| The startup/resume SessionStart hook isn't delivered over the stream: grovy synthesizes it (`/clear` and `/compact` are delivered); hooks in the user's settings.json, including their SessionStart, still run | inherent / grovy (the synthesis) |
+| No SessionStart context after `/clear` (the system prompt keeps it; adding it again would duplicate it) | grovy |
+| An edit of `instructions.md` reaches a running session only on Update: the context is in `--append-system-prompt` at start | inherent |
+| The workspace-trust dialog is skipped, and the folder's hooks, MCP servers and settings run at once: grovy enforces trust itself (see "Trust") | inherent / grovy (enforcement) |
+| The trust write to `~/.claude.json` isn't locked against a concurrent writer (a write of Claude's in that instant could be lost; trust is only added) | grovy |
+| A request over `MAX_REVIEW` can only be denied (the card offers only Deny; the TUI card points at the terminal) | grovy, same as the TUI |
+| No "always allow" suggestions on the card (`permission_suggestions` are passed on, not shown); the TUI card has none either | grovy, same as the TUI |
+| Permission cards never expire, and no request is auto-answered: nothing to fall back to | grovy |
+| An Allow tapped in the instant claude withdraws the request (`control_cancel_request`) can show as allowed though claude never received it | inherent (race) |
+| Queued messages are never typed (steering is how a message reaches a working session), as for the TUI | grovy |
+| Rate limits come only from `rate_limit_event` (`unifiedWindows`: five-hour and weekly, sent at the start of a turn), so they appear after the first reply and are as fresh as the last turn; `get_usage` isn't used | grovy |
+| The context percentage is `get_context_usage` (summary) after each result, so it's absent until the first reply | inherent |
+| `grovy ls` shows no backend (trunks parse its columns); the session list marks a terminal session with " · terminal" | grovy |
+| `grovy new pc:X` doesn't check that the peer has SDK sessions: an older peer starts a terminal session (the page checks `features`) | grovy |
+| `grovy new --trust` is refused for a peer | grovy |
+| `grovy new` records the trust after the runner has started (a refused start leaves nothing trusted), while claude rewrites `~/.claude.json` at start-up: a lost write is possible (New project records it before) | grovy |
+| The outbox resends an event whose ack took over 5 s, and the daemon doesn't dedupe: a slow daemon can show a duplicate Stop or prompt | grovy |
+| A steering message can be taken from the queue and delivered to nobody when the daemon answers just after the runner's 3 s wait | grovy |
+| Editing `instructions.md` doesn't mark a running SDK session outdated (its fingerprint hashes only the settings file), so Update isn't offered | grovy |
 
 **Choosing the backend.** The field is `kind`: `"sdk"` or `"tui"` (the registry's and the summary's own name for it).
 Every way of starting a session gives SDK unless told `tui`:
@@ -2301,7 +2327,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   If a dialog that emits no hook is open (`/model`, `/config`, a rewind menu, the workspace-trust prompt…), the
   keystrokes go to that dialog. grovy only types in hook-confirmed idle states, and every typed prompt must be
   confirmed by `UserPromptSubmit`, but a non-zero window remains. Use the terminal for anything unusual.
-* **Workspace trust.** Claude holds back *all* hooks until a new folder's trust dialog is accepted. ＋ → New project
+* **Workspace trust (Terminal sessions).** Claude holds back *all* hooks until a new folder's trust dialog is accepted. ＋ → New project
   answers it for the projects it makes; for any other git repo you haven't opened in Claude before, `grovy attach`
   once and accept it. Until then the session shows `starting`. The phone only offers folders that won't hit the
   dialog. Answering it relies on the dialog's wording: if a Claude Code update changes it, grovy presses nothing and

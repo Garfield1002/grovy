@@ -61,23 +61,9 @@ def command(name, msg, timeout=CONTROL_TIMEOUT + 5):
     return reply
 
 
-_info = {}   # session name -> (monotonic time, the runner's "info" answer)
-INFO_TTL = 10
-
-
-def info(name, fresh=False):
-    """What the runner knows of claude: commands, models, mode ... (kept a few seconds: the phone asks on every prompt
-    that starts with a slash). Raises RuntimeError."""
-    hit = _info.get(name)
-    if hit and not fresh and time.monotonic() - hit[0] < INFO_TTL:
-        return hit[1]
-    got = command(name, {"op": "info"}, timeout=5)
-    _info[name] = (time.monotonic(), got)
-    return got
-
-
-def forget_info(name):
-    _info.pop(name, None)
+def info(name):
+    """What the runner knows of claude: commands, models, mode ... (from its memory: cheap). Raises RuntimeError."""
+    return command(name, {"op": "info"}, timeout=5)
 
 
 # ---------------------------------------------------------------- the runner's side
@@ -542,6 +528,7 @@ class Runner:
             pass
         self.server = Server(path, Handler)
         os.chmod(path, 0o600)
+        self.sock_ino = os.stat(path).st_ino   # to tell our socket from a successor's at the same path (see finish)
         threading.Thread(target=self.server.serve_forever, daemon=True, name="grovy-sdk-sock").start()
 
     def command(self, msg):
@@ -600,7 +587,8 @@ class Runner:
                            if isinstance(m, dict) and isinstance(m.get("value"), str)]
         self.learn_commands(init.get("commands"))
         if not self.model_id:   # claude names it (system/init) only with the first message: until then, what it will use
-            want = argv[argv.index("--model") + 1] if "--model" in argv[:-1] else "default"
+            want = next((a[len("--model="):] for a in argv if a.startswith("--model=")), None) or \
+                (argv[argv.index("--model") + 1] if "--model" in argv[:-1] else "default")
             hit = next((m for m in self.model_list if m["value"] == want and m.get("resolvedModel")), None)
             self.model_id = hit["resolvedModel"] if hit else None
         self.mode = init.get("current_permission_mode") or self.mode
@@ -629,8 +617,10 @@ class Runner:
             except OSError:
                 pass
         self.outbox.flush(5)
-        try:
-            os.unlink(self.server.server_address)   # (where it is bound: a rename moved the file)
+        try:   # only our own file: a restart starts the next runner of this name before this one has finished, and
+            # it has replaced the socket at this path (after a rename the file isn't here: it stays, a dead socket)
+            if os.stat(self.server.server_address).st_ino == self.sock_ino:
+                os.unlink(self.server.server_address)
         except OSError:
             pass
         if code:

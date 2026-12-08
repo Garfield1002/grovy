@@ -10,8 +10,8 @@
   <img src="docs/img/phone.png" alt="grovy on a phone: Claude asks to run a command, with Deny and Allow once" height="400" />
 </p>
 
-Your Claude sessions run on your computer, in tmux, exactly as if you had typed `claude`. grovy gives them a web
-page you open on your phone (or any browser) over your home network or VPN. Nothing to install on the phone.
+Your Claude sessions run on your computer, driven by grovy (or, if you prefer, as the real Claude Code terminal in tmux). grovy
+gives them a web page you open on your phone (or any browser) over your home network or VPN. Nothing to install on the phone.
 
 - **See every session at a glance:** working, idle or waiting on you, with context used and the last thing it did.
 - **Approve from anywhere:** the full command or diff, then Allow or Deny; Claude's plans too, with Approve or Reject
@@ -21,6 +21,8 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
   [guide →](docs/guide.md)
 - **Rich answers:** tables, code, math, charts, checklists, and full HTML pages Claude publishes for you.
 - **Start, resume and stop** sessions in any trusted folder, with the model you pick; continue or fork past conversations.
+- **Two ways to run:** *SDK* (the default: web and phone only) or *Terminal* (the real Claude Code you can `grovy attach` to).
+  Change model, effort and permission mode from the page. [guide →](docs/guide.md#sessions)
 - **Rewind:** start a new session from the conversation as it was before any of your messages ([guide](docs/guide.md)).
 - **Idle** (optional, off by default): stop sessions that have sat idle for a while ([guide](docs/customize.md)).
 - **Worktrees:** start a session in any git worktree or make one (files like `.env` copied in), with a project's sessions listed together.
@@ -58,11 +60,12 @@ Then start Claude from the phone (＋) or the computer:
 ```sh
 grovy new api ~/src/api    # start Claude in a folder
 grovy ls                   # sessions and their state
-grovy attach api           # the real terminal (detach: Ctrl-b d); only for `grovy new --tui`
+grovy new --tui api2 ~/src/api   # a Terminal session instead
+grovy attach api2          # its real terminal (detach: Ctrl-b d)
 ```
 
-**One thing to know:** Claude asks whether you trust a folder the first time it runs there, and grovy can't see a
-session until that's answered. Run `claude` once in a new project on the computer first.
+**One thing to know:** grovy only starts sessions in folders you trust. `grovy new` asks (or take `--trust`); the phone
+lists trusted folders only. A Terminal session also needs Claude's own trust question answered once (`claude` in the folder).
 
 ## Docs
 
