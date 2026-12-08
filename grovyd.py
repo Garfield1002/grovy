@@ -36,6 +36,7 @@ MAX_BODY = 256 * 1024
 
 
 SSE_PER_CLIENT = 4  # live-update streams kept per client IP (older ones are closed)
+WATCH_PER_CLIENT = 16   # /api/watch streams kept per client IP (older ones are ended)
 
 
 RECONCILE_EVERY = 10
@@ -106,6 +107,8 @@ class SockHandler(socketserver.StreamRequestHandler):
             self._reply({"ok": res} if code == 200 else {"error": res})
         elif t == "cmd":   # a command (grovylib/registry.py): `grovy call`, `grovy NOUN VERB`, grovy.call in scripts
             self._cmd(store, msg)
+        elif t == "watch":   # follow a watch (grovylib/objects.py): `grovy watch`, grovy.watch in scripts
+            self._watch(store, msg)
         elif t == "plugin":   # `grovy x PLUGIN ...` run inside a session; the plugin answers with text to print
             plugin = str(msg.get("plugin") or "")
             if store.plugins is None:
@@ -140,6 +143,37 @@ class SockHandler(socketserver.StreamRequestHandler):
             self._reply(res)
         except OSError:
             pass   # the caller stopped waiting (its own timeout)
+
+    @staticmethod
+    def _caller(msg):
+        """Who a socket message is from, worked out as _cmd does: never the user (see there)."""
+        session = msg.get("session")
+        return registry.Caller("session" if core.valid_name(session) else "local",
+                               session if core.valid_name(session) else None,
+                               msg.get("cwd") if isinstance(msg.get("cwd"), str) else None)
+
+    def _watch(self, store, msg):
+        """One JSON line per "changed" ({"version", "result"|"value"|"error"}), {"ping": 1} every 15s while nothing
+        changes (so a caller that left is noticed), {"end": true} last. A refused watch: one {"error"} line."""
+        try:
+            sub = store.objects.subscribe(self._caller(msg), msg.get("cmd"), msg.get("args"), msg.get("handle"),
+                                          msg.get("min", 0))
+        except registry.CmdError as e:
+            try:
+                self._reply(e.to_json())
+            except OSError:
+                pass
+            return
+        try:
+            while True:
+                m = sub.next(timeout=15)
+                self._reply(m if m is not None else {"ping": 1})
+                if m is not None and m.get("end"):
+                    break
+        except OSError:
+            pass   # the caller left
+        finally:
+            sub.close()
 
     def _permission(self, store, name, payload):
         p = store.open_permission(name, payload)
@@ -325,19 +359,7 @@ class Http(http.server.BaseHTTPRequestHandler):
                 fd = -1   # so a broken pipe while sending the 404 can't close this fd a second time
                 return self._err(404, "not found")
             size = st.st_size
-            safe = core.safe_filename(filename)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
-            self.send_header("Content-Disposition", f'attachment; filename="{safe}"')
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'none'")
-            self.send_header("Connection", "close")
-            self.close_connection = True
-            self.end_headers()
+            self._download_headers(size, filename)
             left, f = size, os.fdopen(fd, "rb")   # f now owns fd
             fd = -1
             with f:
@@ -353,6 +375,92 @@ class Http(http.server.BaseHTTPRequestHandler):
                     os.close(fd)
                 except OSError:
                     pass
+
+    def _download_headers(self, size, filename, extra=()):
+        """The headers of every download: an attachment, octet-stream, never rendered (nosniff + CSP none)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", f'attachment; filename="{core.safe_filename(filename)}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+
+    def _send_stream(self, sid, query):
+        """GET /api/stream/ID?from=N: a stream's bytes from offset N to what it holds now, as a download. Its state
+        and the offset to read from next are in X-Grovy-Stream-* headers. Bytes that change or go away while being
+        sent end the connection short of Content-Length: the download fails rather than looking whole."""
+        try:
+            start = int(parse_qs(query).get("from", ["0"])[0])
+        except ValueError:
+            return self._send(400, registry.CmdError("invalid", "from: an offset").to_json())
+        try:
+            snap, n, chunks = self.server.store.objects.stream_chunks(sid, start)
+        except registry.CmdError as e:
+            return self._send(e.http_status, e.to_json())
+        try:
+            self._download_headers(n, snap["name"], [("X-Grovy-Stream-State", snap["state"]),
+                                                     ("X-Grovy-Stream-Size", str(snap["size"])),
+                                                     ("X-Grovy-Stream-Next", str(start + n))])
+            for b in chunks:
+                self.wfile.write(b)
+        except (registry.CmdError, OSError):
+            pass
+        finally:
+            chunks.close()
+
+    def _watch_sse(self, query):
+        """GET /api/watch?cmd=NAME&args=JSON&min=SECONDS (a read command) or ?handle=ID (a cell, stream or promise):
+        one `data:` event per "changed" ({"version", "result"|"value"|"error"}), the first at once; {"end": true}
+        last. As the user (the login cookie got us here)."""
+        qs = parse_qs(query)
+        one = lambda k: (qs.get(k) or [None])[0]  # noqa: E731
+        try:
+            args = json.loads(one("args")) if one("args") else {}
+            min_interval = float(one("min") or 0)
+        except ValueError:
+            return self._send(400, registry.CmdError("invalid", "args: a JSON object; min: seconds").to_json())
+        store = self.server.store
+        try:
+            sub = store.objects.subscribe(registry.Caller.user(), one("cmd"), args, one("handle"), min_interval,
+                                          client=self.client_address[0])
+        except registry.CmdError as e:
+            return self._send(e.http_status, e.to_json())
+        mine = sorted((s for s in list(self.server.watchers) if s.client == sub.client), key=lambda s: s.opened)
+        for old in mine[:max(0, len(mine) - (WATCH_PER_CLIENT - 1))]:
+            old.close()
+        self.server.watchers.add(sub)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:   # as for /api/events: a phone that went away without FIN
+                self.connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_USER_TIMEOUT", 18), 30000)
+            except OSError:
+                pass
+            while not self.server.stopping:
+                m = sub.next(timeout=15)
+                self.wfile.write(b": ping\n\n" if m is None else
+                                 b"data: " + json.dumps(m, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
+                if m is not None and m.get("end"):
+                    break
+        except OSError:
+            pass
+        finally:
+            sub.close()
+            self.server.watchers.discard(sub)
+            self.close_connection = True
 
     def _authed(self):
         token = self.server.token
@@ -599,6 +707,11 @@ class Http(http.server.BaseHTTPRequestHandler):
                 "not_found", f"no command {m.group(1)!r}").to_json())
         if path == "/api/events":
             return self._sse()
+        if path == "/api/watch":   # follow a watch (grovylib/objects.py)
+            return self._watch_sse(url.query)
+        m = re.fullmatch(r"/api/stream/([0-9a-f]{32})", path)
+        if m:   # a stream's bytes from an offset: a download, never rendered
+            return self._send_stream(m.group(1), url.query)
         if path == "/api/model":   # ⚙ → Model
             return self._send(200, claude.model_info())
         if path == "/api/projects":
@@ -1116,6 +1229,7 @@ class HttpServer(http.server.ThreadingHTTPServer):
         super().server_activate()
         self.done = {}  # X-Request-Id -> outcome of an action (idempotent retries)
         self._slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+        self.watchers = set()   # /api/watch subscriptions (capped per client)
         self._waiting = {}   # handler -> (since, client ip): connected, request not yet received
         self._wlock = threading.Lock()
 
@@ -1257,6 +1371,7 @@ def serve(bind, port):
             try:
                 st.reconcile()
                 st.flush_live()
+                st.objects.sweep()   # streams, promises, cells past their TTL
             except Exception as e:  # keep the daemon alive; surface the problem
                 print(f"grovyd: reconcile error: {e}", file=sys.stderr)
             try:

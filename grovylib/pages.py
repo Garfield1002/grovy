@@ -34,8 +34,10 @@ PAGE_BRIDGE = (b"<script>window.grovy={send:function(t){if(window.parent===windo
 class Pages:
     """HTML pages Claude publishes, and sharing them: part of Store."""
 
-    def publish_page(self, session, name, title, html):
-        """Store a copy of an HTML page Claude made (`grovy page publish`). Same session + name = new version."""
+    def publish_page(self, session, name, title, html, if_version=None):
+        """Store a copy of an HTML page Claude made (`grovy page publish`). Same session + name = new version.
+        `if_version` (what a read reported as the page's "at"): only if the page exists and hasn't changed since;
+        checked under the lock, in the same critical section as the write (objects.check_version)."""
         if not isinstance(name, str) or not PAGE_NAME_RE.fullmatch(name):
             return 400, "page name: letters, digits, '.', '-', '_' (max 64)"
         if not isinstance(html, str):
@@ -49,6 +51,11 @@ class Pages:
             if session not in self.sessions:
                 return 404, f"unknown session {session!r}"
             pid = next((k for k, p in self.pages.items() if p["session"] == session and p["name"] == name), None)
+            if if_version is not None:
+                why = self.objects.check_version(if_version, "page:" + pid) if pid else \
+                    f"no page {name!r} in {session!r} to compare that version with"
+                if why:
+                    return 409, why
             pid = pid or uuid.uuid4().hex
             os.makedirs(self.pages_dir, mode=0o700, exist_ok=True)
             path = os.path.join(self.pages_dir, pid + ".html")
@@ -61,7 +68,8 @@ class Pages:
             p.update(title=title, version=p["version"] + 1, updated=core.now(), size=len(data))
             self._save_pages()
             self._record(session, "Page", {"page": pid, "name": name, "title": title, "version": p["version"]})
-            out = dict(p)
+            self.objects.touch("page:" + pid, "page")
+            out = dict(p, at=self.objects.version_of("page:" + pid))
         self.publish(session)
         return 200, out
 
@@ -75,6 +83,7 @@ class Pages:
             if bool(shared) != bool(p.get("share")):
                 p["share"] = secrets.token_hex(16) if shared else None
                 self._save_pages()
+                self.objects.touch("page:" + pid, "page")
             out = dict(p)
         self.publish(out["session"])
         return 200, out
@@ -92,6 +101,7 @@ class Pages:
         except FileNotFoundError:
             pass
         self._save_pages()
+        self.objects.touch("page:" + pid, "page")
         return p
 
     def delete_page(self, pid, session=None):

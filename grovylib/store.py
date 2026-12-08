@@ -5,7 +5,7 @@ import os
 import threading
 from collections import deque
 
-from . import core, corecmds, manage, perms, projects, sessions, states, tasks, tmuxctl
+from . import core, corecmds, manage, objects, perms, projects, sessions, states, tasks, tmuxctl
 from .tasks import Tasks
 from .perms import Permissions
 from .prompts import Prompts
@@ -94,6 +94,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.plugins = None     # plugins.Plugins once grovyd has loaded the user's plugins
         self.peers = None       # peers.Peers in grovyd: other machines' sessions (empty without peers.json)
         self.registry = corecmds.new_registry()   # every command grovy offers (registry.py, docs/commands.md)
+        self.objects = objects.Objects(self, os.path.join(sdir, "objects"))   # watches, streams, promises (objects.py)
         self.issues_path = os.path.join(sdir, "issues.json")
         self.issues = {}        # session name -> {root, base, branch, worktree, created} (issues.py)
         self.issue_lock = threading.Lock()
@@ -223,6 +224,9 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         s["last_event"] = core.now()
 
     def publish(self, name=None):
+        # Watches over read commands depending on what changed are recomputed (objects.py): a session's change can
+        # show in its pages' list too (a rename moves them), so "page" goes with it. None: anything may have changed.
+        self.objects.invalidate(*(("*",) if name is None else ("session", "session:" + name, "page")))
         msg = json.dumps({"session": name, "ts": core.now()})
         for q in list(self.subscribers):
             q.append(msg)

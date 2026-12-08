@@ -31,7 +31,7 @@ def _fail(e, as_json):
 BOOL_WORDS = {"true": True, "yes": True, "1": True, "on": True, "false": False, "no": False, "0": False, "off": False}
 # Nouns grovy itself defines: with grovyd down, `grovy session list` says so; any other unknown word gets argparse's
 # own "invalid choice" (a typo like `grovy kil t1` must not read as "grovyd is down").
-CORE_NOUNS = {"session", "page", "command"}
+CORE_NOUNS = {"session", "page", "command", "stream"}
 
 
 def _prop(props, k):
@@ -297,11 +297,144 @@ def lookup(words):
     return None
 
 
+def _opt(words, name, conv, default=None):
+    """Take `--name VALUE` (or --name=VALUE) out of `words`."""
+    for i, w in enumerate(words):
+        if w == "--" + name or w.startswith(f"--{name}="):
+            if "=" in w:
+                v, n = w.split("=", 1)[1], 1
+            elif i + 1 < len(words):
+                v, n = words[i + 1], 2
+            else:
+                raise CommandError("invalid", f"--{name} needs a value")
+            del words[i:i + n]
+            try:
+                return conv(v)
+            except ValueError:
+                raise CommandError("invalid", f"--{name}: not {v!r}")
+    return default
+
+
+def _flag(words, name):
+    if "--" + name in words:
+        words.remove("--" + name)
+        return True
+    return False
+
+
+def cmd_watch(words):
+    """`grovy watch NOUN VERB [args]` (a read command, its arguments as `grovy NOUN VERB` takes them) or
+    `grovy watch --handle ID`: one JSON line per change, the first at once. --min SECONDS between lines,
+    --count N to stop after N, --timeout SECONDS to stop after that long."""
+    from .cmdclient import watch
+    words = list(words)
+    try:
+        mi = _opt(words, "min", float, 0.0)
+        count = _opt(words, "count", int)
+        timeout = _opt(words, "timeout", float)
+        handle = _opt(words, "handle", str)
+        _flag(words, "json")
+        if handle is not None:
+            if words:
+                raise CommandError("invalid", f"unexpected {words[0]!r} (--handle watches that handle alone)")
+            it = watch(handle=handle, min_interval=mi, timeout=timeout)
+        else:
+            got = lookup(words)
+            if got is None:
+                raise CommandError("invalid", "watch what? grovy watch NOUN VERB [args] (a read command), or "
+                                              "grovy watch --handle ID")
+            name, rest, desc = got
+            args, _ = parse_args(desc, rest)
+            it = watch(name, args, min_interval=mi, timeout=timeout)
+        n = 0
+        for m in it:
+            print(json.dumps(m, ensure_ascii=False), flush=True)
+            n += 1
+            if count is not None and n >= count:
+                it.close()
+                break
+    except CommandError as e:
+        return _fail(e, False)
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+def cmd_stream(verb, words):
+    """`grovy stream new [FILE] [--path FILE] [--name N] [--type T] [--ttl S] [--json]`: a stream from FILE's bytes
+    or from stdin (`make | grovy stream new --name build.log`, open until the pipe ends; its id is printed at once),
+    or --path: FILE served from disk as it is now. `grovy stream get ID [--from N] [--follow]`: its bytes, to stdout."""
+    import os
+    from . import cmdclient
+    words = list(words)
+    as_json = _flag(words, "json")
+    try:
+        if verb == "get":
+            start = _opt(words, "from", int, 0)
+            follow = _flag(words, "follow")
+            if len(words) != 1:
+                raise CommandError("invalid", "grovy stream get ID [--from N] [--follow]")
+            out = sys.stdout.buffer
+            for chunk in cmdclient.read(words[0], start, follow=follow):
+                out.write(chunk)
+                out.flush()
+            return 0
+        path = _opt(words, "path", str)
+        opts = {k: v for k, v in (("name", _opt(words, "name", str)), ("type", _opt(words, "type", str)),
+                                  ("ttl", _opt(words, "ttl", float))) if v is not None}
+        if path is not None or len(words) > 1 or (words and words[0].startswith("-")):
+            if words:
+                raise CommandError("invalid", "grovy stream new [FILE | --path FILE] [--name N] [--type T] [--ttl S]")
+            res = call("stream.new", dict(opts, path=path))
+        else:
+            src = words[0] if words else None
+            if src is None and sys.stdin.isatty():
+                raise CommandError("invalid", "give a FILE, --path FILE, or pipe something in")
+            try:
+                f = open(src, "rb") if src else None
+            except OSError as e:
+                raise CommandError("invalid", f"{src}: {e.strerror or e}")
+            if src and "name" not in opts:
+                opts["name"] = os.path.basename(src)
+            w = cmdclient.stream_open(opts.get("name"), type=opts.get("type"), ttl=opts.get("ttl"))
+            res = {"id": w.id, "stream": w.stream, "writer": w.writer}
+            print(json.dumps(res) if as_json else w.id, flush=True)   # at once: it can be read while it is written
+            try:
+                fd = f.fileno() if f else 0
+                while True:
+                    b = os.read(fd, STREAM_CHUNK)
+                    if not b:
+                        break
+                    w.write(b)
+            except KeyboardInterrupt:
+                w.fail("interrupted")
+                return 130
+            except OSError as e:
+                w.fail(f"reading the input failed: {e.strerror or e}")
+                raise CommandError("failed", f"reading the input failed: {e.strerror or e}")
+            finally:
+                if f:
+                    f.close()
+            w.close()
+            return 0
+    except CommandError as e:
+        return _fail(e, as_json)
+    print(json.dumps(res, ensure_ascii=False) if as_json else res["id"])
+    return 0
+
+
+STREAM_CHUNK = 1 << 20
+
+
 def dispatch(words, legacy):
     """cli.main's hook: run `words` as a command if they name one and aren't an older subcommand (`legacy`: the
     argparse subcommands, and the older `page` operations). Returns an exit code, or None to let argparse go on."""
     if not words or words[0].startswith("-"):
         return None
+    if words[0] == "watch" and "watch" not in legacy:
+        return cmd_watch(words[1:])
+    if words[0] == "stream" and len(words) > 1 and words[1] in ("new", "get") and "stream" not in legacy:
+        return cmd_stream(words[1], words[2:])
     if words[0] in legacy and not (words[0] == "page" and len(words) > 1 and words[1] not in ("publish", "rm", "ls")
                                    and not words[1].startswith("-")):
         return None

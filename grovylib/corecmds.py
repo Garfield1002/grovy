@@ -5,12 +5,16 @@ older HTTP route and socket message call, so the two paths can't drift apart whi
 is defined yet: no caller on the socket can count as the user before sessions get sockets of their own.
 """
 import difflib
+import os
 
-from . import core, registry
+from . import core, objects, registry
 from .registry import CmdError, unwrap
 
 SESSION = {"$ref": "grovy:session"}
 PAGE = {"$ref": "grovy:page"}
+STREAM = {"$ref": "grovy:stream"}
+VERSION = {"type": "string", "maxLength": 40,
+           "description": "only if it hasn't changed since this version (the `at` a read returned): else conflict"}
 
 
 def _resolve_session(value, call, path):
@@ -63,6 +67,24 @@ def _resolve_page(value, call, path):
     return pid
 
 
+def _resolve_stream(value, call, path):
+    if not core.ID_RE.fullmatch(value):
+        raise CmdError("invalid", f"{path or 'stream'}: a stream's id (32 hex digits)")
+    with call.store.objects.cond:
+        if value not in call.store.objects.streams:
+            raise CmdError("not_found", f"no stream {value} (it may have expired or been removed)")
+    return value
+
+
+def _resolve_path(value, call, path):
+    """A file path, canonical (realpath) before any grant sees it; relative to where a CLI call ran."""
+    if not os.path.isabs(value):
+        if not call.caller.cwd or not os.path.isabs(call.caller.cwd):
+            raise CmdError("invalid", f"{path or 'path'}: an absolute path")
+        value = os.path.join(call.caller.cwd, value)
+    return os.path.realpath(value)
+
+
 def public_page(p):
     """A page as callers see it: whether it is shared, never its share link's secret (only the phone shares)."""
     p = dict(p)
@@ -103,13 +125,17 @@ def session_rename(call):
 
 
 def page_list(call):
-    return [public_page(p) for p in call.store.list_pages(call.args.get("session"))]
+    st = call.store
+    with st.lock:   # each page's `at` read in the same critical section as the page itself
+        return [dict(public_page(p), at=st.objects.version_of("page:" + p["id"]))
+                for p in st.list_pages(call.args.get("session"))]
 
 
 def page_get(call):
-    with call.store.lock:
-        p = call.store.pages.get(call.args["page"])
-        p = dict(p) if p else None
+    st = call.store
+    with st.lock:
+        p = st.pages.get(call.args["page"])
+        p = dict(p, at=st.objects.version_of("page:" + p["id"])) if p else None
     if p is None:
         raise CmdError("not_found", "no such page")
     return public_page(p)
@@ -117,7 +143,8 @@ def page_get(call):
 
 def page_new(call):
     a = call.args
-    return public_page(unwrap(*call.store.publish_page(a["session"], a["name"], a.get("title"), a["html"])))
+    return public_page(unwrap(*call.store.publish_page(a["session"], a["name"], a.get("title"), a["html"],
+                                                      a.get("if_version"))))
 
 
 def page_remove(call):
@@ -125,6 +152,47 @@ def page_remove(call):
         session = (call.store.pages.get(call.args["page"]) or {}).get("session")
     unwrap(*call.store.delete_page(call.args["page"]))
     return {"page": call.args["page"], "session": session, "status": "removed"}
+
+
+def _bytes(a, what=("data", "text")):
+    """The bytes in a command's `data` (base64) or `text` argument, if any."""
+    if "data" in a and "text" in a:
+        raise CmdError("invalid", "data or text, not both")
+    if "data" in a:
+        return objects.unb64(a["data"])
+    return a["text"].encode("utf-8", "surrogateescape") if "text" in a else b""
+
+
+def stream_new(call):
+    a = call.args
+    if "path" in a and ("data" in a or "text" in a or a.get("open")):
+        raise CmdError("invalid", "a path stream is that file, as it is now: no data, text or open")
+    sid, writer = call.store.objects.stream_new(
+        call.caller, "stream.new", call.resources, name=a.get("name"), ctype=a.get("type"), data=_bytes(a),
+        open_=a.get("open", False), path=a.get("path"), ttl=a.get("ttl"))
+    return dict(call.store.objects.get(sid)["value"], stream={"$stream": sid}, id=sid, writer=writer)
+
+
+def stream_get(call):
+    a = call.args
+    got = call.store.objects.stream_read(a["stream"], a.get("from", 0), a.get("max", objects.READ_MAX),
+                                         a.get("wait", 0))
+    got["data"] = objects.b64(got["data"])
+    return got
+
+
+def stream_send(call):
+    a = call.args
+    return call.store.objects.stream_send(a["writer"], _bytes(a), a.get("at"))
+
+
+def stream_finish(call):
+    return call.store.objects.stream_finish(call.args["writer"], call.args.get("error"))
+
+
+def stream_remove(call):
+    call.store.objects.stream_remove(call.args["writer"])
+    return {"status": "removed"}
 
 
 def command_list(call):
@@ -152,13 +220,18 @@ def build(reg):
              doc="a session's name, or self (the session you are in)")
     reg.type("grovy:page", {"type": "string", "maxLength": 200}, _resolve_page,
              doc="a page's id, SESSION/NAME, or (inside a session) the name it was published under")
+    reg.type("grovy:stream", {"type": "string", "maxLength": 32}, _resolve_stream,
+             doc="a stream's id (the $stream of a handle)")
+    reg.type("grovy:path", {"type": "string", "maxLength": 4096}, _resolve_path,
+             doc="a file's path (relative to where the command runs; made canonical)")
     one = lambda extra=None, req=("session",): {  # noqa: E731
         "type": "object", "required": list(req),
         "properties": {"session": dict(SESSION, description="the session"), **(extra or {})}}
 
     reg.define("session.list", session_list, read=True, columns=["name", "state", "cwd"],
+               depends=["session"], caller_independent=True,
                doc="This machine's sessions: name, state, folder, and what the phone shows for each.")
-    reg.define("session.get", session_get, one(), read=True,
+    reg.define("session.get", session_get, one(), read=True, depends=["session:{session}"], volatile=["now"],
                doc="One session in detail: its state and pages, and from the phone its recent events, pending "
                    "permissions, queued prompts and side questions.")
     reg.define("session.stop", session_stop, one(), destructive=True,
@@ -170,27 +243,67 @@ def build(reg):
                doc="Rename a session (live or stopped); everything grovy keeps for it follows.")
     reg.define("page.list", page_list, {"type": "object", "properties": {
                    "session": dict(SESSION, description="only this session's pages")}},
-               read=True, columns=["id", "session", "name", "title", "version"],
+               read=True, columns=["id", "session", "name", "title", "version"], depends=["page"],
+               caller_independent=True,
                doc="Pages Claude published, newest first.")
     reg.define("page.get", page_get, {"type": "object", "required": ["page"], "properties": {"page": PAGE}},
-               read=True, doc="One page's details (not its HTML).")
+               read=True, depends=["page"], caller_independent=True,
+               doc="One page's details (not its HTML), and `at`: its version, for page.new's if_version.")
     reg.define("page.new", page_new, {"type": "object", "required": ["session", "name", "html"], "properties": {
                    "session": dict(SESSION, description="the session it belongs to"),
                    "name": {"type": "string", "maxLength": 64,
                             "description": "letters, digits, '.', '-', '_'; the same name makes a new version"},
                    "title": {"type": "string", "maxLength": 200},
-                   "html": {"type": "string", "description": "a self-contained HTML page"}}},
+                   "html": {"type": "string", "description": "a self-contained HTML page"},
+                   "if_version": VERSION}},
                positional=["session", "name"], files=["html"],
                doc="Publish an HTML page for the phone (a new version if the name exists). Only the user can share it.")
     reg.define("page.remove", page_remove, {"type": "object", "required": ["page"], "properties": {"page": PAGE}},
                destructive=True, doc="Delete a published page.")
+    data = {"type": "string", "maxLength": 16 << 20, "description": "bytes, base64"}
+    text = {"type": "string", "maxLength": 12 << 20, "description": "text (stored as UTF-8)"}
+    writer = {"type": "string", "maxLength": 32, "description": "the stream's writer (stream.new gave it)"}
+    reg.define("stream.new", stream_new, {"type": "object", "properties": {
+                   "name": {"type": "string", "maxLength": 200, "description": "its file name, for a download"},
+                   "type": {"type": "string", "maxLength": 100, "description": "its media type"},
+                   "data": data, "text": text,
+                   "path": {"$ref": "grovy:path", "description": "a file to serve as it is now (not copied): its "
+                            "original bytes or nothing; a later change makes reads fail with conflict"},
+                   "open": {"type": "boolean", "default": False,
+                            "description": "stays open for stream.send until stream.finish"},
+                   "ttl": {"type": "number", "minimum": 1, "maximum": objects.TTL_MAX,
+                           "description": f"seconds it is kept after its last change (default {objects.TTL})"}}},
+               columns=["id", "state", "size", "name"],
+               doc="A stream of bytes: from data or text, a file on disk (path), or open, written with stream.send. "
+                   "Gives its id (the handle to pass on) and its writer (keep that).")
+    reg.define("stream.get", stream_get, {"type": "object", "required": ["stream"], "properties": {
+                   "stream": STREAM,
+                   "from": {"type": "integer", "minimum": 0, "default": 0, "description": "offset to read from"},
+                   "max": {"type": "integer", "minimum": 1, "maximum": objects.READ_MAX, "default": objects.READ_MAX},
+                   "wait": {"type": "number", "minimum": 0, "maximum": 3600, "default": 0,
+                            "description": "seconds to wait for more when an open stream has nothing past from"}}},
+               read=True, depends=["stream:{stream}"], caller_independent=True,
+               doc="Read a stream from an offset: data (base64), next (the offset to read from next), its state "
+                   "(open, closed, failed) and size. Before what it still keeps: gone, with the earliest offset.")
+    reg.define("stream.send", stream_send, {"type": "object", "required": ["writer"], "properties": {
+                   "writer": writer, "data": data, "text": text,
+                   "at": {"type": "integer", "minimum": 0,
+                          "description": "the size you think it has (resuming): else conflict with the real one"}}},
+               doc="Append to an open stream, with its writer.")
+    reg.define("stream.finish", stream_finish, {"type": "object", "required": ["writer"], "properties": {
+                   "writer": writer,
+                   "error": {"type": "string", "maxLength": 2000, "description": "it failed: why"}}},
+               doc="End an open stream: closed, or failed with an error.")
+    reg.define("stream.remove", stream_remove, {"type": "object", "required": ["writer"], "properties": {
+                   "writer": writer}},
+               destructive=True, doc="Remove a stream now, with its writer: every copy of its id stops working.")
     reg.define("command.list", command_list, {"type": "object", "properties": {
                    "noun": {"type": "string", "maxLength": 64, "description": "only commands on this noun"}}},
-               read=True, columns=["name", "doc"], positional=["noun"],
+               read=True, columns=["name", "doc"], positional=["noun"], caller_independent=True,
                doc="The commands this grovy offers.")
     reg.define("command.get", command_get, {"type": "object", "required": ["name"], "properties": {
                    "name": {"type": "string", "maxLength": 128}}},
-               read=True, doc="One command's description and argument schema.")
+               read=True, caller_independent=True, doc="One command's description and argument schema.")
     return reg
 
 

@@ -30,7 +30,8 @@ VERBS = ("list", "get", "new", "remove", "set", "rename", "start", "stop", "rest
          "cancel", "finish", "open")
 # Error codes, what HTTP status each is sent with, and the CLI's exit code for it.
 ERRORS = {"invalid": (400, 2), "not_found": (404, 3), "denied": (403, 4), "conflict": (409, 5),
-          "unavailable": (503, 6), "failed": (500, 1)}
+          "unavailable": (503, 6), "failed": (500, 1),
+          "gone": (410, 7)}   # (gone: a stream's bytes before what it still keeps; data.earliest says where to read)
 # The Store's (code, result) convention, as error codes.
 STATUS_CODE = {400: "invalid", 413: "invalid", 404: "not_found", 403: "denied", 409: "conflict", 503: "unavailable"}
 
@@ -88,17 +89,25 @@ class Call:
 
     def __init__(self, store, name, args, caller):
         self.store, self.name, self.args, self.caller = store, name, args, caller
+        self.resources = []   # (domain type, value) pairs the arguments named, once resolved
 
 
 class Command:
     def __init__(self, name, fn, args=None, doc="", returns=None, read=False, destructive=False, user_only=False,
-                 columns=None, positional=None, files=None, owner="grovy"):
+                 columns=None, positional=None, files=None, owner="grovy", depends=None, caller_independent=False,
+                 volatile=None):
         self.name, self.fn, self.doc, self.owner = name, fn, doc, owner
         self.args = args if args is not None else {}
         self.returns = returns
         self.read, self.destructive, self.user_only = bool(read), bool(destructive), bool(user_only)
         self.columns = list(columns or [])
         self.files = list(files or [])   # text arguments the CLI may read from a file (--html @page.html)
+        # Read commands: the invalidation keys a watch over it is recomputed on ("session:{session}", formatted with
+        # the resolved arguments; or a function of them), and whether its result is the same whoever asks (then
+        # one computation serves every watcher). grovylib/objects.py.
+        self.depends = depends if callable(depends) else list(depends or [])
+        self.caller_independent = bool(caller_independent)
+        self.volatile = list(volatile or [])   # top-level result fields that aren't state (a clock): not a change
         # The CLI's positional arguments, in order (default: the required ones, in the order the schema lists them).
         props = self.args.get("properties") or {}
         req = self.args.get("required") or []
@@ -112,6 +121,8 @@ class Command:
         """What `GET /api/cmd/NAME`, `grovy help NAME` and agents see."""
         d = {"name": self.name, "doc": self.doc, "args": self.args, "positional": self.positional,
              "read": self.read, "destructive": self.destructive, "user_only": self.user_only, "owner": self.owner}
+        if self.read:
+            d["caller_independent"] = self.caller_independent
         if self.returns is not None:
             d["returns"] = self.returns
         if self.columns:
@@ -191,8 +202,9 @@ class Registry:
         return difflib.get_close_matches(name, self.names(), n=n, cutoff=0.5)
 
     # ------------------------------------------------------------ calling
-    def call(self, store, name, args, caller):
-        """Validate and run one command. Returns its JSON result; raises CmdError."""
+    def call(self, store, name, args, caller, info=None):
+        """Validate and run one command. Returns its JSON result; raises CmdError. `info` (a dict), if given, gets
+        the validated arguments ("args") and the resolved resources ("resources"): what a watch keys and re-checks on."""
         cmd = self.get(name) if isinstance(name, str) else None
         if cmd is None:
             near = self.near(name) if isinstance(name, str) else []
@@ -231,6 +243,9 @@ class Registry:
             if e.schema is not None:
                 data["expected"] = e.schema
             raise CmdError("invalid", f"{name}: {e}", data)
+        c.resources = list(resources)   # what a handle the command makes records as its origin (objects.py)
+        if info is not None:
+            info["args"], info["resources"] = c.args, list(resources)
         decision = self.authorize(store, caller, name, resources)
         if decision != "allow":   # phase 2 turns "ask" into a question on the phone
             raise CmdError("denied", f"{name}: not allowed for this caller" + (" without asking" if decision == "ask" else ""))

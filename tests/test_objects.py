@@ -1,0 +1,514 @@
+"""Objects (grovylib/objects.py, docs/commands.md §3): watches and versions, streams, promises, handles, persistence,
+and their transports (HTTP, socket, Python, CLI)."""
+from _base import *  # noqa: F401,F403
+from grovylib import objects, registry  # noqa: E402
+
+U = registry.Caller.user()
+S = registry.Caller("session", "a")
+
+
+def drain(sub, t=0.3):
+    """Messages until none comes for `t` seconds."""
+    out = []
+    while True:
+        m = sub.next(t)
+        if m is None:
+            return out
+        out.append(m)
+
+
+class TestVersions(StoreCase):
+    def test_epoch_is_new_at_every_start_and_old_versions_never_match(self):
+        code, p = self.store.publish_page("a", "rep", "", "<p>1</p>")
+        at = p["at"]
+        self.assertIsNone(self.store.objects.check_version(at, "page:" + p["id"]))
+        again = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a: None)
+        self.assertNotEqual(again.objects.epoch, self.store.objects.epoch)
+        code, res = again.publish_page("a", "rep", "", "<p>2</p>", if_version=at)
+        self.assertEqual(code, 409)
+        self.assertIn("restarted", res)
+
+    def test_if_version_is_checked_with_the_write(self):
+        reg = self.store.registry
+        got = reg.call(self.store, "page.new", {"session": "a", "name": "rep", "html": "<p>1</p>"}, S)
+        seen = reg.call(self.store, "page.get", {"page": "a/rep"}, S)["at"]
+        self.assertEqual(seen, got["at"])
+        self.store.share_page(got["id"], True)   # someone else changed it
+        with self.assertRaises(registry.CmdError) as c:
+            reg.call(self.store, "page.new", {"session": "a", "name": "rep", "html": "<p>mine</p>", "if_version": seen}, S)
+        self.assertEqual(c.exception.code, "conflict")
+        self.assertEqual(self.store.page_html(got["id"])[1], b"<p>1</p>")   # not written
+        fresh = reg.call(self.store, "page.list", {}, S)[0]["at"]
+        reg.call(self.store, "page.new", {"session": "a", "name": "rep", "html": "<p>2</p>", "if_version": fresh}, S)
+        with self.assertRaises(registry.CmdError) as c:   # a page that isn't there has no version to match
+            reg.call(self.store, "page.new", {"session": "a", "name": "new", "html": "x", "if_version": fresh}, S)
+        self.assertEqual(c.exception.code, "conflict")
+        with self.assertRaises(registry.CmdError) as c:
+            reg.call(self.store, "page.new", {"session": "a", "name": "rep", "html": "x", "if_version": "nope"}, S)
+        self.assertEqual(c.exception.code, "conflict")
+
+    def test_if_version_two_writers_one_wins(self):
+        """Both read the same version and write at once: exactly one gets through (the check is under Store.lock,
+        in the same critical section as the write)."""
+        code, p = self.store.publish_page("a", "rep", "", "<p>0</p>")
+        at, results = p["at"], []
+        barrier = threading.Barrier(8)
+
+        def go(i):
+            barrier.wait()
+            results.append(self.store.publish_page("a", "rep", "", f"<p>{i}</p>", if_version=at)[0])
+        ts = [threading.Thread(target=go, args=(i,)) for i in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(sorted(results), [200] + [409] * 7)
+        self.assertEqual(self.store.list_pages()[0]["version"], 2)
+
+    def test_a_watch_version_works_as_if_version(self):
+        code, p = self.store.publish_page("a", "rep", "", "<p>0</p>")
+        sub = self.store.objects.watch_command(U, "page.get", {"page": p["id"]})
+        v = sub.next(1)["version"]
+        self.assertEqual(self.store.publish_page("a", "rep", "", "<p>1</p>", if_version=v)[0], 200)
+        self.assertEqual(self.store.publish_page("a", "rep", "", "<p>2</p>", if_version=v)[0], 409)
+        sub.close()
+
+
+class TestWatch(StoreCase):
+    def test_derived_watch_notifies_only_when_the_value_changes(self):
+        sub = self.store.objects.watch_command(U, "session.get", {"session": "a"})
+        first = sub.next(1)
+        self.assertEqual(first["result"]["session"]["name"], "a")
+        self.store.publish("a")   # invalidated, but nothing changed: no message
+        self.assertIsNone(sub.next(0.4))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="hi"))
+        m = sub.next(2)
+        self.assertEqual(m["result"]["session"]["state"], "working")
+        self.assertNotEqual(m["version"], first["version"])
+        sub.close()
+        self.assertEqual(self.store.objects.derived, {})   # the last watcher gone: nothing left computing
+
+    def test_changes_while_nobody_reads_are_one_message(self):
+        cid, cell = self.store.objects.cell_new(U, "test", 0)
+        sub = self.store.objects.watch_handle(cid)
+        self.assertEqual(sub.next(1)["value"], 0)
+        for i in range(1, 20):
+            self.store.objects.cell_set(cell, i)
+        self.assertEqual([m["value"] for m in drain(sub)], [19])
+        self.store.objects.cell_set(cell, 19)   # the same value: nothing to say
+        self.assertIsNone(sub.next(0.2))
+
+    def test_min_interval(self):
+        cid, cell = self.store.objects.cell_new(U, "test", 0)
+        sub = self.store.objects.watch_handle(cid, min_interval=0.5)
+        sub.next(1)
+        t = time.monotonic()
+        self.store.objects.cell_set(cell, 1)
+        self.store.objects.cell_set(cell, 2)
+        m = sub.next(3)
+        self.assertGreaterEqual(time.monotonic() - t, 0.45)
+        self.assertEqual(m["value"], 2)
+
+    def test_sharing_never_crosses_principals_unless_caller_independent(self):
+        o = self.store.objects
+        subs = [o.watch_command(U, "session.get", {"session": "a"}),
+                o.watch_command(U, "session.get", {"session": "a"}),
+                o.watch_command(S, "session.get", {"session": "a"}),
+                o.watch_command(S, "session.get", {"session": "self"})]   # self = a, for this caller
+        self.assertEqual(len(o.derived), 2)
+        self.assertTrue(subs[0].next(1)["result"].get("events") is not None)
+        self.assertTrue(subs[2].next(1)["result"]["limited"])   # each principal gets its own view
+        subs += [o.watch_command(U, "page.list", {}), o.watch_command(S, "page.list", {})]
+        self.assertEqual(len(o.derived), 3)
+        for s in subs:
+            s.close()
+
+    def test_only_read_commands_can_be_watched(self):
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.objects.watch_command(U, "session.stop", {"session": "a"})
+        self.assertEqual(c.exception.code, "invalid")
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.objects.watch_command(U, "session.get", {"session": "zz"})
+        self.assertEqual(c.exception.code, "not_found")
+
+    def test_page_changes_reach_page_watches(self):
+        sub = self.store.objects.watch_command(S, "page.list", {})
+        self.assertEqual(sub.next(1)["result"], [])
+        self.store.publish_page("a", "rep", "", "<p>1</p>")
+        self.assertEqual([p["name"] for p in sub.next(2)["result"]], ["rep"])
+        sub.close()
+
+    def test_grant_change_ends_a_watch_no_longer_allowed(self):
+        o = self.store.objects
+        sub = o.watch_command(S, "session.get", {"session": "a"})
+        sub.next(1)
+        allowed = {"session"}
+
+        def authorize(store_, caller, name, resources):
+            return "allow" if caller.principal in allowed else "deny"
+        with mock.patch.object(self.store.registry, "authorize", authorize):
+            o.grants_changed()
+            self.assertIsNone(sub.next(0.3))   # still allowed: nothing to say
+            allowed.clear()
+            o.grants_changed()
+            m = sub.next(2)
+            self.assertEqual(m["error"]["code"], "denied")   # a last "changed", whose reading is denied
+            self.assertEqual(sub.next(0.1), {"end": True})
+
+
+class TestHandles(StoreCase):
+    def test_origin_is_rechecked_on_every_access(self):
+        o = self.store.objects
+        res = self.store.registry.call(self.store, "stream.new", {"text": "hi"}, S)
+        self.assertEqual(o.stream_read(res["id"])["data"], b"hi")
+        deny = lambda store_, caller, name, resources: "deny" if caller.principal == "session" else "allow"  # noqa: E731
+        with mock.patch.object(self.store.registry, "authorize", deny):
+            with self.assertRaises(registry.CmdError) as c:   # any holder: the creator's authority is gone
+                o.stream_read(res["id"])
+            self.assertEqual(c.exception.code, "denied")
+            with self.assertRaises(registry.CmdError):
+                o.watch_handle(res["stream"])
+        self.assertEqual(o.stream_read(res["id"])["data"], b"hi")   # allowed again
+
+    def test_handle_encoding(self):
+        self.assertEqual(objects.handle_id({"$stream": "a" * 32}), "a" * 32)
+        self.assertEqual(objects.handle_id("b" * 32), "b" * 32)
+        self.assertIsNone(objects.handle_id({"$nope": "a" * 32}))
+        self.assertIsNone(objects.handle_id({"$stream": "../x"}))
+
+    def test_revoke_and_ttl(self):
+        o = self.store.objects
+        pid, res = o.promise_new(U, "test", ttl=60)
+        sub = o.watch_handle({"$promise": pid})
+        sub.next(1)
+        o.revoke(pid)
+        self.assertEqual(sub.next(1)["error"]["code"], "not_found")
+        sid, w = o.stream_new(U, data=b"x", ttl=1)
+        with mock.patch.object(time, "time", lambda: 1e12):
+            o.sweep()
+        with self.assertRaises(registry.CmdError):
+            o.stream_read(sid)
+        self.assertEqual(o._stream_files(sid), [])
+        self.assertEqual(o.disk, 0)
+
+    def test_ids_are_unguessable_and_writers_are_kept_hashed(self):
+        o = self.store.objects
+        sid, w = o.stream_new(U, data=b"x")
+        self.assertRegex(sid, "^[0-9a-f]{32}$")
+        with open(os.path.join(o.sdir, sid + ".json")) as f:
+            self.assertNotIn(w, f.read())
+
+
+class TestStreams(StoreCase):
+    def test_offsets_and_writer_only_append(self):
+        o, reg = self.store.objects, self.store.registry
+        res = reg.call(self.store, "stream.new", {"open": True, "name": "log.txt"}, S)
+        sid, w = res["id"], res["writer"]
+        reg.call(self.store, "stream.send", {"writer": w, "text": "hello "}, S)
+        reg.call(self.store, "stream.send", {"writer": w, "text": "world", "at": 6}, S)
+        got = reg.call(self.store, "stream.get", {"stream": sid, "from": 6}, S)
+        self.assertEqual((objects.unb64(got["data"]), got["next"], got["state"], got["eof"]), (b"world", 11, "open", False))
+        with self.assertRaises(registry.CmdError) as c:   # the read handle can't write
+            reg.call(self.store, "stream.send", {"writer": sid, "text": "x"}, S)
+        self.assertEqual(c.exception.code, "not_found")
+        with self.assertRaises(registry.CmdError) as c:   # a resuming writer that is wrong about the size
+            reg.call(self.store, "stream.send", {"writer": w, "text": "x", "at": 3}, S)
+        self.assertEqual((c.exception.code, c.exception.data), ("conflict", {"size": 11}))
+        reg.call(self.store, "stream.finish", {"writer": w}, S)
+        self.assertTrue(o.stream_read(sid, 11)["eof"])
+        with self.assertRaises(registry.CmdError) as c:
+            reg.call(self.store, "stream.send", {"writer": w, "text": "x"}, S)
+        self.assertEqual(c.exception.code, "conflict")
+        with self.assertRaises(registry.CmdError) as c:
+            o.stream_read(sid, 12)
+        self.assertEqual(c.exception.code, "invalid")
+
+    def test_wait_for_more(self):
+        o = self.store.objects
+        sid, w = o.stream_new(U, open_=True)
+        threading.Timer(0.2, o.stream_send, (w, b"late")).start()
+        t = time.monotonic()
+        self.assertEqual(o.stream_read(sid, 0, wait=5)["data"], b"late")
+        self.assertLess(time.monotonic() - t, 3)
+
+    def test_open_window_and_gone(self):
+        o = self.store.objects
+        with mock.patch.object(objects, "SEG", 4), mock.patch.object(objects, "OPEN_WINDOW", 8):
+            sid, w = o.stream_new(U, open_=True)
+            for i in range(10):
+                o.stream_send(w, b"%02d" % i)   # 20 bytes
+            got = o.stream_read(sid, 12)   # at least the last 8 bytes, dropped a segment (4) at a time
+            self.assertEqual((got["data"], got["earliest"]), (b"06070809", 12))
+            with self.assertRaises(registry.CmdError) as c:
+                o.stream_read(sid, 8)
+            self.assertEqual((c.exception.code, c.exception.data["earliest"]), ("gone", 12))
+            self.assertEqual(c.exception.http_status, 410)
+            self.assertEqual(len(o._stream_files(sid)), 3)   # the meta and two segments
+            o.stream_finish(w)
+            self.assertEqual(o.stream_read(sid, 12)["data"], b"06070809")   # closed: kept as it is
+
+    def test_size_and_disk_limits(self):
+        o = self.store.objects
+        with mock.patch.object(objects, "STREAM_MAX", 10):
+            sid, w = o.stream_new(U, open_=True)
+            o.stream_send(w, b"x" * 10)
+            with self.assertRaises(registry.CmdError) as c:
+                o.stream_send(w, b"y")
+            self.assertEqual(c.exception.code, "invalid")
+        with mock.patch.object(objects, "DISK_MAX", 15):
+            with self.assertRaises(registry.CmdError) as c:
+                o.stream_new(U, data=b"z" * 10)
+            self.assertEqual(c.exception.code, "unavailable")
+
+    def test_path_stream_is_the_original_bytes_or_nothing(self):
+        path = os.path.join(self.dir, "out.bin")
+        with open(path, "wb") as f:
+            f.write(b"original")
+        res = self.store.registry.call(self.store, "stream.new", {"path": path}, U)
+        self.assertEqual((res["state"], res["size"], res["name"]), ("closed", 8, "out.bin"))
+        o = self.store.objects
+        self.assertEqual(o.stream_read(res["id"], 4)["data"], b"inal")
+        with open(path, "wb") as f:   # same size, new bytes
+            f.write(b"changed!")
+        os.utime(path, ns=(1, 1))
+        with self.assertRaises(registry.CmdError) as c:
+            o.stream_read(res["id"])
+        self.assertEqual(c.exception.code, "conflict")
+        os.unlink(path)
+        with self.assertRaises(registry.CmdError):
+            o.stream_read(res["id"])
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.registry.call(self.store, "stream.new", {"path": self.dir}, U)
+        self.assertEqual(c.exception.code, "invalid")
+        with self.assertRaises(registry.CmdError) as c:   # from the phone, a relative path means nothing
+            self.store.registry.call(self.store, "stream.new", {"path": "x"}, U)
+        self.assertEqual(c.exception.code, "invalid")
+
+    def test_a_file_changed_while_being_read_stops_short(self):
+        path = os.path.join(self.dir, "big.bin")
+        with open(path, "wb") as f:
+            f.write(b"a" * 300000)
+        sid, w = self.store.objects.stream_new(U, path=path)
+        snap, n, chunks = self.store.objects.stream_chunks(sid)
+        next(chunks)
+        with open(path, "ab") as f:
+            f.write(b"b")
+        with self.assertRaises(registry.CmdError):
+            for _ in chunks:
+                pass
+
+    def test_stream_watch_follows_length_and_state(self):
+        o = self.store.objects
+        sid, w = o.stream_new(U, open_=True)
+        sub = o.watch_handle({"$stream": sid})
+        self.assertEqual(sub.next(1)["value"]["size"], 0)
+        o.stream_send(w, b"abc")
+        self.assertEqual(sub.next(1)["value"]["size"], 3)
+        o.stream_finish(w, error="make failed")
+        v = sub.next(1)["value"]
+        self.assertEqual((v["state"], v["error"]["message"]), ("failed", "make failed"))
+
+    def test_remove_with_the_writer(self):
+        o, reg = self.store.objects, self.store.registry
+        res = reg.call(self.store, "stream.new", {"data": objects.b64(b"\x00\x01")}, S)
+        self.assertEqual(o.stream_read(res["id"])["data"], b"\x00\x01")
+        reg.call(self.store, "stream.remove", {"writer": res["writer"]}, S)
+        with self.assertRaises(registry.CmdError) as c:
+            reg.call(self.store, "stream.get", {"stream": res["id"]}, S)
+        self.assertEqual(c.exception.code, "not_found")
+
+
+class TestPromisesAndCells(StoreCase):
+    def test_settle_once(self):
+        o = self.store.objects
+        pid, r = o.promise_new(U, "test")
+        self.assertEqual(o.get(pid)["value"], {"state": "pending"})
+        o.promise_settle(r, value={"ok": 1})
+        with self.assertRaises(registry.CmdError) as c:
+            o.promise_settle(r, error={"code": "failed", "message": "late"})
+        self.assertEqual(c.exception.code, "conflict")
+        self.assertEqual(o.get({"$promise": pid})["value"], {"state": "resolved", "value": {"ok": 1}})
+        with self.assertRaises(registry.CmdError):   # the read handle can't settle it
+            o.promise_settle(pid, value=1)
+
+
+class TestRestart(StoreCase):
+    def restart(self):
+        return store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a: None).objects
+
+    def test_what_survives_a_restart(self):
+        o = self.store.objects
+        closed = o.stream_new(U, data=b"kept")[0]
+        outside, ow = o.stream_new(S, open_=True, data=b"half")
+        inside, iw = o.stream_new(U, open_=True, data=b"plugin's", inside=True)
+        pend, pr = o.promise_new(U, "test")
+        done, dr = o.promise_new(U, "test")
+        o.promise_settle(dr, value=42)
+        keep, kc = o.cell_new(U, "test", {"x": 1}, persistent=True)
+        lost, lc = o.cell_new(U, "test", {"x": 2})
+        o.cell_set(kc, {"x": 3})
+
+        o2 = self.restart()
+        self.assertEqual(o2.stream_read(closed)["data"], b"kept")
+        # an outside writer carries on from its offset
+        self.assertEqual(o2.stream_read(outside)["state"], "open")
+        self.assertEqual(o2.stream_send(ow, b"+rest", at=4), {"size": 9})
+        self.assertEqual(o2.stream_read(outside)["data"], b"half+rest")
+        # a writer that was the old daemon: failed, readers keep what was written
+        got = o2.stream_read(inside)
+        self.assertEqual((got["state"], got["error"]["message"][:11], got["data"]), ("failed", "interrupted", b"plugin's"))
+        # pending promises are rejected, never resurrected; settled ones stay
+        self.assertEqual(o2.get(pend)["value"]["state"], "rejected")
+        self.assertIn("interrupted", o2.get(pend)["value"]["error"]["message"])
+        with self.assertRaises(registry.CmdError):
+            o2.promise_settle(pr, value=1)
+        self.assertEqual(o2.get(done)["value"], {"state": "resolved", "value": 42})
+        self.assertEqual(o2.get(keep)["value"], {"x": 3})
+        with self.assertRaises(registry.CmdError):
+            o2.get(lost)
+        self.assertEqual(o2.disk, len(b"kept") + len(b"half+rest") + len(b"plugin's"))
+
+    def test_a_torn_append_and_stray_segments(self):
+        o = self.store.objects
+        sid, w = o.stream_new(S, open_=True, data=b"abc")
+        with open(o._seg_path(sid, 0), "ab") as f:   # bytes written, the process gone before it answered
+            f.write(b"d")
+        stray = o._seg_path("f" * 32, 0)
+        with open(stray, "wb") as f:
+            f.write(b"x")
+        o2 = self.restart()
+        self.assertEqual(o2.stream_read(sid)["data"], b"abcd")
+        self.assertFalse(os.path.exists(stray))
+        with self.assertRaises(registry.CmdError) as c:   # the writer resumes from what is really there
+            o2.stream_send(w, b"d", at=3)
+        self.assertEqual(c.exception.data, {"size": 4})
+
+
+class TestObjectTransports(unittest.TestCase):
+    """HTTP (/api/watch, /api/stream/ID), the socket (watch), the Python client and the CLI."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sdir = tempfile.mkdtemp(dir=TMP)
+        cls.reg = mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a"}})
+        cls.reg.start()
+        cls.store = store.Store(cls.sdir, tmux_live=lambda: {"a": "%1"}, paste=lambda *a: None)
+        cls.store.reconcile()
+        cls.httpd = grovyd.HttpServer(("127.0.0.1", 0), grovyd.Http)
+        cls.httpd.store, cls.httpd.token = cls.store, "tok"
+        cls.httpd.page = grovyd.load_index()
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": cls.sdir}):
+            cls.sock = grovyd.SockServer(core.sock_path(), grovyd.SockHandler)
+        cls.sock.store, cls.sock.url = cls.store, "http://grovy.test/"
+        threading.Thread(target=cls.sock.serve_forever, daemon=True).start()
+        cls.env = dict(os.environ, GROVY_STATE_DIR=cls.sdir, GROVY_SESSION="a", PYTHONPATH=ROOT)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.stopping = True
+        cls.httpd.shutdown()
+        cls.sock.shutdown()
+        cls.sock.server_close()
+        cls.reg.stop()
+
+    def get(self, path):
+        r = urllib.request.Request(self.base + path, headers={"Authorization": "Bearer tok"})
+        try:
+            resp = urllib.request.urlopen(r, timeout=5)
+            return resp.status, resp.headers, resp
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e
+
+    def cli(self, *args, stdin=""):
+        return subprocess.run([sys.executable, os.path.join(ROOT, "grovy.py"), *args], input=stdin, env=self.env,
+                              capture_output=True, timeout=20)
+
+    def test_http_stream_is_a_download(self):
+        sid, w = self.store.objects.stream_new(U, data=b"<script>alert(1)</script>", ctype="text/html",
+                                               name="x.html")
+        code, h, resp = self.get(f"/api/stream/{sid}?from=8")
+        self.assertEqual(code, 200)
+        self.assertEqual(resp.read(), b"alert(1)</script>")
+        self.assertEqual(h["Content-Type"], "application/octet-stream")   # never rendered, whatever its type
+        self.assertIn("attachment", h["Content-Disposition"])
+        self.assertEqual(h["Content-Security-Policy"], "default-src 'none'")
+        self.assertEqual(h["X-Content-Type-Options"], "nosniff")
+        self.assertEqual((h["X-Grovy-Stream-State"], h["X-Grovy-Stream-Next"]), ("closed", "25"))
+        self.assertEqual(self.get("/api/stream/" + "0" * 32)[0], 404)
+        self.assertEqual(self.get(f"/api/stream/{sid}?from=99")[0], 400)
+        r = urllib.request.Request(self.base + f"/api/stream/{sid}")
+        with self.assertRaises(urllib.error.HTTPError) as c:   # behind the login
+            urllib.request.urlopen(r, timeout=5)
+        self.assertEqual(c.exception.code, 401)
+
+    def test_http_watch(self):
+        cid, cell = self.store.objects.cell_new(U, "test", "one")
+        code, h, resp = self.get(f"/api/watch?handle={cid}")
+        self.assertEqual((code, h["Content-Type"]), (200, "text/event-stream"))
+        line = resp.readline()
+        self.assertEqual(json.loads(line[6:])["value"], "one")
+        resp.readline()
+        self.store.objects.cell_set(cell, "two")
+        self.assertEqual(json.loads(resp.readline()[6:])["value"], "two")
+        resp.close()
+        code, h, resp = self.get("/api/watch?cmd=session.get&args=" + urllib.parse.quote('{"session":"a"}'))
+        self.assertIn("events", json.loads(resp.readline()[6:])["result"])   # the phone is the user
+        resp.close()
+        code, h, resp = self.get("/api/watch?cmd=session.stop&args=" + urllib.parse.quote('{"session":"a"}'))
+        self.assertEqual((code, json.loads(resp.read())["error"]["code"]), (400, "invalid"))
+
+    def test_socket_watch_from_python(self):
+        script = ("import grovy, json\n"
+                  "for m in grovy.watch('session.get', session='self', timeout=10):\n"
+                  "    print(json.dumps(m['result']['session']['state']), flush=True)\n"
+                  "    break\n"
+                  "try:\n"
+                  "    next(grovy.watch('session.stop', session='a'))\n"
+                  "except grovy.CommandError as e:\n"
+                  "    print(e.code)\n")
+        r = subprocess.run([sys.executable, "-c", script], env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.stdout.split(), ['"starting"', "invalid"], r.stderr)
+
+    def test_cli_watch(self):
+        r = self.cli("watch", "session", "get", "self", "--count", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["result"]["session"]["name"], "a")
+        r = self.cli("watch", "session", "stop", "a")
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_cli_stream_new_and_get(self):
+        r = self.cli("stream", "new", "--name", "build.log", stdin=b"line 1\nline 2\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sid = r.stdout.decode().strip()
+        self.assertEqual(self.store.objects.stream_read(sid)["state"], "closed")
+        r = self.cli("stream", "get", sid, "--from", "7")
+        self.assertEqual((r.returncode, r.stdout), (0, b"line 2\n"))
+        path = os.path.join(self.sdir, "f.bin")
+        with open(path, "wb") as f:
+            f.write(bytes(range(256)) * 10)
+        r = self.cli("stream", "new", "--path", path, "--json")
+        res = json.loads(r.stdout)
+        self.assertEqual(res["size"], 2560)
+        self.assertEqual(self.cli("stream", "get", res["id"]).stdout, bytes(range(256)) * 10)
+        r = self.cli("stream", "new", path)   # a FILE (not --path): its bytes, copied
+        self.assertEqual(self.cli("stream", "get", r.stdout.decode().strip()).stdout, bytes(range(256)) * 10)
+        r = self.cli("stream", "get", "0" * 32)
+        self.assertEqual(r.returncode, 3)
+
+    def test_python_streams(self):
+        script = ("import grovy, sys\n"
+                  "with grovy.stream_open('out.txt') as w:\n"
+                  "    w.write('a' * 3000000)\n"
+                  "    w.write(b'end')\n"
+                  "data = b''.join(grovy.read(w.stream))\n"
+                  "print(len(data), data[-3:].decode())\n"
+                  "h = grovy.stream_new('small')\n"
+                  "print(b''.join(grovy.read(h)).decode())\n")
+        r = subprocess.run([sys.executable, "-c", script], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.split(), ["3000003", "end", "small"], r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
