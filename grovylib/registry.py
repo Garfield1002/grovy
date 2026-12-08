@@ -217,6 +217,14 @@ class Registry:
                 raise ValueError(f"{name}: already defined")
             self.types[name] = DomainType(name, schema_, resolve, complete, doc, grant_names)
 
+    def remove_owner(self, owner):
+        """Drop every command `owner` defined and its domain types (OWNER:...): a plugin unloading."""
+        with self.lock:
+            for k in [k for k, c in self.commands.items() if c.owner == owner]:
+                del self.commands[k]
+            for k in [k for k in self.types if k.startswith(owner + ":")]:
+                del self.types[k]
+
     def get(self, name):
         with self.lock:
             return self.commands.get(name)
