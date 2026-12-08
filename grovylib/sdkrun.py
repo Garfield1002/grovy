@@ -105,17 +105,19 @@ class Outbox:
 
     def post(self, msg):
         with self.cv:
-            self.q.append({"msg": msg})
+            self.q.append({"msg": {**msg, "mid": uuid.uuid4().hex}})   # the daemon applies a mid once, however often it is resent
             self.cv.notify_all()
 
     def ask(self, msg, timeout):
-        item = {"msg": msg, "ev": threading.Event(), "reply": None, "abandoned": False}
+        item = {"msg": {**msg, "mid": uuid.uuid4().hex}, "ev": threading.Event(), "reply": None, "abandoned": False}
         with self.cv:
             self.q.append(item)
             self.cv.notify_all()
         if not item["ev"].wait(timeout):
-            item["abandoned"] = True
-            raise OSError("the daemon didn't answer in time")
+            with self.cv:
+                if not item["ev"].is_set():
+                    item["abandoned"] = True
+                    raise OSError("the daemon didn't answer in time")
         return item["reply"]
 
     def flush(self, timeout):
@@ -132,9 +134,14 @@ class Outbox:
         from . import client
         msg = item["msg"]
         if "ev" in item and not item["abandoned"]:
-            item["reply"] = client.sock_request(msg, timeout=STEER_WAIT)
-            item["ev"].set()
-            return
+            reply = client.sock_request(msg, timeout=STEER_WAIT)
+            with self.cv:
+                if not item["abandoned"]:
+                    item["reply"] = reply
+                    item["ev"].set()
+                    return
+            # The reader gave up first, so any steering in this reply reached nobody: falling through sends the same
+            # mid again without want_steer, and the daemon puts what that mid took back in the queue.
         if item.get("abandoned"):
             msg = {k: v for k, v in msg.items() if k != "want_steer"}
         # "ack": the daemon answers once it has applied the message, so the next one can't overtake it (each

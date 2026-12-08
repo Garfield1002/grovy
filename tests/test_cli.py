@@ -1241,6 +1241,14 @@ class TestSetupAndCustomCss(unittest.TestCase):
             self.assertEqual(claude.session_fingerprint("fp"), old)
         self.assertEqual(claude.session_fingerprint("fp"), base)
 
+    def test_instructions_change_an_sdk_fingerprint_only(self):
+        """An SDK session gets instructions.md as --append-system-prompt at start: editing it makes the session outdated.
+        (A TUI session reads it at each SessionStart.)"""
+        sdk, tui_ = claude.session_fingerprint("fp", "sdk"), claude.session_fingerprint("fp")
+        with mock.patch.object(claude, "user_instructions", lambda: "be brief"):
+            self.assertNotEqual(claude.session_fingerprint("fp", "sdk"), sdk)
+            self.assertEqual(claude.session_fingerprint("fp"), tui_)
+
     def test_grovy_home_names_the_config_folder(self):
         with mock.patch.dict(os.environ, {"GROVY_HOME": "/h", "GROVY_CONFIG_DIR": "/c"}):
             self.assertEqual(core.config_dir(), "/h")        # the new name wins
@@ -1792,6 +1800,13 @@ class TestNewBackend(unittest.TestCase):
         self.assertEqual(self.run_new("a", self.proj, tty=True, answer="y")[0], 0)
         self.assertEqual(self.started, [("start", "a", "sdk")])
         self.assertTrue(projects.folder_trusted(self.proj))                    # recorded, as accepting the dialog does
+
+    def test_trust_is_recorded_before_the_runner_starts(self):
+        """claude rewrites ~/.claude.json at start-up: the write must not race it. (A refused start leaves the trust.)"""
+        seen = []
+        with mock.patch.object(sessions, "start_session", lambda *a, **k: seen.append(projects.folder_trusted(self.proj))):
+            self.assertEqual(self.run_new("--trust", "a", self.proj)[0], 0)
+        self.assertEqual(seen, [True])
 
     def test_trust_flag_and_the_terminal_dialog(self):
         self.assertEqual(self.run_new("--trust", "a", self.proj)[0], 0)

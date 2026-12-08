@@ -153,10 +153,10 @@ def cmd_new(a):
                 if not tui.confirm(f"{a.path} isn't a trusted folder: Claude would run its hooks and MCP servers. "
                                    "Trust it and start?", default=False):
                     core.die("not started")
+        if need_trust:   # before the runner starts: claude rewrites ~/.claude.json at start-up and would race this.
+            projects.trust_folder(a.path)   # A refused start leaves it trusted: you said to (--trust or yes).
         sessions.start_session(a.name, a.path, extra, kind)
         sessions.check_started(a.name, a.path, extra, kind=kind)
-        if need_trust:   # only once it started: a refused start (name taken, no claude) must not leave the folder trusted
-            projects.trust_folder(a.path)
     except (ValueError, RuntimeError) as e:
         core.die(str(e))
     tui.done(f"started {a.name} in tmux session {tmuxctl.tmux_name(a.name)}",

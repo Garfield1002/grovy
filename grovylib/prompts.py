@@ -132,7 +132,19 @@ class Prompts:
         self.publish(p["session"])
         return 200, "cancelled"
 
-    def take_steers(self, name):
+    def untake_steers(self, ids):
+        """Steered prompts whose hook reply reached nobody go back to the queue (the next tool call or the turn's end
+        delivers them)."""
+        with self.lock:
+            back = [p for p in self.prompts if p["id"] in ids and p["status"] == "steered"]
+            for p in back:
+                p["status"], p["updated"] = "queued", core.now()
+            if back:
+                self._save_prompts()
+        if back:
+            self.publish(back[0]["session"])
+
+    def take_steers(self, name, ids=None):
         """Steering: messages queued while Claude works are handed to it by the hook of the main agent's next tool
         call (PostToolUse additionalContext), with no keystrokes, so nothing can land in a dialog. Verified with
         Claude Code 2.1.325, Haiku and Opus: Claude acts on them mid-turn. The leading run of queued plain messages
@@ -154,6 +166,8 @@ class Prompts:
             if not take:
                 return None
             for p in take:
+                if ids is not None:
+                    ids.append(p["id"])
                 p["status"], p["updated"] = "steered", core.now()
                 self._record(name, "Steered", {"prompt": core.clip(p["text"]), "sent": p["created"]})
             self._save_prompts()

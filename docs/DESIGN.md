@@ -1828,7 +1828,7 @@ questions, steering, subagents, background tasks, the steps view and Rewind work
 | A user skill named like a refused built-in is not offered or sent: the filter is by name | grovy |
 | The startup/resume SessionStart hook isn't delivered over the stream: grovy synthesizes it (`/clear` and `/compact` are delivered); hooks in the user's settings.json, including their SessionStart, still run | inherent / grovy (the synthesis) |
 | No SessionStart context after `/clear` (the system prompt keeps it; adding it again would duplicate it) | grovy |
-| An edit of `instructions.md` reaches a running session only on Update: the context is in `--append-system-prompt` at start | inherent |
+| An edit of `instructions.md` reaches a running session only on Update (the context is in `--append-system-prompt` at start; the SDK fingerprint includes the guide, the instructions and an issue's note, so Update is offered) | inherent |
 | The workspace-trust dialog is skipped, and the folder's hooks, MCP servers and settings run at once: grovy enforces trust itself (see "Trust") | inherent / grovy (enforcement) |
 | The trust write to `~/.claude.json` isn't locked against a concurrent writer (a write of Claude's in that instant could be lost; trust is only added) | grovy |
 | A request over `MAX_REVIEW` can only be denied (the card offers only Deny; the TUI card points at the terminal) | grovy, same as the TUI |
@@ -1841,10 +1841,9 @@ questions, steering, subagents, background tasks, the steps view and Rewind work
 | `grovy ls` shows no backend (trunks parse its columns); the session list marks a terminal session with " · terminal" | grovy |
 | `grovy new pc:X` doesn't check that the peer has SDK sessions: an older peer starts a terminal session (the page checks `features`) | grovy |
 | `grovy new --trust` is refused for a peer | grovy |
-| `grovy new` records the trust after the runner has started (a refused start leaves nothing trusted), while claude rewrites `~/.claude.json` at start-up: a lost write is possible (New project records it before) | grovy |
-| The outbox resends an event whose ack took over 5 s, and the daemon doesn't dedupe: a slow daemon can show a duplicate Stop or prompt | grovy |
-| A steering message can be taken from the queue and delivered to nobody when the daemon answers just after the runner's 3 s wait | grovy |
-| Editing `instructions.md` doesn't mark a running SDK session outdated (its fingerprint hashes only the settings file), so Update isn't offered | grovy |
+| `grovy new` records the trust before the runner starts (claude rewrites `~/.claude.json` at start-up); a start that is then refused leaves the folder trusted: you said so with `--trust` or yes | grovy |
+| Each runner message carries a `mid`; the daemon applies a `mid` once (the last 4096; `SEEN_MIDS` in `grovyd.py`), so a resend after a slow ack is dropped. A daemon restart forgets them: a message applied just before it, whose ack was lost, applies again. A duplicate arriving while the first is still being applied is acked at once | grovy |
+| Steering a PostToolUse answer that reached nobody (the runner's 3 s wait ended, or the connection broke) goes back to the queue (`Store.untake_steers`), to be steered at the next tool call or typed-in as a prompt at the turn's end | grovy |
 
 **Choosing the backend.** The field is `kind`: `"sdk"` or `"tui"` (the registry's and the summary's own name for it).
 Every way of starting a session gives SDK unless told `tui`:
@@ -1881,7 +1880,7 @@ asks for the consent itself, only ever at the moment it is given (nothing is rem
 * New project: the consent is the existing one (the first session of a blank project, or a clone's "Trust" after its list of what
   it would run). `Lifecycle.trust_folder` records the trust *before* the runner starts (claude rewrites `~/.claude.json` at start-up and would race
   it; no dialog to press keys in: `accept_trust` is for `kind="tui"` only); a failure to write it starts nothing (409) and the
-  project stays to try again. `grovy new` records it after a successful start (a refused start leaves nothing trusted).
+  project stays to try again. `grovy new` records it before the runner starts too (a start refused after that leaves the folder trusted).
 
 ## Other machines (peers)
 

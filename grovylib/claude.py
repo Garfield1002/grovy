@@ -143,6 +143,10 @@ def session_fingerprint(name, kind="tui"):
     blob = {"settings": sdk_settings(name) if kind == "sdk" else session_settings(name), "env": SESSION_ENV_VERSION}
     if kind == "sdk":
         blob["kind"] = kind
+        # What it is told at start (--append-system-prompt) is fixed for the run. The guide is hashed as it is, not as
+        # session_context renders it: that depends on the caller's PYTHONPATH, which the CLI and the daemon differ in.
+        from . import issues
+        blob["context"] = [core.env("WIDGETS", "1"), WIDGET_GUIDE, user_instructions(), issues.context_for(name)]
     if core.home_env():   # passed to the session's environment (only when set, so default setups don't change)
         blob["config"] = core.home_env()
     blob = json.dumps(blob, sort_keys=True)

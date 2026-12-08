@@ -461,6 +461,49 @@ class TestRunner(SdkCase):
         self.assertEqual(self.types(), ["SessionStart", "UserPromptSubmit", "Stop"])
         self.assertEqual(self.state(), "idle")
 
+    def test_a_resent_message_is_applied_once(self):
+        """The outbox resends what wasn't acked in 5 s: the daemon must not record it twice (same mid)."""
+        from grovylib import client
+        self.up()
+        msg = {"type": "hook", "session": self.NAME, "mid": "m1", "ack": True,
+               "event": {"hook_event_name": "Notification", "session_id": "x", "message": "hi"}}
+        with mock.patch.object(store, "DUP_WINDOW", 0):   # the Store's own near-instant dedupe doesn't cover a slow resend
+            for _ in range(2):
+                self.assertEqual(client.sock_request(msg, timeout=5.0), {"ok": True})
+        self.assertEqual(self.types().count("Notification"), 1)
+
+    def test_a_line_that_is_not_an_object_is_ignored_quietly(self):
+        """The mid lookup must not assume a JSON object: `[]` or `5` on the socket is dropped, not a traceback."""
+        from grovylib import client
+        errors = []
+        with mock.patch.object(Server, "handle_error", lambda self, *a: errors.append(a)):
+            for junk in ([], 5, "x"):
+                client.sock_request(junk, timeout=5.0)
+        self.assertEqual(errors, [])
+
+    def test_a_steer_the_hook_stopped_waiting_for_goes_back_to_the_queue(self):
+        """The daemon answered just after the 3 s wait: the steering reached nobody, so it must not stay taken."""
+        from grovylib import client
+        self.up()
+        self.store.ingest(self.NAME, ev("UserPromptSubmit", prompt="long job"))
+        self.say("use staging")
+        real = client.sock_request
+
+        def slow(msg, timeout=2.0, wait_reply=True):
+            r = real(msg, timeout=timeout, wait_reply=wait_reply)
+            if msg.get("want_steer"):
+                time.sleep(0.6)   # the reader has given up by now
+            return r
+        box = sdkrun.Outbox()
+        post = {"type": "hook", "session": self.NAME,
+                "event": {"hook_event_name": "PostToolUse", "session_id": "x", "tool_name": "Bash"}, "want_steer": True}
+        with mock.patch.object(client, "sock_request", slow):
+            with self.assertRaises(OSError):
+                box.ask(post, 0.3)
+            self.assertTrue(box.flush(5))
+        self.assertEqual([p["status"] for p in self.store.prompts if p["text"] == "use staging"], ["queued"])
+        box.close()
+
     def test_a_permission_survives_a_daemon_restart(self):
         p = self.permission()
         self.stop_daemon()

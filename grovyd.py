@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import collections
 from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
@@ -52,6 +53,11 @@ RECONCILE_EVERY = 10
 STEPS_EVERY = 1        # seconds between reads of working sessions' transcripts
 
 
+SEEN_MIDS = collections.OrderedDict()   # an SDK runner's messages already applied: mid -> ids of the steers it took
+SEEN_MAX = 4096
+SEEN_LOCK = threading.Lock()
+
+
 class SockHandler(socketserver.StreamRequestHandler):
     def handle(self):
         store = self.server.store
@@ -67,6 +73,31 @@ class SockHandler(socketserver.StreamRequestHandler):
             except OSError:
                 pass
             return
+        mid, ids, dup = msg.get("mid") if isinstance(msg, dict) else None, [], False
+        if isinstance(mid, str):   # an SDK runner resends what wasn't acked in time: apply each message once
+            with SEEN_LOCK:
+                prior = SEEN_MIDS.get(mid)
+                dup = prior is not None
+                if not dup:
+                    SEEN_MIDS[mid] = ids
+                    while len(SEEN_MIDS) > SEEN_MAX:
+                        SEEN_MIDS.popitem(last=False)   # ponytail: a daemon restart forgets them, a resend then applies again
+            if dup:
+                ids = prior   # the first answer's steering reached nobody (or is asked for again below)
+                store.untake_steers(list(ids))
+                ids.clear()
+                if not msg.get("want_steer"):
+                    self._ack(msg)
+                    return
+        try:
+            self._dispatch(store, msg, t, ids, dup)
+        except BaseException:
+            if isinstance(mid, str) and not dup:
+                with SEEN_LOCK:
+                    SEEN_MIDS.pop(mid, None)   # not applied: the resend must be
+            raise
+
+    def _dispatch(self, store, msg, t, ids, dup):
         if t == "hook":
             name, payload = msg.get("session") or msg.get("ccs"), msg.get("event")
             if not core.valid_name(name) or not isinstance(payload, dict):
@@ -74,15 +105,16 @@ class SockHandler(socketserver.StreamRequestHandler):
             if payload.get("hook_event_name") == "PermissionRequest":
                 self._permission(store, name, payload)
             else:
-                store.ingest(name, payload)
+                if not dup:
+                    store.ingest(name, payload)
                 if msg.get("want_steer"):   # the main agent's PostToolUse hook waits for this answer
                     steer = None
                     if payload.get("hook_event_name") == "PostToolUse" and not payload.get("agent_id"):
-                        steer = store.take_steers(name)
+                        steer = store.take_steers(name, ids)
                     try:
                         self._reply({"steer": steer})
-                    except OSError:
-                        pass   # the hook gave up waiting; the message was marked steered but may not have arrived
+                    except OSError:   # the hook gave up waiting
+                        store.untake_steers(ids)
                 elif msg.get("ack"):   # an SDK runner keeps its events in order: one is sent once the last is applied
                     self._ack(msg)
         elif t == "status":
