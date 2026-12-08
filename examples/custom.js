@@ -51,8 +51,10 @@
                                         your UI (e.g. a sheet). The New issue form is built with it.
 
      grovy.widget(type, render)         a ```widget type Claude can draw: render(spec) returns nodes, and throws an
-                                        Error with a readable message for bad input. Tell Claude about it in
-                                        ~/.config/grovy/instructions.md (added to every session's instructions).
+                                        Error with a readable message for bad input. Declare it in
+                                        ~/.config/grovy/widgets/TYPE.json (examples/widget.json): Claude finds it in
+                                        `grovy help widget`, and the page checks each block against its schema
+                                        before render(spec) sees it.
      grovy.math(render)                 draw the LaTeX in replies yourself: render(tex, display) returns a node,
                                         or throws (the TeX then shows as written)
      grovy.menu(label, run, {where})    a menu item: where "session" (default, the open session's ⋯ menu), "home"
@@ -155,11 +157,9 @@ grovy.on("send", text => /\bsk-[A-Za-z0-9_-]{20,}/.test(text) ? (grovy.say("That
 */
 
 
-/* A widget type of your own. In ~/.config/grovy/instructions.md, tell Claude:
-     For short task lists, use a ```widget block: {"type":"todo","items":["first task","second task"]}
+/* A widget type of your own. Copy examples/widget.json to ~/.config/grovy/widgets/todo.json: Claude then finds the
+   "todo" type in `grovy help widget`, and the page checks every block against its schema (a non-empty list of text,
+   at most 50) before this sees it.
 
-grovy.widget("todo", spec => {
-  if (!Array.isArray(spec.items) || !spec.items.length) throw new Error("items must be a non-empty list");
-  return grovy.h("ul", {}, ...spec.items.slice(0, 50).map(t => grovy.h("li", {}, String(t))));
-});
+grovy.widget("todo", spec => grovy.h("ul", {}, ...spec.items.map(t => grovy.h("li", {}, t))));
 */

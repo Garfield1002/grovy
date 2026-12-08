@@ -1,0 +1,13 @@
+{
+ "name": "todo",
+ "doc": "A short task list.",
+ "schema": {
+  "type": "object",
+  "required": ["items"],
+  "properties": {
+   "title": {"type": "string", "description": "a heading"},
+   "items": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string"}, "description": "the tasks"}
+  }
+ },
+ "example": {"type": "todo", "items": ["first task", "second task"]}
+}

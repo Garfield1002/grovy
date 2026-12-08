@@ -240,9 +240,9 @@ def session_hint():
     except Exception:   # never cost the session its hint (or the hook its output)
         types = list(HINT_WIDGETS_FALLBACK)
     g = grovy_word()
-    where = "" if g == "grovy" else f" (run it as `{g}`)"
-    return (f"grovy: the user may read your replies on a phone, which renders Markdown, $LaTeX$ and ```widget blocks "
-            f"of JSON ({_capped(types, HINT_WIDGETS_MAX)}). The `grovy` command{where} and `import grovy` in Python "
+    where = "" if g == "grovy" else f" (run as `{g}`)"
+    return (f"grovy: replies may be read on the user's phone, which renders Markdown, $LaTeX$ and ```widget JSON "
+            f"blocks ({_capped(types, HINT_WIDGETS_MAX)}). The `grovy` command{where} and `import grovy` in Python "
             f"control grovy ({_capped(hint_nouns(), HINT_NOUNS_MAX)}): `grovy help`, `grovy help widget TYPE`.")
 
 

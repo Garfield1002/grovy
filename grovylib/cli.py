@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import cleanup, client, cmdcli, completion, core, hook, install, projects, remote, scriptlib, sessions, setupflow, tmuxctl, tui, update
+from . import cleanup, client, cmdcli, completion, core, hook, install, mcp, projects, remote, scriptlib, sessions, setupflow, tmuxctl, tui, update
 
 
 # The STATE column on a terminal: what it means for you, at a glance. Ready (green), busy (cyan), wants you (bold
@@ -542,6 +542,9 @@ def build_parser():
     s.add_argument("what", nargs="*")
     s.add_argument("--json", action="store_true", help="the description as JSON (argument schemas included)")
     s.set_defaults(fn=cmdcli.cmd_help)
+    s = sub.add_parser("mcp", help="serve grovy's commands as MCP tools on stdin/stdout (for an MCP client to start; "
+                                   "off unless one does)")
+    s.set_defaults(fn=mcp.cmd_mcp)
     s = sub.add_parser("x", help="run a plugin command: grovy x PLUGIN [args...] (e.g. grovy x share FILE)")
     s.add_argument("plugin"), s.add_argument("args", nargs=argparse.REMAINDER, help="arguments passed to the plugin")
     s.set_defaults(fn=cmd_x)
