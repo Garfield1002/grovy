@@ -5,7 +5,7 @@
 // EventSource before start-up uses them) and screenshot in headless Firefox. Every await below is on promises that
 // settle in microtasks (the stubbed fetch answers at once), so all of it runs before the screenshot. The top-left pixel
 // says the verdict: green when every check passed, red with the failures listed otherwise.
-const posts = [];   // [path, body] of every POST
+const posts = [], queries = [], gets = [];   // [path, body] of every POST; its query string; every GET path+query
 const CMDS = {
   "session.list": {name: "session.list", doc: "This machine's sessions.", args: {type: "object", properties: {}},
                    read: true, destructive: false, columns: ["name", "state", "cwd"]},
@@ -26,12 +26,13 @@ const CMDS = {
   "test.echo": {name: "test.echo", doc: "Says hi.", destructive: false, args: {type: "object", properties: {
                   n: {type: "integer"}, mode: {enum: ["a", "b"]}, opts: {type: "object"}}}},
 };
-let haveSetCmd = true, askListFails = false;   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
+let haveSetCmd = true, askListFails = false, peerIsOld = false;   // peerIsOld: pc's grovy has no forwarded commands   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
 const reply = (code, d) => ({ok: code < 400, status: code, statusText: "x", headers: new Headers({"content-type": "application/json"}),
   json: async () => d, text: async () => JSON.stringify(d)});
 window.fetch = async (path, opt = {}) => {
   const u = new URL(path, "http://x"), body = opt.body ? JSON.parse(opt.body) : undefined;
-  if (opt.method === "POST") posts.push([decodeURIComponent(u.pathname), body]);
+  if (opt.method === "POST") { posts.push([decodeURIComponent(u.pathname), body]); queries.push(u.search); }
+  else gets.push(u.pathname + u.search);
   if (u.pathname === "/api/sessions") return reply(200, {sessions: [{name: "alpha", cwd: "/home/u/a", state: "idle", pinned: false},
     {name: "beta", cwd: "/home/u/b", state: "exited", pinned: true}, {name: "pc:delta", cwd: "/d", state: "idle", pinned: true}], now: Date.now() / 1000, peers: []});
   if (u.pathname === "/api/pages") return reply(200, {pages: [{id: "p1", title: "Notes", version: 1, updated: 0, session: "alpha"}]});
@@ -46,6 +47,8 @@ window.fetch = async (path, opt = {}) => {
     : reply(404, {error: {code: "not_found", message: "no command"}});
   if (m) {
     const name = decodeURIComponent(m[1]);
+    if (peerIsOld && [body.session, body.page].some(v => String(v).startsWith("pc:")))
+      return reply(404, {error: {code: "not_found", message: "pc: its grovy is older", data: {machine: "pc", older: true}}});
     if (name === "session.get" && body.session !== "alpha") return reply(404, {error: {code: "not_found", message: `no session '${body.session}'`}});
     if (name === "session.set" && body.session === "gone") return reply(404, {error: {code: "not_found", message: "no session 'gone'"}});
     if (name === "test.echo") return reply(200, {result: "hi"});
@@ -112,9 +115,14 @@ addEventListener("DOMContentLoaded", async () => {
   const rm = sessionCmds("beta", {state: "exited"}).find(i => i.label === "Remove from list");
   p = runEntry(rm); btn("Remove").click(); await p;
   ok("remove calls session.remove", same(last(), ["/api/cmd/session.remove", {session: "beta"}]), JSON.stringify(last()));
-  // another machine's session: the older route, which the hub forwards
+  // another machine's session: the command, which the hub forwards there
   p = runEntry(sessionCmds("pc:gamma", {state: "idle"}).find(i => i.label === "Stop session")); btn("Stop").click(); await p;
-  ok("peer stop: older route", same(last(), ["/api/sessions/pc:gamma/kill", {}]), JSON.stringify(last()));
+  ok("peer stop: the command", same(last(), ["/api/cmd/session.stop", {session: "pc:gamma"}]), JSON.stringify(last()));
+  // ... and the older route, which the hub forwards too, when that machine's grovy is older
+  peerIsOld = true;
+  p = runEntry(sessionCmds("pc:gamma", {state: "idle"}).find(i => i.label === "Stop session")); btn("Stop").click(); await p;
+  ok("older peer stop: route", same(last(), ["/api/sessions/pc:gamma/kill", {}]), JSON.stringify(last()));
+  peerIsOld = false;
   p = deletePage("p1", "Notes");
   ok("page delete asks", /Delete the page "Notes"/.test(document.querySelector("#sheetbody p").textContent));
   btn("Delete").click(); await p;
@@ -232,6 +240,18 @@ addEventListener("DOMContentLoaded", async () => {
   pinSet = new Set();
   await loadPins();
   ok("pc pins loaded", sessionCmds("pc:delta", {state: "idle", pinned: false}).some(i => i.label === "Unpin session"));
+  // the palette lists and runs the open session's machine's commands (registries per machine)
+  const wasView = view; view = "pc:gamma"; gets.length = 0;
+  await runCommand("test.echo"); await ticks();
+  ok("palette asks pc's registry", gets.includes("/api/cmd?machine=pc"), JSON.stringify(gets));
+  document.querySelector("#sheetbody form").requestSubmit(); await ticks();
+  ok("runs on pc", last()[0] === "/api/cmd/test.echo" && queries[queries.length - 1] === "?machine=pc", queries.join());
+  await runCommand("session.set"); await ticks();
+  ok("pc's picker", gets.some(g => g.startsWith("/api/cmd-complete?") && g.endsWith("&machine=pc")), JSON.stringify(gets));
+  ok("pc's session preset", (document.querySelector('#sheetbody [data-arg="session"] input') || {}).value === "pc:gamma");
+  closeSheet();
+  view = wasView; await loadCmdList();
+  ok("back to this machine's", cmdOn === null);
   // an interactive that fails is said
   grovy.interactive("test.flag", async () => { throw Object.assign(new Error("nope"), {code: "denied"}); });
   await runCommand("test.flag"); await ticks();

@@ -272,7 +272,7 @@ window.matchMedia = q => q.includes("pointer") ? {matches: true, addEventListene
 @unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
 class TestCommandsBrowser(unittest.TestCase):
     """The page layer of commands (tests/commands_check.js) in a real browser: menu items are bindings to grovyd's
-    commands (session.stop, session.set, page.remove ...; another machine's session through the older route), the
+    commands (session.stop, session.set, page.remove ...; another machine's too, the older route for an older one), the
     palette builds a form from a command's schema (a domain type's picker, a destructive one's confirm, errors with
     their code, results), grovy.define/interactive/key, and pins are grovyd's (migrated once from localStorage)."""
 
