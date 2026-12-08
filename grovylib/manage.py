@@ -77,7 +77,8 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None, extra_args=None, grants=None, any_folder=False):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, extra_args=None, grants=None, any_folder=False,
+               reuse=False):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
         With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
@@ -87,7 +88,10 @@ class SessionLifecycle:
             return 400, "name: letters, digits, - and _ (max 32)"
         if not isinstance(path, str) or not (path in self.lifecycle.trusted_projects() or (any_folder and resume is None)):
             return 400, "pick one of the listed folders"
-        if sessions.name_in_use(sessions.registry(), name):
+        reg = sessions.registry()
+        # reuse: `grovy new NAME` on a stopped session's name starts it afresh under that name (start_session keeps
+        # its sessions.json entry: created, conversation id, grants), as it always did; never a running one
+        if sessions.name_in_use(reg, name) and not (reuse and name in reg and name not in self.tmux_live()):
             return 409, f"the name {name} is taken (by a session or a renamed session's old name)"
         extra = ["--permission-mode", "default"] if ask is True else []
         if model not in (None, ""):

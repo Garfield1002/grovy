@@ -7,6 +7,7 @@ permission, "type anyway", trusting a folder, merging an issue into your branch,
 the phone's own settings) is `user_only` (only the phone runs it); the rest is for anyone the grants allow.
 """
 import os
+import re
 
 from . import appearance, claude, core, newproject, projects, update
 from .registry import CmdError, unwrap
@@ -41,7 +42,8 @@ def prompt_send(call):
     a = call.args
     if a.get("force") and not call.caller.is_user:   # "type anyway" is a consent: yours, at the moment you give it
         raise CmdError("denied", "prompt.send force (type anyway) is yours alone: it can only be given on the phone")
-    return unwrap(*call.store.enqueue(a["session"], a["text"], a.get("force") is True))
+    return unwrap(*call.store.enqueue(a["session"], a["text"], a.get("force") is True,
+                                      sender=None if call.caller.is_user else call.caller.describe()))
 
 
 def prompt_cancel(call):
@@ -53,33 +55,90 @@ def prompt_side_send(call):
 
 
 # ------------------------------------------------------------------ sessions
+# claude's own arguments anyone but you may give session.new (flag -> what its value must match). Anything else (a
+# permission mode, --settings, --add-dir, --resume, ...) would hand the new session more than its starter has, or
+# another conversation: the phone's, or `grovy new` with grovyd stopped.
+CLAUDE_ARGS_OK = {"--model": claude.MODEL_RE, "--effort": re.compile(r"[a-z]{1,16}")}
+
+
+def _claude_args_ok(args):
+    i = 0
+    while i < len(args):
+        k, eq, v = args[i].partition("=")
+        if k not in CLAUDE_ARGS_OK:
+            raise CmdError("denied", f"session.new: claude's {k!r} is yours alone (from the phone); a session or a "
+                                     f"terminal may give only {', '.join(CLAUDE_ARGS_OK)}")
+        if not eq:
+            i += 1
+            v = args[i] if i < len(args) else ""
+        if not CLAUDE_ARGS_OK[k].fullmatch(v):
+            raise CmdError("invalid", f"session.new: {k} {v!r}: not a value it takes")
+        i += 1
+
+
+def _starter_folder(call):
+    """The folder a caller other than you works in: a session's own (as grovy knows it, never what it says), a
+    rule's creator's, else where the CLI ran (a local caller)."""
+    c = call.caller.creator if call.caller.rule is not None else call.caller
+    if c is not None and c.principal == "session":
+        with call.store.lock:
+            return (call.store.sessions.get(c.session) or {}).get("cwd")
+    return c.cwd if c is not None else None
+
+
 def session_new(call):
-    a, st = call.args, call.store
-    path = a["path"] if call.caller.is_user else os.path.expanduser(a["path"])
+    a, st, you = call.args, call.store, call.caller.is_user
+    path = a["path"] if you else os.path.expanduser(a["path"])
     if not os.path.isabs(path):   # (a CLI call: relative to where it ran)
         if not call.caller.cwd or not os.path.isabs(call.caller.cwd):
             raise CmdError("invalid", "path: an absolute path")
         path = os.path.join(call.caller.cwd, path)
     trusted = path in st.lifecycle.trusted_projects()
-    if not trusted and call.caller.is_user:
+    if not trusted and you:
         # the phone can't answer Claude's trust question (and the New session sheet only lists trusted folders)
         raise CmdError("invalid", "pick one of the listed folders (a folder Claude already trusts)")
     if not trusted:
         path = os.path.realpath(os.path.expanduser(path))
         trusted = path in st.lifecycle.trusted_projects() or projects.folder_trusted(path)
-    if a.get("grants") is not None:
-        from . import grants
+    from . import grants
+    g = a.get("grants")
+    if g is not None:
         try:
-            grants.parse(a["grants"], "grants")
+            grants.parse(g, "grants")
         except grants.GrantsError as e:
             raise CmdError("invalid", f"grants: {e}")
+    reuse = False
+    if not you:   # a session, a rule, a program on this computer: never more than it has itself
+        if a.get("resume") is not None or a.get("fork"):
+            raise CmdError("denied", "session.new: resuming a past conversation is yours alone (from the phone)")
+        _claude_args_ok(a.get("args") or [])
+        if g is not None and (g.get("defaults") is True or (g.get("allow") and g.get("defaults") is not False)):
+            raise CmdError("denied", "session.new grants: only ask and deny (and allow with \"defaults\": false): "
+                                     "a session's own grants only narrow, they never allow more")
+        base = _starter_folder(call)
+        real_base = os.path.realpath(base) if isinstance(base, str) and os.path.isabs(base) else None
+        if not trusted and not (real_base and (path == real_base or path.startswith(real_base.rstrip("/") + "/"))):
+            raise CmdError("denied", f"session.new: {path} is neither a folder Claude trusts nor inside the starter's "
+                                     "own folder")
+        from . import sessions
+        reg = sessions.registry()
+        prev = (reg.get(a["name"]) or {}).get("grants")
+        mine = None
+        c = call.caller.creator if call.caller.rule is not None else call.caller
+        if c is not None and c.principal == "session":
+            from .registry import _own_grants
+            mine = _own_grants(c.session)[0]
+        g = grants.layers(mine, prev, g)
+        reuse = True
     unwrap(*st.create(a["name"], path, a.get("ask"), a.get("resume"), a.get("fork") is True, a.get("model"),
-                      extra_args=a.get("args"), grants=a.get("grants"), any_folder=not call.caller.is_user))
+                      extra_args=a.get("args"), grants=g, any_folder=not you, reuse=reuse))
     return {"session": a["name"], "path": path, "status": "started", "trusted": bool(trusted)}
 
 
 def session_restart(call):
     a = call.args
+    if a.get("force") and not call.caller.is_user:   # "update anyway" is your second tap on the phone
+        raise CmdError("denied", "session.restart force (update anyway) is yours alone: it can only be given on the phone")
     return {"session": a["session"], "status": unwrap(*call.store.restart(a["session"], force=a.get("force") is True))}
 
 
@@ -172,6 +231,8 @@ def project_remove(call):
 
 # ------------------------------------------------------------------ issues
 def issue_get(call):
+    if not _sees(call, call.args["issue"]):
+        raise CmdError("denied", "an issue's status is shown to you and to its own session only")
     return _err(*call.store.issue_status(call.args["issue"]))
 
 
@@ -221,8 +282,26 @@ def login_get(call):
     return {"token": (fn() if fn is not None else core.load_token()) or ""}
 
 
+def _resolve_prompt(value, call, path):
+    with call.store.lock:
+        p = next((p for p in call.store.prompts if p["id"] == value), None)
+    if p is None:
+        raise CmdError("not_found", f"no queued prompt {value!r}")
+    return value
+
+
+def _prompt_session(value, call):
+    """A prompt names its session too: grants and asks see it (prompt.cancel(self))."""
+    with call.store.lock:
+        p = next((p for p in call.store.prompts if p["id"] == value), None)
+    return [("grovy:session", p["session"])] if p else []
+
+
 def define(reg):
     """Define these commands on `reg` (called by corecmds.build)."""
+    reg.type("grovy:prompt", {"type": "string", "maxLength": 64}, _resolve_prompt,
+             doc="a queued prompt's id (session.get lists them)")
+    reg.types["grovy:prompt"].also = _prompt_session
     one = lambda extra=None, req=("session",): _obj(  # noqa: E731
         dict({"session": dict(SESSION, description="the session")}, **(extra or {})), req)
     reg.define("prompt.send", prompt_send, one({
@@ -230,9 +309,11 @@ def define(reg):
                    "force": {"type": "boolean", "default": False,
                              "description": "type it now although grovy can't confirm Claude is ready (yours alone)"}},
                    ("session", "text")),
+               user_only_args=["force"],
                doc="Send a message to a session's Claude: typed once a hook confirms Claude is ready, else queued "
                    "(prompt.cancel takes it back while queued). Leading ! and most built-in / commands are refused.")
-    reg.define("prompt.cancel", prompt_cancel, _obj({"prompt": TEXT(64, "the queued prompt's id")}, ["prompt"]),
+    reg.define("prompt.cancel", prompt_cancel, _obj({"prompt": {"$ref": "grovy:prompt", "description": "the queued "
+                                                                 "prompt's id"}}, ["prompt"]),
                doc="Take back a queued message that hasn't been typed yet.")
     reg.define("prompt.side.send", prompt_side_send, one({"question": TEXT(4000, "the question")}, ("session", "question")),
                doc="Ask a side question about a session's conversation (grovy's /btw): answered by a separate, "
@@ -253,7 +334,7 @@ def define(reg):
                positional=["name", "path"],
                doc="Start Claude in a new session, in tmux. From the phone, only in a folder Claude already trusts; "
                    "from a terminal any folder (Claude asks its trust question there: grovy attach NAME).")
-    reg.define("session.restart", session_restart, one({
+    reg.define("session.restart", session_restart, user_only_args=["force"], args=one({
                    "force": {"type": "boolean", "default": False,
                              "description": "even if Claude is busy: what is running is cut off"}}),
                doc="Update a session: Claude restarts with grovy's current settings and resumes the same "

@@ -47,6 +47,9 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              complete(prefix, call) lists candidates for pickers and tab completion.
     grovy.call(name, args, caller=None)   run any command: as this plugin (never the user: grants decide, user_only
                              ones are refused), or on behalf of `caller`, a call.caller you were given. Raises grovy.Error.
+                             Passing on the phone's call.caller (call.caller.is_user) acts as the user: everything
+                             only they may do included (prompt.send force, permission.answer, ...). Do that only for
+                             what the user just asked your command to do, never later or for another caller.
     grovy.invalidate(key, ...)   what `key` names changed: watches over read commands depending on it are recomputed
                              (watchers hear only if the result really changed).
     grovy.cell(value)        a value others can watch (`grovy watch`): .handle to hand out, .set(value), .remove().

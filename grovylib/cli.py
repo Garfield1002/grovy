@@ -184,11 +184,47 @@ def new_grants(a):
 DOWN = object()   # _command's answer when grovyd isn't there (or predates the command): act directly instead
 
 
-def _command(name, args, timeout=60.0):
+def grovyd_running():
+    """Whether grovyd says it runs ($STATE/grovyd.pid names a live grovy daemon). Found through the state folder
+    itself, so another spelling of its path (which moves a long path's socket) still finds it."""
+    try:
+        with open(os.path.join(core.state_dir(), "grovyd.pid")) as f:
+            pid = int(json.load(f)["pid"])
+        os.kill(pid, 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"serve" in f.read()   # a reused pid isn't grovyd
+    except OSError:
+        return True   # (no /proc: alive is all we can tell)
+
+
+def check_start_env():
+    """`grovy new/resume` through grovyd start Claude with grovyd's environment, not this shell's: refuse when they
+    differ in what matters (which claude, GROVY_WIDGETS, GROVY_HOME), rather than start something else than asked."""
+    try:
+        theirs = (client.sock_request({"type": "status"}) or {}).get("start_env")
+    except (OSError, ValueError):
+        return
+    if not isinstance(theirs, dict):
+        return   # a grovyd from before it says
+    from . import claude
+    mine = {"claude": shutil.which(claude.claude_cmd()), "widgets": core.env("WIDGETS"), "home": core.home_env()}
+    what = {"claude": "claude (GROVY_CLAUDE, PATH)", "widgets": "GROVY_WIDGETS", "home": "GROVY_HOME"}
+    diff = [k for k in mine if theirs.get(k) != mine[k] and not (k == "claude" and not (mine[k] and theirs.get(k)))]
+    if diff:
+        core.die("grovyd starts sessions with its own environment, and its " + ", ".join(
+            f"{what[k]} is {theirs.get(k)!r}, not {mine[k]!r}" for k in diff)
+                 + ": make them the same (or restart grovyd with yours)")
+
+
+def _command(name, args, timeout=60.0, direct_on_timeout=False):
     """Run one of grovyd's commands for an older verb (`grovy kill` is session.stop), so grants and who is calling
     apply as for `grovy session stop`. Returns its result; dies with its error; DOWN only when grovyd isn't running
-    (nothing listens on its socket) or is older than the command: then the verb does it directly, as it always did.
-    A refusal is never a reason to do it anyway."""
+    (nothing listens on its socket and no grovyd.pid names a live one) or is older than the command: then the verb
+    does it directly, as it always did. A refusal is never a reason to do it anyway. direct_on_timeout (`grovy kill`
+    only): a grovyd that doesn't answer in time is passed by, with a note (a way out of a wedged daemon)."""
     msg = {"type": "cmd", "name": name, "args": args, "session": core.env("SESSION"), "timeout": timeout}
     try:
         msg["cwd"] = os.getcwd()
@@ -197,15 +233,23 @@ def _command(name, args, timeout=60.0):
     try:
         reply = client.sock_request(msg, timeout=timeout)
     except (FileNotFoundError, ConnectionRefusedError):
+        if grovyd_running():
+            core.die(f"grovyd is running but its socket ({core.client_sock_path()}) isn't reachable from here: is "
+                     "GROVY_STATE_DIR the same as grovyd's?")
         return DOWN
     except TimeoutError:
+        if direct_on_timeout:
+            print(f"grovy: grovyd gave no answer within {timeout:g}s: doing it directly", file=sys.stderr)
+            return DOWN
         core.die(f"grovyd gave no answer within {timeout:g}s (it may still finish: see grovy ls)")
     except OSError as e:
         core.die(f"grovyd: {e}")
     except ValueError:
         core.die("grovyd sent an answer that isn't JSON")
     err = reply.get("error") if isinstance(reply, dict) else None
-    if reply is None or isinstance(err, str):   # a grovyd from before commands
+    if reply is None:   # it may have run: never do it a second time
+        core.die("grovyd closed the connection without answering (it may have done it: see grovy ls)")
+    if isinstance(err, str):   # a grovyd from before commands
         return DOWN
     if isinstance(err, dict):
         if err.get("code") == "not_found" and str(err.get("message", "")).startswith("no command"):
@@ -218,6 +262,7 @@ def cmd_new(a):
     g = new_grants(a)
     extra = [x for x in a.claude_args if x != "--"][:20]
     path = os.path.realpath(os.path.expanduser(a.path))
+    check_start_env()
     got = _command("session.new", dict({"name": a.name, "path": path, "args": extra},
                                        **({"grants": g} if g is not None else {})))
     if got is DOWN:   # grovyd isn't running: start it ourselves (it picks the session up when it starts)
@@ -234,6 +279,7 @@ def cmd_new(a):
 
 
 def cmd_resume(a):
+    check_start_env()
     got = _command("session.resume", dict({"session": a.name}, **({"fresh": True} if a.fresh else {})))
     if got is not DOWN:
         tui.done((got or {}).get("status") or f"resumed {a.name}")
@@ -254,7 +300,7 @@ def cmd_attach(a):
 
 
 def cmd_kill(a):
-    if _command("session.stop", {"session": a.name}) is DOWN:
+    if _command("session.stop", {"session": a.name}, timeout=30.0, direct_on_timeout=True) is DOWN:
         try:
             sessions.kill_session(a.name)
         except (ValueError, RuntimeError) as e:

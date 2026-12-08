@@ -1410,7 +1410,10 @@ function promptNode(p) {
   const cancel = p.status === "queued" ? h("button", {class: "link", onclick: async () => {
     try { await cmdOrRoute("prompt.cancel", {prompt: p.id}, `/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}, [p.id]); }
     catch (e) { say(e.message); } refresh(); }}, "cancel") : null;
-  return h("div", {class: "u pending", ctx: () => [...userCtx(p.text), ...(cancel ? [press(cancel, "Cancel sending", null, true)] : [])]}, ...userText(p.text),
+  // sent by another session (prompt.send), not by you: said on the message, so it never passes for your words
+  const from = typeof p.from === "string" && p.from ? h("span", {class: "st warn"}, "from " + p.from) : null;
+  return h("div", {class: "u pending", ctx: () => [...userCtx(p.text), ...(cancel ? [press(cancel, "Cancel sending", null, true)] : [])]},
+    ...(from ? [from] : []), ...userText(p.text),
     h("span", {class: "st " + cls}, sent(p.created), ...(n ? [ticks(n)] : []), label, p.error && p.status !== "unconfirmed" ? ": " + p.error : "", cancel));
 }
 // A side question (/btw): off the record — answered from the conversation without changing it. Rendered apart from

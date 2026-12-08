@@ -22,6 +22,10 @@ VERSION = {"type": "string", "maxLength": 40,
 
 def _resolve_session(value, call, path):
     """A session's name, `self` (the session the call came from), or an old name a renamed session still reports."""
+    if value == "self" and not call.caller.self_name:
+        with call.store.lock:   # a caller outside any session (the phone): a session that is really named "self"
+            if call.store._canon("self") in call.store.sessions:
+                return call.store._canon("self")
     if value == "self":
         if not call.caller.self_name:
             raise CmdError("invalid", f"{path or 'session'}: 'self' only means something inside a grovy session")

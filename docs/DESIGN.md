@@ -1629,7 +1629,14 @@ apart while both exist.
   session's own, given at `grovy new --allow/--ask/--deny/--strict` (before or after NAME PATH, up to the first `--`
   as typed, read from the raw command line since argparse drops a `--` right after PATH; everything after `--` is
   claude's, so a claude option whose value is "--deny" belongs there) and kept in sessions.json for its resumes. Any source with `"defaults": false` (`--strict`) drops the
-  allow-all, so what no rule matches is denied. Per resource deny > ask > allow > unmatched (deny); a call naming
+  allow-all, so what no rule matches is denied. **A session's own grants only narrow** (`grants.Narrow`, since the
+  phase 7c review): they decide among themselves (unmatched: allow, or deny with `"defaults": false`) and count only
+  where stricter than grants.json and the defaults, so a session's own `allow` never re-allows what a strict
+  grants.json leaves out. They may be a list of such layers (a session started by another carries its starter's
+  own too: `grants.layers`). The built-in defaults also **ask** before `prompt.send`, `prompt.side.send`,
+  `prompt.cancel`, `session.cancel` and `session.restart` aimed at another session than the caller's (a condition,
+  `grants.OTHER_SESSION`; `local` callers are outside every session, so they ask too); a grants.json `allow` can't
+  loosen that (ask beats allow), only `"defaults": false` with its own rules. Per resource deny > ask > allow > unmatched (deny); a call naming
   several: any deny denies, any ask asks once listing them all; a call naming none is matched by rules without a
   resource only. grants.json binds every caller but the user, your terminal's `local` included. A grants.json that
   can't be read, or holds a bad rule, denies every call but the user's, saying why
@@ -1900,27 +1907,37 @@ Store method (or helper) its route calls; the routes stay. **Yours alone** (`use
 
 | command | what | who |
 |---|---|---|
-| `prompt.send {session, text, force?}` | type a message (queued until a hook says idle) | anyone the grants allow; `force` ("type anyway", typed although the state is uncertain) yours alone: refused for anyone else in the command itself (`prompt.force` is in `grants.NEVER`), and the consent is gone once the call returns (`enqueue` resets it) |
-| `prompt.cancel {prompt}`, `prompt.side.send {session, question}` | take back a queued message; a side question (/btw) | anyone |
-| `session.new {name, path, ask, resume, fork, model, args, grants}` | start a session | anyone; from the phone only a folder Claude trusts (it can't answer the trust question), from anyone else any folder (`Store.create(any_folder=)`), with claude's own `args` and the new session's own `grants` |
-| `session.restart {session, force?}` | ⋯ → Update session; `conflict` "not now: ..." while something would be cut off | anyone (like stop + resume); the page asks again before sending `force` |
+| `prompt.send {session, text, force?}` | type a message (queued until a hook says idle); one a session sends carries `from` ("session t1"), shown on the phone with it while queued | anyone the grants allow (another session's: asks first by default); `force` ("type anyway") yours alone: `user_only_args` refuses it for anyone else before any grant or ask (`prompt.force` is in `grants.NEVER`), and the consent is gone once the call returns (`enqueue` resets it) |
+| `prompt.cancel {prompt}`, `prompt.side.send {session, question}` | take back a queued message (`grovy:prompt`, which names its session too: `DomainType.also`); a side question (/btw) | anyone; another session's asks first by default |
+| `session.new {name, path, ask, resume, fork, model, args, grants}` | start a session | anyone; from the phone only a folder Claude trusts (it can't answer the trust question). Anyone else never hands on more than it has: a folder Claude trusts or inside its own (a session's as grovy knows it; a rule's creator's; a local caller's cwd); of claude's `args` only `--model` and `--effort` (`CLAUDE_ARGS_OK`; a permission mode, `--settings`, `--add-dir`, `--resume`, ... are the phone's); no `resume`/`fork`; `grants` only ask/deny (allow only with `"defaults": false`), and the new session carries its starter's own grants and a reused name's as layers. The name of a stopped session is reused as `grovy new` always did (`Store.create(reuse=)`; the phone's still refuses it) |
+| `session.restart {session, force?}` | ⋯ → Update session; `conflict` "not now: ..." while something would be cut off | anyone (another session's asks first by default); `force` is your second tap on the phone only (`user_only_args`) |
 | `session.cancel {session}` | Interrupt (Esc): `cancel` is the approved verb nearest "interrupt" (what is cancelled is the current turn; the session runs on) | anyone |
 | `session.resume {session, fresh?}` | gains `fresh` (a new conversation, `grovy resume --fresh`) | anyone |
 | `session.history.get`, `permission.list` (read) | older events / search; waiting requests | the full view (you, the session itself), as `session.get`: another caller is refused the history and sees no permission of another session's |
 | `permission.answer {permission, decision, answers?}` | answer a permission or question | yours alone (and `grants.NEVER`) |
 | `model.get/set`, `theme.get/set`, `extension.list/set` | ⚙ settings | reads anyone; sets yours alone (an extension may be what shows you an ask) |
 | `project.list`, `project.conversation.list`, `project.new/start/remove` | trusted folders; past conversations; New project | the list anyone; the rest yours alone (`start` answers the trust question; `new` gives the token the others need) |
-| `issue.get`, `issue.new/finish/set/remove` | an issue's status; New issue, Finish (fast-forward your branch to the commit you reviewed), rebase (`issue.set {rebase: true}`: no approved verb fits), Discard | status anyone; the rest yours alone (git runs in grovyd with the repository's hooks, outside Claude Code's prompts) |
+| `issue.get`, `issue.new/finish/set/remove` | an issue's status; New issue, Finish (fast-forward your branch to the commit you reviewed), rebase (`issue.set {rebase: true}`: no approved verb fits), Discard | status you and the issue's own session; the rest yours alone (git runs in grovyd with the repository's hooks, outside Claude Code's prompts) |
 | `grovy.report.new`, `grovy.restart`, `grovy.update.get {check?}`, `login.get` | Report; Restart grovy (`store.restart_daemon`, set by `serve`); update status (`check`: ask GitHub now, the phone's only); the login token (`store.login_token`) | yours alone, but `grovy.update.get` without `check` |
 
 **The older CLI verbs** (`cli._command`): `grovy kill/resume/rename/forget/new` send `session.stop/resume/rename/remove/
 new` over the socket (the session's own inside a session), so grants and who is calling apply as for `grovy session
 stop`. They act directly (tmux, sessions.json, as before) only when nothing listens on grovyd's socket
-(`FileNotFoundError`/`ConnectionRefusedError`), or when grovyd is older than the command (`not_found` "no command", or
-an answer from before commands); a refusal, a timeout or any other error is said and nothing is done. Their output is
+(`FileNotFoundError`/`ConnectionRefusedError`) **and** no grovyd runs (`$STATE/grovyd.pid`, written by `serve` and
+removed when it stops, names no live `serve` process: found through the state folder itself, so another spelling of
+its path, which moves a long path's socket, can't pass for "down"), or when grovyd is older than the command
+(`not_found` "no command", or an answer from before commands; a grovyd from before the pidfile can't be told apart
+from none). A refusal, a timeout, a connection closed without an answer (it may have run: never twice) or any other
+error is said and nothing is done, but for `grovy kill`, which passes a grovyd that gives no answer in 30 s by and
+kills directly, with a note (a way out of a wedged daemon). `grovy new/resume` through grovyd start Claude with
+grovyd's environment, so they first compare which `claude` (GROVY_CLAUDE, PATH), GROVY_WIDGETS and GROVY_HOME with
+grovyd's (`status` → `start_env`) and refuse, saying which, when they differ. Their output is
 as before (`killed NAME`, `resumed ...`, `renamed A -> B`, `forget` silent off a terminal, `started NAME ...`);
 `grovy ls` is unchanged (it reads `status`, plain columns byte for byte). `grovy new` sends the folder made absolute
-where it ran; `grovy forget` now refuses an issue's session, as the phone does.
+where it ran; `grovy forget` now refuses an issue's session, as the phone does. With grovyd up, `grovy new` from a
+terminal gives claude only `--model`/`--effort` (other flags: start it from the phone, or with grovyd stopped).
+
+A session named `self`: from the phone (no session of its own) `self` names it literally when it exists.
 
 **Interactive forms** (phase 4's `grovy.interactive`), so the palette's entry opens where the values are: `git.push`
 and `git.pull` open the Git sheet (its Push / Pull buttons ask, then send the head and target it shows),

@@ -31,7 +31,9 @@ class Prompts:
     """The prompt queue: typing into idle sessions, steering busy ones, interrupting: part of Store."""
 
     # ------------------------------------------------------------ prompts
-    def enqueue(self, name, text, force=False):
+    def enqueue(self, name, text, force=False, sender=None):
+        """Queue `text` for session `name`. `sender`: who sent it when it isn't you (prompt.send from a session:
+        "session t1"), shown with it on the phone."""
         if not isinstance(text, str) or not text.strip():
             return 400, "empty prompt"
         if len(text) > MAX_PROMPT:
@@ -52,6 +54,8 @@ class Prompts:
                                  f"/clear, /compact and /goal). Use the terminal: grovy attach {name}.")
             p = {"id": uuid.uuid4().hex, "session": name, "text": text, "status": "queued", "force": force is True,
                  "command": command, "created": core.now(), "updated": core.now(), "error": None}
+            if sender:
+                p["from"] = str(sender)[:200]
             self.prompts.append(p)
             self._save_prompts()
         self.publish(name)

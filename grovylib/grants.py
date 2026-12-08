@@ -37,7 +37,14 @@ import re
 from . import core
 
 KINDS = ("allow", "ask", "deny")
-DEFAULTS = {"allow": ["*"]}   # defaults are permissive: grovy protects the user's decisions, not a fence around Claude
+# What acts on another session's conversation (types into it, asks it, interrupts or restarts it, takes back a message
+# queued for it) asks you first by default: allowed only on the caller's own session (`self`). A caller outside any
+# session (`local`) is "another" too. grants.json can't loosen this but by dropping the defaults ("defaults": false).
+OTHER_SESSION = ("c => c.caller.session == null || "
+                 "c.resources.any(r => r.type == \"grovy:session\" && r.value != c.caller.session)")
+CROSS_SESSION = ("prompt.send", "prompt.side.send", "prompt.cancel", "session.cancel", "session.restart")
+DEFAULTS = {"allow": ["*"],   # defaults are permissive: grovy protects the user's decisions, not a fence around Claude
+            "ask": [{"rule": n, "when": OTHER_SESSION} for n in CROSS_SESSION]}
 # Never granted to a caller other than the user, whatever a grants file says (besides commands marked user_only).
 # Reserved for what later phases add: answering permissions, forcing a prompt, enabling plugins, editing grants and
 # the login link. Answering an ask is ask.answer, which is user_only.
@@ -155,6 +162,25 @@ def parse(obj, where):
     return out, d
 
 
+_defaults = []
+
+
+def defaults():
+    """The built-in defaults, parsed once (their conditions are compiled)."""
+    if not _defaults:
+        _defaults.append(parse(DEFAULTS, "defaults")[0])
+    return _defaults[0]
+
+
+class Narrow:
+    """A session's own grants (given when it was started): they only ever narrow what the other sources allow. Its
+    rules decide among themselves (deny > ask > allow); what none matches is allowed, or with "defaults": false
+    denied; the result counts only where it is stricter than the others'."""
+
+    def __init__(self, rules, defaults_):
+        self.rules, self.defaults = rules, defaults_
+
+
 def path():
     return os.path.join(core.config_dir(), "grants.json")
 
@@ -245,13 +271,23 @@ def sources(caller, own=None, names=()):
                 rules, d = f["sessions"][n]
                 sets.append(rules)
                 keep = keep and d
-    if own is not None:
-        rules, d = parse(own, f"the grants of session {caller.session}")
-        sets.append(rules)
-        keep = keep and d
     if keep:
-        sets.insert(0, parse(DEFAULTS, "defaults")[0])
+        sets.insert(0, defaults())
+    # last, and only narrowing: never re-allows what the sources above deny or ask about. A list is several layers,
+    # each narrowing (a session started by another carries its starter's own grants too: never more than it had)
+    for i, layer in enumerate(own if isinstance(own, list) else [] if own is None else [own]):
+        rules, d = parse(layer, f"the grants of session {caller.session}" + (f" [{i}]" if isinstance(own, list) else ""))
+        sets.append(Narrow(rules, d))
     return sets
+
+
+def layers(*gs):
+    """Own grants (each None, a dict, or a list of them) as one value for sessions.json: None, a dict, or a list of
+    layers that each narrow (grants.sources)."""
+    out = []
+    for g in gs:
+        out += [x for x in (g if isinstance(g, list) else [g]) if x]
+    return None if not out else out[0] if len(out) == 1 else out
 
 
 def condition_input(caller, name, resources, args=None, value_names=None, now=None):
@@ -269,21 +305,30 @@ def condition_input(caller, name, resources, args=None, value_names=None, now=No
 def decide_one(sets, name, value_names, caller, ctx=None):
     """One resource (or none: value_names None): "deny" | "ask" | "allow", and the rule that decided it. `ctx`:
     the condition input without its `resource` (condition_input), for rules that carry a `when`."""
-    for kind in ("deny", "ask", "allow"):
-        for rules in sets:
-            for r in rules[kind]:
-                if r.matches(name, value_names, caller) and (
-                        r.when is None or r.applies(kind, dict(ctx or {}, resource=value_names[0] if value_names
-                                                               else None))):
-                    return kind, r.text
-    return "deny", None
+    def first(rule_sets):
+        for kind in ("deny", "ask", "allow"):
+            for rules in rule_sets:
+                for r in rules[kind]:
+                    if r.matches(name, value_names, caller) and (
+                            r.when is None or r.applies(kind, dict(ctx or {}, resource=value_names[0] if value_names
+                                                                   else None))):
+                        return kind, r.text
+        return None
+    rank = {"allow": 0, "ask": 1, "deny": 2}
+    got = first([x for x in sets if not isinstance(x, Narrow)]) or ("deny", None)
+    for n in (x for x in sets if isinstance(x, Narrow)):
+        mine = first([n.rules]) or ("allow" if n.defaults else "deny", None)
+        if rank[mine[0]] > rank[got[0]]:
+            got = mine
+    return got
 
 
 def decide(sets, name, resources, caller, args=None):
     """resources: [(type, [names it may be matched by])]. Returns (decision, why). `args`: the call's arguments, for
     conditions (None: not known)."""
     ctx = condition_input(caller, name, resources, args) if any(
-        r.when is not None for rules in sets for k in KINDS for r in rules[k]) else None
+        r.when is not None for x in sets for rules in [x.rules if isinstance(x, Narrow) else x]
+        for k in KINDS for r in rules[k]) else None
     if not resources:
         d, rule = decide_one(sets, name, None, caller, ctx)
         return d, (f"rule {rule}" if rule else "no rule allows it")
