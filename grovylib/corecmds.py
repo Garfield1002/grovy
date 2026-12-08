@@ -111,7 +111,10 @@ def _resolve_stream(value, call, path):
 
 
 def _resolve_path(value, call, path):
-    """A file path, canonical (realpath) before any grant sees it; relative to where a CLI call ran."""
+    """A file path, canonical (~ expanded, realpath) before any grant or ask sees it; relative to where a CLI call
+    ran. Everything that decides on a path sees this one value, and the command acts on it."""
+    if value.startswith("~"):
+        value = os.path.expanduser(value)
     if not os.path.isabs(value):
         if not call.caller.cwd or not os.path.isabs(call.caller.cwd):
             raise CmdError("invalid", f"{path or 'path'}: an absolute path")

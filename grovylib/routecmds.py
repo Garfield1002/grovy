@@ -123,18 +123,14 @@ def _starter_folder(call):
 
 def session_new(call):
     a, st, you = call.args, call.store, call.caller.is_user
-    path = a["path"] if you else os.path.expanduser(a["path"])
-    if not os.path.isabs(path):   # (a CLI call: relative to where it ran)
-        if not call.caller.cwd or not os.path.isabs(call.caller.cwd):
-            raise CmdError("invalid", "path: an absolute path")
-        path = os.path.join(call.caller.cwd, path)
-    trusted = path in st.lifecycle.trusted_projects()
+    # canonical already (grovy:path: ~, relative to where a CLI call ran, .., symlinks): what grants and an ask saw
+    path = a["path"]
+    trusted = path in st.lifecycle.trusted_projects()   # (realpaths)
     if not trusted and you:
         # the phone can't answer Claude's trust question (and the New session sheet only lists trusted folders)
         raise CmdError("invalid", "pick one of the listed folders (a folder Claude already trusts)")
     if not trusted:
-        path = os.path.realpath(os.path.expanduser(path))
-        trusted = path in st.lifecycle.trusted_projects() or projects.folder_trusted(path)
+        trusted = projects.folder_trusted(path)
     from . import grants
     g = a.get("grants")
     if g is not None:
@@ -375,7 +371,8 @@ def define(reg):
                    "read-only Claude, shown on the phone; the conversation itself doesn't see it.")
     reg.define("session.new", session_new, _obj({
                    "name": TEXT(32, "letters, digits, - and _"),
-                   "path": TEXT(4096, "the folder (from the phone: one Claude already trusts)"),
+                   "path": {"$ref": "grovy:path", "description": "the folder (from the phone: one Claude already "
+                            "trusts; from a terminal, relative to where it runs)"},
                    "ask": {"type": "boolean", "default": False, "description": "start in Claude's default permission "
                            "mode (asks before edits) instead of your settings' own"},
                    "resume": TEXT(64, "a past conversation's id in that folder (project.conversation.list)"),

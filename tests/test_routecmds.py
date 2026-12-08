@@ -721,3 +721,63 @@ class TestCliSecondReview(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cli.main(["kill", "t1"])
         k.assert_not_called()
+
+
+class TestSessionNewPath(RouteCmdCase):
+    """Review: session.new's path is canonical (~, relative to the CLI's folder, .., symlinks) before grants, a
+    condition or an ask see it, and the session starts in exactly the folder that was decided on."""
+
+    def setUp(self):
+        super().setUp()
+        self.secret = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        os.makedirs(os.path.join(self.secret, "x"))
+        self.other = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        os.symlink(os.path.join(self.secret, "x"), os.path.join(self.other, "link"))
+        p = mock.patch.object(projects, "folder_trusted", lambda p: True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def ways(self):
+        s, o = self.secret, self.other
+        return [(registry.Caller("local", cwd="/"), s + "/x"),
+                (registry.Caller("local", cwd=s), "x"),                                 # relative to the CLI's folder
+                (registry.Caller("local", cwd=o), "../" + os.path.basename(s) + "/x"),   # ..
+                (registry.Caller("local", cwd=o), "link"),                              # a symlink
+                (registry.Caller("local", cwd="/"), o + "/../" + os.path.basename(s) + "/./x")]
+
+    def test_a_condition_on_the_path_sees_the_canonical_one(self):
+        write_grants({"deny": [{"rule": "session.new", "when": f"starts_with(_.args.path, \"{self.secret}\")"}]})
+        for i, (c, path) in enumerate(self.ways()):
+            self.assertEqual(self.err("session.new", {"name": f"z{i}", "path": path}, c).code, "denied", path)
+        self.assertEqual(self.life.started, [])
+
+    def test_a_rule_can_name_the_folder(self):
+        write_grants({"deny": [f"session.new({self.secret}/**)"]})
+        for i, (c, path) in enumerate(self.ways()):
+            self.assertEqual(self.err("session.new", {"name": f"z{i}", "path": path}, c).code, "denied", path)
+        self.call("session.new", {"name": "fine", "path": self.other}, registry.Caller("local", cwd="/"))
+        self.assertEqual(self.life.started[-1][:2], ("fine", self.other))
+
+    def test_home_is_expanded_before_grants(self):
+        write_grants({"deny": [{"rule": "session.new", "when": f"starts_with(_.args.path, \"{self.secret}\")"}]})
+        with mock.patch.dict(os.environ, {"HOME": self.secret}):
+            e = self.err("session.new", {"name": "h", "path": "~/x"}, registry.Caller("local", cwd="/"))
+        self.assertEqual(e.code, "denied")
+
+    def test_the_ask_shows_where_it_runs(self):
+        write_grants({"ask": ["session.new"]})
+        out = {}
+        c = registry.Caller("local", cwd=self.secret, wait=5)
+        t = threading.Thread(target=lambda: out.update(r=self.call("session.new", {"name": "zz", "path": "x"}, c)),
+                             daemon=True)
+        t.start()
+        for _ in range(500):
+            if self.store.asks():
+                break
+            time.sleep(0.01)
+        a = self.store.asks()[0]
+        self.assertEqual(a["args"]["path"], self.secret + "/x")
+        self.store.ask_answer(a["id"], "allow")
+        t.join(5)
+        self.assertEqual(out["r"]["path"], self.secret + "/x")
+        self.assertEqual(self.life.started[-1][:2], ("zz", self.secret + "/x"))
