@@ -197,6 +197,28 @@ Tab completes commands, options, session names and paths. It runs as your termin
 decide stays on the phone (it says "waiting on your phone" when a call needs your OK there). `grovy twig -` reads
 the lines from a file or a pipe instead (`--json`: one JSON line per result).
 
+### Copying files
+
+`grovy transfer new FROM TO` copies a file or a folder (on another machine: `--machine pc`, both paths there). It
+answers at once; the copy goes on even if you close the terminal or the phone:
+
+```sh
+grovy transfer new ~/data ~/backup/data              # --on_conflict skip / replace (default: fail, writing nothing)
+grovy transfer list                                  # yours: state, bytes copied
+grovy watch transfer get ID                          # follow it: total stays "unknown" until the files are counted
+grovy promise get RESULT --wait 600                  # wait for the end (RESULT: the "result" it gave)
+grovy transfer cancel ID                             # what's copied stays; the file being written is removed
+```
+
+Each file appears whole or not at all, and a file that changes while it's copied fails rather than being half one
+version. If grovy restarts in the middle, the transfer shows `interrupted` and isn't started again: run it again with
+`--on_conflict skip`. A rule can tell you when one finishes:
+
+```sh
+grovy rule new --watch '{"cmd": "transfer.get", "args": {"transfer": "ID"}, "map": "_.state"}' \
+  --fn 's => s == "done" ? [{cmd: "notification.new", args: {text: "copy done"}}] : []'
+```
+
 An app that only speaks MCP can use the same commands as tools: `claude mcp add grovy -- grovy mcp` (off unless you
 add it; grovy's own sessions don't need it).
 

@@ -20,6 +20,7 @@ SESSION = {"$ref": "grovy:session"}
 PEER_OK = {"session.set"}
 PAGE = {"$ref": "grovy:page"}
 STREAM = {"$ref": "grovy:stream"}
+PROMISE = {"$ref": "grovy:promise"}
 VERSION = {"type": "string", "maxLength": 40,
            "description": "only if it hasn't changed since this version (the `at` a read returned): else conflict"}
 
@@ -111,6 +112,15 @@ def _resolve_stream(value, call, path):
     with call.store.objects.cond:
         if value not in call.store.objects.streams:
             raise CmdError("not_found", f"no stream {value} (it may have expired or been removed)")
+    return value
+
+
+def _resolve_promise(value, call, path):
+    if not core.ID_RE.fullmatch(value):
+        raise CmdError("invalid", f"{path or 'promise'}: a promise's id (32 hex digits)")
+    with call.store.objects.cond:
+        if value not in call.store.objects.promises:
+            raise CmdError("not_found", f"no promise {value} (it may have expired or been removed)")
     return value
 
 
@@ -315,6 +325,10 @@ def stream_get(call):
     return got
 
 
+def promise_get(call):
+    return call.store.objects.promise_get(call.args["promise"], call.args.get("wait", 0))
+
+
 def stream_send(call):
     a = call.args
     return call.store.objects.stream_send(a["writer"], _bytes(a), a.get("at"))
@@ -459,6 +473,8 @@ def build(reg):
              grant_names=_page_grant_names, version_key="page:{}")
     reg.type("grovy:stream", {"type": "string", "maxLength": 32}, _resolve_stream,
              doc="a stream's id (the $stream of a handle)")
+    reg.type("grovy:promise", {"type": "string", "maxLength": 32}, _resolve_promise,
+             doc="a promise's id (the $promise of a handle)")
     reg.type("grovy:path", {"type": "string", "maxLength": 4096}, _resolve_path,
              doc="a file's path: absolute (from the phone), or relative to where a CLI call runs; made canonical")
     one = lambda extra=None, req=("session",): {  # noqa: E731
@@ -532,6 +548,13 @@ def build(reg):
                read=True, depends=["stream:{stream}"], caller_independent=True,
                doc="Read a stream from an offset: data (base64), next (the offset to read from next), its state "
                    "(open, closed, failed) and size. Before what it still keeps: gone, with the earliest offset.")
+    reg.define("promise.get", promise_get, {"type": "object", "required": ["promise"], "properties": {
+                   "promise": PROMISE,
+                   "wait": {"type": "number", "minimum": 0, "maximum": 3600, "default": 0,
+                            "description": "seconds to wait for it to settle (still pending after: pending)"}}},
+               read=True, depends=["promise:{promise}"], caller_independent=True, positional=["promise"],
+               doc="A promise's state: pending, resolved (with its value) or rejected (with its error). With wait, "
+                   "once it settles (or the wait is over).")
     reg.define("stream.send", stream_send, {"type": "object", "required": ["writer"], "properties": {
                    "writer": writer, "data": data, "text": text,
                    "at": {"type": "integer", "minimum": 0,
