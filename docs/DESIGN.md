@@ -3195,7 +3195,11 @@ relay stream as it comes. Folders are `files.new {dir, if_absent: false}` (one a
   destination folder `not_found`.
 * Each file is all there or not there (`files.new` writes aside, then renames). A source read failing, or Ctrl-C,
   fails the relay stream, so `files.new` writes nothing; the files already placed stay (as a cancelled transfer).
-  Both streams are removed after each file (else they expire in an hour). Partial failure is `failed` with the
+  Both streams are removed after each file however it ends (a try/finally from the moment each exists; a call
+  that makes one, or transfer.new, is finished even if Ctrl-C comes meanwhile, `xcopy._shield`, so nothing is made
+  that nobody knows of). The report's `state` is always where it ended: `done`, `failed` (any error, a lost socket
+  included), `stopped` (Ctrl-C), or the transfer's own. A name that isn't UTF-8 (files.list shows it escaped, with
+  `raw_path`) can't be named in a command: it fails alone, saying so. Partial failure is `failed` with the
   report as `data` (`files {done, failed, skipped, total}`, `bytes`, `total`, `failures` [{path, error}]); the REPL
   keeps it as `$N`.
 * Content only: no links or special files (each reported as failed, never dropped), the mode is what the
@@ -3205,8 +3209,9 @@ relay stream as it comes. Folders are `files.new {dir, if_absent: false}` (one a
   through the caller's machine, pc→pc2 through the hub). The daemon-side form waits for the routing decision
   (`docs/routing-proposal.md`).
 * One machine on both ends is `transfer.new` there (a real job), followed with a watch of `transfer.get` until it
-  ends; Ctrl-C stops following, not the transfer (the REPL says how to cancel it). A fail-mode transfer that found
-  conflicts is reported as `conflict`.
+  ends; Ctrl-C stops following, not the transfer (the REPL says how to cancel it); Ctrl-C while transfer.new is
+  answered waits for its id, so the report always names the transfer that goes on. A fail-mode transfer that found
+  conflicts is reported as `conflict` (its own error code now says so).
 
 ## Other machines (peers)
 
