@@ -37,6 +37,19 @@ def registry():
     return reg if isinstance(reg, dict) else {}
 
 
+STARTING_STALE = 120   # seconds after which a `starting` mark with no tmux session behind it is a dead start's
+
+
+def clear_starting(names, live):
+    """Drop the `starting` mark of these sessions where it is still stale (Lifecycle reconcile)."""
+    with registry_locked() as reg:
+        for n in names:
+            e = reg.get(n)
+            if isinstance(e, dict) and n not in live and isinstance(e.get("starting"), (int, float)) \
+                    and time.time() - e["starting"] > STARTING_STALE:
+                e.pop("starting", None)
+
+
 def _new_session(name, cwd, argv):
     # Multiple trailing args => tmux execs them directly, no shell, so paths/names are never interpolated.
     return tmuxctl.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxctl.tmux_name(name), "-c", cwd,
@@ -108,10 +121,15 @@ def start_session(name, cwd, extra_args=(), grants=None, starter=None):
             i = args.index("--resume")
             del args[i:i + 2]
         args = [a for a in args if a != "--fork-session"]
-        reg[name] = {"name": name, "cwd": cwd, "created": prev.get("created", time.time()),
-                     "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
-                     "config": claude.session_fingerprint(name),
-                     "args": args if args or "args" not in prev else prev["args"]}
+        # every field this doesn't rewrite stays (aliases: a renamed session's grants.json sections under its old
+        # names keep applying after a restart)
+        e = {k: v for k, v in prev.items() if k not in ("starting", "grants", "starter")} if isinstance(prev, dict) \
+            else {}
+        e.update({"name": name, "cwd": cwd, "created": prev.get("created", time.time()),
+                  "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
+                  "config": claude.session_fingerprint(name),
+                  "args": args if args or "args" not in prev else prev["args"]})
+        reg[name] = e
         g = grants if grants is not None else prev.get("grants")
         if g:
             reg[name]["grants"] = g

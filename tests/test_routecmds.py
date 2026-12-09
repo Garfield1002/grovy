@@ -513,7 +513,7 @@ class TestReviewFixes(RouteCmdCase):
         with mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a", "grants": mine}, "b": {"cwd": "/b"}}):
             self.call("session.new", {"name": "kid", "path": "/t", "grants": {"deny": ["page.*"]}}, S("a"))
             self.call("session.new", {"name": "kid2", "path": "/t"}, S("a"))
-        self.assertEqual(self.life.started[0][3], [mine, {"deny": ["page.*"]}])
+        self.assertEqual(self.life.started[0][3], [mine, {"deny": ["page.*"], "by_session": "a"}])
         self.assertEqual(self.life.started[1][3], mine)
 
     def test_own_grants_only_narrow(self):
@@ -664,6 +664,20 @@ class TestStarterActsWithoutAsking(RouteCmdCase):
         self.call("session.new", {"name": "kid2", "path": self.folder}, S("a"))   # a surely isn't now
         self.assertIs(sessions.registry()["kid2"]["starter"]["contained"], False)
         self.assertIsNone(registry.contained(S("kid2")))
+
+    def test_a_stale_starting_mark_is_cleared_at_reconcile(self):
+        """Review round 3: a start that died between marking the entry and rewriting it left it refused for ever."""
+        old = time.time() - sessions.STARTING_STALE - 5
+        self.write({"a": {"name": "a", "cwd": "/a", "created": 100, "starting": old},
+                    "b": {"name": "b", "cwd": "/b", "created": 200, "starting": old},
+                    "c": {"name": "c", "cwd": "/c", "created": 300, "starting": time.time()}})
+        self.live.pop("a", None)
+        self.live["b"] = "%2"   # b runs: its mark stays (its start may still be writing it)
+        self.store.reconcile()
+        reg = sessions.registry()
+        self.assertNotIn("starting", reg["a"])
+        self.assertIn("starting", reg["b"])
+        self.assertIn("starting", reg["c"])   # recent: a start in progress
 
     def test_a_session_being_restarted_is_contained_until_its_entry_is_written(self):
         """(exec review, round 2) its entry is rewritten after tmux starts it: until then it isn't read as what the

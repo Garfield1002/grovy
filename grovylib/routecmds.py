@@ -204,6 +204,10 @@ def session_new(call):
                 # even once it is gone
                 why = registry.contained(c)
                 starter = {"session": cname, "created": created, "contained": why or False}
+        if g is not None and c is not None and c.principal == "session":
+            # written by a session, not by you: narrows like any layer, never an explicit allow of a full-power
+            # command (grants.own_sets); a session's own `by_session` is overwritten, never trusted
+            g = dict(g, by_session=c.session)
         g = grants.layers(mine, section, prev, g)
         reuse = True
     unwrap(*st.create(a["name"], path, a.get("ask"), a.get("resume"), a.get("fork") is True, a.get("model"),

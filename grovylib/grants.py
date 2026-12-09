@@ -556,16 +556,21 @@ def explicit(rule_sets, name, resources, caller, args=None, by=None):
 
 
 def own_sets(own, names):
-    """The rules the user gave one session of its own: its grants.json sections (under its names) and the grants it
-    was started with (`own`, sessions.json), as [{kind: [Rule]}]; [] when it has none (it isn't narrowed). Raises
-    GrantsError."""
-    out = []
+    """(narrowed, user_sets): whether one session has rules of its own (grants.json sections under its names, grants
+    it was started with: `own`, sessions.json), and those of them the user gave, as [{kind: [Rule]}]. A layer a
+    session wrote when it started this one (`by_session`, routecmds.session_new) narrows it but is never the user's:
+    a narrowed session could otherwise start a child and allow it what it hasn't. Raises GrantsError."""
+    out, narrowed = [], False
     f = load_file()
     if f is not None:
         out += [f["sessions"][n][0] for n in dict.fromkeys(n for n in names if n) if n in f["sessions"]]
+    narrowed = bool(out)
     for i, layer in enumerate(own if isinstance(own, list) else [] if own is None else [own]):
-        out.append(parse(layer, f"the session's own grants [{i}]")[0])
-    return out
+        rules = parse(layer, f"the session's own grants [{i}]")[0]
+        narrowed = True
+        if not (isinstance(layer, dict) and "by_session" in layer):
+            out.append(rules)
+    return narrowed, out
 
 
 def file_sets(names):

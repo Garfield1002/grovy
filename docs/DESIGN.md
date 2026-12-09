@@ -2545,18 +2545,29 @@ they are, never a shell string (`["sh", "-c", ...]` for one); `argv[0]` is looke
   - **another machine's callers** (`peer:*`: a hub's `local`, plugins, rules, sessions) are refused, like
     `NOT_FORWARDED` and whatever this machine's `"peers"` section says (a program there could call `rule.new`,
     `session.new`, `prompt.send` as pc's `local`, read pc's `$STATE/token`, and env.py promises never to hand secrets
-    to another machine); the hub refuses before forwarding (peercmds.forward). You, forwarded by a hub, may.
+    to another machine); the hub refuses before forwarding (peercmds.forward) when it has the command itself (one
+    it doesn't load, `cmd` None there, is forwarded and the peer refuses it). You, forwarded by a hub, may.
   - **a session you narrowed** (grants of its own: a `grants.json` `"sessions"` section under any of its names, or
     grants it was started with, which a session started by a narrowed one inherits) is refused unless those own
     grants name it in an allow rule: `exec.new` or `exec.*`, not `*` or `*.new` (`grants.names_noun`/`explicit`).
-    Unreadable sessions.json: treated as narrowed (refused). An unnarrowed session keeps exec by default.
+    Only grants **you** gave count: a layer a session wrote for a child it started (session.new `grants`, tagged
+    `by_session` there, whatever the session sent) narrows the child but never allows it, so a narrowed session
+    can't hand a child what it hasn't, and a child an unnarrowed session narrowed has no exec (`grants.own_sets`).
+    Layers written before this tag existed count as yours. Unreadable sessions.json: treated as narrowed (refused).
+    An unnarrowed session keeps exec by default. A restart keeps the entry's other fields (`aliases` above all:
+    sessions.start_session), so a `grants.json` section under a renamed session's old name keeps applying.
   - **a rule a session made** gets `ask` (and since a rule never asks, a refusal saying it needs a grant) unless an
-    allow rule of grants.json (top level or that session's section) or of its own grants names exec.new. A rule of
-    yours or of `local` is unaffected.
+    allow rule of grants.json (top level or that session's section) names exec.new; a session's own grants never
+    do. A rule of yours or of `local` is unaffected.
+  - **Narrowing is policy, not containment.** It decides what grovy's commands do for a session; a narrowed session
+    still has Claude's own tools (Bash, unless Claude's permissions stop it) and whatever grovy commands its grants
+    leave (`files.*` can write `~/.bashrc`). Only a container keeps a session from your power.
 * **Contained.** Also refused (data `contained: true`), saying why, is a caller that may run inside a container
   (`registry.contained`, `Api.contained`): the program would run here, outside it. A session whose sessions.json
   entry names a `launcher` (branch `tup`), one not in sessions.json, one being (re)started (`starting`: its entry is
-  rewritten only after tmux runs it, so the old one is marked first and isn't read as what the new process runs in),
+  rewritten only after tmux runs it, so the old one is marked first and isn't read as what the new process runs in;
+  a mark a dead start left, older than `sessions.STARTING_STALE` with no tmux session of that name, is cleared by
+  the daemon's reconcile),
   one started by a contained session or by one grovy can't look up any more (`starter`, followed back; session.new
   records the starter's own answer in `starter.contained`, so it holds once the starter is gone), every session
   while grovyd's own environment has `GROVY_CLAUDE` (a wrapper grovy can't see into; a wrapper given to some
@@ -2586,7 +2597,8 @@ they are, never a shell string (`["sh", "-c", ...]` for one); `argv[0]` is looke
   dropped (`dropped`, `output_error`), and the stream ends failed saying how much went. `exec.remove` removes them.
   The history (`kept`: 100 records an owner): a new() past it drops the oldest finished records once it is sure to go
   ahead (never for a call then refused), and their streams, cell and promise aren't removed under a reader: their TTL
-  is cut to `jobs.EVICTED_TTL` (an hour, `objects.linger`), so they still count against the 500-streams cap until then.
+  is cut to `jobs.EVICTED_TTL` (an hour, `objects.linger`), and a lingering stream no longer counts against its
+  owner's share (500 streams, its disk bytes; `lingering` in its meta, kept across a restart), only the global caps.
 * **grovyd going.** Stopping on purpose (SIGTERM, Ctrl-C): serve()'s cleanup runs `Plugins.stop()`: every Api is
   closed (so no job records an ending: the next start says `interrupted`), then the plugins' `stop` handlers run
   (exec's: TERM to every group, KILL 1.5 s later; `STOP_TIMEOUT` 3 s for all). A crash, a kill, SIGHUP (`tmux
@@ -2595,8 +2607,9 @@ they are, never a shell string (`["sh", "-c", ...]` for one); `argv[0]` is looke
   kills that group (TERM, then KILL 1 s later) if it is still the one: same boot, and the process at that pid
   started at the recorded time or is gone while the group lives (a pid can't be reused while its group exists).
   `stopped_at_start` says how many. At load (inside setup()'s 10 s) it only sends SIGTERM; one thread started after
-  the Jobs helper loaded waits `LEFT_GRACE` once for all groups, then SIGKILLs and reaps what is left, so any number
-  of groups ignoring TERM never fails the plugin's setup. Left: a crash between the start and that write (milliseconds) orphans it.
+  the Jobs helper loaded waits `LEFT_GRACE` once for all groups, then SIGKILLs and reaps what is left (each group
+  checked again first: its leader's start time the recorded one, or gone while the group lives), so any number of
+  groups ignoring TERM never fails the plugin's setup. Left: a crash between the start and that write (milliseconds) orphans it.
 * **Another machine.** `--machine pc` / `@pc` runs it on pc like any command: pc's grants decide (its `"peers"`
   section for the hub's callers), handles come back proxied. Only you may (Full power): the hub's sessions, rules,
   plugins and `local` are refused, whatever pc's grants say.

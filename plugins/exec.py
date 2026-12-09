@@ -255,26 +255,28 @@ def setup(grovy):
         if not n:
             return
         signal_group(pgid, _signal.SIGTERM)
-        leftover.append((rec["id"], pgid, n))
+        leftover.append((rec["id"], pgid, n, pr.get("start")))
         rec["progress"] = dict(rec.get("progress") or {}, stopped_at_start=n)
 
     def sweep_leftovers(groups):
         """After setup, on a thread of its own: one shared grace for every group sent SIGTERM at load, then SIGKILL
         for what is left, and the processes of ours (an in-place restart keeps them) collected."""
         end = time.monotonic() + LEFT_GRACE
-        while time.monotonic() < end and any(group_alive(g) for _, g, _ in groups):
-            for _, g, _ in groups:
+        while time.monotonic() < end and any(group_alive(g) for _, g, _, _ in groups):
+            for _, g, _, _ in groups:
                 _reap(g)
             time.sleep(0.05)
-        for jid, g, n in groups:
-            killed = group_alive(g) and signal_group(g, _signal.SIGKILL)
+        for jid, g, n, started in groups:
+            now = start_of(g)   # still that group? (its leader gone: a pid isn't reused while its group lives)
+            same = (now is None or now == started) and bool(group_size(g))
+            killed = same and group_alive(g) and signal_group(g, _signal.SIGKILL)
             try:
                 grovy.log(f"exec {jid}: {n} process(es) of group {g} left running by the last grovyd: "
                           f"{'killed' if killed else 'stopped'}")
             except RuntimeError:
                 pass
         end = time.monotonic() + 1.0
-        while time.monotonic() < end and any(_reap(g) is False for _, g, _ in groups):
+        while time.monotonic() < end and any(_reap(g) is False for _, g, _, _ in groups):
             time.sleep(0.02)
 
     def _reap(pid):

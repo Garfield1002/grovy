@@ -723,6 +723,49 @@ class TestFullPower(ExecCase):
             self.assertEqual(self.call("exec.get", {"job": j["job"]}, U)["state"], "interrupted")
         until(lambda: all(group_pids(p) == [] for p in pids), 15)
 
+    def test_a_child_a_session_narrows_itself_gets_no_exec(self):
+        """Review round 3: the layer a session writes for a child it starts is never the user's explicit allow."""
+        reg = dict(REG2, narrow=dict(REG2["narrow"], cwd=self.d), b=dict(REG2["b"], cwd=self.d))
+        self.reg.stop()
+        self.reg = mock.patch.object(sessions, "registry", lambda: dict(reg))
+        self.reg.start()
+        sub = os.path.join(self.d, "sub")
+        os.mkdir(sub)
+        got = {}
+
+        def create(name, path, *a, **k):
+            got[name] = k
+            return 200, "started"
+        mine = {"defaults": False, "allow": ["*", "exec.new"]}
+        with mock.patch.object(self.store, "create", create):
+            self.call("session.new", {"name": "kid", "path": sub, "grants": mine}, S("narrow"))
+            self.call("session.new", {"name": "kid2", "path": sub, "grants": mine}, S("b"))
+        for k in ("kid", "kid2"):
+            reg[k] = {"cwd": sub, "created": 30 + len(k), "grants": got[k]["grants"], "starter": got[k]["starter"]}
+        e = self.err("exec.new", {"argv": ["true"], "cwd": self.d}, S("kid"))   # its parent can't: nor can it
+        self.assertEqual(e.code, "denied")
+        self.assertIn("grants of its own", e.message)
+        self.assertEqual(self.err("exec.new", {"argv": ["true"], "cwd": self.d}, S("kid2")).code, "denied")
+        # nor a rule of a child b narrowed itself (its layer never counts), and a session's rules only by grants.json
+        rule = registry.Caller.for_rule("r3", S("kid2"))
+        self.assertEqual(self.store.registry.decide(self.store, rule, "exec.new", [])[0], "deny")
+        reg["named2"] = dict(REG2["named"], created=40)
+        self.assertEqual(self.store.registry.decide(self.store, registry.Caller.for_rule("r4", S("named2")),
+                                                    "exec.new", [])[0], "ask")
+        # the grants you gave still count
+        self.assertEqual(self.run_it(["true"], S("named"))[2]["exit_code"], 0)
+
+    def test_lingering_output_doesnt_count_against_the_callers_streams(self):
+        """Review round 3: a history pushing out old jobs must not fill the caller's 500 streams for an hour."""
+        import gc
+        from grovylib import jobs as jobs_mod
+        js = [o for o in gc.get_objects() if isinstance(o, jobs_mod.Jobs) and o.api is self.host.apis["exec"]][0]
+        js.kept = 3
+        with mock.patch.object(objects, "STREAMS_PER_CALLER", 16):
+            for _ in range(12):
+                self.run_it(["true"], S("a"))
+        self.assertEqual(len(self.call("exec.list", {}, S("a"))), 3)
+
     def test_a_refused_new_doesnt_make_room(self):
         import gc
         from grovylib import jobs as jobs_mod
@@ -735,6 +778,29 @@ class TestFullPower(ExecCase):
         self.assertEqual([x["job"] for x in self.call("exec.list", {}, S("a"))],
                          [r["job"] for r in runs] + [j["job"]])
         self.call("exec.stop", {"job": j["job"], "force": True}, S("a"))
+
+
+class TestNarrowingSurvivesARestart(ExecCase):
+    def test_a_renamed_session_keeps_its_old_names_grants_across_a_restart(self):
+        """Review round 3: start_session rebuilt the entry without `aliases`: after a rename and a restart the
+        grants.json section under the old name stopped applying (exec, and everything else it narrowed)."""
+        from grovylib import tmuxctl
+        self.reg.stop()   # the real sessions.json
+        with sessions.registry_locked() as reg:
+            reg["a2"] = {"name": "a2", "cwd": self.d, "created": 5, "aliases": ["a"], "note": "kept"}
+        write_grants({"sessions": {"a": {"deny": ["env.*"]}}})
+
+        def fake(*a, **k):
+            return mock.Mock(stdout="%1\n", returncode=1 if a[0] == "has-session" else 0)
+        with mock.patch.object(tmuxctl, "tmux", fake), \
+                mock.patch.object(sessions.client, "notify_daemon", lambda *a: None):
+            sessions.start_session("a2", self.d, [])
+        e = sessions.registry()["a2"]
+        self.assertEqual((e["aliases"], e["note"]), (["a"], "kept"))
+        self.assertNotIn("starting", e)
+        dec = self.store.registry.decide
+        self.assertEqual(dec(self.store, S("a2"), "exec.new", [])[0], "deny")
+        self.assertEqual(dec(self.store, S("a2"), "env.list", [])[0], "deny")
 
 
 class TestRestOfTheLine(TestFrontends):

@@ -1,5 +1,6 @@
 """Start, resume, rename, restart, stop and forget sessions; reconcile with tmux."""
 import sys
+import time
 
 from . import claude, core, newproject, projects, sessions, states
 
@@ -388,10 +389,25 @@ class SessionLifecycle:
         for name in changed:
             self.publish(name)
         self._sync_socks(reg)
+        self._stale_starting(reg, live)
         if self.oom:
             self._oom_check(gone)
         for name in list(self.sessions):
             self.try_deliver(name)
+
+    @staticmethod
+    def _stale_starting(reg, live):
+        """A `starting` mark (sessions.start_session) left by a start that died between marking the entry and
+        rewriting it (a crash, a kill): once it is old and tmux runs nothing of that name, no process can be
+        mis-described by the old entry, so it goes (else the session is refused exec for ever)."""
+        try:
+            stale = [n for n, v in reg.items() if isinstance(v, dict) and n not in live
+                     and isinstance(v.get("starting"), (int, float))
+                     and time.time() - v["starting"] > sessions.STARTING_STALE]
+            if stale:
+                sessions.clear_starting(stale, live)
+        except Exception as e:   # never take reconcile down with it
+            print(f"grovyd: stale starting marks: {type(e).__name__}: {e}", file=sys.stderr)
 
     def _sync_socks(self, reg=None):
         """Open a socket for every registered session and each old name it still answers to; close the rest."""
