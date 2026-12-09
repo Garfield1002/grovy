@@ -840,6 +840,21 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
 8. **`touch` of a missing file** (noted): `files.set` never creates, so the REPL has no `touch` short name (it would
    fail where a shell's succeeds). `files new` creates.
 
+### From the round 2 review (fixed, branch `fix2-files`)
+9. **A forged `after` with `..`** reached a denied file outside the searched folder (`files.line.find`): only the
+   prefix was checked, the grants were asked of the non-canonical path, and the walk opened `..`. Cursors with an
+   empty, `.` or `..` component are now `invalid`; every folder on the way is asked; `max_depth` and `where` apply
+   to the resumed file.
+10. **chmod's symbolic modes** differed from GNU chmod (`=r` kept umask'd bits, `a-x+X` looked at the old mode, a
+    folder's setgid cleared by `0755`): now gnulib's algorithm, checked against `chmod` over 3,240 cases.
+11. **A regex search under a short deadline** gave back the same `next` forever: a page that began on the slow file
+    now skips it, said.
+12. **Literal search held ~3× the file** (list, join, text: 394 MB for 128 MB): now searched a block at a time.
+13. **head/tail could serve one file's range of another** (replaced between the count and the stream): `stream.new`
+    takes the counted file's `identity` and is `conflict` otherwise.
+14. **diff's counts missed lines starting `++`/`--`**; **hash/usage jobs never re-checked authority** (item 3's
+    "carrying the caller in a job" is what `jobs.new(context=call)` does: they now stop, `denied`, once revoked).
+
 ## Round 2: archives and the environment (branch `archive`)
 
 `archive.new/list/open` + `archive.job.*` (plugins/archive.py), `env.get`, `env.var.*`, `env.program.*`

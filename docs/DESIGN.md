@@ -3017,7 +3017,9 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   it keeps on disk. **From a path** (`stream.new {path}`,
   `grovy:path`: made absolute against the caller's cwd and canonical before any grant sees it): served from disk,
   not copied; device, inode, size and mtime are recorded and checked before and during every read, so it is the
-  original bytes or a `conflict` (a download that changes midway is cut short of its Content-Length). Recorded:
+  original bytes or a `conflict` (a download that changes midway is cut short of its Content-Length); with
+  `identity` ({dev, ino, size, mtime_ns, ctime_ns}, the stat the caller computed a range from) a different file
+  there already, or this one changed, is `conflict` at creation. Recorded:
   device, inode, size, mtime **and ctime** (mtime can be set back with `utime`, ctime can't); on creation and on
   every open, the path the system gives for the fd (Linux `/proc/self/fd/N`, macOS `F_GETPATH`) must be the resolved
   path itself, so a symlink swapped in after the grant saw the realpath is refused. Where the system can't name an
@@ -3547,14 +3549,23 @@ it, swapped for a symlink after the path was resolved is `conflict`, and nothing
   it binary (counted, not searched); over `max_size` it is skipped and said; a file's 4 KB cost what an entry does
   against `FIND_SCAN`. `open` is a Callable (`files.get {path}`) so a hit can be acted on, and `query` + `path` make
   it fit a grovy-wide search's provider shape (branch `search`). **Paging inside a file**: `next` is `LINE:PATH` when
-  a page fills inside a file (else the plain path cursor of `files.find`); the next page reaches that file again
-  from the root one component at a time with `O_NOFOLLOW`, on one device, outside grovy's own folders, with a
-  `grovy:path` grants check for anyone but you (a forged cursor can't leave the tree or follow a link), and goes on
-  after LINE. **Regex blowups**: a literal is searched here (`re.escape`, found in the whole text: linear). A regular
-  expression (Python's `re`, which backtracks and can't be interrupted: it holds the GIL) runs in a child process
-  (`python3 -I -S files.py --search`, one per call, fed each file over a pipe), killed past `FILE_TIME` (10 s) on one
-  file: that file is skipped and said; if the page's own time ran out first, the file is retried on the next page.
-  Each line is tried on its first `LINE_MAX` (65,536) characters (`long_lines` counts the others). What remains: a
+  a page fills inside a file (else the plain path cursor of `files.find`). A cursor (either command's) is refused
+  (`invalid`) unless it is the root, a `/`, then components none of which is empty, `.` or `..`: the path checked is
+  then the path opened (a `..` once reached a denied file outside the tree, its grants asked of the non-canonical
+  path). The next page reaches that file again from the root one component at a time with `O_NOFOLLOW`, on one
+  device, past no mount point, outside grovy's own folders, with a `grovy:path` grants check of every folder on the
+  way and the file for anyone but you, refuses a file deeper than `max_depth` and passes the rest of it to `where` (a
+  file it drops is skipped), and goes on after LINE. **Memory**: a literal (`re.escape`) is read a block (1 MB) at a
+  time and searched as it comes (`scan_literal`: an incremental UTF-8 decoder, only the undecided window and
+  `SHOW` characters of context kept, so a 256 MB file or a single 256 MB line costs a few MB, never ~3× the file).
+  A regular expression's file is read once into a buffer sized from its fstat (`read_all`: no list of blocks joined)
+  and written to the child in two pieces (never joined); the child holds it and its text. **Regex blowups**: a
+  regular expression (Python's `re`, which backtracks and can't be interrupted: it holds the GIL) runs in a child
+  process (`python3 -I -S files.py --search`, one per call, fed each file over a pipe), killed past `FILE_TIME`
+  (10 s) on one file: that file is skipped and said; if the page's own time ran out first, the file is retried on
+  the next page, unless that page began on it (its `after` named that file and line): then the call never has the
+  time (a short `--timeout`, a provider's budget) and the file is skipped, said, so `next` always moves on. Each
+  line is tried on its first `LINE_MAX` (65,536) characters (`long_lines` counts the others). What remains: a
   pattern can still spend up to 10 s of CPU per file, and every page costs a process start (~20 ms) for a regex.
 - **`files.hash.get {path, algorithm=sha256|sha1|sha512|md5|blake2b, expect?}`** → `{path, algorithm, digest, size,
   expected?, match?}`, answered in the call; **`files.hash.new`** (same arguments) is the same as a job (`grovy.jobs`
@@ -3565,24 +3576,34 @@ it, swapped for a symlink after the path was resolved is `conflict`, and nothing
   `HASH_SYNC` (1 GiB) and until 3 s before its deadline; past either it is `unavailable` with `data.steps` = the
   `files.hash.new` Callable (`run` it; the CLI's `--wait` then waits for the value). A file that changes while read
   (size, mtime, ctime) is `conflict`. `expect` (hex, any case, checked for the algorithm's length) gives `match`: a
-  value, not an error (rules and twig read it).
+  value, not an error (rules and twig read it). A job keeps its call in memory (`jobs.new(context=call)`) and
+  checks every `GRANT_EVERY` (1 s), and when it starts (it may have waited, queued), that the caller still may
+  (`grovy.authorized`; a usage, also `grovy:tree` on its path for anyone but you): revoking the grant fails it
+  (`denied`), as transfers and downloads do.
 - **`files.usage.get {path}`** (du -s, and each child's share) → `{path, type, bytes, disk, files, dirs, links,
   other, children: [{name, path, type, bytes, disk, entries}], skipped}`: `bytes` sums files' and links' sizes,
   `disk` allocated blocks (folders included, as du); a file with several names counts once. Walked by `Find` pages
   (`Usage.take` counts instead of listing) until 5 s before the deadline, then `unavailable` with the
-  `files.usage.new` step (a job). The job can't ask the grants on its way (its call is gone; jobs persist args only),
-  so `files.usage.new` asks about the whole tree (`grovy:tree`) up front for anyone but you and refuses otherwise;
-  the synchronous one checks folder by folder like `files.find`. Children: the 1,000 biggest (`children_more`).
+  `files.usage.new` step (a job). The job doesn't ask the grants folder by folder (too many asks for a job), so
+  `files.usage.new` asks about the whole tree (`grovy:tree`) up front for anyone but you and refuses otherwise, and
+  the job asks it again every second (see hash, above); the synchronous one checks folder by folder like `files.find`. Children: the 1,000 biggest (`children_more`).
 - **`files.diff.get {path, to, context=3}`** → `{same, binary, diff, added, removed, truncated}`: each file at most
   8 MB; same bytes → `same`; a NUL early in either → `binary` (no text); else `difflib.unified_diff` in a child
   process killed at the call's deadline (`unavailable`: difflib can be quadratic), output cut at 1 M characters (the
-  counts stay whole); a last line without a newline says so (`\ No newline at end of file`).
+  counts stay whole: every `+`/`-` line after the two header lines, so a changed line starting `++` or `--` counts);
+  a last line without a newline says so (`\ No newline at end of file`).
 - **`files.get` parts**: `head`/`tail` N lines or `offset`/`length` bytes make `content` that part only (`range`
   says where). `stream.new {path, offset?, length?}` (core) is the ranged path stream: its bytes are read from disk
   at `offset + from`, and, as for the whole file, the whole file must still be as it was (dev, inode, size, mtime,
   ctime), so `tail` of a log that grows meanwhile is `conflict` on read: get it again (a `tail -f` is deferred).
+  `head`/`tail` count lines in one opened file and pass its fstat as `stream.new`'s `identity` ({dev, ino, size,
+  mtime_ns, ctime_ns}): a file replaced (an editor's save, logrotate) or changed between the count and the stream is
+  `conflict`, never that range of another file.
 - **`files.set {path: grovy:entry, mode?, mtime?, atime?}`** (chmod, touch -m/-a): `mode` octal or chmod's symbolic
-  form (`+x` without who leaves the umask's bits, as chmod; `X`, `s`, `t`); a link has no mode (`invalid`), its times
+  form, read as GNU chmod (gnulib's `mode_adjust`; checked against `chmod` itself over 3,240 cases): without who,
+  `+x`/`=r` leave out the umask's bits (`=r` on 0666 is 0444, `=` is 0000); `X` looks at the mode the changes before
+  it left (`a-x+X` on a file is 0644); `g=u` copies; a folder keeps its set-user/group-ID bits unless the mode names
+  them (`s`, or 5 octal digits: `0755` keeps a folder's setgid, `00755` clears it); a link has no mode (`invalid`), its times
   are its own (`utime(follow_symlinks=False)`); chmod is `fchmodat(AT_SYMLINK_NOFOLLOW)`, else through a descriptor
   checked to be the lstat'ed file. `"now"` for a time. It never creates (touch of a missing file: `files new`).
 - **`files.new {path, link: TARGET}`** (ln -s): the target as written, never checked nor followed; `if_absent=false`

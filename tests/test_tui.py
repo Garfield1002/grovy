@@ -100,6 +100,9 @@ class TestTui(unittest.TestCase):
         self.assertNotIn("\x07", lines[0])
         self.assertEqual(w[0], len("evil?]52;c;x?"))
 
+    def test_line_and_paragraph_separators_never_split_a_cell(self):
+        self.assertEqual(tui.safe("a b c‮d‧e"), "a?b?c?d‧e")
+
     def test_table_lines_up_a_second_block(self):
         _, w = tui.table([["a", "idle", "/a"]], header=["NAME", "STATE", "PATH"], total=80)
         lines, _ = tui.table([["pc:b", "working", "/b"]], widths=w, total=80)

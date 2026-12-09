@@ -963,9 +963,10 @@ class Find:
         if after is not None:
             raw = path_of_cursor(after)
             top = self.root.rstrip("/") + "/"
-            if raw is None or not raw.startswith(top) or raw == top:
+            parts = raw[len(top):].split("/") if raw is not None and raw.startswith(top) else []
+            if not parts or any(x in ("", ".", "..") for x in parts) or "\0" in raw:   # (a .. would leave the tree)
                 raise grovy.Error("invalid", f"after: a path under {shown(self.root)} (the `next` of the page before)")
-            self.cursor = raw[len(top):].split("/")
+            self.cursor = parts
 
     def skip(self, path, why):
         if len(self.skipped) < REPORT_MAX:
@@ -1247,15 +1248,26 @@ def open_file(grovy, path, dir_fd=None, name=None, st=None):
 
 
 def read_all(fd, limit):
-    """At most limit + 1 bytes of open file fd, from its start (one more than limit: it is bigger)."""
-    out, n = [], 0
-    while n <= limit:
-        b = os.pread(fd, min(BLOCK, limit + 1 - n), n)
-        if not b:
+    """At most limit + 1 bytes of open file fd, from its start (one more than limit: it is bigger), as a bytearray
+    sized from the file's size and read into in place: a big file is held once, never as blocks joined."""
+    want = limit + 1
+    out = bytearray(min(want, os.fstat(fd).st_size + 1))
+    n = 0
+    while n < want:
+        if n == len(out):   # (it grew since)
+            out.extend(bytes(min(BLOCK, want - n)))
+        if hasattr(os, "preadv"):
+            with memoryview(out) as mv, mv[n:n + BLOCK] as part:
+                k = os.preadv(fd, [part], n)
+        else:
+            b = os.pread(fd, min(BLOCK, len(out) - n), n)
+            out[n:n + len(b)] = b
+            k = len(b)
+        if not k:
             break
-        out.append(b)
-        n += len(b)
-    return b"".join(out)
+        n += k
+    del out[n:]
+    return out
 
 
 def _child(mode, payload, timeout):
@@ -1296,30 +1308,11 @@ def _excerpt(text, ls, le, i):
     return ("…" if a > ls else "") + shown(text[a:b]) + ("…" if b < le else "")
 
 
-def scan(rx, data, start, want, per_line):
-    """Lines of `data` (bytes) after line `start` that compiled `rx` matches: ([(line, column, text)], at most want;
-    how many lines were longer than LINE_MAX). per_line: rx is tried on each line on its own (its first LINE_MAX
-    characters); else it is a literal (no newline in it), found in the whole text, lines counted between matches."""
+def scan(rx, data, start, want):
+    """Lines of `data` (bytes) after line `start` that compiled regular expression `rx` matches, each tried on its
+    own (its first LINE_MAX characters): ([(line, column, text)], at most want; how many lines were longer)."""
     text = data.decode("utf-8", "surrogateescape")
     out, longs = [], 0
-    if not per_line:
-        pos, line, at = 0, 1, 0
-        while len(out) < want:
-            m = rx.search(text, pos)
-            if m is None:
-                break
-            i = m.start()
-            line += text.count("\n", at, i)
-            at = i
-            ls = text.rfind("\n", 0, i) + 1
-            le = text.find("\n", i)
-            le = len(text) if le < 0 else le
-            if line > start:
-                out.append((line, i - ls + 1, _excerpt(text, ls, le, i)))
-            pos = le + 1
-            if pos > len(text):
-                break
-        return out, 0
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
@@ -1336,6 +1329,62 @@ def scan(rx, data, start, want, per_line):
     return out, longs
 
 
+def scan_literal(rx, plen, blocks, start, want):
+    """Lines after line `start` holding literal `rx` (compiled; plen characters, no newline) in the text of `blocks`
+    (bytes, in order): [(line, column, text)], at most want, the first match of a line only. The blocks are decoded
+    and searched as they come, and only a window of the text is kept (what is still undecided, and up to SHOW
+    characters before it for an excerpt): memory is a block's, whatever the file or its longest line holds."""
+    import codecs
+    dec = codecs.getincrementaldecoder("utf-8")("surrogateescape")
+    out, it = [], iter(blocks)
+    buf, pos = "", 0          # the window, and where in it the search goes on
+    line, col0 = 1, 0         # the line buf[0] is on, and the characters of that line before buf[0]
+    skipping = False          # dropping the rest of a line that had a match, as it comes
+    while len(out) < want:
+        b = next(it, None)
+        eof = b is None
+        buf += dec.decode(b"" if eof else b, final=eof)
+        if skipping:
+            nl = buf.find("\n")
+            if nl < 0:
+                buf = ""
+                if eof:
+                    break
+                continue
+            buf, pos, line, col0, skipping = buf[nl + 1:], 0, line + 1, 0, False
+        # A match that starts before limit is whole, with the context its excerpt shows: decided now.
+        limit = len(buf) if eof else len(buf) - plen - SHOW   # (and a \r its excerpt may drop)
+        at, line_at = 0, line
+        while len(out) < want and pos < limit:
+            m = rx.search(buf, pos)
+            if m is None or m.start() >= limit:
+                pos = max(pos, limit) if m is None else m.start()
+                break
+            i = m.start()
+            line_at += buf.count("\n", at, i)
+            at = i
+            ls = buf.rfind("\n", 0, i) + 1
+            le = buf.find("\n", i)
+            if line_at > start:
+                out.append((line_at, i - ls + 1 + (col0 if ls == 0 else 0),
+                            _excerpt(buf, ls, len(buf) if le < 0 else le, i)))
+            if le < 0:
+                skipping = True
+                break
+            pos = le + 1
+        if eof or len(out) >= want:
+            break
+        if skipping:
+            buf, pos, line = "", 0, line_at
+            continue
+        ls = buf.rfind("\n", 0, pos) + 1   # keep from pos's line start, or SHOW characters of a long line
+        cut = ls if pos - ls <= SHOW else pos - SHOW
+        col0 = cut - ls if ls > 0 else col0 + cut
+        line += buf.count("\n", 0, cut)
+        buf, pos = buf[cut:], pos - cut
+    return out
+
+
 def _search_worker():
     """The child that runs a regular expression (`files.py --search`): a header line {pattern, flags}, then files,
     each 24 bytes (start, want, length) and its bytes; one JSON line back for each."""
@@ -1349,7 +1398,7 @@ def _search_worker():
         if len(h) < 24:
             return
         start, want, n = struct.unpack("<QQQ", h)
-        got, longs = scan(rx, inp.read(n), start, want, True)
+        got, longs = scan(rx, inp.read(n), start, want)
         out.write(json.dumps({"m": got, "long": longs}).encode() + b"\n")
         out.flush()
 
@@ -1420,23 +1469,35 @@ class Search(Find):
     def resume(self):
         """The rest of the file the page before stopped in (after its line), reached from the root without following
         a link, as the walk would (grants, grovy's own folders, one file system). True if the page is full."""
-        g, (path, line) = self.grovy, self.partial
-        if not self.user:
-            d, why = g.authorize(self.call, [("grovy:path", path)])
-            if d != "allow" or g.protected(path):
+        g, (_, line) = self.grovy, self.partial
+        rel = self.cursor   # (checked by Find: the components below the root, none of them "", "." or "..")
+        if not rel:
+            raise g.Error("invalid", f"after: a file under {shown(self.root)} (the `next` of the page before)")
+        top = self.root.rstrip("/")
+        path = top + "/" + "/".join(rel)   # (canonical: the root is, and so is every component)
+        if self.max_depth is not None and len(rel) > self.max_depth:
+            raise g.Error("invalid", "after: not a page of this search (deeper than max_depth)")
+        if not self.user:   # every folder on the way and the file, as the walk would have asked of them
+            ways = [top + "/" + "/".join(rel[:k]) for k in range(1, len(rel) + 1)]
+            d, why = g.authorize(self.call, [("grovy:path", p) for p in ways])
+            if d != "allow" or any(g.protected(p) for p in ways):
                 raise g.Error("denied", f"{shown(path)}: the grants don't allow {self.call.name} on it")
-        rel = path[len(self.root.rstrip("/")) + 1:].split("/")
+        mounts = set(_mounts_below(self.root) or ()) - {self.root}
         fd = open_dir(g, self.root)
         dev = os.fstat(fd).st_dev
         try:
-            for part in rel[:-1]:
+            for k, part in enumerate(rel[:-1]):
                 nfd = os.open(part, DIR_FLAGS, dir_fd=fd)
                 os.close(fd)
                 fd = nfd
                 ft = os.fstat(fd)
-                if ft.st_dev != dev or (not self.user and (ft.st_dev, ft.st_ino) in self.own):
+                if ft.st_dev != dev or top + "/" + "/".join(rel[:k + 1]) in mounts or (
+                        not self.user and (ft.st_dev, ft.st_ino) in self.own):
                     raise g.Error("invalid", "after: not a page of this search (another file system?)")
-            ffd, _ = open_file(g, path, fd, rel[-1])
+            st = os.stat(rel[-1], dir_fd=fd, follow_symlinks=False)
+            if self.where is not None and not g.where(_Only(self.call, where=self.where), [entry(path, st)]):
+                return False   # (not a file this search keeps: the walk goes on after it)
+            ffd, _ = open_file(g, path, fd, rel[-1], st)
         except OSError as e:
             raise os_error(g, path, e)
         finally:
@@ -1456,36 +1517,59 @@ class Search(Find):
     def search(self, fd, p, start):
         """Search open file fd (closed here) after line `start`: True when the page is full."""
         try:
-            size = os.fstat(fd).st_size
-            if size > self.max_size:
-                self.skip(p, f"{size} bytes, over max_size ({self.max_size}): not searched")
-                return False
-            data = read_all(fd, self.max_size)
+            return self._search(fd, p, start)
         except OSError as e:
             self.skip(p, e.strerror or str(e))
             return False
         finally:
             os.close(fd)
-        self.seen += len(data) >> 12   # (4 KB read costs what an entry does)
-        if b"\0" in data[:SNIFF]:
+
+    def _search(self, fd, p, start):
+        size = os.fstat(fd).st_size
+        if size > self.max_size:
+            self.skip(p, f"{size} bytes, over max_size ({self.max_size}): not searched")
+            return False
+        head = os.pread(fd, min(BLOCK, self.max_size), 0)
+        if b"\0" in head[:SNIFF]:
+            self.seen += len(head) >> 12
             self.binary += 1
             return False
-        self.files += 1
         want = self.limit - len(self.items) + 1   # one more than the page holds: is there more in this file?
-        if self.regex:
+        if self.regex:   # (the child needs it all at once: held once here, at most max_size)
+            data = read_all(fd, self.max_size - 1)
+            self.seen += len(data) >> 12   # (4 KB read costs what an entry does)
+            self.files += 1
             left = self.end - time.monotonic()
             got = self.ask_worker(data, start, want, min(FILE_TIME, max(0.1, left)))
             if got is None:
-                if left < FILE_TIME:   # the page's time ran out, not the file's: this file again, on the next page
+                if left < FILE_TIME and self.partial != (p, start):
+                    # The page's time ran out, not the file's: this file again, on the next page. Unless this page
+                    # began right there (it made no progress): then the call never has the time, and the file is
+                    # skipped, said, rather than a `next` that never moves on.
                     self.files -= 1
                     self.stop = f"{start}:{cursor_of(p)}"
                     return True
-                self.skip(p, f"the pattern took over {FILE_TIME:g} s on it (one that backtracks, such as (a+)+$?): "
-                             "not searched")
+                took = FILE_TIME if left >= FILE_TIME else max(0.1, left)
+                self.skip(p, f"the pattern took over {took:.3g} s on it (one that backtracks, such as (a+)+$?"
+                             + (", or the call's time was short" if took < FILE_TIME else "") + "): not searched"
+                             + (" past line " + str(start) if start else ""))
                 return False
             matches, longs = got
-        else:
-            matches, longs = scan(self.rx, data, start, want, False)
+        else:   # a literal: read and searched a block at a time, never the whole file held (memory: a block's)
+            got = [0]
+
+            def blocks():
+                b, n = head, 0
+                while b:
+                    n += len(b)
+                    got[0] = n
+                    yield b
+                    if n >= self.max_size:
+                        return
+                    b = os.pread(fd, min(BLOCK, self.max_size - n), n)
+            matches, longs = scan_literal(self.rx, len(self.pattern), blocks(), start, want), 0
+            self.seen += got[0] >> 12
+            self.files += 1
         self.long_lines += longs
         extra = {"raw_path": _b64(p)} if _odd(p) else {}
         for line, col, text in matches[:want - 1]:
@@ -1510,9 +1594,10 @@ class Search(Find):
         w = self.worker
         end = time.monotonic() + timeout
         try:
-            view = memoryview(struct.pack("<QQQ", start, want, len(data)) + data)
-            while view:   # (a raw pipe may take part of it at once)
-                view = view[w.stdin.write(view):]
+            for part in (struct.pack("<QQQ", start, want, len(data)), data):   # (never joined: a copy)
+                with memoryview(part) as view:
+                    while view:   # (a raw pipe may take part of it at once)
+                        view = view[w.stdin.write(view):]
             buf, fd = b"", w.stdout.fileno()
             while not buf.endswith(b"\n"):
                 left = end - time.monotonic()
@@ -1559,6 +1644,7 @@ class Search(Find):
 
 
 # ------------------------------------------------------------------ files.hash: a file's digest
+GRANT_EVERY = 1.0   # seconds between two checks, in a hash or usage job, that its caller's authority still holds
 ALGORITHMS = ("sha256", "sha1", "sha512", "md5", "blake2b")
 HASH_SYNC = 1 << 30   # bytes files.hash.get reads within its call; more is files.hash.new's (a job)
 
@@ -1732,10 +1818,12 @@ def _diff_worker():
     import json
     a = json.loads(sys.stdin.buffer.read())
     parts, n, added, removed, cut = [], 0, 0, 0, False
-    for line in difflib.unified_diff(a["a"], a["b"], a["from"], a["to"], n=a["context"]):
-        if line.startswith("+") and not line.startswith("+++ "):
+    for k, line in enumerate(difflib.unified_diff(a["a"], a["b"], a["from"], a["to"], n=a["context"])):
+        if k < 2:   # (the --- and +++ header: a changed line can begin with ++ or -- too)
+            pass
+        elif line.startswith("+"):
             added += 1
-        elif line.startswith("-") and not line.startswith("--- "):
+        elif line.startswith("-"):
             removed += 1
         if not line.endswith("\n"):
             line += "\n"
@@ -1750,42 +1838,54 @@ def _diff_worker():
 
 # ------------------------------------------------------------------ files.set: permissions and times
 def parse_mode(grovy, spec, cur, is_dir):
-    """chmod's MODE: octal (644, 0755) or symbolic (+x, u+x,go-w, a=r, g+s), against the entry's mode now. With no
-    who (+x), bits the umask holds are left alone, as chmod does."""
-    if re.fullmatch(r"[0-7]{1,4}", spec):
-        return int(spec, 8)
-    shift = {"u": 6, "g": 3, "o": 0}
-    special = {"u": 0o4000, "g": 0o2000, "o": 0o1000}
-    mode = cur
-    for clause in spec.split(","):
-        m = re.fullmatch(r"([ugoa]*)((?:[-+=][rwxXst]*)+)", clause)
-        if not m:
-            raise grovy.Error("invalid", f"mode: {spec!r} is neither octal (644) nor symbolic (u+x,go-w)")
-        who = m.group(1)
-        users = "ugo" if not who or "a" in who else "".join(sorted(set(who)))
-        keep = _umask() if not who else 0
-        for op, perms in re.findall(r"([-+=])([rwxXst]*)", m.group(2)):
-            bits = 0
-            for u in users:
-                for c in perms:
-                    if c in "rwx":
-                        bits |= {"r": 4, "w": 2, "x": 1}[c] << shift[u]
-                    elif c == "X" and (is_dir or cur & 0o111):
-                        bits |= 1 << shift[u]
-                    elif c == "s" and u in "ug":
-                        bits |= special[u]
-                    elif c == "t" and u == "o":
-                        bits |= 0o1000
-            bits &= ~keep
-            if op == "+":
-                mode |= bits
-            elif op == "-":
-                mode &= ~bits
-            else:   # =: exactly these for those users (their set-id bits too; sticky only with o or a)
-                clear = 0
-                for u in users:
-                    clear |= (7 << shift[u]) | special[u]
-                mode = (mode & ~(clear & ~keep)) | bits
+    """chmod's MODE, as GNU chmod reads it: octal (644, 0755) or symbolic (+x, u+x,go-w, a=r, g+s, g=u), applied in
+    order to the entry's mode now (X looks at the mode as the changes before it left it). With no who (+x, =r), the
+    umask's bits are left out of what is set. A folder keeps its set-user/group-ID bits unless the mode names them
+    (s, or octal of 5 digits, 00755), as GNU chmod."""
+    def bad():
+        return grovy.Error("invalid", f"mode: {spec!r} is neither octal (644) nor symbolic (u+x,go-w)")
+    changes = []   # (op, affected, value, mentioned, flag), as gnulib's modechange.c
+    if re.fullmatch(r"[0-7]{1,5}", spec):
+        v = int(spec, 8)
+        if v > 0o7777:
+            raise bad()
+        changes.append(("=", 0o7777, v, (v & 0o6000) | 0o1777 if len(spec) < 5 else 0o7777, None))
+    else:
+        affects = {"u": 0o4700, "g": 0o2070, "o": 0o1007, "a": 0o7777}
+        perm = {"r": 0o444, "w": 0o222, "x": 0o111, "X": 0, "s": 0o6000, "t": 0o1000}
+        for clause in spec.split(","):
+            m = re.fullmatch(r"([ugoa]*)((?:[-+=](?:[ugo]|[rwxXst]*))+)", clause)
+            if not m:
+                raise bad()
+            affected = 0
+            for w in m.group(1):
+                affected |= affects[w]
+            for op, perms in re.findall(r"([-+=])([ugo]|[rwxXst]*)", m.group(2)):
+                if perms in ("u", "g", "o"):   # g=u: the bits another has now
+                    value, flag = {"u": 0o700, "g": 0o070, "o": 0o007}[perms], "copy"
+                else:
+                    value, flag = 0, ("X" if "X" in perms else None)
+                    for c in perms:
+                        value |= perm[c]
+                changes.append((op, affected, value, affected & value if affected else value, flag))
+    umask = _umask()
+    mode = cur & 0o7777
+    for op, affected, value, mentioned, flag in changes:
+        omit = (0o6000 if is_dir else 0) & ~mentioned   # a folder's set-id bits the mode doesn't name: kept
+        if flag == "copy":
+            value &= mode
+            value |= ((0o444 if value & 0o444 else 0) | (0o222 if value & 0o222 else 0)
+                      | (0o111 if value & 0o111 else 0))
+        elif flag == "X" and (mode & 0o111 or is_dir):
+            value |= 0o111
+        value &= (affected if affected else ~umask & 0o7777) & ~omit
+        if op == "=":
+            kept = (~affected & 0o7777 if affected else 0) | omit
+            mode = (mode & kept) | value
+        elif op == "+":
+            mode |= value
+        else:
+            mode &= ~value
     return mode & 0o7777
 
 
@@ -1846,7 +1946,9 @@ def set_(grovy, call):
 
 # ------------------------------------------------------------------ part of a file (files.get head, tail, offset)
 def span(grovy, call, path, deadline):
-    """(offset, length) of the part of file `path` files.get was asked for, or None for all of it."""
+    """(offset, length, identity) of the part of file `path` files.get was asked for, or None for all of it.
+    identity: (dev, ino, size, mtime_ns, ctime_ns) of the file head/tail counted lines in (stream.new serves that
+    file only, unchanged: never the range of one applied to another put there since), else None."""
     a = call.args
     lines = [k for k in ("head", "tail") if k in a]
     if len(lines) > 1 or (lines and ("offset" in a or "length" in a)):
@@ -1854,52 +1956,58 @@ def span(grovy, call, path, deadline):
     if not lines:
         if "offset" not in a and "length" not in a:
             return None
-        return a.get("offset", 0), a.get("length", 1 << 62)
+        return a.get("offset", 0), a.get("length", 1 << 62), None
     n = a[lines[0]]
     fd, st = open_file(grovy, path)
+    ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     try:
-        size = st.st_size
-        if n == 0:
-            return (0, 0) if lines[0] == "head" else (size, 0)
-        if lines[0] == "head":
-            pos, count = 0, 0
-            while True:
-                if time.monotonic() > deadline:
-                    raise grovy.Error("unavailable", f"{shown(path)}: {n} lines not found in time ({pos} bytes "
-                                                     "read): ask for bytes (offset, length)")
-                b = os.pread(fd, BLOCK, pos)
-                if not b:
-                    return 0, pos
-                c = b.count(b"\n")
-                if count + c < n:
-                    count, pos = count + c, pos + len(b)
-                    continue
-                i = -1
-                for _ in range(n - count):
-                    i = b.index(b"\n", i + 1)
-                return 0, pos + i + 1
-        end = size - 1 if size and os.pread(fd, 1, size - 1) == b"\n" else size   # (a last newline ends a line)
-        pos, found = end, 0
-        while pos > 0:
-            if time.monotonic() > deadline:
-                raise grovy.Error("unavailable", f"{shown(path)}: {n} lines not found in time ({size - pos} bytes "
-                                                 "read): ask for bytes (offset, length)")
-            start = max(0, pos - BLOCK)
-            b = os.pread(fd, pos - start, start)
-            i = len(b)
-            while True:
-                i = b.rfind(b"\n", 0, i)
-                if i < 0:
-                    break
-                found += 1
-                if found == n:
-                    return start + i + 1, size - (start + i + 1)
-            pos = start
-        return 0, size
+        return _span(grovy, fd, st, path, lines[0], n, deadline) + (ident,)
     except OSError as e:
         raise os_error(grovy, path, e)
     finally:
         os.close(fd)
+
+
+def _span(grovy, fd, st, path, which, n, deadline):
+    """(offset, length) of the last (tail) or first (head) n lines of open file fd (fstat'ed as st)."""
+    size = st.st_size
+    if n == 0:
+        return (0, 0) if which == "head" else (size, 0)
+    if which == "head":
+        pos, count = 0, 0
+        while True:
+            if time.monotonic() > deadline:
+                raise grovy.Error("unavailable", f"{shown(path)}: {n} lines not found in time ({pos} bytes "
+                                                 "read): ask for bytes (offset, length)")
+            b = os.pread(fd, BLOCK, pos)
+            if not b:
+                return 0, pos
+            c = b.count(b"\n")
+            if count + c < n:
+                count, pos = count + c, pos + len(b)
+                continue
+            i = -1
+            for _ in range(n - count):
+                i = b.index(b"\n", i + 1)
+            return 0, pos + i + 1
+    end = size - 1 if size and os.pread(fd, 1, size - 1) == b"\n" else size   # (a last newline ends a line)
+    pos, found = end, 0
+    while pos > 0:
+        if time.monotonic() > deadline:
+            raise grovy.Error("unavailable", f"{shown(path)}: {n} lines not found in time ({size - pos} bytes "
+                                             "read): ask for bytes (offset, length)")
+        start = max(0, pos - BLOCK)
+        b = os.pread(fd, pos - start, start)
+        i = len(b)
+        while True:
+            i = b.rfind(b"\n", 0, i)
+            if i < 0:
+                break
+            found += 1
+            if found == n:
+                return start + i + 1, size - (start + i + 1)
+        pos = start
+    return 0, size
 
 
 SEARCH_DEPTH = 5   # how deep search.find looks for files by name (files.find's max_depth)
@@ -2003,6 +2111,8 @@ def setup(grovy):
             args = {"path": p, "ttl": STREAM_TTL}
             if sp is not None:
                 args.update(offset=sp[0], length=sp[1])
+                if sp[2] is not None:   # (the file head/tail counted lines in, never another put there since)
+                    args["identity"] = dict(zip(("dev", "ino", "size", "mtime_ns", "ctime_ns"), sp[2]))
             got = grovy.call("stream.new", args, caller=call.caller)
             e["content"] = got["stream"]
             if sp is not None:
@@ -2122,14 +2232,36 @@ def setup(grovy):
                      "nothing (files new does).")
 
     # ---- the utilities a shell user misses: grep, sha256sum, diff, du (docs/DESIGN.md, "File utilities")
+    def still(call, a):
+        """The job's caller may still run it: its command on its path (and, a usage, on everything below it)."""
+        try:
+            if not grovy.authorized(call):
+                return False
+            return a["kind"] != "usage" or call.caller.is_user or \
+                grovy.authorize(call, [("grovy:tree", a["path"])])[0] == "allow"
+        except RuntimeError:   # (unloaded: grovyd is going)
+            return False
+
     def jobs_run(ctx):
         a = ctx.args
+        call = ctx.context   # (its call, kept in memory: its authority is checked again as it goes)
+        if call is None:
+            raise ctx.Failed("its call is gone")
+        checked = [float("-inf")]
+
+        def check():
+            ctx.check()
+            if time.monotonic() - checked[0] >= GRANT_EVERY:
+                checked[0] = time.monotonic()
+                if not still(call, a):
+                    raise ctx.Failed("no longer allowed: the grant was revoked", code="denied")
+        check()   # (it may have waited, queued)
         try:
             if a["kind"] == "hash":
                 last = [0.0]
 
                 def tick(n, size):
-                    ctx.check()
+                    check()
                     if time.monotonic() - last[0] > 0.5:
                         last[0] = time.monotonic()
                         ctx.progress(bytes=n)
@@ -2138,7 +2270,7 @@ def setup(grovy):
                 return hash_result(a["path"], a["algorithm"], digest, n, a.get("expect"))
 
             def tick_(acc):
-                ctx.check()
+                check()
                 ctx.progress(entries=acc["n"], bytes=acc["bytes"], disk=acc["disk"])
             out = usage(grovy, _JobCall(ctx.owner, "files.usage.new", {"path": a["path"]}), a["path"],
                         float("inf"), trusted=True, tick=tick_)
@@ -2257,7 +2389,7 @@ def setup(grovy):
             raise os_error(grovy, a["path"], e)
         return jobs.new(call, {"kind": "hash", "path": a["path"], "algorithm": a["algorithm"],
                                **({"expect": expect} if expect else {})},
-                        progress={"bytes": 0, "total": st.st_size})
+                        progress={"bytes": 0, "total": st.st_size}, context=call)
     grovy.define("hash.new", hash_new, hash_args, positional=["path"], handles=True,
                  doc="files hash get, as a job, for a file of any size: answers at once (its id, state, result: a "
                      "promise of what files hash get gives; --wait waits for it).")
@@ -2342,7 +2474,8 @@ def setup(grovy):
             os.lstat(p)
         except OSError as e:
             raise os_error(grovy, p, e)
-        return jobs.new(call, {"kind": "usage", "path": p}, progress={"entries": 0, "bytes": 0, "disk": 0})
+        return jobs.new(call, {"kind": "usage", "path": p}, progress={"entries": 0, "bytes": 0, "disk": 0},
+                        context=call)
     grovy.define("usage.new", usage_new, usage_args, positional=["path"], handles=True,
                  doc="files usage get, as a job, for a tree of any size (its result: a promise; --wait waits).")
 
