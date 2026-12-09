@@ -20,7 +20,7 @@ A line is one of:
     help [NOUN[.VERB] | twig], exit
 In a command's words, `$N`, `$name` and `$N.field...` are replaced by those values (text as is, anything else JSON),
 and `${name}` / `${N.field}` inside a word or "double quotes" too (`${dir}/a.txt`); a value is never an option. A
-twig argument (--where) may use them too: they are sent along as literals, with `now` (seconds since 1970).
+twig argument (--where) may use `$N`, `$name` (not `${...}`): they are sent along as literals, with `now`.
 `grovy twig -` reads lines from stdin (scriptable): results printed one after another (--json: one JSON line each).
 """
 import json
@@ -42,7 +42,7 @@ REF = re.compile(r"\$(?:\d+|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:\d+|[A-Za-z_][A-Za-z0
 REF_INNER = re.compile(r"(?:\d+|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:\d+|[A-Za-z_][A-Za-z0-9_]*))*")
 
 
-CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # all but \t and \n
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\xad؜᠎​-‏‪-‮⁠-⁩﻿]")   # all but \t and \n (bidi too: tui.safe)
 
 
 class ReplError(Exception):
@@ -141,6 +141,36 @@ def rewrite_refs(src):
         out.append(c)
         i += 1
     return "".join(out)
+
+
+def _fn_words(desc, words):
+    """The indexes of the words (as typed) that give a twig (fn-typed) argument's value, as cmdcli.parse_args reads
+    them: `--field=V`, `--field V`, or a positional's place."""
+    props = (desc.get("args") or {}).get("properties") or {}
+    is_fn = lambda k: isinstance(props.get(k), dict) and "fn" in props[k]  # noqa: E731
+    given = {w[2:].split("=", 1)[0].replace("-", "_") for w in words if w.startswith("--")}
+    positional = [p for p in desc.get("positional") or [] if p not in given]
+    out, i = [], 0
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            out += [j for j, p in zip(range(i + 1, len(words)), positional) if is_fn(p)]
+            break
+        if w.startswith("--") and len(w) > 2:
+            k, eq, _ = w[2:].partition("=")
+            k = k.replace("-", "_")
+            if eq:
+                if is_fn(k):
+                    out.append(i)
+            elif w == "--timeout" or (k in props and (props.get(k) or {}).get("type") != "boolean"):
+                if is_fn(k) and i + 1 < len(words):
+                    out.append(i + 1)
+                i += 1
+        elif positional:
+            if is_fn(positional.pop(0)):
+                out.append(i)
+        i += 1
+    return out
 
 
 def _field_hint(msg, values):
@@ -389,7 +419,7 @@ class Repl:
         or inside "double quotes" ('single quotes' keep it as typed; \\$ too). Quotes and backslashes are read as
         the shell reads them; the result is one word, whatever spaces a value has, and never an option: a word whose
         first character comes from a value can't start with -."""
-        out, q, i, n, lead = [], None, 0, len(raw), None
+        out, q, i, n, lead = [], None, 0, len(raw), None   # lead: the literal text before the first value
         while i < n:
             c = raw[i]
             if q == "'":
@@ -413,8 +443,8 @@ class Repl:
                 if j < 0 or not REF_INNER.fullmatch(inner):
                     raise ReplError("invalid", f"{raw[i:j + 1 if j > 0 else n]}: ${{N}}, ${{name}} or ${{N.field}}")
                 v = self._text(self._value("$" + inner))
-                if lead is None and not "".join(out):
-                    lead = v
+                if lead is None:
+                    lead = "".join(out)
                 out.append(v)
                 i = j + 1
             else:
@@ -423,7 +453,7 @@ class Repl:
         if q:
             raise ReplError("invalid", f"can't read {raw!r}: no closing quotation")
         word = "".join(out)
-        if lead is not None and word.startswith("-"):
+        if lead is not None and word.startswith("-") and not lead.strip("-"):   # `${x}`, `-${x}`: never an option
             raise ReplError("invalid", f"{raw} is {word[:40]!r}, which would read as an option: give it as "
                                        f"--FIELD={raw}")
         return word
@@ -461,7 +491,12 @@ class Repl:
         desc = self.describe(name, machine)
         props = (desc.get("args") or {}).get("properties") or {}
         yes = "yes" not in props and "--yes" in words   # (a destructive command typed here asks first: --yes doesn't)
-        words = [self.expand(w) for w in words if not (yes and w == "--yes")]
+        words = [w for w in words if not (yes and w == "--yes")]
+        for i in _fn_words(desc, words):   # a twig argument: values go in as literals ($x), never as spliced text
+            if "${" in words[i]:
+                raise ReplError("invalid", f"{words[i][:60]}: ${{...}} inside a twig argument would be its text "
+                                           "spliced into the source; write $x there (sent as a literal)")
+        words = [self.expand(w) for w in words]
         try:
             args, opts = cmdcli.parse_args(desc, words)
         except CommandError as e:

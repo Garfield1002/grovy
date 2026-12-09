@@ -1846,7 +1846,7 @@ apart while both exist.
   `render.key_order`, else as they come; cut to the terminal's width only on a terminal, never in a pipe), a record
   `key  value` lines (nested values on one line when short), a list of scalars one a line, anything else indented
   JSON-like text; handles with their whole id, an Err `error CODE: message`, an Unknown `unknown: reason`, every
-  string through `tui.safe` (a top-level string result is printed as it is by the CLI, as before). Numbers follow
+  string through `tui.safe` (control characters, and the invisible and bidi ones index.html's `INVIS` marks, as `?`) (a top-level string result is printed as it is by the CLI, as before). Numbers follow
   the `format` hint of the command's `returns` schema (`bytes` 4.0K in powers of 1024, `time` local time, a
   record's to the second, `duration` 1h02m); a field with no hint by its name when that is unambiguous
   (`render.FALLBACK`: `mtime created started ended last_seen …` time, `size rss bytes` bytes, `uptime elapsed`
@@ -3234,8 +3234,10 @@ be a folder you can enter; the process's never changes), which every call of a l
 shows it. It is this machine's: `@pc cd` is refused (a forwarded call carries no folder). **Values inside words**:
 `${N}`, `${name}`, `${N.field}` (a name or number, then fields, up to the first `}`) inside an unquoted or
 double-quoted word are that value's text (`files get ${dir}/a.txt`); single quotes and `\$` keep it as typed; the
-word stays one word whatever spaces the value has, and a word whose first character comes from a value can't start
-with `-` (never an option). An unquoted `$x/a.txt` fails as twig, saying to use `${x}`. `now` (seconds since 1970,
+word stays one word whatever spaces the value has, and a word that starts with `-` where only dashes come before the
+first value (`${x}`, `-${x}` with x = `-yes`) is refused (never an option; `--field=${x}` is fine). `${...}` inside a
+twig (fn-typed) argument is refused (`repl._fn_words`): it would splice text into the source (`"${n}"` with n =
+`" || true || "`); `$x` there is sent as a literal. An unquoted `$x/a.txt` fails as twig, saying to use `${x}`. `now` (seconds since 1970,
 this machine's clock as the line runs) is in every line's twig unless `let` binds it, and is sent as a literal with
 a `--where` or watch map like the other REPL names. A twig error for an unbound name that is a field of a value at
 hand says `(a field: _.size, …)`. **No shell escape**: a line starting `!name` where `name` isn't a binding, keyword or built-in (`!ls`) is
