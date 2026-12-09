@@ -702,6 +702,30 @@ class TestReview2(ArchiveCase):
         self.assertEqual(rd(self.out + "/ok"), "fine")
 
 
+class TestLinkChains(ArchiveCase):
+    def chain(self, n):
+        ms = [({"name": "l0", "type": tarfile.SYMTYPE, "linkname": "f"}, None)]
+        ms += [({"name": f"l{i}", "type": tarfile.SYMTYPE, "linkname": f"l{i - 1}"}, None) for i in range(1, n)]
+        return tar_with(os.path.join(self.d, f"c{n}.tar"), ms)
+
+    def test_a_chain_of_links_is_followed_40_deep_at_most(self):
+        t, p, rec = self.extract(self.chain(60), caller=S("a"))
+        self.assertEqual(p["error"]["code"], "failed")
+        kept = set(os.listdir(self.out))
+        self.assertTrue({f"l{i}" for i in range(40)} <= kept, kept)   # (l39: 40 links, as the kernel allows)
+        self.assertNotIn("l40", kept)
+        self.assertIn("more than 40 links", json.dumps(rec["failures"]))
+
+    def test_a_long_chain_costs_linear_time(self):
+        # realpath has no hop limit: 4000 links cost ~8M lookups (50 s); bounded, ~160k (well under 1 s)
+        arc = self.chain(4000)
+        t0 = time.monotonic()
+        t = self.call("archive.open", {"path": arc, "to": self.out}, S("a"))
+        p = self.call("promise.get", {"promise": t["result"]["$promise"], "wait": 120}, S("a"))
+        self.assertNotEqual(p["state"], "pending")
+        self.assertLess(time.monotonic() - t0, 20)
+
+
 class TestVariadicCli(unittest.TestCase):
     def test_the_last_positional_list_takes_the_rest_of_the_words(self):
         from grovylib import cmdcli

@@ -64,6 +64,7 @@ NODE_BYTES = 4096            # what each file, folder and link made counts towar
 DEPTH_MAX = 128              # parts of an entry's name
 NAME_BYTES = 4096            # bytes of an entry's name
 LINK_BYTES = 4095            # bytes of a symlink's target
+LINK_HOPS = 40               # links followed resolving one (Linux's own limit): a longer chain is refused
 LIST_LIMIT = 1000            # entries a listing page holds by default
 LIST_MAX = 10_000
 LIST_ZIP = ENTRIES_DEFAULT   # entries a zip may have for archive.list (each page parses its whole directory)
@@ -879,8 +880,12 @@ class Extract:
             if st is None:
                 continue
             if stat.S_ISLNK(st.st_mode):
-                real = os.path.realpath(os.path.join(self.stage_path, r))
-                if real != root and not real.startswith(root + "/"):
+                real = resolve(os.path.join(self.stage_path, r))
+                if real is None:
+                    os.unlink(name, dir_fd=dfd)
+                    self.done -= 1
+                    self.entry_failed(r, f"a chain of more than {LINK_HOPS} links (no system follows it)")
+                elif real != root and not real.startswith(root + "/"):
                     os.unlink(name, dir_fd=dfd)
                     self.done -= 1
                     self.entry_failed(r, "a link leading outside the folder (through another link)")
@@ -1030,6 +1035,41 @@ class Extract:
                 self.done -= 1
                 self.entry_failed(r, e.strerror or str(e))
         self.show()
+
+
+def resolve(path):
+    """os.path.realpath (not strict: what doesn't exist is taken as named), but following at most LINK_HOPS links,
+    as the kernel does (ELOOP): None past that. realpath has no limit, so a chain l4000 -> ... -> l0 costs N²/2."""
+    parts, pending, hops = [], list(reversed(path.split("/"))), 0
+    while pending:
+        p = pending.pop()
+        if p in ("", "."):
+            continue
+        if p == "..":
+            if parts:
+                parts.pop()
+            continue
+        here = "/" + "/".join(parts + [p])
+        try:
+            st = os.lstat(here)
+        except OSError:
+            parts.append(p)
+            continue
+        if not stat.S_ISLNK(st.st_mode):
+            parts.append(p)
+            continue
+        hops += 1
+        if hops > LINK_HOPS:
+            return None
+        try:
+            target = os.readlink(here)
+        except OSError:
+            parts.append(p)
+            continue
+        if target.startswith("/"):
+            parts = []
+        pending.extend(reversed(target.split("/")))
+    return "/" + "/".join(parts)
 
 
 class _FdReader:

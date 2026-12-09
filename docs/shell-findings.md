@@ -911,6 +911,8 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
 - `fail`'s check no longer looks into grovy's own folders (bind mount): it told what was inside.
 - A tar member of an unknown kind with data is one refused entry (its data counted as headers before).
 - Documented: an extracted link may lead outside `to` through a link already there (never written through).
+- (fix3) Links are resolved following at most 40 links, as the kernel does; a longer chain is refused (realpath had
+  no limit: a chain of N links was N²/2 lookups).
 
 ### Deferred
 - zstd archives (stdlib only from Python 3.14: `compression.zstd`), 7z/rar (no stdlib reader).

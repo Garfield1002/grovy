@@ -2722,8 +2722,9 @@ on `archive.job:ID`), `.list`, `.cancel`, `.remove`, domain type `archive:job` (
   logged and counted `failed`; the rest go on and the job ends `failed`, saying how many): names absolute, with a
   `..` part, a NUL, over 128 parts or 4096 bytes; devices, fifos and other kinds; symlinks with an absolute target or
   one that, resolved lexically from the link's folder, leaves the tree, and, once everything is out, every link made
-  is resolved with `realpath` inside the staging folder (links through links: `d -> .` then `e -> d/..`) and one
-  leading outside is removed and refused; hard links must name a regular file extracted before them, whose bytes are
+  is resolved like `realpath` inside the staging folder (links through links: `d -> .` then `e -> d/..`) and one
+  leading outside is removed and refused, as is one needing more than 40 links followed (the kernel's own limit:
+  `realpath` has none, so a chain of N links cost N²/2 lookups, 50 s for 4000); hard links must name a regular file extracted before them, whose bytes are
   **copied** (never a link to anything). Every folder is opened from the staging folder one component at a time with
   `O_NOFOLLOW`: a link (even a legitimate one in the archive) or a file where a folder goes fails that entry, so
   nothing is ever written through a link. Modes: setuid/setgid/sticky and group/other write dropped, a file always
