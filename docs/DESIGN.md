@@ -2295,7 +2295,9 @@ the operating system's; a background shell shows in both, each saying what it kn
   `started` are Known: `{"$unknown": {reason}}` where the system doesn't say (a zombie's command line, a boot time
   that can't be read), never a guess. `cpu` is over the time since that process's own previous reading (kept per
   process, so a known process is measured over the whole interval between samples); a process not seen before (or
-  not for 10 s) gets a second reading of its own, of that process alone, 0.25 s later. `cpu` is unknown
+  not for 10 s) gets a second reading of its own, of that process alone, 0.25 s later. The interval runs from
+  before the earlier reading's /proc scan to after the later one's, so a long scan never makes a short window over
+  it (a single busy thread read over 100% at first): it can only read a little low. `cpu` is unknown
   ("measuring") only where no interval could be measured; a `where` on it needs `??` (otherwise `invalid`, as for
   every list). A command line longer than 256 arguments or 8 KB is cut, ending with `…(cut)`.
 * **Command lines are private** (they may hold a token or a password): `argv` is shown only to the user, to the

@@ -246,21 +246,27 @@ class Sampler:
         per process); one not seen before (or not for over CPU_WINDOW[1]) gets a second reading of its own
         CPU_WINDOW[0] later."""
         panes = self.grovy.panes()
-        procs, now = read(), clock()
+        # A reading's window is from before its scan to after it: cpu time read during a long /proc scan is then
+        # never counted over a shorter interval (a busy loop read 500%). `at` is (scan started, scan ended).
+        t0 = clock()
+        procs = read()
+        now = clock()
         own = owners(procs, panes)
         base = self.base or {}
-        at = {p: now for p in own}
+        at = {p: (t0, now) for p in own}
         new = [p for p in own if (p, procs[p]["start"]) not in base
                or now - base[(p, procs[p]["start"])][0] > CPU_WINDOW[1]]
         fresh = {(p, procs[p]["start"]) for p in new}
         if new:
             for p in new:
-                base[(p, procs[p]["start"])] = (now, procs[p]["cpu_time"])
+                base[(p, procs[p]["start"])] = (t0, procs[p]["cpu_time"])
             time.sleep(CPU_WINDOW[0])
-            again, then = read(new), clock()
+            t1 = clock()
+            again = read(new)
+            then = clock()
             for p in new:
                 if p in again and again[p]["start"] == procs[p]["start"]:
-                    procs[p], at[p] = again[p], then
+                    procs[p], at[p] = again[p], (t1, then)
                 else:
                     own.pop(p, None)   # it exited in between
         out, shown, nbase = [], {}, {}
@@ -268,17 +274,17 @@ class Sampler:
             r = procs[pid]
             key = (pid, r["start"])
             old = self.shown.get(key, {})
-            t0, c0 = base.get(key, (None, None))
-            dt = at[pid] - t0 if t0 is not None else 0
-            if t0 is not None and dt < CPU_WINDOW[0] and key not in fresh:
+            b0, c0 = base.get(key, (None, None))
+            dt = at[pid][1] - b0 if b0 is not None else 0   # (from before the earlier scan to after this one)
+            if b0 is not None and dt < CPU_WINDOW[0] and key not in fresh:
                 cpu = old.get("cpu") if old.get("cpu") is not None else unknown("measuring: ask again in a moment")
-                nbase[key] = (t0, c0)   # too soon to measure again: keep the earlier reading as the baseline
-            elif t0 is None or dt <= 0:
+                nbase[key] = (b0, c0)   # too soon to measure again: keep the earlier reading as the baseline
+            elif b0 is None or dt <= 0:
                 cpu = unknown("measuring: ask again in a moment")
-                nbase[key] = (at[pid], r["cpu_time"])
+                nbase[key] = (at[pid][0], r["cpu_time"])
             else:
                 cpu = _band(old.get("cpu"), max(0.0, 100.0 * (r["cpu_time"] - c0) / dt), STEP["cpu"], 1)
-                nbase[key] = (at[pid], r["cpu_time"])
+                nbase[key] = (at[pid][0], r["cpu_time"])
             rss = _band(old.get("rss"), r["rss"], STEP["rss"], MIB)
             shown[key] = {"cpu": cpu if isinstance(cpu, int) else None, "rss": rss}
             why = r["why"]

@@ -214,6 +214,29 @@ class TestList(TaskmgrCase):
         self.assertEqual(seen, [None, [k]])   # one full reading, then the new one alone
         self.assertIsInstance(got[k]["cpu"], int)
 
+    def test_a_slow_scan_never_reads_over_100_percent(self):
+        """UX review: a single-threaded busy loop read over 100% at first: the window started after the full /proc
+        scan, though the process's cpu time had been read during it. Here the scan takes 1 s (a fake clock) and the
+        process is busy all along (its cpu time is the clock), the re-read of the new one takes none."""
+        self.call("taskmgr.process.list")
+        k = self.a.spawn()
+        real, off = self.mod.read, [0.0]
+
+        def clock():
+            return time.monotonic() + off[0]
+
+        def busy(pids=None):
+            got = real(pids)
+            if k in got:
+                got[k] = dict(got[k], cpu_time=clock())   # busy: one second of cpu per second
+            if pids is None:
+                off[0] += 1.0   # the whole scan took a second, after reading it
+            return got
+        with mock.patch.object(self.mod, "read", busy), mock.patch.object(self.mod, "clock", clock):
+            got = {p["pid"]: p for p in self.call("taskmgr.process.list")}
+        self.assertIsInstance(got[k]["cpu"], int)
+        self.assertLessEqual(got[k]["cpu"], 100)
+
     def test_command_lines_only_for_the_session_and_you(self):
         """Review: a command line may hold a token or a password: any session, your terminal or another machine
         got every session's."""
