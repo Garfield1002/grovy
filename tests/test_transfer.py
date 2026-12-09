@@ -216,6 +216,8 @@ class TestConflicts(TransferCase):
         with open(os.path.join(self.dst, "a.txt")) as f:
             self.assertEqual(f.read(), "mine")
         self.assertEqual({x["status"] for x in self.log(t)}, {"conflict"})
+        # UX review: it said `failed`; something in the way is a conflict, as files.new / files.rename say it
+        self.assertEqual((p["error"]["code"], g["error"]["code"]), ("conflict", "conflict"))
 
     def test_skip_leaves_them_and_copies_the_rest(self):
         t = self.start(on_conflict="skip")
@@ -397,6 +399,10 @@ class TestRestart(TransferCase):
         self.assertIn("interrupted", rec["error"]["message"])
         self.assertFalse(any(os.path.exists(x) for x in parts))
         self.assertTrue(os.path.exists(os.path.join(self.dst, "a.txt")))   # placed before: kept, never re-run
+        # UX review: after 434 MB it said `bytes: 0` (the file being written gave its bytes back as grovyd went):
+        # what reached the disk isn't known from the record, so it isn't a number
+        self.assertIn("$unknown", rec["bytes"])
+        self.assertIn("removed", rec["bytes"]["$unknown"]["reason"])
         p = self.call("promise.get", {"promise": t["result"]["$promise"]})
         self.assertEqual((p["state"], p["error"]["message"]), ("rejected", objects_interrupted()))
         self.assertEqual(self.call("stream.get", {"stream": t["log"]["$stream"]})["state"], "failed")

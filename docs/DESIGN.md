@@ -2134,12 +2134,16 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
   (`not_found`), not a file or folder, `from`/`to` overlapping (`invalid`), `to`'s folder missing (`not_found`), a
   file where a folder goes or the reverse (`conflict`, `data.to`).
 * Record: `state`, `bytes` (bytes of files placed and of the one being written; a file that fails or is cancelled
-  gives its bytes back), `total` and `files.total` (Known: `{"$unknown": {"reason": "counting"}}` until the source
+  gives its bytes back; Known: once `interrupted` it is unknown, saying why: it was saved up to 2 s before grovyd
+  stopped and counted the file being written, removed since, so it is no measure of what is on disk), `total` and `files.total` (Known: `{"$unknown": {"reason": "counting"}}` until the source
   is counted, then exact), `files {done, failed, skipped}`, `conflicts`, and on failure `failures` and `conflicted`
   (the first 100 of each; every one is in the log). No rate or ETA is shown: nothing is made up.
 * First the source tree is counted, walked with the same descriptors as the copy (no link followed), and, for
   `fail`, every conflict found: a file or link where a file goes, anything but a real folder where a folder goes
-  (nothing under such a folder is looked at). If any, it fails with nothing written.
+  (nothing under such a folder is looked at). If any, it fails with nothing written. Something in the way (found
+  first, or appearing while copying with `fail`) fails it with the code `conflict` (its record's `error.code` and its
+  promise's rejection), as `files.new`/`files.rename` say it; any other failure is `failed` (`JobFailed(message, data,
+  code)` in the job helper).
   Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), its mode and mtime set,
   fsynced, and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
   appeared since the count is never clobbered (it stops a `fail` transfer, is skipped by `skip`); where hard links

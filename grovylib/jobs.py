@@ -15,7 +15,8 @@ and at once at the end); ctx.log(record) (one JSON line on the log stream); ctx.
 Cancelled once cancel was asked, or the plugin was unloaded); ctx.partial_name(name) / ctx.partial(path) /
 ctx.settled(*paths) (a path, named by partial_name, the job has just created and that is a partial output until it is
 settled: removed if grovyd restarts before; nothing else is ever removed). It returns the result (the job is `done`, the promise resolved with its final view), or raises
-JobFailed(message, data) (`failed`, data merged into the record), Cancelled (`cancelled`); anything else is `failed`.
+JobFailed(message, data, code="failed") (`failed`, data merged into the record, the error and the promise's rejection
+with that code: conflict for something in the way, as the files commands say it), Cancelled (`cancelled`); anything else is `failed`.
 
 States: queued -> running -> done | failed | cancelled, or interrupted. **At most once**: a job queued or running when
 grovyd stopped is `interrupted` at the next start, never resumed or re-run; the paths it gave ctx.partial() that still
@@ -56,9 +57,12 @@ LOG_MAX = 8 << 20       # bytes of log records one job writes; past it, records 
 
 
 class JobFailed(Exception):
-    def __init__(self, message, data=None):
+    """The job failed: `code` is the error code its record and promise give (failed, or conflict, invalid...: the
+    commands' own codes, so a job reads like a call that failed the same way)."""
+
+    def __init__(self, message, data=None, code="failed"):
         super().__init__(message)
-        self.message, self.data = str(message), data
+        self.message, self.data, self.code = str(message), data, code if isinstance(code, str) else "failed"
 
 
 class Cancelled(Exception):
@@ -457,7 +461,7 @@ class Jobs:
         except Cancelled:
             state, error = "cancelled", {"code": "failed", "message": "cancelled"}
         except JobFailed as e:
-            state, error, data = "failed", {"code": "failed", "message": e.message}, e.data
+            state, error, data = "failed", {"code": e.code, "message": e.message}, e.data
         except BaseException as e:   # a job must never take the daemon with it
             state, error = "failed", {"code": "failed", "message": f"{type(e).__name__}: {e}"}
             self.api.log(f"{self.noun} {j['id']}: {type(e).__name__}: {e}")
@@ -490,7 +494,7 @@ class Jobs:
                 if state == "done":
                     p.resolve(dict(view, value=result) if result is not None else view)
                 else:
-                    p.reject("failed", (error or {}).get("message") or state)
+                    p.reject((error or {}).get("code") or "failed", (error or {}).get("message") or state)
         except Exception:
             pass
 

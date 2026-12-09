@@ -57,7 +57,8 @@ RECORD = {"type": "object", "required": ["transfer", "state", "from", "to", "on_
     "ended": {"type": ["number", "null"]},
     "from": {"type": "string"}, "to": {"type": "string"}, "on_conflict": {"enum": ["fail", "skip", "replace"]},
     "kind": {"enum": ["file", "dir"]},
-    "bytes": {"type": "integer", "description": "bytes placed so far (files done) and being written"},
+    "bytes": dict(KNOWN_INT, description="bytes placed so far (files done) and being written; unknown once "
+                                         "interrupted (what reached the disk then isn't known from it)"),
     "total": KNOWN_INT,
     "files": {"type": "object", "properties": {"done": {"type": "integer"}, "failed": {"type": "integer"},
                                                "skipped": {"type": "integer"}, "total": KNOWN_INT}},
@@ -204,7 +205,8 @@ class Copy:
         if self.mode == "fail" and self.conflicted:
             for p in self.conflicted[:CONFLICTS_SHOWN]:
                 self.ctx.log({"path": p, "status": "conflict"})
-            raise self.fail(f"{len(self.conflicted)} already at the destination (on_conflict fail: nothing written)")
+            raise self.fail(f"{len(self.conflicted)} already at the destination (on_conflict fail: nothing written)",
+                            "conflict")
         self.conflicts = 0   # (counted again as they are met: what was there when it came to it)
         parent, name = os.path.split(self.dst)
         pfd = open_dir(parent)
@@ -235,9 +237,9 @@ class Copy:
             raise self.fail(f"{self.failed} of {self.count} failed (each one is in the log)")
         return None   # (the promise resolves with the final record)
 
-    def fail(self, message):
+    def fail(self, message, code="failed"):
         return self.ctx.Failed(message, {"failures": self.failures[:FAILED_SHOWN],
-                                   "conflicted": self.conflicted[:CONFLICTS_SHOWN]})
+                                         "conflicted": self.conflicted[:CONFLICTS_SHOWN]}, code)
 
     def entry_failed(self, rel, why, n=1):
         self.failed += n
@@ -256,7 +258,8 @@ class Copy:
             return
         self.conflicted.append(shown(os.path.join(self.dst, rel) if rel else self.dst))
         self.ctx.log({"path": shown(rel), "status": "conflict"})
-        raise self.fail(f"{shown(rel) if rel else self.dst} appeared at the destination while copying (on_conflict fail)")
+        raise self.fail(f"{shown(rel) if rel else self.dst} appeared at the destination while copying (on_conflict fail)",
+                        "conflict")
 
     def copy_dir(self, sfd, dparent, dname, rel, st):
         self.ctx.check()
@@ -610,7 +613,16 @@ def lstat_at_path(p):
 def setup(grovy):
     def run(ctx):   # grovy's own folders are never walked into for anyone but you (a bind mount of one in the tree)
         return Copy(ctx, frozenset() if ctx.owner == "user" else frozenset(grovy.own_folders())).run()
-    jobs = grovy.jobs("transfer", run)
+    def present(view, record):
+        # Stopped with grovyd: `bytes` was saved up to SAVE_EVERY before, and counted the file being written (removed
+        # since): what is on disk isn't known from it, so it isn't given as a number (never a wrong one).
+        if view.get("state") == "interrupted" and isinstance(view.get("bytes"), int):
+            done = (view.get("files") or {}).get("done")
+            view["bytes"] = unknown(
+                "grovyd stopped while it was copying: the file being written was removed; the files its log says "
+                f"done are in place ({done if isinstance(done, int) else 'some'} by its last save)")
+        return view
+    jobs = grovy.jobs("transfer", run, present=present)
     PATH = {"$ref": "grovy:path"}
     JOB = {"$ref": "transfer:job"}
 
