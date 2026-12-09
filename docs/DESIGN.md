@@ -2130,10 +2130,11 @@ are the caller's (revoking the caller's grant for that command on those resource
   job, one JSON string per line, so no byte of a name, a newline included, can split one), each appended right after
   the job created it (O_EXCL) and dropped once it is placed or removed (several at once: `ctx.settled(*paths)`, one
   rewrite in place with pwrite then truncate). At start, every journal left is cleaned (whether or not jobs.json still has its record), and only a path
-  whose name is `.NAME.grovy-ID.part` for that very job and is a file or a link is ever unlinked. Its pending promise
+  whose name is `.NAME~N.grovy-ID.part` (NAME cut to 110 characters, N a counter unique in the job, so names
+  sharing a long start never collide in a batch) for that very job and is a file or a link is ever unlinked. Its pending promise
   and open log are rejected/failed by the objects' own restart rules; its cell is gone, so the record loses its
   `state` handle (`NOUN.get` still answers). The journal isn't fsynced, and a create is journalled just after it: a
-  crash or power cut in between can leave one `.NAME.grovy-ID.part` behind. A jobs.json that can't be read is
+  crash or power cut in between can leave one `.NAME~N.grovy-ID.part` behind. A jobs.json that can't be read is
   moved aside (`jobs.json.unreadable-TIME`, logged), never overwritten: its records are lost, its partials still
   cleaned.
 * **Who.** Owned by `grovy.principal(caller)`. Only the owner and you see, cancel or remove one; for anyone else it
@@ -2180,7 +2181,7 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
   first, or appearing while copying with `fail`) fails it with the code `conflict` (its record's `error.code` and its
   promise's rejection), as `files.new`/`files.rename` say it; any other failure is `failed` (`JobFailed(message, data,
   code)` in the job helper).
-  Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), its mode and mtime set,
+  Then each file is written to `.NAME~N.grovy-ID.part` beside its destination (O_EXCL), its mode and mtime set,
   fsynced, and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
   appeared since the count is never clobbered (it stops a `fail` transfer, is skipped by `skip`); where hard links
   aren't supported, a check then a rename (a narrow race). **Batches**: small files (under 1 MB) are written to

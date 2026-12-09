@@ -710,6 +710,16 @@ class TestReviewFixes(TransferCase):
         data = os.path.join(self.dir, "plugins", "transfer")
         self.assertFalse([n for n in os.listdir(data) if n.endswith(".partial")])
 
+    def test_long_names_sharing_their_start_in_one_batch(self):
+        """Review: a temporary name was the first 120 characters of the name plus the job's suffix: three files of
+        130 characters differing only at the end, pending in one batch, collided on O_EXCL (2 of 7 failed)."""
+        for c in "123":
+            with open(os.path.join(self.src, "p" * 130 + c), "w") as f:
+                f.write(c)
+        p = self.settle(self.start())
+        self.assertEqual(p["state"], "resolved", p.get("error"))
+        self.assertEqual(self.tree(self.dst), self.tree(self.src))
+
     def test_bytes_of_a_file_not_placed_are_given_back(self):
         b, calls = os.path.join(self.dst, "sub", "b.bin"), []
 
