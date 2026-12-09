@@ -1812,7 +1812,7 @@ answer to its status line at once and records a `Settings` event (`{model|effort
 and a plan approved with `setMode`, and sends it with the status line (`permission_mode`, only for an SDK session's `meta.mode`).
 The model is known from `initialize` + the launch `--model` before the first message (claude's `system/init` comes with it).
 The page: the context-bar sheet lists the mode, and the built-in extension `extensions/sdk-settings.js` adds ⋯ -> Model and
-permissions and a badge above the message box for a mode other than the default.
+permissions and a quiet line above the message box with the mode, model and effort (`st.meta`, from the status line).
 *Fast mode.* Shown, not switchable: `fast_mode_state`/`fast_mode_disabled_reason` come back as `off`/`sdk_opt_in_required` and
 claude answers `/fast on` with "Fast mode is not available in the Agent SDK". `apply_flag_settings {"fastMode":true}` clears the
 opt-in reason, but on the account tested the reason then becomes `preference` and fast mode stays off, so a working toggle

@@ -1,13 +1,13 @@
 // SDK sessions: model, effort and permission mode of a running session, from its ⋯ menu ("Model and permissions"),
-// and the current permission mode in a small badge above the message box when it isn't the default. A terminal session
+// and a quiet line above the message box with its permission mode, model and effort. A terminal session
 // has these in its terminal, so nothing shows for one. Written only against window.grovy; turn it off in ⚙ → Extensions.
 grovy.extension("sdk-settings", grovy => {
   const {h} = grovy;
   grovy.css(`
-.modepill { display:block; margin:0 0 4px; padding:2px 10px; border:1px solid var(--line); border-radius:99px; background:var(--card);
-  color:var(--fg); font-size:12px; font-weight:600; cursor:pointer; }
-.modepill[hidden] { display:none; }
-.modepill.plan { border-color:var(--warn); } .modepill.auto, .modepill.acceptEdits { border-color:var(--ok); }
+.modeline { display:block; width:100%; margin:0 0 2px; padding:0 2px; border:0; background:none; color:var(--mut);
+  font-size:12px; text-align:left; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.modeline[hidden] { display:none; }
+.modeline.plan b { color:var(--warn); } .modeline.auto b, .modeline.acceptEdits b { color:var(--ok); }
 .sdkopt .sub { display:block; font-weight:400; }`);
   const MODES = {default: ["Default", "Asks before edits and commands"], acceptEdits: ["Accept edits", "Edits files without asking; commands still ask"],
     plan: ["Plan", "Reads and plans; changes nothing until you approve the plan"], auto: ["Auto", "A classifier approves what looks safe"]};
@@ -21,13 +21,16 @@ grovy.extension("sdk-settings", grovy => {
   };
   const isSdk = s => !!s && s.kind === "sdk" && s.state !== "exited" && supported();
 
-  const pill = h("button", {class: "modepill", hidden: "", onclick: () => sheet()});
+  const pill = h("button", {class: "modeline", hidden: "", title: "Model and permissions", onclick: () => sheet()});
   grovy.slot("composer").append(pill);
   grovy.on("route", () => { pill.hidden = true; });
   grovy.on("update", st => {
-    const mode = isSdk(st) && st.meta && st.meta.mode;
-    pill.hidden = !mode || mode === "default";
-    if (!pill.hidden) { pill.className = "modepill " + mode; pill.textContent = modeName(mode) + " mode"; }
+    const m = isSdk(st) && st.meta;
+    pill.hidden = !m || !(m.mode || m.model);
+    if (pill.hidden) return;
+    pill.className = "modeline " + (m.mode || "default");
+    pill.replaceChildren(...[m.mode && h("b", {}, modeName(m.mode)), m.model, m.effort].filter(Boolean)
+      .flatMap((x, i) => i ? [" · ", x] : [x]));
   });
 
   async function sheet() {

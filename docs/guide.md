@@ -34,8 +34,8 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
 - **Background work:** subagents and commands Claude left running show as "idle · 2 running"; tap the strip above
   the message box to see each one, how long it has run and what it is doing.
 - **Model, effort and permissions (SDK sessions):** ⋯ → Model and permissions changes the model (from the next
-  message), the effort and the permission mode (default, accept edits, plan, auto) of a running session; a badge above the
-  message box shows a mode other than the default.
+  message), the effort and the permission mode (default, accept edits, plan, auto) of a running session; a quiet line above the
+  message box always shows its mode, model and effort.
 - **Model:** ⚙ → Model picks the Claude model new sessions start with (Opus 5.5, Sonnet 5.5, … or any name `claude
   --model` takes), or leaves it to your Claude Code settings. *New session* can pick another for one session. A
   running session switches on ⋯ → Update session.
