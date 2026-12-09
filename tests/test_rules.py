@@ -427,6 +427,8 @@ class TestRules(RulesCase):
         r = self.new(S("a"), watch={"every": 3600}, fn="t => []", name="hourly")
         notes = self.call("notification.list", {"from": 1})["records"]
         self.assertTrue(any("made this rule" in n["text"] and n["session"] == "a" for n in notes))
+        # UX review: it came as kind error ("failed", urgent on the phone): it is news, not a failure
+        self.assertEqual({n["kind"] for n in notes if "made this rule" in n["text"]}, {"done"})
         # it is a's: b neither sees nor changes it; you see all
         self.assertEqual([x["id"] for x in self.call("rule.list", {}, S("a"))], [r["id"]])
         self.assertEqual(self.call("rule.list", {}, S("b")), [])
@@ -940,6 +942,8 @@ class TestSecondReview(RulesCase):
         text = " ".join(n.get("text", "") for n in self.store.notifications.read(1, 100)["records"])
         for rid in ids:
             self.assertIn(rid, text)
+        self.assertEqual({n["kind"] for n in self.store.notifications.read(1, 100)["records"]
+                          if "made this rule" in n.get("text", "")}, {"done"})
 
     def test_notification_numbers_a_rule_read_past_are_never_reused(self):
         core.atomic_write_json(os.path.join(self.dir, "rules.json"), [{"id": "abcd1234", "stream": "notification",

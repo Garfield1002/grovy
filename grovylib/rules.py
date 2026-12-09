@@ -285,7 +285,8 @@ class Rules:
     def _tell(self, r, text, kind="error"):
         """A notice about a rule: non-urgent, at most one per creator every NOTICE_GAP. The ones in between are
         held and sent together when the gap ends (a timer): you always hear of every one, a few at a time. Also
-        in the rule's log, always."""
+        in the rule's log, always. kind: error for something wrong (it paused, a run may or may not have happened),
+        done for news (a rule was made)."""
         c = r.creator or {}
         label = r.name if c.get("principal") == "user" and r.name else r.id   # (a session's name for it: not in a push)
         self._notice(r.creator_key(), c.get("session") if c.get("principal") == "session" else "", kind,
@@ -296,9 +297,9 @@ class Rules:
         with self.lock:
             last, held, timer = self.told.get(key, (None, [], None))
             if last is not None and now - last < NOTICE_GAP:
-                held.append(text)
+                held.append((kind, text))
                 if timer is None:
-                    timer = threading.Timer(NOTICE_GAP - (now - last), self._release, (key, target, kind))
+                    timer = threading.Timer(NOTICE_GAP - (now - last), self._release, (key, target))
                     timer.daemon = True
                     timer.start()
                 self.told[key] = (last, held, timer)
@@ -306,14 +307,16 @@ class Rules:
             self.told[key] = (now, [], None)
         self.store._notify(target, kind, text)
 
-    def _release(self, key, target, kind):
-        """The gap is over: what was held back, in one notice."""
+    def _release(self, key, target):
+        """The gap is over: what was held back, in one notice (an error if any of them is one)."""
         with self.lock:
             last, held, _ = self.told.get(key, (None, [], None))
             self.told[key] = (time.monotonic(), [], None)
         if held:
-            self.store._notify(target, kind, (f"{len(held)} more notices about rules: " if len(held) > 1 else "")
-                               + "; ".join(held[:5]) + (f"; and {len(held) - 5} more (⚙ → Rules)" if len(held) > 5 else ""))
+            kind = "error" if any(k == "error" for k, _ in held) else held[0][0]
+            texts = [t for _, t in held]
+            self.store._notify(target, kind, (f"{len(texts)} more notices about rules: " if len(texts) > 1 else "")
+                               + "; ".join(texts[:5]) + (f"; and {len(texts) - 5} more (⚙ → Rules)" if len(texts) > 5 else ""))
 
     # ------------------------------------------------------------ owners
     def _owner_ok(self, r):
@@ -790,7 +793,7 @@ class Rules:
         self._save()
         self._log(r, "created", by=caller.describe())
         if not caller.is_user:   # a notice you can pause it from, not a consent (non-urgent, rate-limited)
-            self._tell(r, f"{caller.describe()} made this rule: ⚙ → Rules to see, pause or remove it")
+            self._tell(r, f"{caller.describe()} made this rule: ⚙ → Rules to see, pause or remove it", "done")
         self._spawn(r)
         return self.view(r, log_from=False)
 
