@@ -314,6 +314,10 @@ class Registry:
         cmd = self.get(name)
         if (cmd is not None and cmd.user_only) or name in grants.NEVER:
             return "deny", f"{name} is yours alone: it can only be run from the phone"
+        from . import protect   # grovy's own folders: nobody else's, whatever the grants say (like NEVER)
+        why = protect.refuse(resources)
+        if why:
+            return "deny", why
         if caller.principal.startswith("peer:"):   # forwarded by another machine (grovylib/peercmds.py)
             if name in grants.NOT_FORWARDED:
                 return "deny", f"{name} can't be called from another machine (it would act here later on its behalf)"

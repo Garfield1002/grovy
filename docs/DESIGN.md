@@ -1704,7 +1704,7 @@ apart while both exist.
   sockets: dropping those would blind the phone, and a same-UID process spoofing one is the honest limit below.
 * **Grants** (`grovylib/grants.py`, decided by `Registry.decide`): the user may run every command. Anyone else never
   a `user_only` command or one in `grants.NEVER` (reserved: `permission.answer`, `prompt.force`, `plugin.enable`,
-  `grant.*`, `login.get`), whatever the files say; the rest as rules in Claude Code's permission syntax decide:
+  `grant.*`, `login.get`), whatever the files say; nor a path in or under grovy's own folders (settings, state, the sockets' folder: `grovylib/protect.py`, checked in `Registry.decide` next to `NEVER`; canonical paths plus device and inode, so a symlink or bind mount doesn't get past it; a hard link to the token elsewhere can't be seen), so `stream.new {path}` or `share.new` can't read the token or rewrite grants.json for anyone but you; the rest as rules in Claude Code's permission syntax decide:
   `command` or `command(resource)`, command globs (`session.*`, `*`), resources from the call's domain-type arguments
   (`grovy:session` by its canonical name; `grovy:page` by id and `SESSION/NAME`), `*` not crossing `/`, `**`
   crossing it, `?`, and a leading `self` = the caller's own session (made for paths, when a path type comes).
