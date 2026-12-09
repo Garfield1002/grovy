@@ -3220,6 +3220,60 @@ it, swapped for a symlink after the path was resolved is `conflict`, and nothing
   there: cross-machine copy is composed by the caller ("Copying between machines" below; the routing change is
   `docs/routing-proposal.md`, not decided).
 
+**File utilities** (same plugin: what a shell user reaches for daily). No new verbs: each is a sub-noun of `files`.
+- **`files.line.find {query, path, regex?, ignore_case?, where?, max_depth?, max_size=16 MB?, limit=200?, after?}`**
+  (grep -rn) → `{items: [{kind: "line", path, line, column, text, open}], next, skipped, files, binary,
+  long_lines}`. The walk is `files.find`'s (`Search` subclasses `Find`, whose `take()` hook a kept entry goes
+  through): same order, grants, mounts, own folders, budget; `where` picks the files. Each regular file is opened
+  from its folder's descriptor (`O_NOFOLLOW`, checked to be what was lstat'ed); a NUL in its first 8,000 bytes makes
+  it binary (counted, not searched); over `max_size` it is skipped and said; a file's 4 KB cost what an entry does
+  against `FIND_SCAN`. `open` is a Callable (`files.get {path}`) so a hit can be acted on, and `query` + `path` make
+  it fit a grovy-wide search's provider shape (branch `search`). **Paging inside a file**: `next` is `LINE:PATH` when
+  a page fills inside a file (else the plain path cursor of `files.find`); the next page reaches that file again
+  from the root one component at a time with `O_NOFOLLOW`, on one device, outside grovy's own folders, with a
+  `grovy:path` grants check for anyone but you (a forged cursor can't leave the tree or follow a link), and goes on
+  after LINE. **Regex blowups**: a literal is searched here (`re.escape`, found in the whole text: linear). A regular
+  expression (Python's `re`, which backtracks and can't be interrupted: it holds the GIL) runs in a child process
+  (`python3 -I -S files.py --search`, one per call, fed each file over a pipe), killed past `FILE_TIME` (10 s) on one
+  file: that file is skipped and said; if the page's own time ran out first, the file is retried on the next page.
+  Each line is tried on its first `LINE_MAX` (65,536) characters (`long_lines` counts the others). What remains: a
+  pattern can still spend up to 10 s of CPU per file, and every page costs a process start (~20 ms) for a regex.
+- **`files.hash.get {path, algorithm=sha256|sha1|sha512|md5|blake2b, expect?}`** → `{path, algorithm, digest, size,
+  expected?, match?}`, answered in the call; **`files.hash.new`** (same arguments) is the same as a job (`grovy.jobs`
+  noun `job`, prefix `files.job`: `files.job.get/list/cancel/remove`, type `files:job`) whose promise's value is that
+  record. Design: **synchronous by default, a job on request, one stable shape each**. A job per hash would cost a
+  record, cell, stream and promise per file and hit a session's caps (200 kept, 8 running) in an ordinary loop; a
+  command that answers a value or a job by size would make `$1.digest` sometimes fail. So `hash.get` reads up to
+  `HASH_SYNC` (1 GiB) and until 3 s before its deadline; past either it is `unavailable` with `data.steps` = the
+  `files.hash.new` Callable (`run` it; the CLI's `--wait` then waits for the value). A file that changes while read
+  (size, mtime, ctime) is `conflict`. `expect` (hex, any case, checked for the algorithm's length) gives `match`: a
+  value, not an error (rules and twig read it).
+- **`files.usage.get {path}`** (du -s, and each child's share) → `{path, type, bytes, disk, files, dirs, links,
+  other, children: [{name, path, type, bytes, disk, entries}], skipped}`: `bytes` sums files' and links' sizes,
+  `disk` allocated blocks (folders included, as du); a file with several names counts once. Walked by `Find` pages
+  (`Usage.take` counts instead of listing) until 5 s before the deadline, then `unavailable` with the
+  `files.usage.new` step (a job). The job can't ask the grants on its way (its call is gone; jobs persist args only),
+  so `files.usage.new` asks about the whole tree (`grovy:tree`) up front for anyone but you and refuses otherwise;
+  the synchronous one checks folder by folder like `files.find`. Children: the 1,000 biggest (`children_more`).
+- **`files.diff.get {path, to, context=3}`** → `{same, binary, diff, added, removed, truncated}`: each file at most
+  8 MB; same bytes → `same`; a NUL early in either → `binary` (no text); else `difflib.unified_diff` in a child
+  process killed at the call's deadline (`unavailable`: difflib can be quadratic), output cut at 1 M characters (the
+  counts stay whole); a last line without a newline says so (`\ No newline at end of file`).
+- **`files.get` parts**: `head`/`tail` N lines or `offset`/`length` bytes make `content` that part only (`range`
+  says where). `stream.new {path, offset?, length?}` (core) is the ranged path stream: its bytes are read from disk
+  at `offset + from`, and, as for the whole file, the whole file must still be as it was (dev, inode, size, mtime,
+  ctime), so `tail` of a log that grows meanwhile is `conflict` on read: get it again (a `tail -f` is deferred).
+- **`files.set {path: grovy:entry, mode?, mtime?, atime?}`** (chmod, touch -m/-a): `mode` octal or chmod's symbolic
+  form (`+x` without who leaves the umask's bits, as chmod; `X`, `s`, `t`); a link has no mode (`invalid`), its times
+  are its own (`utime(follow_symlinks=False)`); chmod is `fchmodat(AT_SYMLINK_NOFOLLOW)`, else through a descriptor
+  checked to be the lstat'ed file. `"now"` for a time. It never creates (touch of a missing file: `files new`).
+- **`files.new {path, link: TARGET}`** (ln -s): the target as written, never checked nor followed; `if_absent=false`
+  replaces a file or link atomically (made aside, renamed), never a folder.
+The REPL's **short names** (`repl.ALIASES`, first word only, never when `let`-bound): `ls find grep cat head tail du
+diff sha256sum md5sum chmod ln` stand for the commands above; `cat`/`head`/`tail` print the bytes (as `follow`). The
+renderer shows a record holding lists of records as a table each (a page's `items` first, its other fields on one
+line), which `files find`, `files line find` and `files usage get` use.
+
 **The REPL** (`grovylib/repl.py`): `grovy twig` with no expression (a terminal), or `grovy twig -` (lines from stdin;
 `--json`: one JSON line per result or error; the exit code is the last failing line's, 130 on Ctrl-C, which ends the script). `--machine pc` is the default machine for commands; twig still runs here (only an explicit `@pc` before twig is an error). Error values of any shape are printed through `tui.safe`, and an unexpected exception is an error line, never the end of the shell; `follow` writes the bytes as they are when piped, and on a terminal shows control characters as `?`; a destructive `run` shows its arguments whole. A frontend only: commands go
 through `cmdclient.call` (the socket: `local` or the pane's session, never the user), twig runs in the REPL with the

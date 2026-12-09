@@ -223,6 +223,10 @@ def lines(v, desc=None, order=None, width=None):
             return out
     if isinstance(v, list) and all(_scalar(x) for x in v):
         return [compact(x, 200) if not isinstance(x, str) or isinstance(x, Shown) else tui.safe(x) for x in v]
+    if isinstance(v, dict) and v and not is_handle(v):
+        got = _with_tables(v, desc, width)
+        if got is not None:
+            return got
     if isinstance(v, dict) and v and not is_handle(v) and all(_scalar(x) or _one_line(x, 60) is not None
                                                               for x in v.values()):
         w = min(20, max(len(k) for k in v))
@@ -233,6 +237,35 @@ def lines(v, desc=None, order=None, width=None):
     if isinstance(v, str):
         return [tui.safe(line) for line in v.split("\n")]
     return pretty(v).split("\n")
+
+
+def _with_tables(v, desc, width):
+    """A record holding lists of records (a page {items, next, skipped}, a usage's children): its short fields as
+    `key  value` lines, each list as a table under its name. A page shows its items first, unnamed (with the
+    command's `columns`), and the rest on one line after, only what isn't empty. None if it isn't that shape."""
+    tables = [k for k, x in v.items() if isinstance(x, list) and x
+              and all(isinstance(r, dict) and not is_handle(r) for r in x)]
+    if not tables or not all(k in tables or _scalar(x) or _one_line(x, 60) is not None for k, x in v.items()):
+        return None
+    paged = "items" in v and isinstance(v["items"], list) and "next" in v
+    out = []
+    if paged:
+        out += lines(v["items"], {"columns": desc.get("columns")}, None, width) if v["items"] else ["(none)"]
+    else:
+        short = {k: x for k, x in v.items() if k not in tables}
+        if short:
+            out += lines(short, None, None, width)
+    for k in tables:
+        if paged and k == "items":
+            continue
+        out.append(f"{tui.safe(k)}:")
+        out += ["  " + line for line in lines(v[k], None, None, width)]
+    if paged:
+        rest = [f"{tui.safe(k)}: {len(x) if isinstance(x, list) else compact(x, 120)}" for k, x in v.items()
+                if k not in tables and k != "items" and x not in (None, [], 0, False, "")]
+        if rest:
+            out.append("(" + ", ".join(rest) + ")")
+    return out
 
 
 # ----------------------------------------------------------------------------------- field order from twig source

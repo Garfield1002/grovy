@@ -398,9 +398,15 @@ def new(grovy, call):
         raise grovy.Error("invalid", "a folder has no content: dir, or text/from, not both")
     if "text" in a and "from" in a:
         raise grovy.Error("invalid", "the content is text or from (a stream), not both")
+    if "link" in a and (is_dir or "text" in a or "from" in a):
+        raise grovy.Error("invalid", "a link is only its target: link, or dir/text/from, not both")
+    if "link" in a and ("\0" in a["link"] or not a["link"]):
+        raise grovy.Error("invalid", "link: a target (a path, as written)")
     fd = open_dir(grovy, folder)
     try:
-        if is_dir:
+        if "link" in a:
+            _new_link(grovy, fd, name, p, a["link"], if_absent)
+        elif is_dir:
             try:
                 os.mkdir(name, 0o777, dir_fd=fd)
             except FileExistsError:
@@ -423,6 +429,41 @@ def new(grovy, call):
         os.close(fd)
 
 
+def _new_link(grovy, fd, name, p, target, if_absent):
+    """A symbolic link `name` -> target (as written, never checked nor followed). Replacing: made aside, renamed in
+    place (never a moment without one); a folder there is kept (conflict)."""
+    import errno
+    try:
+        if if_absent:
+            try:
+                os.symlink(target, name, dir_fd=fd)
+            except FileExistsError:
+                raise _exists(grovy, fd, name, p)
+            return
+        try:
+            old = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            old = None
+        if old is not None and stat.S_ISDIR(old.st_mode):
+            raise _exists(grovy, fd, name, p, "is a folder")
+        import secrets
+        _clean_stale(fd)
+        tmp = f".grovy-{secrets.token_hex(8)}.tmp"
+        os.symlink(target, tmp, dir_fd=fd)
+        try:
+            os.rename(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except OSError as e:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except OSError:
+                pass
+            if e.errno in (errno.EISDIR, errno.ENOTEMPTY, errno.EEXIST):
+                raise _exists(grovy, fd, name, p, "is a folder")
+            raise
+    except OSError as e:
+        raise os_error(grovy, p, e)
+
+
 TMP_RE = re.compile(r"\.grovy-[0-9a-f]{16}\.tmp\Z")
 STALE = 600   # seconds after which a temporary file of ours is left from a crash (a write lasts the call's 30 s at most)
 
@@ -436,7 +477,8 @@ def _clean_stale(fd):
         now = time.time()
         for n in names:
             st = os.stat(n, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and now - st.st_mtime > STALE:
+            if (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)) and st.st_uid == os.getuid() \
+                    and now - st.st_mtime > STALE:
                 os.unlink(n, dir_fd=fd)
     except OSError:
         pass   # (best effort: a folder we can't scan or a file gone meanwhile)
@@ -902,8 +944,8 @@ class Find:
     and lstats, authorizes and filters only the entries it reaches, each counted against FIND_SCAN and the
     deadline: a page's cost is bounded whatever a folder holds."""
 
-    def __init__(self, grovy, call):
-        a = call.args
+    def __init__(self, grovy, call, args=None):
+        a = self.args = call.args if args is None else args
         self.grovy, self.call = grovy, call
         self.root = a["path"]
         self.max_depth = a.get("max_depth")
@@ -1073,12 +1115,16 @@ class Find:
             st, e, keep = f.ahead.pop(i)
             if st is None:
                 continue
-            if keep:
-                self.items.append(e)
-                if len(self.items) >= self.limit:
-                    return self.page(last)   # (its own entries, if a folder: on the next page)
+            if keep and self.take(e, st, fd, name, p):
+                return self.page(last)   # (its own entries, if a folder: on the next page)
             self.descend(f, fd, name, st, p, None)
         return self.page(None)
+
+    def take(self, e, st, fd, name, p):
+        """An entry `where` kept (lstat'ed as st, `name` in open folder fd, real path p): True ends the page after
+        it. files.find lists it; a subclass may do something else with it (search it, count it)."""
+        self.items.append(e)
+        return len(self.items) >= self.limit
 
     def read_ahead(self, f, fd, i):
         """Entries i.. of frame f, up to FIND_AHEAD (never the resumed one): each lstat'ed, asked of the grants in a
@@ -1156,7 +1202,7 @@ class Find:
         out = {"items": self.items, "next": cursor_of(nxt) if nxt is not None else None, "skipped": self.skipped}
         if self.more_skipped:
             out["skipped_more"] = self.more_skipped
-        sort_by = self.call.args.get("sort_by")
+        sort_by = self.args.get("sort_by")
         if sort_by is not None:
             if nxt is not None:
                 raise self.grovy.Error("invalid", "sort_by sorts a whole result, and this one is more than a page "
@@ -1165,6 +1211,694 @@ class Find:
             out["items"] = self.grovy.where(_Only(self.call, sort_by=sort_by), self.items,
                                             label=lambda z: z["path"])
         return out
+
+
+# ------------------------------------------------------------------ reading files: the utilities below share these
+READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+SNIFF = 8000          # bytes looked at for a NUL: a file with one there is binary (as grep and diff tell)
+BLOCK = 1 << 20       # bytes read at once
+
+
+def open_file(grovy, path, dir_fd=None, name=None, st=None):
+    """(descriptor, fstat) of regular file `path`: canonical, or `name` in open folder dir_fd (lstat'ed as st), checked
+    to be that very file (no symlink swapped in since). Not a regular file: invalid, never opened (a device or a fifo
+    could block, or act on being opened). The caller closes it."""
+    import errno
+    if st is None:
+        try:
+            st = os.stat(path) if dir_fd is None else os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError as e:
+            raise os_error(grovy, path, e)
+    if not stat.S_ISREG(st.st_mode):
+        raise grovy.Error("invalid", f"{shown(path)}: not a regular file (a {kind(st.st_mode)})")
+    try:
+        fd = os.open(path if dir_fd is None else name, READ_FLAGS, dir_fd=dir_fd)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise grovy.Error("conflict", f"{shown(path)}: changed while being opened (a symlink?): call it again")
+        raise os_error(grovy, path, e)
+    ft = os.fstat(fd)
+    if (ft.st_dev, ft.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISREG(ft.st_mode) or (
+            dir_fd is None and not _opened_as(fd, path)):
+        os.close(fd)
+        raise grovy.Error("conflict", f"{shown(path)}: changed while being opened: call it again")
+    return fd, ft
+
+
+def read_all(fd, limit):
+    """At most limit + 1 bytes of open file fd, from its start (one more than limit: it is bigger)."""
+    out, n = [], 0
+    while n <= limit:
+        b = os.pread(fd, min(BLOCK, limit + 1 - n), n)
+        if not b:
+            break
+        out.append(b)
+        n += len(b)
+    return b"".join(out)
+
+
+def _child(mode, payload, timeout):
+    """Run this file as a child process (`python3 -I files.py --MODE`), give it `payload` (bytes) and return what it
+    prints, or None if it isn't done in `timeout` seconds (it is killed: work Python can't interrupt, a regular
+    expression that backtracks or a diff of very different files, never outlives the call)."""
+    import subprocess
+    try:
+        r = subprocess.run([sys.executable, "-I", "-S", os.path.abspath(__file__), "--" + mode], input=payload,
+                           capture_output=True, timeout=max(0.1, timeout))
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode != 0:
+        last = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:]
+        raise RuntimeError(last[0] if last else "it failed")
+    return r.stdout
+
+
+# ------------------------------------------------------------------ files.line.find: lines that match, a page at a time
+SEARCH_LIMIT = 200          # matching lines a page holds by default
+SEARCH_SIZE = 16 << 20      # bytes a file may have to be searched (max_size's default)
+SEARCH_SIZE_MAX = 256 << 20
+LINE_MAX = 65536            # characters of one line a regular expression is tried on (long_lines counts the others)
+SHOW = 400                  # characters of a matching line given, around the match
+FILE_TIME = 10.0            # seconds a regular expression may take on one file: past it the file is skipped, said
+PATTERN_MAX = 1000
+
+
+def _excerpt(text, ls, le, i):
+    """Line text[ls:le] for a person, around position i: at most SHOW characters (… where it is cut), its odd bytes
+    as \\xNN."""
+    if le > ls and text[le - 1] == "\r":
+        le -= 1
+    if le - ls <= SHOW:
+        return shown(text[ls:le])
+    a = max(ls, min(i - SHOW // 4, le - SHOW))
+    b = min(le, a + SHOW)
+    return ("…" if a > ls else "") + shown(text[a:b]) + ("…" if b < le else "")
+
+
+def scan(rx, data, start, want, per_line):
+    """Lines of `data` (bytes) after line `start` that compiled `rx` matches: ([(line, column, text)], at most want;
+    how many lines were longer than LINE_MAX). per_line: rx is tried on each line on its own (its first LINE_MAX
+    characters); else it is a literal (no newline in it), found in the whole text, lines counted between matches."""
+    text = data.decode("utf-8", "surrogateescape")
+    out, longs = [], 0
+    if not per_line:
+        pos, line, at = 0, 1, 0
+        while len(out) < want:
+            m = rx.search(text, pos)
+            if m is None:
+                break
+            i = m.start()
+            line += text.count("\n", at, i)
+            at = i
+            ls = text.rfind("\n", 0, i) + 1
+            le = text.find("\n", i)
+            le = len(text) if le < 0 else le
+            if line > start:
+                out.append((line, i - ls + 1, _excerpt(text, ls, le, i)))
+            pos = le + 1
+            if pos > len(text):
+                break
+        return out, 0
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for n in range(start, len(lines)):
+        s = lines[n]
+        if len(s) > LINE_MAX:
+            longs += 1
+            s = s[:LINE_MAX]
+        m = rx.search(s)
+        if m is not None:
+            out.append((n + 1, m.start() + 1, _excerpt(lines[n], 0, len(lines[n]), m.start())))
+            if len(out) >= want:
+                break
+    return out, longs
+
+
+def _search_worker():
+    """The child that runs a regular expression (`files.py --search`): a header line {pattern, flags}, then files,
+    each 24 bytes (start, want, length) and its bytes; one JSON line back for each."""
+    import json
+    import struct
+    inp, out = sys.stdin.buffer, sys.stdout.buffer
+    hdr = json.loads(inp.readline())
+    rx = re.compile(hdr["pattern"], hdr["flags"])
+    while True:
+        h = inp.read(24)
+        if len(h) < 24:
+            return
+        start, want, n = struct.unpack("<QQQ", h)
+        got, longs = scan(rx, inp.read(n), start, want, True)
+        out.write(json.dumps({"m": got, "long": longs}).encode() + b"\n")
+        out.flush()
+
+
+class Search(Find):
+    """One files.line.find call: the walk of files.find (same order, grants, mounts, budget, where on entries), each
+    regular file it keeps searched. A literal is searched here (linear); a regular expression in a child process
+    (Python's re backtracks, and nothing in-process can stop it), killed past FILE_TIME on one file."""
+
+    def __init__(self, grovy, call):
+        a = dict(call.args)
+        self.partial = None   # (path, line): the page before stopped inside this file, after this line
+        after = a.get("after")
+        m = re.fullmatch(r"(\d{1,12}):(.+)", after, re.S) if isinstance(after, str) else None
+        if m:
+            raw = path_of_cursor(m.group(2))
+            if raw is None:
+                raise grovy.Error("invalid", "after: the `next` of the page before")
+            self.partial = (raw, int(m.group(1)))
+            a["after"] = m.group(2)
+            if raw == a["path"]:
+                a.pop("after")
+        super().__init__(grovy, call, a)
+        self.limit = a.get("limit", SEARCH_LIMIT)
+        self.max_size = a.get("max_size", SEARCH_SIZE)
+        self.pattern, self.regex = a["query"], a.get("regex", False)
+        self.flags = re.IGNORECASE if a.get("ignore_case") else 0
+        if not self.regex and "\n" in self.pattern:
+            raise grovy.Error("invalid", "query: one line (a match is within a line)")
+        try:
+            self.rx = re.compile(self.pattern if self.regex else re.escape(self.pattern), self.flags)
+        except (re.error, RecursionError, OverflowError) as e:
+            raise grovy.Error("invalid", f"query: not a regular expression Python reads ({e})")
+        self.stop = None      # the `next` of a page that ends inside a file
+        self.binary, self.long_lines, self.files = 0, 0, 0
+        self.worker = None
+
+    def run(self):
+        try:
+            try:
+                st = os.stat(self.root)
+            except OSError as e:
+                raise os_error(self.grovy, self.root, e)
+            if not stat.S_ISDIR(st.st_mode):
+                return self.one(st)
+            if self.partial is not None and self.resume():
+                return self.page(None)
+            return super().run()
+        finally:
+            self.close()
+
+    def one(self, st):
+        """The path is a file: that file alone (if `where` keeps it)."""
+        start = 0
+        if self.partial is not None:
+            if self.partial[0] != self.root:
+                raise self.grovy.Error("invalid", f"after: the `next` of a page of {shown(self.root)}")
+            start = self.partial[1]
+        if not stat.S_ISREG(st.st_mode):
+            raise self.grovy.Error("invalid", f"{shown(self.root)}: not a file or a folder")
+        if self.where is not None and not self.grovy.where(_Only(self.call, where=self.where),
+                                                           [entry(self.root, os.lstat(self.root))]):
+            return self.page(None)
+        fd, _ = open_file(self.grovy, self.root)
+        self.search(fd, self.root, start)
+        return self.page(None)
+
+    def resume(self):
+        """The rest of the file the page before stopped in (after its line), reached from the root without following
+        a link, as the walk would (grants, grovy's own folders, one file system). True if the page is full."""
+        g, (path, line) = self.grovy, self.partial
+        if not self.user:
+            d, why = g.authorize(self.call, [("grovy:path", path)])
+            if d != "allow" or g.protected(path):
+                raise g.Error("denied", f"{shown(path)}: the grants don't allow {self.call.name} on it")
+        rel = path[len(self.root.rstrip("/")) + 1:].split("/")
+        fd = open_dir(g, self.root)
+        dev = os.fstat(fd).st_dev
+        try:
+            for part in rel[:-1]:
+                nfd = os.open(part, DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+                ft = os.fstat(fd)
+                if ft.st_dev != dev or (not self.user and (ft.st_dev, ft.st_ino) in self.own):
+                    raise g.Error("invalid", "after: not a page of this search (another file system?)")
+            ffd, _ = open_file(g, path, fd, rel[-1])
+        except OSError as e:
+            raise os_error(g, path, e)
+        finally:
+            os.close(fd)
+        return self.search(ffd, path, line)
+
+    def take(self, e, st, fd, name, p):
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        try:
+            ffd, _ = open_file(self.grovy, p, fd, name, st)
+        except self.grovy.Error as err:
+            self.skip(p, err.message)
+            return False
+        return self.search(ffd, p, 0)
+
+    def search(self, fd, p, start):
+        """Search open file fd (closed here) after line `start`: True when the page is full."""
+        try:
+            size = os.fstat(fd).st_size
+            if size > self.max_size:
+                self.skip(p, f"{size} bytes, over max_size ({self.max_size}): not searched")
+                return False
+            data = read_all(fd, self.max_size)
+        except OSError as e:
+            self.skip(p, e.strerror or str(e))
+            return False
+        finally:
+            os.close(fd)
+        self.seen += len(data) >> 12   # (4 KB read costs what an entry does)
+        if b"\0" in data[:SNIFF]:
+            self.binary += 1
+            return False
+        self.files += 1
+        want = self.limit - len(self.items) + 1   # one more than the page holds: is there more in this file?
+        if self.regex:
+            left = self.end - time.monotonic()
+            got = self.ask_worker(data, start, want, min(FILE_TIME, max(0.1, left)))
+            if got is None:
+                if left < FILE_TIME:   # the page's time ran out, not the file's: this file again, on the next page
+                    self.files -= 1
+                    self.stop = f"{start}:{cursor_of(p)}"
+                    return True
+                self.skip(p, f"the pattern took over {FILE_TIME:g} s on it (one that backtracks, such as (a+)+$?): "
+                             "not searched")
+                return False
+            matches, longs = got
+        else:
+            matches, longs = scan(self.rx, data, start, want, False)
+        self.long_lines += longs
+        extra = {"raw_path": _b64(p)} if _odd(p) else {}
+        for line, col, text in matches[:want - 1]:
+            self.items.append({"kind": "line", "path": shown(p), "line": line, "column": col, "text": text, **extra,
+                               "open": {"cmd": "files.get", "args": {"path": p}}})
+        if len(matches) >= want:   # more in this file than the page holds: the next page goes on after the last
+            self.stop = f"{matches[want - 2][0]}:{cursor_of(p)}"
+            return True
+        return len(self.items) >= self.limit
+
+    def ask_worker(self, data, start, want, timeout):
+        """([(line, column, text)], long lines) from the child, or None if it took more than timeout (killed)."""
+        import json
+        import select
+        import struct
+        import subprocess
+        if self.worker is None:
+            self.worker = subprocess.Popen([sys.executable, "-I", "-S", os.path.abspath(__file__), "--search"],
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.DEVNULL, bufsize=0)
+            self.worker.stdin.write(json.dumps({"pattern": self.pattern, "flags": int(self.flags)}).encode() + b"\n")
+        w = self.worker
+        end = time.monotonic() + timeout
+        try:
+            view = memoryview(struct.pack("<QQQ", start, want, len(data)) + data)
+            while view:   # (a raw pipe may take part of it at once)
+                view = view[w.stdin.write(view):]
+            buf, fd = b"", w.stdout.fileno()
+            while not buf.endswith(b"\n"):
+                left = end - time.monotonic()
+                if left <= 0:
+                    self.close(kill=True)
+                    return None
+                if select.select([fd], [], [], left)[0]:
+                    chunk = os.read(fd, 1 << 16)
+                    if not chunk:
+                        raise OSError("the search process ended")
+                    buf += chunk
+            got = json.loads(buf)
+            return [tuple(m) for m in got["m"]], got["long"]
+        except (OSError, ValueError) as e:
+            self.close(kill=True)
+            raise self.grovy.Error("failed", f"searching {shown(self.root)} failed: {e}")
+
+    def close(self, kill=False):
+        w, self.worker = self.worker, None
+        if w is None:
+            return
+        try:
+            if not kill:
+                w.stdin.close()   # (it ends on its own)
+                w.wait(timeout=1)
+        except Exception:
+            kill = True
+        if kill:
+            w.kill()
+            w.wait()
+        for f in (w.stdin, w.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
+
+    def page(self, nxt):
+        out = {"items": self.items,
+               "next": self.stop if self.stop is not None else cursor_of(nxt) if nxt is not None else None,
+               "skipped": self.skipped, "files": self.files, "binary": self.binary, "long_lines": self.long_lines}
+        if self.more_skipped:
+            out["skipped_more"] = self.more_skipped
+        return out
+
+
+# ------------------------------------------------------------------ files.hash: a file's digest
+ALGORITHMS = ("sha256", "sha1", "sha512", "md5", "blake2b")
+HASH_SYNC = 1 << 30   # bytes files.hash.get reads within its call; more is files.hash.new's (a job)
+
+
+def hash_file(grovy, path, algorithm, tick=None):
+    """(hex digest, size) of regular file `path`; tick(bytes so far, size) after each block (it may raise, to stop).
+    The file changing while it is read is a conflict, never a digest of bytes it never held at once."""
+    import hashlib
+    fd, st = open_file(grovy, path)
+    try:
+        h = hashlib.new(algorithm, usedforsecurity=False)
+        n = 0
+        while True:
+            b = os.read(fd, BLOCK)
+            if not b:
+                break
+            h.update(b)
+            n += len(b)
+            if tick is not None:
+                tick(n, st.st_size)
+        ft = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if (ft.st_size, ft.st_mtime_ns, ft.st_ctime_ns) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns) or n != st.st_size:
+        raise grovy.Error("conflict", f"{shown(path)} changed while it was read: hash it again")
+    return h.hexdigest(), n
+
+
+def check_expect(grovy, a):
+    """The expected digest, lowercase, checked to be one of this algorithm (or None)."""
+    import hashlib
+    e = a.get("expect")
+    if e is None:
+        return None
+    e = e.strip().lower()
+    n = hashlib.new(a["algorithm"], usedforsecurity=False).digest_size * 2
+    if not re.fullmatch(r"[0-9a-f]+", e) or len(e) != n:
+        raise grovy.Error("invalid", f"expect: a {a['algorithm']} digest is {n} hexadecimal digits")
+    return e
+
+
+def hash_result(path, algorithm, digest, size, expect):
+    out = {"path": shown(path), "algorithm": algorithm, "digest": digest, "size": size}
+    if expect is not None:
+        out["expected"], out["match"] = expect, digest == expect
+    return out
+
+
+# ------------------------------------------------------------------ files.usage: what a tree holds (du)
+CHILDREN_MAX = 1000   # children a usage lists (the biggest); children_more counts the rest
+
+
+def _blocks(st):
+    return st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
+
+
+class Usage(Find):
+    """One page of a usage walk: the walk of files.find (no link followed, one file system, grovy's own folders
+    skipped for anyone but you), every entry counted in `acc` instead of listed. trusted: the grants were asked about
+    the whole tree up front (a job's: its call is gone), so not again for each folder."""
+
+    def __init__(self, grovy, call, acc, after=None, trusted=False, end=None):
+        super().__init__(grovy, call, {"path": acc["root"], **({"after": after} if after else {})})
+        self.acc, self.trusted = acc, trusted
+        if end is not None:
+            self.end = end
+
+    def allowed(self, ref, path):
+        if self.trusted:
+            return "allow", ""
+        return super().allowed(ref, path)
+
+    def take(self, e, st, fd, name, p):
+        a = self.acc
+        t = kind(st.st_mode)
+        a[t + "s" if t != "other" else "other"] += 1
+        top = p[len(a["root"].rstrip("/")) + 1:].split("/", 1)[0]
+        c = a["children"].get(top)
+        if c is None:   # (depth first: a child comes before what is inside it)
+            c = a["children"][top] = {"name": shown(top), "path": shown(os.path.join(a["root"], top)), "type": t,
+                                      "bytes": 0, "disk": 0, "entries": 0}
+        c["entries"] += 1
+        a["n"] += 1
+        if a["n"] % 4096 == 0 and a.get("tick"):
+            a["tick"](a)
+        if t != "dir" and st.st_nlink > 1:   # a file with several names: counted once (as du does)
+            if (st.st_dev, st.st_ino) in a["seen"]:
+                return False
+            a["seen"].add((st.st_dev, st.st_ino))
+        size, disk = (st.st_size if t != "dir" else 0), _blocks(st)
+        a["bytes"] += size
+        a["disk"] += disk
+        c["bytes"] += size
+        c["disk"] += disk
+        return False
+
+
+def usage(grovy, call, root, until, trusted=False, tick=None):
+    """The usage of `root` (a file or a folder), or None if `until` (monotonic) passed first."""
+    try:
+        st = os.lstat(root)
+    except OSError as e:
+        raise os_error(grovy, root, e)
+    acc = {"root": root, "bytes": 0, "disk": 0, "files": 0, "dirs": 0, "links": 0, "other": 0, "children": {},
+           "seen": set(), "skipped": [], "skipped_more": 0, "n": 0, "tick": tick}
+    t = kind(st.st_mode)
+    acc["disk"] = _blocks(st)
+    if t != "dir":
+        acc["bytes"] = st.st_size
+        acc[t + "s" if t != "other" else "other"] = 1
+    else:
+        after = None
+        while True:
+            w = Usage(grovy, call, acc, after, trusted, until if tick is None else min(until, time.monotonic() + 5))
+            got = w.run()
+            for s in got["skipped"]:
+                if len(acc["skipped"]) < REPORT_MAX:
+                    acc["skipped"].append(s)
+                else:
+                    acc["skipped_more"] += 1
+            acc["skipped_more"] += got.get("skipped_more", 0)
+            if got["next"] is None:
+                break
+            after = got["next"]
+            if tick is not None:
+                tick(acc)
+            if time.monotonic() >= until:
+                return None
+    kids = sorted(acc["children"].values(), key=lambda c: (-c["disk"], c["name"]))
+    out = {"path": shown(root), "type": t, "bytes": acc["bytes"], "disk": acc["disk"], "files": acc["files"],
+           "dirs": acc["dirs"], "links": acc["links"], "other": acc["other"], "children": kids[:CHILDREN_MAX],
+           "skipped": acc["skipped"]}
+    if len(kids) > CHILDREN_MAX:
+        out["children_more"] = len(kids) - CHILDREN_MAX
+    if acc["skipped_more"]:
+        out["skipped_more"] = acc["skipped_more"]
+    return out
+
+
+class _JobCaller:
+    def __init__(self, is_user):
+        self.is_user = is_user
+
+
+class _JobCall:
+    """What the walk needs of a call, in a job (its call is gone; the grants were asked when it was made)."""
+
+    def __init__(self, owner, name, args):
+        self.caller, self.name, self.args, self.deadline = _JobCaller(owner == "user"), name, args, float("inf")
+
+
+# ------------------------------------------------------------------ files.diff.get: two text files, unified
+DIFF_MAX = 8 << 20    # bytes each file may have
+DIFF_OUT = 1 << 20    # characters of diff given (truncated past it: the counts are whole)
+
+
+def _lines(data):
+    """Text lines, each with its newline (a last line without one says so, as diff does)."""
+    text = data.decode("utf-8", "surrogateescape")
+    out = [x + "\n" for x in text.split("\n")]
+    if out[-1] == "\n":
+        out.pop()
+    else:
+        out[-1] = out[-1][:-1] + "\n\\ No newline at end of file\n"
+    return out
+
+
+def _diff_worker():
+    """The child that runs difflib (`files.py --diff`): JSON {a, b, from, to, context} in, JSON out."""
+    import difflib
+    import json
+    a = json.loads(sys.stdin.buffer.read())
+    parts, n, added, removed, cut = [], 0, 0, 0, False
+    for line in difflib.unified_diff(a["a"], a["b"], a["from"], a["to"], n=a["context"]):
+        if line.startswith("+") and not line.startswith("+++ "):
+            added += 1
+        elif line.startswith("-") and not line.startswith("--- "):
+            removed += 1
+        if not line.endswith("\n"):
+            line += "\n"
+        if n + len(line) <= DIFF_OUT:
+            parts.append(line)
+            n += len(line)
+        else:
+            cut = True
+    text = "".join(parts).encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    sys.stdout.write(json.dumps({"diff": text, "added": added, "removed": removed, "truncated": cut}))
+
+
+# ------------------------------------------------------------------ files.set: permissions and times
+def parse_mode(grovy, spec, cur, is_dir):
+    """chmod's MODE: octal (644, 0755) or symbolic (+x, u+x,go-w, a=r, g+s), against the entry's mode now. With no
+    who (+x), bits the umask holds are left alone, as chmod does."""
+    if re.fullmatch(r"[0-7]{1,4}", spec):
+        return int(spec, 8)
+    shift = {"u": 6, "g": 3, "o": 0}
+    special = {"u": 0o4000, "g": 0o2000, "o": 0o1000}
+    mode = cur
+    for clause in spec.split(","):
+        m = re.fullmatch(r"([ugoa]*)((?:[-+=][rwxXst]*)+)", clause)
+        if not m:
+            raise grovy.Error("invalid", f"mode: {spec!r} is neither octal (644) nor symbolic (u+x,go-w)")
+        who = m.group(1)
+        users = "ugo" if not who or "a" in who else "".join(sorted(set(who)))
+        keep = _umask() if not who else 0
+        for op, perms in re.findall(r"([-+=])([rwxXst]*)", m.group(2)):
+            bits = 0
+            for u in users:
+                for c in perms:
+                    if c in "rwx":
+                        bits |= {"r": 4, "w": 2, "x": 1}[c] << shift[u]
+                    elif c == "X" and (is_dir or cur & 0o111):
+                        bits |= 1 << shift[u]
+                    elif c == "s" and u in "ug":
+                        bits |= special[u]
+                    elif c == "t" and u == "o":
+                        bits |= 0o1000
+            bits &= ~keep
+            if op == "+":
+                mode |= bits
+            elif op == "-":
+                mode &= ~bits
+            else:   # =: exactly these for those users (their set-id bits too; sticky only with o or a)
+                clear = 0
+                for u in users:
+                    clear |= (7 << shift[u]) | special[u]
+                mode = (mode & ~(clear & ~keep)) | bits
+    return mode & 0o7777
+
+
+def set_(grovy, call):
+    import errno
+    a = call.args
+    p = a["path"]
+    if not any(k in a for k in ("mode", "mtime", "atime")):
+        raise grovy.Error("invalid", "nothing to set: mode, mtime or atime")
+    folder, name = _split(grovy, p)
+    fd = open_dir(grovy, folder)
+    try:
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError as e:
+            raise os_error(grovy, p, e)
+        if "mode" in a:
+            if stat.S_ISLNK(st.st_mode):
+                raise grovy.Error("invalid", f"{shown(p)}: a link has no permissions of its own: set its target's")
+            new = parse_mode(grovy, a["mode"], stat.S_IMODE(st.st_mode), stat.S_ISDIR(st.st_mode))
+            try:
+                try:
+                    os.chmod(name, new, dir_fd=fd, follow_symlinks=False)
+                except (NotImplementedError, ValueError):   # no fchmodat(AT_SYMLINK_NOFOLLOW): through the file itself
+                    try:
+                        efd = os.open(name, READ_FLAGS, dir_fd=fd)
+                    except OSError as e:
+                        if e.errno == errno.ELOOP:
+                            raise grovy.Error("conflict", f"{shown(p)}: changed meanwhile (a link now?): call it again")
+                        raise
+                    try:
+                        ft = os.fstat(efd)
+                        if (ft.st_dev, ft.st_ino) != (st.st_dev, st.st_ino):
+                            raise grovy.Error("conflict", f"{shown(p)}: changed meanwhile: call it again")
+                        os.fchmod(efd, new)
+                    finally:
+                        os.close(efd)
+            except OSError as e:
+                raise os_error(grovy, p, e)
+        if "mtime" in a or "atime" in a:
+            now = time.time_ns()
+
+            def ns(v, old):
+                return old if v is None else now if v == "now" else int(round(v * 1e9))
+            try:
+                os.utime(name, ns=(ns(a.get("atime"), st.st_atime_ns), ns(a.get("mtime"), st.st_mtime_ns)),
+                         dir_fd=fd, follow_symlinks=False)
+            except OSError as e:
+                raise os_error(grovy, p, e)
+        _changed(grovy, p)
+        try:
+            return _entry_at(fd, name, p)
+        except OSError as e:
+            raise os_error(grovy, p, e)
+    finally:
+        os.close(fd)
+
+
+# ------------------------------------------------------------------ part of a file (files.get head, tail, offset)
+def span(grovy, call, path, deadline):
+    """(offset, length) of the part of file `path` files.get was asked for, or None for all of it."""
+    a = call.args
+    lines = [k for k in ("head", "tail") if k in a]
+    if len(lines) > 1 or (lines and ("offset" in a or "length" in a)):
+        raise grovy.Error("invalid", "one of head, tail, or offset/length")
+    if not lines:
+        if "offset" not in a and "length" not in a:
+            return None
+        return a.get("offset", 0), a.get("length", 1 << 62)
+    n = a[lines[0]]
+    fd, st = open_file(grovy, path)
+    try:
+        size = st.st_size
+        if n == 0:
+            return (0, 0) if lines[0] == "head" else (size, 0)
+        if lines[0] == "head":
+            pos, count = 0, 0
+            while True:
+                if time.monotonic() > deadline:
+                    raise grovy.Error("unavailable", f"{shown(path)}: {n} lines not found in time ({pos} bytes "
+                                                     "read): ask for bytes (offset, length)")
+                b = os.pread(fd, BLOCK, pos)
+                if not b:
+                    return 0, pos
+                c = b.count(b"\n")
+                if count + c < n:
+                    count, pos = count + c, pos + len(b)
+                    continue
+                i = -1
+                for _ in range(n - count):
+                    i = b.index(b"\n", i + 1)
+                return 0, pos + i + 1
+        end = size - 1 if size and os.pread(fd, 1, size - 1) == b"\n" else size   # (a last newline ends a line)
+        pos, found = end, 0
+        while pos > 0:
+            if time.monotonic() > deadline:
+                raise grovy.Error("unavailable", f"{shown(path)}: {n} lines not found in time ({size - pos} bytes "
+                                                 "read): ask for bytes (offset, length)")
+            start = max(0, pos - BLOCK)
+            b = os.pread(fd, pos - start, start)
+            i = len(b)
+            while True:
+                i = b.rfind(b"\n", 0, i)
+                if i < 0:
+                    break
+                found += 1
+                if found == n:
+                    return start + i + 1, size - (start + i + 1)
+            pos = start
+        return 0, size
+    except OSError as e:
+        raise os_error(grovy, path, e)
+    finally:
+        os.close(fd)
 
 
 def setup(grovy):
@@ -1203,10 +1937,21 @@ def setup(grovy):
             raise os_error(grovy, p, e)
         e = entry(p, st)
         e["content"] = None
+        part = any(k in call.args for k in ("head", "tail", "offset", "length"))
+        if part and e["type"] != "file":
+            raise grovy.Error("invalid", f"{shown(p)}: head, tail, offset and length are parts of a file, not of a "
+                                         f"{e['type']}")
         if e["type"] == "file":
-            # The caller's own stream (its grants decide; revoking them revokes every copy), served from disk.
-            got = grovy.call("stream.new", {"path": p, "ttl": STREAM_TTL}, caller=call.caller)
+            # The caller's own stream (its grants decide; revoking them revokes every copy), served from disk: all
+            # of it, or the part asked for (the whole file must still be as it was, as for all of it).
+            sp = span(grovy, call, p, call.deadline - 3) if part else None
+            args = {"path": p, "ttl": STREAM_TTL}
+            if sp is not None:
+                args.update(offset=sp[0], length=sp[1])
+            got = grovy.call("stream.new", args, caller=call.caller)
             e["content"] = got["stream"]
+            if sp is not None:
+                e["range"] = {"offset": min(sp[0], st.st_size), "length": got["size"]}
         return e
 
     path = {"$ref": "grovy:path", "description": "a folder: absolute, ~, or relative to where the CLI runs"}
@@ -1251,11 +1996,20 @@ def setup(grovy):
                      "({items, next, skipped}: call again with after=next until next is null). Never follows a link "
                      "nor goes into another file system; what the grants refuse inside is skipped, and said. A "
                      "snapshot, not watchable (watch files list on one folder).")
+    lines_n = {"type": "integer", "minimum": 0, "maximum": 1 << 30}
     grovy.define("get", get, {"type": "object", "required": ["path"], "additionalProperties": False, "properties": {
-                     "path": dict(path, description="a file or folder (a symlink is followed: canonical path)")}},
-                 positional=["path"], handles=True, returns=GOT,
+                     "path": dict(path, description="a file or folder (a symlink is followed: canonical path)"),
+                     "head": dict(lines_n, description="content: only the first N lines (head -n N)"),
+                     "tail": dict(lines_n, description="content: only the last N lines (tail -n N)"),
+                     "offset": {"type": "integer", "minimum": 0, "description": "content: only the bytes from this "
+                                "offset (cut at the end)"},
+                     "length": {"type": "integer", "minimum": 0, "description": "content: at most this many bytes"}}},
+                 positional=["path"], handles=True, returns=dict(GOT, properties=dict(GOT["properties"], range={
+                     "type": "object", "description": "with head, tail, offset or length: the part content holds",
+                     "properties": {"offset": {"type": "integer"}, "length": {"type": "integer", "format": "bytes"}}})),
                  doc="One file's details, and for a regular file its bytes as a stream handle (content: read it with "
-                     "grovy stream get ID; it fails with conflict if the file changes).")
+                     "grovy stream get ID, or follow it in the REPL; it fails with conflict if the file changes). "
+                     "head/tail N lines, or offset/length bytes: content is that part only (range says where).")
 
     entry_ = {"$ref": "grovy:entry", "description": "absolute, ~, or relative to where the CLI runs; a symlink is the "
                                                     "link itself"}
@@ -1269,11 +2023,14 @@ def setup(grovy):
                                   "as UTF-8 (none: empty)"},
                          "from": {"$ref": "grovy:stream", "description": "the file's content: a stream you can "
                                   "read (its id), read to its end (at most 100 MB)"},
+                         "link": {"type": "string", "minLength": 1, "maxLength": 4096,
+                                  "description": "a symbolic link to this target (ln -s), as written: relative to the "
+                                                 "link's folder or absolute; never checked nor followed"},
                          "if_absent": if_absent}},
                  positional=["path"], returns=ENTRY,
-                 doc="Make a file (empty, from text, or from a stream) or, with dir, a folder. A file is written "
-                     "aside and renamed in place: nobody sees it half written. Something already there is a "
-                     "conflict (if_absent=false replaces a file; a folder already there is kept).")
+                 doc="Make a file (empty, from text, or from a stream), with dir a folder, or with link a symbolic "
+                     "link. A file is written aside and renamed in place: nobody sees it half written. Something "
+                     "already there is a conflict (if_absent=false replaces a file or link; a folder is kept).")
     grovy.define("rename", lambda call: rename(grovy, call), {
                      "type": "object", "required": ["path", "to"], "additionalProperties": False, "properties": {
                          "path": dict(entry_, description="what to rename or move (a link is moved itself)"),
@@ -1294,3 +2051,249 @@ def setup(grovy):
                  doc="Remove a file, a link (itself) or an empty folder; with recursive, a folder and what is in "
                      "it, never following a link nor crossing into another file system. What couldn't be removed "
                      "is listed (failed, data.remaining).")
+
+    grovy.define("set", lambda call: set_(grovy, call), {
+                     "type": "object", "required": ["path"], "additionalProperties": False, "properties": {
+                         "path": dict(entry_, description="the file, folder or link (a link: itself; it has times "
+                                                          "but no permissions of its own)"),
+                         "mode": {"type": "string", "maxLength": 64, "description": "permissions, as chmod takes them: "
+                                  "octal (644, 0755) or symbolic (+x, u+x,go-w, a=r)"},
+                         "mtime": {"type": ["number", "string"], "description": "last modified: seconds since the "
+                                   "epoch, or \"now\" (touch)"},
+                         "atime": {"type": ["number", "string"], "description": "last read: seconds since the epoch, "
+                                   "or \"now\""}}},
+                 positional=["path"], returns=ENTRY,
+                 doc="Change an entry's permissions (chmod) or times (touch -m / -a: \"now\" or a time). Makes "
+                     "nothing (files new does).")
+
+    # ---- the utilities a shell user misses: grep, sha256sum, diff, du (docs/DESIGN.md, "File utilities")
+    def jobs_run(ctx):
+        a = ctx.args
+        try:
+            if a["kind"] == "hash":
+                last = [0.0]
+
+                def tick(n, size):
+                    ctx.check()
+                    if time.monotonic() - last[0] > 0.5:
+                        last[0] = time.monotonic()
+                        ctx.progress(bytes=n)
+                digest, n = hash_file(grovy, a["path"], a["algorithm"], tick)
+                ctx.progress(bytes=n)
+                return hash_result(a["path"], a["algorithm"], digest, n, a.get("expect"))
+
+            def tick_(acc):
+                ctx.check()
+                ctx.progress(entries=acc["n"], bytes=acc["bytes"], disk=acc["disk"])
+            out = usage(grovy, _JobCall(ctx.owner, "files.usage.new", {"path": a["path"]}), a["path"],
+                        float("inf"), trusted=True, tick=tick_)
+            ctx.progress(entries=out["files"] + out["dirs"] + out["links"] + out["other"], bytes=out["bytes"],
+                         disk=out["disk"])
+            return out
+        except grovy.Error as e:
+            raise ctx.Failed(e.message, e.data, e.code)
+
+    jobs = grovy.jobs("job", jobs_run, prefix="files.job")
+    JOB = {"$ref": "files:job"}
+    grovy.type("job", {"type": "string", "maxLength": 32}, resolve=jobs.resolve, complete=jobs.complete,
+               listed_by="job.list", doc="a files job's id (files job list): a hash or a usage too big for one call")
+    RECORD = {"type": "object", "additionalProperties": True, "properties": {
+        "job": {"type": "string"}, "kind": {"enum": ["hash", "usage"]}, "state": {"type": "string"},
+        "path": {"type": "string"}, "bytes": {"type": "integer", "format": "bytes"},
+        "total": {"type": "integer", "format": "bytes"}, "disk": {"type": "integer", "format": "bytes"},
+        "created": {"type": ["number", "null"], "format": "time"},
+        "started": {"type": ["number", "null"], "format": "time"},
+        "ended": {"type": ["number", "null"], "format": "time"}}}
+    grovy.define("job.get", lambda call: jobs.get(call, call.args["job"]), {"job": JOB}, read=True,
+                 depends=["files.job:{job}"], positional=["job"], returns=RECORD,
+                 doc="One files job (a hash or a usage): state, bytes so far, its result (a promise). Watch it.")
+    grovy.define("job.list", lambda call: grovy.where(call, jobs.list(call), label=lambda j: j.get("job")),
+                 {"type": "object", "properties": {"where": grovy.fn(RECORD, "only those for which this gives true"),
+                                                   "sort_by": grovy.fn(RECORD, "order by this twig's value")}},
+                 read=True, depends=["files.job"], columns=["job", "kind", "state", "path", "bytes"],
+                 returns={"type": "array", "items": RECORD}, doc="Your files jobs (all of them, for you).")
+    grovy.define("job.cancel", lambda call: jobs.cancel(call, call.args["job"]), {"job": JOB},
+                 positional=["job"], returns=RECORD, doc="Stop a files job.")
+    grovy.define("job.remove", lambda call: jobs.remove(call, call.args["job"]), {"job": JOB},
+                 positional=["job"], destructive=True, doc="Forget a finished files job.")
+
+    any_path = {"$ref": "grovy:path", "description": "a file or a folder: absolute, ~, or relative to where the "
+                                                     "CLI runs"}
+    grovy.define("line.find", lambda call: Search(grovy, call).run(), {
+                     "type": "object", "required": ["query", "path"], "additionalProperties": False, "properties": {
+                         "query": {"type": "string", "minLength": 1, "maxLength": PATTERN_MAX,
+                                   "description": "the text to find in a line (with regex: a Python regular "
+                                                  "expression)"},
+                         "path": dict(any_path, description="a file, or a folder to search everything below "
+                                                            "(as files find walks it)"),
+                         "regex": {"type": "boolean", "default": False,
+                                   "description": "query is a regular expression (grep -E, Python's syntax)"},
+                         "ignore_case": {"type": "boolean", "default": False, "description": "grep -i"},
+                         "where": grovy.fn(ENTRY, "only the files for which this gives true, e.g. "
+                                                  "'_.name.glob(\"*.py\")' (folders it drops are still walked)"),
+                         "max_depth": {"type": "integer", "minimum": 1, "description": "as files find's"},
+                         "max_size": {"type": "integer", "minimum": 1, "maximum": SEARCH_SIZE_MAX,
+                                      "default": SEARCH_SIZE, "description": "bytes a file may have to be searched "
+                                                                             "(bigger: skipped, and said)"},
+                         "limit": {"type": "integer", "minimum": 1, "maximum": ENTRIES_MAX, "default": SEARCH_LIMIT,
+                                   "description": "matching lines a page holds at most"},
+                         "after": {"type": "string", "maxLength": 65600,
+                                   "description": "the next of the page before: go on from there"}}},
+                 positional=["query", "path"], columns=["path", "line", "text"], returns={
+                     "type": "object", "required": ["items", "next", "skipped"], "properties": {
+                         "items": {"type": "array", "items": {"type": "object", "additionalProperties": True, "properties": {
+                             "kind": {"const": "line"}, "path": {"type": "string"}, "line": {"type": "integer"},
+                             "column": {"type": "integer"}, "text": {"type": "string"},
+                             "open": {"type": "object", "description": "a Callable that opens the file"}}}},
+                         "next": {"type": ["string", "null"], "description": "null: that was all; else after"},
+                         "skipped": {"type": "array"}, "skipped_more": {"type": "integer"},
+                         "files": {"type": "integer", "description": "files searched on this page"},
+                         "binary": {"type": "integer", "description": "files not searched: binary (a NUL early on)"},
+                         "long_lines": {"type": "integer", "description": f"lines over {LINE_MAX} characters, of "
+                                        "which only the start was tried (a regex only)"}}},
+                 doc="grep -rn: the lines holding query in a file, or in every text file below a folder (walked as "
+                     "files find walks: no link followed, one file system, grants), a page at a time ({items: "
+                     "[{kind, path, line, column, text, open}], next, skipped}: call again with after=next). "
+                     "Binary files and files over max_size are skipped and counted; a regex that takes over "
+                     f"{FILE_TIME:g} s on one file skips that file.")
+
+    hash_args = {"type": "object", "required": ["path"], "additionalProperties": False, "properties": {
+        "path": dict(any_path, description="a file"),
+        "algorithm": {"enum": list(ALGORITHMS), "default": "sha256"},
+        "expect": {"type": "string", "maxLength": 200,
+                   "description": "the digest it should have (hex): match says whether it does (sha256sum -c)"}}}
+    hash_ret = {"type": "object", "required": ["path", "algorithm", "digest", "size"], "properties": {
+        "path": {"type": "string"}, "algorithm": {"type": "string"}, "digest": {"type": "string"},
+        "size": {"type": "integer", "format": "bytes"}, "expected": {"type": "string"},
+        "match": {"type": "boolean"}}}
+
+    def hash_get(call):
+        a = call.args
+        p, algo, expect = a["path"], a["algorithm"], check_expect(grovy, a)
+        steps = [{"cmd": "files.hash.new", "args": {k: v for k, v in a.items()}}]
+        try:
+            size = os.stat(p).st_size
+        except OSError as e:
+            raise os_error(grovy, p, e)
+        if size > HASH_SYNC:
+            raise grovy.Error("unavailable", f"{shown(p)}: {size} bytes, more than one call reads: hash it as a job "
+                                             "(files hash new)", {"size": size, "steps": steps})
+        end = call.deadline - 3
+
+        def tick(n, total):
+            if time.monotonic() > end:
+                raise grovy.Error("unavailable", f"{shown(p)}: {n} of {total} bytes read in time: hash it as a job "
+                                                 "(files hash new)", {"size": total, "read": n, "steps": steps})
+        digest, n = hash_file(grovy, p, algo, tick)
+        return hash_result(p, algo, digest, n, expect)
+    grovy.define("hash.get", hash_get, hash_args, positional=["path"], returns=hash_ret,
+                 columns=["digest", "path"],
+                 doc="sha256sum (or sha1, sha512, md5, blake2b) of a file, answered in the call; expect checks it. "
+                     f"A file over {HASH_SYNC >> 20} MB, or one not read in time, is unavailable with the step to "
+                     "run it as a job (files hash new).")
+
+    def hash_new(call):
+        a = call.args
+        expect = check_expect(grovy, a)
+        try:
+            fd, st = open_file(grovy, a["path"])
+            os.close(fd)
+        except OSError as e:
+            raise os_error(grovy, a["path"], e)
+        return jobs.new(call, {"kind": "hash", "path": a["path"], "algorithm": a["algorithm"],
+                               **({"expect": expect} if expect else {})},
+                        progress={"bytes": 0, "total": st.st_size})
+    grovy.define("hash.new", hash_new, hash_args, positional=["path"], handles=True,
+                 doc="files hash get, as a job, for a file of any size: answers at once (its id, state, result: a "
+                     "promise of what files hash get gives; --wait waits for it).")
+
+    def diff_get(call):
+        a = call.args
+        p, q = a["path"], a["to"]
+        data = []
+        for x in (p, q):
+            fd, st = open_file(grovy, x)
+            try:
+                if st.st_size > DIFF_MAX:
+                    raise grovy.Error("invalid", f"{shown(x)}: {st.st_size} bytes, over {DIFF_MAX >> 20} MB: too big "
+                                                 "to diff here (compare their hashes: files hash get)")
+                data.append(read_all(fd, DIFF_MAX))
+            except OSError as e:
+                raise os_error(grovy, x, e)
+            finally:
+                os.close(fd)
+        out = {"path": shown(p), "to": shown(q), "same": data[0] == data[1], "binary": False, "diff": "",
+               "added": 0, "removed": 0, "truncated": False}
+        if out["same"]:
+            return out
+        if b"\0" in data[0][:SNIFF] or b"\0" in data[1][:SNIFF]:
+            return dict(out, binary=True, diff=None)
+        import json
+        payload = json.dumps({"a": _lines(data[0]), "b": _lines(data[1]), "from": shown(p), "to": shown(q),
+                              "context": a["context"]}).encode()
+        try:
+            got = _child("diff", payload, call.deadline - time.monotonic() - 2)
+        except RuntimeError as e:
+            raise grovy.Error("failed", f"diff failed: {e}")
+        if got is None:
+            raise grovy.Error("unavailable", f"{shown(p)} and {shown(q)} differ too much to diff in time")
+        return dict(out, **json.loads(got))
+    grovy.define("diff.get", diff_get, {
+                     "type": "object", "required": ["path", "to"], "additionalProperties": False, "properties": {
+                         "path": dict(any_path, description="the old file"),
+                         "to": dict(any_path, description="the new file"),
+                         "context": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 3,
+                                     "description": "lines of context (diff -U N)"}}},
+                 positional=["path", "to"], returns={"type": "object", "additionalProperties": True, "properties": {
+                     "same": {"type": "boolean"}, "binary": {"type": "boolean"},
+                     "diff": {"type": ["string", "null"], "description": "unified diff text (null: binary)"},
+                     "added": {"type": "integer"}, "removed": {"type": "integer"},
+                     "truncated": {"type": "boolean", "description": f"the diff text was cut at {DIFF_OUT} "
+                                                                     "characters (the counts are whole)"}}},
+                 doc=f"diff -u of two text files (each at most {DIFF_MAX >> 20} MB): same, the diff text, lines "
+                     "added and removed. Binary files (a NUL early on) say only whether they are the same.")
+
+    usage_args = {"type": "object", "required": ["path"], "additionalProperties": False,
+                  "properties": {"path": dict(any_path, description="a folder (or a file)")}}
+    usage_ret = {"type": "object", "additionalProperties": True, "properties": {
+        "bytes": {"type": "integer", "format": "bytes", "description": "files' and links' sizes (du -sb)"},
+        "disk": {"type": "integer", "format": "bytes", "description": "blocks used, folders included (du -s)"},
+        "files": {"type": "integer"}, "dirs": {"type": "integer"}, "links": {"type": "integer"},
+        "children": {"type": "array", "items": {"type": "object", "additionalProperties": True, "properties": {
+            "bytes": {"type": "integer", "format": "bytes"}, "disk": {"type": "integer", "format": "bytes"}}}}}}
+
+    def usage_get(call):
+        p = call.args["path"]
+        out = usage(grovy, call, p, call.deadline - FIND_SLACK)
+        if out is None:
+            raise grovy.Error("unavailable", f"{shown(p)}: too big to count in one call: count it as a job "
+                                             "(files usage new)", {"steps": [{"cmd": "files.usage.new",
+                                                                              "args": {"path": p}}]})
+        return out
+    grovy.define("usage.get", usage_get, usage_args, positional=["path"], returns=usage_ret,
+                 doc="du: what a folder holds (bytes, disk blocks, files, folders, links) and each child's share, "
+                     "biggest first. Walked as files find walks (no link followed, one file system, grants; a file "
+                     "with several names once). Too big for one call: unavailable, with the step to run it as a job.")
+
+    def usage_new(call):
+        p = call.args["path"]
+        if not call.caller.is_user:   # the job can't ask the grants on its way: the whole tree now
+            d, why = grovy.authorize(call, [("grovy:tree", p)])
+            if d != "allow":
+                raise grovy.Error("denied", f"{shown(p)}: the grants {'ask about' if d == 'ask' else 'refuse'} "
+                                            f"something inside it ({why}): files usage get counts what you may see",
+                                  {"decision": d})
+        try:
+            os.lstat(p)
+        except OSError as e:
+            raise os_error(grovy, p, e)
+        return jobs.new(call, {"kind": "usage", "path": p}, progress={"entries": 0, "bytes": 0, "disk": 0})
+    grovy.define("usage.new", usage_new, usage_args, positional=["path"], handles=True,
+                 doc="files usage get, as a job, for a tree of any size (its result: a promise; --wait waits).")
+
+
+if __name__ == "__main__":   # the child processes of files.line.find (a regex) and files.diff.get
+    if sys.argv[1:] == ["--search"]:
+        _search_worker()
+    elif sys.argv[1:] == ["--diff"]:
+        _diff_worker()

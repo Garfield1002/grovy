@@ -17,6 +17,10 @@ A line is one of:
     copy [--on-conflict skip] SRC DST        a file or folder; pc:/path is on another machine (relayed through here:
                                              it stops with the REPL; one machine on both ends: a transfer job)
     cd [DIR | -], pwd                        this REPL's folder: relative paths in commands are from it
+    ls find grep cat head tail du diff       short for the files commands a shell has (files list, files find,
+    sha256sum md5sum chmod ln TARGET LINK    files line find, files get, files usage get, files diff get, files hash
+                                             get, files set, files new --link): `help files` lists them all; e.g.
+                                             find ~/dev --where '_.name.glob("*.py") && _.mtime > now - duration("1d")'
     help [NOUN[.VERB] | twig], exit
 In a command's words, `$N`, `$name` and `$N.field...` are replaced by those values (text as is, anything else JSON),
 and `${name}` / `${N.field}` inside a word or "double quotes" too (`${dir}/a.txt`); a value is never an option. A
@@ -40,6 +44,26 @@ HELP = __doc__.split("A line is one of:\n", 1)[1]
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 REF = re.compile(r"\$(?:\d+|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:\d+|[A-Za-z_][A-Za-z0-9_]*))*")
 REF_INNER = re.compile(r"(?:\d+|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:\d+|[A-Za-z_][A-Za-z0-9_]*))*")
+
+
+# A shell's names for the files commands (only as a line's first word, and only when not bound by let): the words
+# after them are the command's own (its positional arguments and --options), never a shell's syntax.
+ALIASES = {"ls": "files list", "find": "files find", "grep": "files line find", "cat": "files get",
+           "head": "files get --head 10", "tail": "files get --tail 10", "du": "files usage get",
+           "diff": "files diff get", "sha256sum": "files hash get", "md5sum": "files hash get --algorithm md5",
+           "chmod": "files set --mode", "ln": "files new --link"}
+SHOWS = ("cat", "head", "tail")   # these print the file's bytes (as follow does), its record still being $N
+
+
+def unalias(text, bindings=()):
+    """A line whose first word is a shell name (ALIASES), as the command it stands for."""
+    word = text.split(None, 1)[0] if text.strip() else ""
+    if word in ALIASES and word not in bindings:
+        rest = text[len(word):]
+        if word == "ln" and rest.split(None, 1)[:1] == ["-s"]:   # (a link is always symbolic here)
+            rest = rest.lstrip()[2:]
+        return ALIASES[word] + rest
+    return text
 
 
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\xad؜᠎​-‏‪-‮⁠-⁩﻿]")   # all but \t and \n (bidi too: tui.safe)
@@ -623,8 +647,11 @@ class Repl:
             return self.follow(rest)
         if word == "copy":
             return self.copy(rest, machine)
-        value, desc = self.value_of(text, machine)
+        value, desc = self.value_of(unalias(text, self.bindings), machine)
         self.results.append(value)
+        if word in SHOWS and word not in self.bindings and "|" not in text and isinstance(value, dict) \
+                and isinstance(value.get("content"), dict) and not self.as_json:
+            return self.follow(f"${len(self.results)}")
         self.show(value, desc, order=self._order)
         return True
 
@@ -923,6 +950,8 @@ def _completer(repl):
             names = repl.commands(machine)
         except CommandError:
             names = {}
+        if words and words[0] in ALIASES and words[0] not in repl.bindings:
+            words = ALIASES[words[0]].split() + words[1:]
         found = repl.find_command(words, machine) if words else None
         if found is None:   # the command's words, or twig names
             prefix = ".".join(words + [text])
@@ -933,6 +962,7 @@ def _completer(repl):
                     outs.add(parts[len(words)])
             if not words:
                 outs |= {k for k in list(repl.bindings) + ["run", "watch", "follow", "copy", "let", "help", "exit"]
+                         + list(ALIASES)
                          if k.startswith(text)}
                 outs |= {k for k in twig.ARITY if k.startswith(text)}
             return sorted(o for o in outs if o.startswith(text))

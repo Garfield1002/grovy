@@ -348,9 +348,14 @@ def stream_new(call):
     a = call.args
     if "path" in a and ("data" in a or "text" in a or a.get("open")):
         raise CmdError("invalid", "a path stream is that file, as it is now: no data, text or open")
+    if ("offset" in a or "length" in a) and "path" not in a:
+        raise CmdError("invalid", "offset and length are a part of a file (path)")
+    span = None
+    if "path" in a and ("offset" in a or "length" in a):
+        span = (a.get("offset", 0), a.get("length", 1 << 62))
     sid, writer = call.store.objects.stream_new(
         call.caller, "stream.new", call.resources, name=a.get("name"), ctype=a.get("type"), data=_bytes(a),
-        open_=a.get("open", False), path=a.get("path"), ttl=a.get("ttl"))
+        open_=a.get("open", False), path=a.get("path"), ttl=a.get("ttl"), span=span)
     return dict(call.store.objects.get(sid)["value"], stream={"$stream": sid}, id=sid, writer=writer)
 
 
@@ -595,6 +600,10 @@ def build(reg):
                    "data": data, "text": text,
                    "path": {"$ref": "grovy:path", "description": "a file to serve as it is now (not copied): its "
                             "original bytes or nothing; a later change makes reads fail with conflict"},
+                   "offset": {"type": "integer", "minimum": 0, "description": "with path: only the file's bytes from "
+                              "this offset (cut at its end)"},
+                   "length": {"type": "integer", "minimum": 0, "description": "with path: at most this many of its "
+                              "bytes"},
                    "open": {"type": "boolean", "default": False,
                             "description": "stays open for stream.send until stream.finish"},
                    "ttl": {"type": "number", "minimum": 1, "maximum": objects.TTL_MAX,

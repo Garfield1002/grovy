@@ -808,3 +808,34 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
     `peercmds._send`, encode the body first and, past `peers.BODY_MAX` (= `grovyd.MAX_BODY`, 256 KB), raise
     `CmdError("invalid", f"{p.name}: the call is {n} bytes, more than a machine takes ({BODY_MAX}): send less at
     once")` before connecting: nothing ran.
+
+## files2: the file utilities (grep, hashes, diff, du, head/tail, chmod, links)
+
+1. **No verbs for search, hash, diff, du** (noted). `registry.VERBS` has none of them; rather than add four verbs,
+   each is a sub-noun: `files.line.find`, `files.hash.get/new`, `files.diff.get`, `files.usage.get/new`,
+   `files.set`. The REPL's shell names (`grep`, `sha256sum`, `du`...) make them reachable by habit. Decide: whether
+   `search` deserves a verb once the grovy-wide search (branch `search`) lands; `files.line.find` already has the
+   provider shape (`query`, `path`, paged items with `kind` and an `open` Callable).
+2. **Python's `re` can't be interrupted** (worked around). A backtracking pattern holds the GIL; a plugin thread
+   can't be stopped, so the call's deadline would not bound it. Regexes run in a child process killed per file
+   (10 s); a literal stays in-process. Cost: a process start per regex page; up to 10 s of CPU per hostile file.
+   difflib (can be quadratic) runs the same way. A general "run this pure function with a CPU bound" helper in the
+   plugin Api would serve both (open).
+3. **A job's run can't ask the grants** (worked around). Jobs persist `args` only and the call is gone, so a job's
+   walk can't check folders the way `files.find` does: `files.usage.new` asks about the whole tree up front (deny or
+   ask inside it → refused for anyone but you), transfer does the same. Carrying the caller in a job (in memory, with
+   the record saying so) would let jobs walk like calls (open).
+4. **Sync or job: one shape per command** (noted, the design picked). `files.hash.get` answers in the call (to 1 GiB
+   and its deadline), else `unavailable` with `data.steps` = the `files.hash.new` Callable; jobs per small file would
+   hit the per-session caps (200 kept). An error's data isn't a `$N` in the REPL, so `run` can't take the step
+   directly: the message names the command (open: keep a failed line's error data as a value).
+5. **A part of a file needed a core change** (fixed). `stream.new {path, offset, length}`: a ranged path stream,
+   verified like the whole one. Consequence (open): `tail` of a log that grows before it is read is `conflict`;
+   a copy for small parts would lose revocation (a data stream's origin doesn't name the path). `tail -f` deferred.
+6. **Plugin results are checked strictly** (noted): a `returns` schema with `properties` rejects any field it
+   doesn't list unless `additionalProperties: true`, so job records (which carry `who`, `watch`...) need it. Easy
+   to trip over; the error is clear.
+7. **Paged records rendered as a JSON blob** (fixed): `render.lines` shows a record holding lists of records as
+   tables (a page's items first, its other fields on one line): `files find`, `files line find`, `files usage get`.
+8. **`touch` of a missing file** (noted): `files.set` never creates, so the REPL has no `touch` short name (it would
+   fail where a shell's succeeds). `files new` creates.

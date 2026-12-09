@@ -210,6 +210,22 @@ twig› files rename notes.md old/notes.md            # rename or move, on the s
 twig› files remove old --recursive                  # asks first; says what it couldn't remove
 ```
 
+The everyday tools have their shell names too (`help files` lists the commands behind them):
+
+```
+twig› grep TODO ~/dev --where '_.name.glob("*.py")'   # files line find; --ignore-case, --regex
+twig› find ~/dev --where '_.size > bytes("1M") && _.mtime > now - duration("1d")'
+twig› tail ~/app.log                                 # last 10 lines (head too; --tail 50); cat prints all of it
+twig› sha256sum big.iso --expect 3f1a...            # match: true or false; md5sum, --algorithm sha512
+twig› du ~/Downloads                                 # total and each child's share, biggest first
+twig› diff old.conf new.conf | _.diff
+twig› chmod +x run.sh                                # files set; touch: files set FILE --mtime now
+twig› ln ../notes.md link.md                         # a symbolic link
+```
+
+A very big file to hash or folder to measure says so and how to run it as a job (`files hash new`, `files usage
+new`), which goes on without you; `files job list` shows them.
+
 Tab completes commands, options, session names and paths. It runs as your terminal, not as you: what only you may
 decide stays on the phone (it says "waiting on your phone" when a call needs your OK there). `grovy twig -` reads
 the lines from a file or a pipe instead (`--json`: one JSON line per result).

@@ -1039,9 +1039,11 @@ class Objects:
             (p["dev"], p["ino"], p["size"], p["mtime_ns"], p["ctime_ns"])
 
     def stream_new(self, caller, command="stream.new", resources=(), name=None, ctype=None, data=b"", open_=False,
-                   path=None, ttl=None, inside=False):
+                   path=None, ttl=None, inside=False, span=None):
         """A stream: (its read handle id, its Writer id). From bytes (`data`, then closed unless `open_`), or from
         `path` (an absolute, canonical path to a regular file: served from disk, its original bytes or nothing).
+        `span`: (offset, length) of that file only (a part of it: its bytes there, read from disk; the whole file
+        must still be as it was, as for the whole). Past the end: cut at it.
         `inside`: the Writer is this daemon's own (a plugin's), so an open stream fails when the daemon restarts."""
         name = core.safe_filename(name or (os.path.basename(path) if path else "stream"))
         ctype = ctype if isinstance(ctype, str) and ctype.strip() else "application/octet-stream"
@@ -1069,6 +1071,13 @@ class Objects:
             s.path = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
                       "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
             s.size = st.st_size
+            if span is not None:
+                off, length = span
+                if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (off, length)):
+                    raise CmdError("invalid", "offset and length: 0 or more")
+                off = min(off, st.st_size)
+                s.path["offset"], s.path["length"] = off, min(length, st.st_size - off)
+                s.size = s.path["length"]
         elif not isinstance(data, (bytes, bytearray)):
             raise CmdError("invalid", "data: bytes")
         # Its state before any byte is written: a closed stream never drops the start of what it was given.
@@ -1258,8 +1267,10 @@ class Objects:
         if path:
             fd, changed = self._verified_open(path)
 
+            base = int(path.get("offset") or 0)   # (a part of the file: its bytes from there)
+
             def gen():
-                off, left = start, n
+                off, left = start + base, n
                 while left > 0:
                     b = os.pread(fd, min(left, 1 << 16), off)
                     if not b or not self._same(fd, path):
@@ -1371,7 +1382,7 @@ class Objects:
                 _unlink([os.path.join(self.sdir, n)] + [self._seg_path(sid, i) for i in mine])
                 continue
             if s.path:
-                s.size = int(s.path.get("size") or 0)
+                s.size = int(s.path.get("length", s.path.get("size")) or 0)
             else:
                 self._disk_add(s, s.size - s.earliest)
             self._quota_count(s, 1)
