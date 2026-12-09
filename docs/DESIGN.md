@@ -3028,8 +3028,38 @@ plus `content` for a regular file: a path-backed stream made by `grovy.call("str
 caller=call.caller)`, so its origin is the caller's own `stream.new(PATH)` (grants and revocation apply to every
 copy; the file changing makes reads `conflict`). Paths are `grovy:path`, canonical before grants: a symlink given
 as the path is followed, so `files.get LINK` describes the target. Errors: ENOENT → `not_found`; a file given to
-`files.list` → `invalid`; any other OSError (EACCES, ELOOP, EIO) → `failed` with `data.errno`. At most 10,000
-entries after `where` (more: `failed`, never a cut list). The folder is opened once (`O_DIRECTORY | O_NOFOLLOW`)
+`files.list` → `invalid`; any other OSError (EACCES, ELOOP, EIO) → `failed` with `data.errno`. **Pages**: `limit`
+(1 to 10,000) gives at most that many, and `after` (a name) only the entries whose name sorts after it, so the next
+page is `after` = the last name of this one (name order only: `after` with `sort_by` is `invalid`); the result stays a
+list (backward compatible), and a page shorter than `limit` (or empty) is the end. Without `limit`, more than 10,000
+entries after `where` is still `failed` (never a cut list), now saying how to page it, `data.next` = `{limit, after}`
+for the first page's follow-up.
+
+**`files.find {path, where?, max_depth?, limit=1000?, after?, sort_by?}`** → `{items, next, skipped,
+skipped_more?}`: every entry below a folder (the folder itself excluded), depth first, each folder's entries in name
+order and a folder's own entries right after it (so a path's order is fixed). A page holds at most `limit` (≤ 10,000)
+and ends early on a scan budget (`FIND_SCAN`, 200,000 entries looked at: a narrow `where` over a huge tree) or 5 s
+before the call's deadline; `next` is then the path where the walk stopped (pass it as `after`: the walk goes back down
+to it, opening each folder on the way, and goes on strictly after it), null when the walk is over. The cursor is that
+path, not server state: nothing to expire, it survives a restart; an entry added before it meanwhile is missed, one
+removed is simply gone (like `ls` run twice). `where` filters entries (one evaluation per folder, on the caller's
+budget); a folder it drops is still walked. `sort_by` needs the whole result in one page (else `invalid`: a sort of
+one page would read as a sort of all). `max_depth` 1 is the folder's own entries. Not watchable (`read` is false: no
+key covers a tree; watch `files list` on a folder). The same walk as a recursive remove: descriptors only, each folder
+opened `O_NOFOLLOW` relative to its parent and checked (device, inode) to be what was lstat'ed, at most 32 open (an
+ancestor's is closed and opened again from the nearest open one, by name, checked); links are entries, never
+followed; another file system (a different device, or a mount point in `/proc/self/mountinfo`, a bind mount
+included) is listed but not entered, and said in `skipped`. **Grants**, chosen to match `files.list` (whose grant is
+on the folder it lists, and which shows the names in it): if the grants allow `files.find` on the whole tree
+(`grovy:tree`, as a recursive remove asks), nothing more is asked; otherwise each folder's entries are each checked
+(`grovy:path`), what isn't allowed (deny or ask: a walk can't wait for the phone) is left out and named in `skipped`
+with why, and a folder allowed but not as a whole is walked the same way. So a rule on something inside is never
+bypassed by finding from above it, and the rest of the tree is still found (a `find` that skips what it may not
+read, not one that fails). A rule names `files.find`, not `files.list`: deny `files.*(PATH/**)` to cover both.
+grovy's own folders: the dispatcher refuses them as the path; inside the tree, by path (the per-entry checks) and by
+device and inode (a bind mount), they are skipped for anyone but you. An unreadable folder is skipped and said; the
+root's errors are `files.list`'s. Cost: `/usr/share` (464,558 entries) in 47 pages of 10,000, 11 s through the
+registry in one process (about half of it checking the result against its schema); `os.walk` alone 0.9 s. The folder is opened once (`O_DIRECTORY | O_NOFOLLOW`)
 and listed from that descriptor (`scandir(fd)`, `lstat`/`readlink` with `dir_fd`), after checking it is the
 canonical path itself (`/proc/self/fd`, macOS `F_GETPATH`, else device and inode): a folder swapped for a symlink
 after the path was resolved is `conflict`, never its contents. **Watching**: a poller thread (started by a listing,

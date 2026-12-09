@@ -185,6 +185,7 @@ and you can work on it with twig:
 twig› files list ~ --where '_.size > 1000000'      # big files in your home folder
 twig› $1.map(_.name)                                # just their names
 twig› files list ~/dev | _.filter(_.type == "dir") | len
+twig› files find ~/dev --where '_.name.ends_with(".py")'   # everything below, a page at a time (next: --after)
 twig› let big = $1                                  # a name for a value
 twig› files get ~/notes.md                          # details, and its content as a stream
 twig› follow $5                                     # print it (or a log as it grows)
