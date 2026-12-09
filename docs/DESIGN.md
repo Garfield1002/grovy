@@ -2874,8 +2874,15 @@ path?, machines?}` → `{query, hits, next, providers, kinds, here}`. A hit is `
 provider command), location (the machine), score (0..1), id, data (what it names: {session}, {path}, ...), actions:
 [Callable {cmd, args, label, machine?}]}`; `actions[0]` opens it. The CLI is `grovy search WORDS [--kind K]` (the
 words before the first option are the query: `cmdcli.search_words`), the REPL `search WORDS` or `? WORDS`
-(`Repl.search_line`; `run $N.hits.0.actions.0` acts on a hit: `run` accepts a Callable's `label` and `machine`), the
-page `grovy.search` / ⋯ → Search everything (`extensions/search.js`, Ctrl+/), MCP and scripts the command.
+(`Repl.search_line`; an unpaired quote is part of the query, `? don't`; `search find` alone looks for "find";
+`run $N.hits.0.actions.0` acts on a hit: `run` accepts a Callable's `label` and `machine`, shown through `tui.safe`),
+the page `grovy.search` / ⋯ → Search everything (`extensions/search.js`, Ctrl+/), MCP and scripts the command. The
+page runs one search at a time (typing while one runs searches once more, for the latest words, when it is done; 400 ms
+debounce), and a hit's actions run through `grovy.runCallable` (`index.html`): the confirm a tap in the palette gets
+(`mustConfirm`: destructive, or only yours and not a read), and also for any command grovy can't describe (its
+machine's list can't be had, or has no such command). The confirm and each action's button name the real command
+and machine, never only the provider's label. Another machine's session hit opens as `#/s/pc:a` (its `data.session`
+already carries the machine).
 
 **Providers come from the registry, not a list beside it.** A command becomes a provider by declaring `search=` when
 it is defined (`registry.search_spec`; plugins pass it to `grovy.define`, `examples/plugin.py`). Native form,
@@ -2898,7 +2905,12 @@ page's `grovy.search` merges them into the first page (`index.html`, `pageSearch
 grants decide per provider exactly as for a direct call, and one they refuse (or would ask about) is `denied` in
 `providers`. A hit's first action is checked too (`search.Checker`: `registry.decide` on its resolved arguments): a
 hit whose open action the caller isn't *allowed* (deny or ask: the snippet would already show it) is left out; its
-other actions the grants refuse are taken off. You pass (everything); another machine's hits are checked there.
+other actions the grants refuse are taken off. You pass (everything). An action with a `machine` (every action of
+another machine's hits, and a local provider's that names one) is decided **here too**, as `peercmds.forward` would
+decide that call before sending it (`peercmds.route`'s resources, `pc:a` / `pc`, then `registry.decide`; user-only,
+`NEVER`, `NOT_FORWARDED` refused): this machine's grants for the caller bind what search shows of other machines,
+besides theirs. A `machine` that isn't a machine's name drops the action. The call of another machine's
+`search.find` is itself a forwarded call, decided here (`search.find(pc)`) before it is sent.
 `session.history.find` (recent prompts and replies, the in-memory `HISTORY` events) shows only the sessions whose
 conversation the caller may see (yours all; a session its own), like `session.history.get`.
 
@@ -2907,29 +2919,42 @@ the call's `DEADLINE`, 25 s, or of the caller's own wait). `Caller.deadline` car
 `call.deadline`, so `files.find` ends its page in time instead of walking for 25 s. A provider that raises, is
 refused, finds its plugin slots taken, or doesn't answer in time is a state in `providers` (`failed`, `denied`,
 `unavailable`, `timeout`; `skipped`: it had nothing to ask, e.g. files with no folder for a caller without one), with
-its error: never a guess, never silently dropped. Its thread is left to finish (its answer is ignored). For a caller
-other than you, plugin providers run `OTHERS_AT_ONCE` (2) at a time: a session's plugin slots are 3
-(`plugins.OTHER_PER_CALLER`), and one is left for whatever else it does. A hit that isn't one (no title, a bad kind)
-is counted (`bad_hits`), not shown.
+its error: never a guess, never silently dropped. Its thread is left to finish (its answer is ignored). Plugin
+providers take `search.SLOTS`, per caller and across all of that caller's searches: `USER_AT_ONCE` (3) for you (of
+`plugins.ROUTES_RUNNING`, 8: one search, or one per keystroke, never takes every slot from the phone and the
+sessions), `OTHERS_AT_ONCE` (2) for anyone else (of `plugins.OTHER_PER_CALLER`, 3: one is left for whatever else it
+does). A provider waits for a slot within its budget, and a free one goes to the waiter whose time ends first
+(threads also start shortest budget first), so long walks (`files.find`, `files.line.find`) can't make quick
+providers time out. When the plugin host is full anyway (`plugins.BUSY`), the call is tried again every 0.1 s until
+its time is up. A hit that isn't one (no title, a bad kind) is counted (`bad_hits`), not shown.
 
 **Ranking and paging.** Scores are each provider's (clamped) or `q.match`; ties order by kind, title, machine,
 source, id. A page is a merge of the providers' streams: a complete answer is sorted here, a partial one (`more`)
-keeps the provider's order (its own ranking, so its prefix is stable as it is asked for more). `next` (opaque) records
-how many of each provider's hits the pages so far used, plus a fingerprint of query/kinds/path/machines (another
-search's `next` is `invalid`); the next page asks each provider for that many plus a page and goes on from there, so
+keeps the provider's order (its own ranking, so its prefix is stable as it is asked for more). A stream keeps the
+order its first page gave it: `next` records which streams were sorted here (`s`), so one partial on page one and
+complete on page two isn't re-sorted (that showed some hits twice and skipped others). `next` (opaque) records
+how many of each provider's hits the pages so far used, plus a fingerprint of query/kinds/path/machines and the
+caller's folder (files are found below it; another search's `next` is `invalid`); the next page asks each provider for that many plus a page and goes on from there, so
 with the same data no hit repeats or is skipped. A provider that can't go deeper (gave nothing new) ends the paging.
 Hits that are the same thing (machine, kind, id) are shown once per page.
 
 **Other machines.** Each peer that is `online` is one more provider: its own `search.find`, forwarded as usual
-(`peercmds`, the caller's principal, the peer's grants), with the time left as the forwarded call's wait. Its hits
-keep their provider's name as `source`, get `location` = the peer, and their actions `machine` = the peer. A forwarded
-search isn't forwarded on (one hop). `machines` limits where it looks (this machine by its `here` name).
+(`peercmds`, the caller's principal, the peer's grants, this machine's grants), with its own budget, `PEER_BUDGET`
+(8 s: a slow machine can't hold up every search), as the forwarded call's wait. Deeper than one of its pages
+(`LIMIT_MAX`, 200) it is asked page after page with its own `next`, up to what this search needs (`WANT_MAX`). Its
+hits keep their provider's name as `source`, get `location` = the peer, and their actions `machine` = the peer. A
+forwarded search isn't forwarded on (one hop). `machines` limits where it looks (this machine by its `here` name); a
+name that is no machine (or one a forwarded call can't reach) is an `unavailable` entry in `providers`, never just an
+empty answer.
 
 **Watchable.** `search.find` is a read command whose `depends` is the union of its providers' own keys (formatted
 with the arguments each would get) plus `command` (providers come and go) and `peers`; `every=2`. A watch over it
 therefore changes when a session, page, transfer, process, server or a plugin's own key changes. A provider without
-depends (`files.find`, a peer's) can't make it change: its status says `live: false`. The keys are taken when the
-watch starts: a provider loaded later makes it recompute (`command`) but its own keys join only a new watch.
+depends (`files.find`, a peer's) can't make it change: its status says `live: false`. The keys are computed again
+at every recompute (`Objects._redepend`, for any command whose `depends` is a function): a provider loaded later
+makes the watch recompute (`command`), and from then on its own keys are followed too. search.find is
+`cwd_dependent`: its watch key includes the caller's folder (files are found below it), and its `depends` gets the
+caller (the files providers' keys are formatted with that folder).
 
 **Images and other non-text things.** What is feasible with the standard library is searching their *names and
 metadata*: files by name already cover images; a plugin could add width/height/format from the header bytes (PNG,

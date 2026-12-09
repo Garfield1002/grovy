@@ -512,9 +512,12 @@ class Objects:
             self.cond.notify_all()
 
     @staticmethod
-    def _deps(cmd, args):
+    def _deps(cmd, args, caller=None):
         dep = getattr(cmd, "depends", None)
-        keys = dep(args) if callable(dep) else (dep or [])
+        if callable(dep) and getattr(cmd, "cwd_dependent", False):   # (search.find: its files are below the caller's cwd)
+            keys = dep(args, caller)
+        else:
+            keys = dep(args) if callable(dep) else (dep or [])
         out = {"*"}
         for k in keys:
             try:
@@ -599,7 +602,11 @@ class Objects:
         independent = bool(getattr(cmd, "caller_independent", False)) and not any(
             isinstance(p, dict) and "fn" in p and rargs.get(k) is not None
             for k, p in ((cmd.args or {}).get("properties") or {}).items())
-        key = (name, _hash(rargs), "*" if independent else _caller_key(caller))
+        who = "*" if independent else _caller_key(caller)
+        if getattr(cmd, "cwd_dependent", False):   # its answer depends on where the caller is (search.find's files)
+            who = json.dumps([who, caller.cwd])
+        key = (name, _hash(rargs), who)
+        deps = self._deps(cmd, rargs, caller)   # (a command's depends is its own code: never under cond)
 
         def check():
             if cmd.user_only and not caller.is_user:
@@ -610,7 +617,7 @@ class Objects:
             if d is None:
                 if len(self.derived) >= DERIVED_MAX:
                     raise CmdError("unavailable", f"too many different watches ({DERIVED_MAX})")
-                d = self.derived[key] = Derived(key, name, rargs, self._deps(cmd, rargs))
+                d = self.derived[key] = Derived(key, name, rargs, deps)
                 d.volatile, d.independent = cmd.volatile, independent
                 d.resources = _resources_key(resources)
                 d.every = max(RECOMPUTE_EVERY, float(getattr(cmd, "every", 0) or 0))
@@ -643,6 +650,20 @@ class Objects:
         elif isinstance(o, Promise):
             self.invalidate("promise:" + o.id)
         self.cond.notify_all()
+
+    def _redepend(self, d, deps):
+        with self.cond:
+            if self.derived.get(d.key) is not d or deps == d.deps:
+                return
+            for k in d.deps - deps:
+                s = self.by_dep.get(k)
+                if s:
+                    s.discard(d)
+                    if not s:
+                        del self.by_dep[k]
+            for k in deps - d.deps:
+                self.by_dep.setdefault(k, set()).add(d)
+            d.deps = deps
 
     def _drop_derived(self, d):
         if self.derived.get(d.key) is d:
@@ -709,6 +730,14 @@ class Objects:
                 value = CmdError("conflict", f"{d.name}: its arguments name something else now than when it was "
                                              "watched (a symlink changed?): watch it again").to_json()
             h = None if retry else _change_hash(value, d.volatile)
+            # What it depends on may change with what it reads (search.find: the providers there are now, a plugin
+            # loaded after the watch was made): computed again, so a provider it says is live is one it follows.
+            cmd = self.store.registry.get(d.name)
+            if cmd is not None and callable(getattr(cmd, "depends", None)):
+                try:
+                    self._redepend(d, self._deps(cmd, d.args, caller))
+                except Exception:
+                    pass
         finally:   # whatever happened, this thread's slot and the watch's flag are given back
             with self.cond:
                 d.computing = False

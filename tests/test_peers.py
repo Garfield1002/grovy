@@ -26,7 +26,7 @@ from unittest import mock
 import _base as base   # shared bootstrap (private state, config, tmux) + slow
 
 import grovyd  # noqa: E402
-from grovylib import core, grants, graft, pages, peercmds, peers, registry, remote, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
+from grovylib import core, grants, graft, pages, peercmds, peers, registry, remote, search, sessions, store, terminal, tmuxctl, tunnel  # noqa: E402
 
 TMP = base.TMP
 PEER_TOKEN = "peer-token-0123456789"
@@ -1030,6 +1030,57 @@ class TestPeerCommands(PeerLink):
         # a session's search is forwarded as that session, under the peer's grants for it; and never on again
         got = self.call("search.find", {"query": "a", "kinds": ["session"]}, caller=S("a"))
         self.assertEqual({s["machine"] for s in got["providers"]}, {"hub", "pc"})
+
+    def test_search_another_machines_hits_obey_this_machines_grants(self):
+        """Regression: another machine's hits were kept as "checked there": this machine's grants for the caller (a
+        session denied session.get(pc:*)) bound a direct call but not what search showed of that machine."""
+        write_grants({"sessions": {"a": {"deny": ["session.get(pc:*)", "session.history.get(pc:*)"]}}})
+        self.assertEqual(self.err("session.get", {"session": "pc:a"}, caller=S("a")).code, "denied")
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="the secret zebra plan"))
+        for kinds in (["session"], ["message"]):
+            got = self.call("search.find", {"query": "a" if kinds == ["session"] else "zebra", "kinds": kinds},
+                            caller=S("a"))
+            self.assertEqual([h for h in got["hits"] if h["location"] == "pc"], [], kinds)
+        mine = self.call("search.find", {"query": "zebra", "kinds": ["message"]})   # you: everything
+        self.assertEqual([h["location"] for h in mine["hits"]], ["pc"])
+        # the call to that machine's search is itself decided here, as any call to it
+        write_grants({"sessions": {"a": {"deny": ["search.find(pc)"]}}})
+        got = self.call("search.find", {"query": "a", "kinds": ["session"]}, caller=S("a"))
+        self.assertEqual([s["state"] for s in got["providers"] if s["machine"] == "pc"], ["denied"])
+
+    def test_search_a_slow_machine_has_a_budget_of_its_own(self):
+        """Regression: a slow machine got the whole search's time (25 s): every search waited for it."""
+        real = peercmds._send
+
+        def slow(p, path, body, caller, timeout):
+            if path.endswith("/search.find"):
+                time.sleep(3)
+            return real(p, path, body, caller, timeout)
+        with mock.patch.object(peercmds, "_send", slow), mock.patch.object(search, "PEER_BUDGET", 1.0, create=True):
+            t = time.monotonic()
+            got = self.call("search.find", {"query": "a", "kinds": ["session"]})
+            self.assertLess(time.monotonic() - t, 2.5)
+        self.assertEqual([s["state"] for s in got["providers"] if s["machine"] == "pc"], ["timeout"])
+        self.assertEqual([h["location"] for h in got["hits"]], ["hub"])
+
+    def test_search_pages_another_machines_hits_past_one_of_its_pages(self):
+        """Regression: another machine was asked for at most one of its pages (LIMIT_MAX, 200) however far the
+        pages here had gone: past 200 the search said there was no more, silently."""
+        items = ["note %03d" % i for i in range(260)]
+        self.peer.registry.define(
+            "many.find", lambda call: {"hits": [{"title": i, "id": i} for i in items[:call.args["limit"]]],
+                                       "more": call.args["limit"] < len(items)},
+            {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}},
+            read=True, search={"kinds": ["note"]})
+        seen, after = [], None
+        for _ in range(10):
+            args = {"query": "note", "kinds": ["note"], "machines": ["pc"], "limit": 150}
+            got = self.call("search.find", dict(args, after=after) if after else args)
+            seen += [h["title"] for h in got["hits"]]
+            after = got["next"]
+            if after is None:
+                break
+        self.assertEqual(sorted(seen), items)
 
     def test_machine_lists_that_machines_own(self):
         names = [s["name"] for s in self.call("session.list", machine="pc")]

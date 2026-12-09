@@ -1024,14 +1024,17 @@ What a multimodal search over every provider exposed in grovy's primitives (DESI
 ### Worked around (cost named)
 4. **Plugin slots cap fan-out.** A caller other than you has 3 plugin slots (`plugins.OTHER_PER_CALLER`); a search
    that called every plugin provider at once got `unavailable` for the rest. It runs them 2 at a time for such
-   callers (the third slot stays for what else the session does); a slow one delays the others within their budget.
+   callers (the third slot stays for what else the session does), and 3 at a time for you, across all of a caller's
+   searches (`search.SLOTS`): before, one of your searches could hold all 8 plugin slots and the phone and sessions
+   got 503. A provider waits for a slot within its budget, shortest deadline first; a slow one delays the others.
 5. **No cancellation of a call in flight.** A provider past its budget is reported `timeout`, but its thread (and its
-   plugin slot) runs on until it returns (up to 30 s). The page debounces typing (250 ms) and drops stale answers,
-   but each keystroke-search that gets through still costs the server its full fan-out. A cancel token on `Call`
+   plugin slot) runs on until it returns (up to 30 s). The page runs one search at a time (400 ms debounce; the
+   latest words once the running one is done), but each search that runs still costs the server its full fan-out. A cancel token on `Call`
    (checked by `files.find`'s walk, `fns` budgets) would end them.
-6. **Watch dependencies are fixed when the watch starts** (`objects._deps` runs once per derived watch). A watch over
-   search.find is recomputed when a provider comes or goes (`command`), but a newly loaded provider's own keys only
-   join a new watch.
+6. **Watch dependencies were fixed when the watch started** (`objects._deps` ran once per derived watch): a provider
+   loaded later answered and said `live` but its changes never reached the watch. Fixed: a function `depends` is
+   computed again at every recompute (`Objects._redepend`). Also: a command whose answer depends on the caller's
+   folder (search.find) says so (`cwd_dependent`), and its watch key includes the folder.
 7. **An ask can't be waited for in a fan-out.** Providers are called with `ask=False`: one the grants ask about is
    `denied` in `providers`; a hit whose open action would ask is hidden (its snippet would already show it).
 

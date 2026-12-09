@@ -33,6 +33,7 @@ ROUTE_TIMEOUT = 30        # seconds a route (or a `grovy x` command) may take be
 ROUTES_RUNNING = 8        # routes/commands running at once (hung ones included); more get 503, so they can't use up the server
 USER_RESERVED = 2         # of those, kept for the user (the phone's routes and commands): sessions can't take them all
 OTHER_PER_CALLER = 3      # at most this many at once for one caller other than the user (a session, a watch, ...)
+BUSY = "too many plugin requests"   # how a refusal for want of a slot starts (search.find waits and tries again)
 ANSWER_MAX = 4 * 1024 * 1024
 DOWNLOADS_MAX = 4000      # file offers kept at once (grovy.download); the oldest are dropped past this
 BUILTIN_DIR = os.path.join(core.HERE, "plugins")
@@ -954,10 +955,10 @@ class Plugins:
             # grovy itself (a watch's recompute) isn't capped per caller: its own pool bounds it (objects.POOL)
             if key is not None and (self.others >= ROUTES_RUNNING - USER_RESERVED
                                     or (key != GROVY_KEY and self.per_caller.get(key, 0) >= OTHER_PER_CALLER)):
-                return (f"too many plugin requests of this caller are still running (at most {OTHER_PER_CALLER}, and "
+                return (f"{BUSY} of this caller are still running (at most {OTHER_PER_CALLER}, and "
                         f"{USER_RESERVED} are kept for the phone)")
             if not self.running.acquire(blocking=False):
-                return f"too many plugin requests are still running (at most {ROUTES_RUNNING})"
+                return f"{BUSY} are still running (at most {ROUTES_RUNNING})"
             if key is not None:
                 self.others += 1
                 self.per_caller[key] = self.per_caller.get(key, 0) + 1
