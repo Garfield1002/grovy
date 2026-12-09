@@ -452,6 +452,19 @@ class TestAuthority(TaskmgrCase):
         self.assertTrue(self.call("taskmgr.process.stop", {"process": str(k)}, S("b"), ask=False)["gone"])
 
 
+class TestCompletion(TaskmgrCase):
+    def test_completion_follows_the_listing_grant(self):
+        """Review: completion was gated for sessions and pages only: taskmgr:process candidates (every session's
+        processes) went to any caller, bash completion included, whatever the grants said about listing them."""
+        k = self.a.spawn()
+        mine = grovyd.complete(self.store, "taskmgr:process", "", S("b"))
+        self.assertIn(str(k), mine)   # allowed to list them: may complete them
+        write_grants({"sessions": {"b": {"deny": ["taskmgr.process.list"]}}})
+        self.assertEqual(grovyd.complete(self.store, "taskmgr:process", "", S("b")), [])
+        self.assertIn(str(k), grovyd.complete(self.store, "taskmgr:process", "", U))   # never you
+        self.assertEqual(peercmds.listing_for(self.store, "taskmgr:process"), "taskmgr.process.list")
+
+
 class TestWatch(TaskmgrCase):
     def test_changed_when_a_process_appears_or_exits(self):
         sub = self.store.objects.subscribe(U, "taskmgr.process.list", {"session": "a"})

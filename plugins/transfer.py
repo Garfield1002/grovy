@@ -628,6 +628,7 @@ def setup(grovy):
     JOB = {"$ref": "transfer:job"}
 
     grovy.type("job", {"type": "string", "maxLength": 32}, resolve=jobs.resolve, complete=jobs.complete,
+               listed_by="list",
                doc="a transfer's id (transfer list)")
 
     @grovy.define("new", args={

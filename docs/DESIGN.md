@@ -1650,7 +1650,10 @@ apart while both exist.
   machines"); with no such machine it is `unavailable`. Each can list candidates (`/api/cmd-complete`, socket
   `complete`; for you, a session's include other machines' `pc:NAME` from the lists the hub holds, and a `pc:` prefix
   asks that machine). Completion lists names, so anyone else gets a session's or page's candidates only where its
-  grants allow `session.list` / `page.list` (`peercmds.COMPLETE_AS`), and other types' none. `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
+  grants allow `session.list` / `page.list` (`peercmds.COMPLETE_AS`), a plugin type's where they allow the listing
+  command it declares (`grovy.type(..., listed_by="process.list")`: taskmgr's processes, transfers, http servers;
+  `peercmds.listing_for`), and other types' none from another machine (here, their own `complete(prefix, call)`
+  decides: it gets the caller). `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
   the daemon that lists it), for a machine in peers.json.
 * **Results and errors.** A result is JSON; the frontends format it. Errors are
   `{"error": {"code", "message", "data"?}}` with `invalid` (400, exit 2), `not_found` (404, 3), `denied` (403, 4),
@@ -1979,7 +1982,7 @@ it), and grovy's built-in plugins offer their actions this way.
   becomes the matching error code, `value["error"]` the message, the other keys its data). Any other exception, a
   result that isn't JSON, over 4 MB, or not matching `returns` is `failed` for that call: plugin results are checked at
   the boundary, always.
-* **`grovy.type(name, schema, resolve, complete, doc, in_session=)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
+* **`grovy.type(name, schema, resolve, complete, doc, in_session=, listed_by=)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
   `complete(prefix, call)` run like a command (a failing `complete` lists nothing). `in_session=True`: its canonical
   values are `SESSION/...`, and a call naming one names that `grovy:session` too (`DomainType.also`), so grants on the
   session, the defaults' asks about another session (below) and an ask's consent (the session's version and stable id)

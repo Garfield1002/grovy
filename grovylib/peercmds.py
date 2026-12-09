@@ -537,11 +537,18 @@ def describe(store, machine, name=None):
 COMPLETE_AS = {"grovy:session": "session.list", "grovy:page": "page.list"}
 
 
+def listing_for(store, type_name):
+    """The command that lists a domain type's values (COMPLETE_AS, or what a plugin's type declares: listed_by), or
+    None."""
+    t = store.registry.types.get(type_name) if isinstance(type_name, str) else None
+    return COMPLETE_AS.get(type_name) or getattr(t, "listed_by", None)
+
+
 def may_complete(store, caller, type_name, resources=()):
     """Whether `caller` may have `type_name`'s candidates here: the user, or one its listing command is allowed to."""
     if caller is None or caller.is_user:
         return True
-    cmd = COMPLETE_AS.get(type_name)
+    cmd = listing_for(store, type_name)
     return cmd is not None and store.registry.decide(store, caller, cmd, list(resources))[0] == "allow"
 
 

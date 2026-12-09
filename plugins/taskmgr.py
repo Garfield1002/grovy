@@ -420,7 +420,7 @@ def setup(grovy):
                [str(p["pid"]) for p in items if str(p["pid"]).startswith(prefix)]
 
     grovy.type("process", schema={"type": "string", "maxLength": 100}, resolve=resolve, complete=complete,
-               in_session=True,
+               in_session=True, listed_by="process.list",
                doc="a process in a grovy session's pane tree: SESSION/PID@START (taskmgr process list), or its pid")
 
     def shown(call, items):

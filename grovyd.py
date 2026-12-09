@@ -325,7 +325,7 @@ def complete(store, type_name, prefix, caller, machine=None):
         return got
     if machine is not None:
         return []
-    if caller is not None and not caller.is_user and type_name in peercmds.COMPLETE_AS \
+    if caller is not None and not caller.is_user and peercmds.listing_for(store, type_name) is not None \
             and not peercmds.may_complete(store, caller, type_name):
         return []   # names it may not list
     return store.registry.complete(store, type_name, prefix, caller)

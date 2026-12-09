@@ -58,7 +58,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              resolve(value, call) gives the canonical value or raises grovy.Error("not_found", ...);
                              complete(prefix, call) lists candidates for pickers and tab completion. in_session=True:
                              canonical values are SESSION/...; a call naming one names that session too (its grants,
-                             other_session). plugins/taskmgr.py uses both.
+                             other_session). listed_by="process.list": a caller other than you gets candidates only
+                             where its grants allow that command of yours. plugins/taskmgr.py uses all three.
     grovy.call(name, args, caller=None)   run any command: as this plugin (never the user: grants decide, user_only
                              ones are refused), or on behalf of `caller`, a call.caller you were given. Raises grovy.Error.
                              Passing on the phone's call.caller (call.caller.is_user) acts as the user: everything
