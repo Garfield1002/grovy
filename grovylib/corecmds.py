@@ -140,19 +140,26 @@ def _resolve_entry(value, call, path):
     """A directory entry itself, not what it points to (grovy:entry: what rename and remove act on, like mv and rm):
     ~ expanded, relative to where a CLI call ran, its folder made canonical (realpath) and its last part kept as
     given, so a symlink names the link. Trailing slashes are dropped (`link/` is the link too); a last part of `.` or
-    `..` (or `/` itself) names a folder, made canonical whole. Grants see this value."""
+    `..` is refused (it would name a whole folder by where you stand); `/` is itself. Grants see this value."""
+    return canonical_entry(value, call.caller.cwd, path)
+
+
+def canonical_entry(value, cwd=None, path=None):
+    """grovy:entry's resolution without a call (the REPL shows what a destructive line names with it)."""
     if "\0" in value:
         raise CmdError("invalid", f"{path or 'path'}: a path can't hold a NUL")
     if value.startswith("~"):
         value = os.path.expanduser(value)
     if not os.path.isabs(value):
-        if not call.caller.cwd or not os.path.isabs(call.caller.cwd):
+        if not cwd or not os.path.isabs(cwd):
             raise CmdError("invalid", f"{path or 'path'}: an absolute path")
-        value = os.path.join(call.caller.cwd, value)
+        value = os.path.join(cwd, value)
     value = value.rstrip("/") or "/"
     folder, name = os.path.split(value)
-    if name in ("", ".", ".."):
-        return os.path.realpath(value)
+    if name in (".", ".."):   # `files remove ..` from p/q would remove p: say the folder's own path instead
+        raise CmdError("invalid", f"{path or 'path'}: ends in {name}: give the folder's own path")
+    if not name:
+        return "/"
     return os.path.join(os.path.realpath(folder), name)
 
 

@@ -37,7 +37,9 @@ descriptor is the canonical path the grants saw (Linux /proc/self/fd, macOS F_GE
 inode against the path's): a symlink swapped in after the path was resolved is a conflict, never its contents.
 """
 import os
+import re
 import stat
+import sys
 import threading
 import time
 
@@ -51,6 +53,7 @@ STREAM_TTL = 3600     # seconds a file's content handle lasts after files.get (i
 NEW_MAX = 100 << 20   # bytes files.new writes from a stream (a stream's own limit); more is a transfer's job
 TEXT_MAX = 4 << 20    # characters of files.new's text (from the CLI or the phone: a bigger file is a stream)
 REPORT_MAX = 100      # entries a partly failed recursive remove lists (data.more counts the rest)
+OPEN_MAX = 32         # descriptors a recursive remove keeps open at once, however deep the tree
 
 TYPE = {"enum": ["file", "dir", "link", "other"]}
 ENTRY = {"type": "object", "additionalProperties": False,
@@ -383,6 +386,38 @@ def new(grovy, call):
         os.close(fd)
 
 
+TMP_RE = re.compile(r"\.grovy-[0-9a-f]{16}\.tmp\Z")
+STALE = 600   # seconds after which a temporary file of ours is left from a crash (a write lasts the call's 30 s at most)
+
+
+def _clean_stale(fd):
+    """Remove what a crashed files.new left in this folder: our temporary files (exactly that name, a regular file,
+    ours, untouched for STALE seconds). Never anything else."""
+    try:
+        with os.scandir(fd) as it:
+            names = [e.name for e in it if e.name.startswith(".grovy-") and TMP_RE.match(e.name)]
+        now = time.time()
+        for n in names:
+            st = os.stat(n, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and now - st.st_mtime > STALE:
+                os.unlink(n, dir_fd=fd)
+    except OSError:
+        pass   # (best effort: a folder we can't scan or a file gone meanwhile)
+
+
+def _umask():
+    """The process's umask, read without setting it (os.umask would change it for every thread meanwhile): Linux
+    /proc/self/status; elsewhere 077, the safe side (a new file is then private)."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0o077
+
+
 def _new_file(grovy, call, fd, folder, name, p, if_absent):
     """Write the file to a temporary name in its folder, then rename it in place: readers see all of it or nothing."""
     a = call.args
@@ -396,10 +431,11 @@ def _new_file(grovy, call, fd, folder, name, p, if_absent):
     if old is not None and (if_absent or stat.S_ISDIR(old.st_mode)):   # before reading anything
         raise _exists(grovy, fd, name, p, "already exists" if if_absent else "is a folder")
     import secrets
+    _clean_stale(fd)
     tmp = f".grovy-{secrets.token_hex(8)}.tmp"   # short: the file's own name plus a suffix could pass NAME_MAX
-    try:
+    try:   # private while it is written (it may replace a private file): its final mode is set just before the rename
         wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                      | getattr(os, "O_CLOEXEC", 0), 0o666, dir_fd=fd)
+                      | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=fd)
     except OSError as e:
         raise os_error(grovy, folder, e)
     try:
@@ -410,8 +446,9 @@ def _new_file(grovy, call, fd, folder, name, p, if_absent):
                 data = memoryview(a["text"].encode("utf-8", "surrogatepass"))
                 while data:
                     data = data[os.write(wfd, data):]
-            if old is not None and stat.S_ISREG(old.st_mode):   # a file it replaces keeps its permissions
-                os.fchmod(wfd, stat.S_IMODE(old.st_mode))
+            # a file it replaces keeps its permissions; a new one gets what the umask gives (as open() would)
+            os.fchmod(wfd, stat.S_IMODE(old.st_mode) if old is not None and stat.S_ISREG(old.st_mode)
+                      else 0o666 & ~_umask())
             os.fsync(wfd)
         finally:
             os.close(wfd)
@@ -435,6 +472,69 @@ def _new_file(grovy, call, fd, folder, name, p, if_absent):
                 pass
 
 
+def _guard(grovy, call, path, is_dir, what):
+    """Refusals before renaming or removing `path`: grovy's own folders, your home and what holds them; and, for a
+    folder, what the grants say about everything below it (a rule on something inside can't be bypassed by acting on
+    a folder above it)."""
+    for keep, label in _protected(grovy):
+        if keep == path or keep.startswith(path.rstrip("/") + "/"):
+            raise grovy.Error("denied", f"{path}: holds {label} ({keep}): files.{what} never acts on it")
+    if is_dir:
+        d, why = grovy.authorize(call, [("grovy:tree", path)])
+        if d != "allow":
+            raise grovy.Error("denied", f"{path}: a folder, and the grants {'ask about' if d == 'ask' else 'refuse'} "
+                                        f"{call.name} on something inside it ({why})"
+                              + (": act on that on its own, where you can be asked" if d == "ask" else ""),
+                              {"decision": d})
+
+
+def _home():
+    return os.path.realpath(os.path.expanduser("~"))
+
+
+def _protected(grovy):
+    out = [(_home(), "your home folder")]
+    try:
+        out.append((os.path.realpath(grovy.config_dir()), "grovy's settings"))
+        out.append((os.path.realpath(os.path.dirname(os.path.dirname(grovy.data_dir()))), "grovy's state"))
+    except (OSError, RuntimeError):
+        pass
+    return out
+
+
+def _unescape_mount(field):
+    """A mountinfo path field: octal escapes (\\040 for a space...), as bytes then text (as the file system has it)."""
+    out, i, b = bytearray(), 0, field.encode("utf-8", "surrogateescape")
+    while i < len(b):
+        if b[i:i + 1] == b"\\" and len(b) >= i + 4 and b[i + 1:i + 4].isdigit():
+            out.append(int(b[i + 1:i + 4], 8) & 0xFF)
+            i += 4
+        else:
+            out.append(b[i])
+            i += 1
+    return os.fsdecode(bytes(out))
+
+
+def _mounts_below(path):
+    """The mount points at or below canonical `path` ({path}), from /proc/self/mountinfo, which tells every mount
+    apart, a bind mount of the same file system included. None where it can't be read (not Linux): then only a change
+    of device is seen."""
+    try:
+        with open("/proc/self/mountinfo", "rb") as f:
+            lines = f.read().decode("utf-8", "surrogateescape").splitlines()
+    except OSError:
+        return None
+    pre = path.rstrip("/") + "/"
+    out = set()
+    for line in lines:
+        parts = line.split(" ")
+        if len(parts) > 4:
+            mp = _unescape_mount(parts[4])
+            if mp == path or mp.startswith(pre):
+                out.add(mp)
+    return out
+
+
 def rename(grovy, call):
     import errno
     a = call.args
@@ -451,8 +551,31 @@ def rename(grovy, call):
             except OSError as e:
                 raise os_error(grovy, src, e)
             is_dir = stat.S_ISDIR(st.st_mode)
+            _guard(grovy, call, src, is_dir, "rename")
+            if is_dir:   # what lands below `to` too
+                d, why = grovy.authorize(call, [("grovy:tree", dst)])
+                if d != "allow":
+                    raise grovy.Error("denied", f"{dst}: the grants {'ask about' if d == 'ask' else 'refuse'} "
+                                                f"{call.name} on something below it ({why})", {"decision": d})
+            try:
+                there = os.stat(dname, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                there = None
+            if there is not None and (there.st_dev, there.st_ino) == (st.st_dev, st.st_ino) and (sfolder, sname) != (
+                    dfolder, dname):   # two names of one file: rename would do nothing at all (POSIX), and say so
+                raise grovy.Error("conflict", f"{src} and {dst} are the same file (hard links): remove {src} instead",
+                                  {"exists": _entry_at(dfd, dname, dst), "same_file": True})
 
             def cross():
+                if stat.S_ISLNK(st.st_mode):   # a copy would copy what it points to: make the link again instead
+                    try:
+                        target = os.readlink(sname, dir_fd=sfd)
+                    except OSError:
+                        target = None
+                    return grovy.Error("conflict", f"{src} and {dst} are on different file systems, which a rename "
+                                                   f"can't cross; {src} is a link (to {target}): make it again there "
+                                                   "and remove this one",
+                                       {"cross_device": True, "link": target, "steps": []})
                 steps = [{"cmd": "transfer.new", "args": {"from": src, "to": dst,
                                                           "on_conflict": "fail" if if_absent else "replace"}},
                          {"cmd": "files.remove", "args": {"path": src, "recursive": is_dir}}]
@@ -476,6 +599,8 @@ def rename(grovy, call):
                     raise cross()
                 if e.errno == errno.EINVAL:
                     raise grovy.Error("invalid", f"{src} can't be moved inside itself ({dst})")
+                if e.errno == errno.EBUSY:
+                    raise grovy.Error("conflict", f"{src} or {dst} is in use (a mount point?)")
                 raise os_error(grovy, src, e)
             _changed(grovy, src)
             _changed(grovy, dst)
@@ -489,20 +614,33 @@ def rename(grovy, call):
         os.close(sfd)
 
 
-def _rmtree(top_fd, path, dev, deadline=None):
+class _Stop(Exception):
+    """The walk can't go on safely (a folder changed under it): stop, saying so."""
+
+
+def _rmtree(top_fd, path, dev, deadline=None, mounts=frozenset()):
     """Remove everything inside open folder `top_fd` (canonical `path`, on device `dev`), not the folder itself:
     (count removed, [what couldn't be: {path, why}]). Never follows a link (each folder is opened O_NOFOLLOW from its
-    parent's descriptor and checked to be what was lstat'ed), never crosses into another file system (a folder on
-    another device is left, and said). A folder something inside of failed is left without another word. Past
-    `deadline` (monotonic) it stops, saying so: the call answers in time rather than going on after it gave up."""
+    parent's descriptor and checked to be what was lstat'ed); never goes into a mount point (`mounts`: their paths and
+    (dev, ino), from /proc/self/mountinfo) nor another device: left, and said. A folder something inside of failed is
+    left without another word. Past `deadline` (monotonic) it stops, saying so: the call answers in time rather than
+    going on after it gave up. It keeps at most OPEN_MAX descriptors open, however deep the tree: an ancestor's is
+    closed and opened again through `..` (checked to be the same folder) when the walk comes back to it."""
     import errno
     removed, failed = 0, []
-    stack = [[top_fd, path, os.listdir(top_fd), False]]   # [fd, path, names left, something inside stays]
+    mount_paths = {m for m in mounts if isinstance(m, str)}
+    mount_ids = {m for m in mounts if isinstance(m, tuple)}
+    tst = os.fstat(top_fd)
+    # [fd or None (closed to stay under OPEN_MAX), path, names left, something inside stays, (dev, ino)]
+    stack = [[top_fd, path, os.listdir(top_fd), False, (tst.st_dev, tst.st_ino)]]
 
     def fail(p, why):
         failed.append({"path": p, "why": why})
         for s in stack:
             s[3] = True
+
+    def opened():
+        return sum(1 for s in stack[1:] if s[0] is not None)
     try:
         while stack:
             cur = stack[-1]
@@ -520,6 +658,9 @@ def _rmtree(top_fd, path, dev, deadline=None):
                     continue
                 except OSError as e:
                     fail(p, e.strerror or str(e))
+                    continue
+                if p in mount_paths or (st.st_dev, st.st_ino) in mount_ids:
+                    fail(p, "a mount point: not crossed")
                     continue
                 if not stat.S_ISDIR(st.st_mode):
                     try:
@@ -549,16 +690,39 @@ def _rmtree(top_fd, path, dev, deadline=None):
                     os.close(cfd)
                     fail(p, e.strerror or str(e))
                     continue
-                stack.append([cfd, p, inside, False])
+                stack.append([cfd, p, inside, False, (st.st_dev, st.st_ino)])
+                if opened() > OPEN_MAX:   # close the shallowest one open (never the caller's top_fd)
+                    s = next(s for s in stack[1:] if s[0] is not None)
+                    os.close(s[0])
+                    s[0] = None
                 continue
             stack.pop()
             if not stack:
                 break   # the top folder: its caller removes it (and closes it)
+            parent = stack[-1]
+            if parent[0] is None:   # closed on the way down: open it again from here, and check it is the same
+                try:
+                    pfd = os.open("..", DIR_FLAGS, dir_fd=fd)
+                except OSError as e:
+                    raise _Stop(f"{parent[1]}: can't be opened again ({e.strerror or e})")
+                pst = os.fstat(pfd)
+                if (pst.st_dev, pst.st_ino) != parent[4]:
+                    os.close(pfd)
+                    raise _Stop(f"{parent[1]}: changed while being removed (moved?)")
+                parent[0] = pfd
             os.close(fd)
+            cur[0] = None
             if cur[3]:
                 continue
             try:
-                os.rmdir(os.path.basename(dpath), dir_fd=stack[-1][0])
+                there = os.stat(os.path.basename(dpath), dir_fd=parent[0], follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if (there.st_dev, there.st_ino) != cur[4]:   # another folder took its name meanwhile: not that one
+                fail(dpath, "changed while being removed (another folder is there now)")
+                continue
+            try:
+                os.rmdir(os.path.basename(dpath), dir_fd=parent[0])
                 removed += 1
             except FileNotFoundError:
                 pass
@@ -566,9 +730,12 @@ def _rmtree(top_fd, path, dev, deadline=None):
                 fail(dpath, "something was added to it meanwhile" if e.errno in (errno.ENOTEMPTY, errno.EEXIST)
                      else e.strerror or str(e))
         return removed, failed
+    except _Stop as e:
+        fail(path, f"stopped: {e}")
+        return removed, failed
     finally:
-        for s in stack:
-            if s[0] != top_fd:
+        for s in stack[1:]:
+            if s[0] is not None:
                 os.close(s[0])
 
 
@@ -584,6 +751,7 @@ def remove(grovy, call):
         except OSError as e:
             raise os_error(grovy, p, e)
         t = kind(st.st_mode)
+        _guard(grovy, call, p, t == "dir" and a.get("recursive"), "remove")
         removed, failed = 0, []
         try:
             if t != "dir":
@@ -596,18 +764,30 @@ def remove(grovy, call):
                     if e.errno in (errno.ENOTEMPTY, errno.EEXIST):
                         raise grovy.Error("conflict", f"{p}: a folder that isn't empty (recursive removes what is "
                                                       "in it too)", {"empty": False})
+                    if e.errno == errno.EBUSY:
+                        raise grovy.Error("conflict", f"{p}: a mount point: not removed", {"mount": True})
                     raise
                 removed = 1
             else:
-                if st.st_dev != os.fstat(fd).st_dev:
-                    raise grovy.Error("conflict", f"{p}: another file system is mounted there: not removed",
-                                      {"mount": True})
+                mounts = _mounts_below(p)
+                if mounts is None and sys.platform.startswith("linux"):
+                    raise grovy.Error("failed", f"{p}: /proc/self/mountinfo can't be read, so where file systems are "
+                                                "mounted inside it isn't known: not removed")
+                if st.st_dev != os.fstat(fd).st_dev or p in (mounts or ()):
+                    raise grovy.Error("conflict", f"{p}: a mount point: not removed", {"mount": True})
+                ids = set()
+                for m in mounts or ():
+                    try:
+                        ms = os.stat(m)
+                        ids.add((ms.st_dev, ms.st_ino))
+                    except OSError:
+                        pass
                 cfd = os.open(name, DIR_FLAGS, dir_fd=fd)
                 try:
                     cst = os.fstat(cfd)
                     if (cst.st_dev, cst.st_ino) != (st.st_dev, st.st_ino):
                         raise grovy.Error("conflict", f"{p}: changed while being opened: call it again")
-                    removed, failed = _rmtree(cfd, p, st.st_dev, call.deadline - 3)
+                    removed, failed = _rmtree(cfd, p, st.st_dev, call.deadline - 3, (mounts or set()) | ids)
                 finally:
                     os.close(cfd)
                 if not failed:

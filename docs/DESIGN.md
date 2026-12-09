@@ -1990,6 +1990,9 @@ it), and grovy's built-in plugins offer their actions this way.
   sessions.json unreadable): such a caller owns nothing. **`grovy.jobs(noun, run)`**: the job
   helper below.
 * **`grovy.watched(key)`**: whether a watch someone follows depends on `key` now (`Objects.watched`): a poller works only for what is watched.
+* **`grovy.authorize(call, [(type, value)])`**: what the grants say about the call's caller running that same command
+  on more resources than its arguments named (`Registry.decide`): `(allow|ask|deny, why)`. It never asks anyone. The
+  files plugin uses it with `("grovy:tree", PATH)` (`grants.TREE`: a folder and everything below it).
 * **`grovy.fn(input=, doc=)`, `grovy.where(call, items, label=)`**: a twig function argument's schema, and a list
   through the call's own `where`/`sort_by` as grovy's list commands do it (`fns.apply_list`, the caller's budget;
   `invalid` / `unavailable` as there). Without them a plugin would have to import grovylib to filter.
@@ -2919,15 +2922,18 @@ forwarded call has no cwd).
 **Writing files** (`files.new`, `files.rename`, `files.remove`, same plugin). Their paths are **`grovy:entry`**, a
 core domain type beside `grovy:path` (`corecmds._resolve_entry`): `~` expanded, relative to the CLI's cwd, trailing
 slashes dropped, the *folder* made canonical (realpath) and the *last part kept as given*, so a symlink names the link
-itself (like `mv` and `rm`; `link/` too); a last part of `.` or `..` names a folder, canonical whole; `/` names no
-entry (`invalid`); a NUL is `invalid`. Grants see exactly that value (`files.remove(/home/me/dev/**)`; a rule on a
+itself (like `mv` and `rm`; `link/` too); a last part of `.` or `..` is `invalid` (`files remove ..` from `p/q`
+would name `p` by where you stand: give its path); `/` names no entry (`invalid`); a NUL is `invalid`. Grants see exactly that value (`files.remove(/home/me/dev/**)`; a rule on a
 link's target doesn't cover the link). Each command opens the entry's folder once (`O_DIRECTORY | O_NOFOLLOW`, checked
 against the canonical path like `files.list`) and acts relative to that descriptor (`dir_fd`): a folder, or one above
 it, swapped for a symlink after the path was resolved is `conflict`, and nothing is written or removed elsewhere.
 - `files.new {path, dir?, text?, from?, if_absent=true}`: a folder (`mkdir`), or a file written to `.grovy-HEX.tmp` in
-  the same folder, fsynced, then renamed in place, so nobody sees it half written (a crash between can leave that
-  temporary file). The content is `text` (UTF-8, at most 4 M characters) or `from`, a stream (`grovy:stream`, its id;
-  the REPL turns a handle in a command's words into its id) read with `stream.get` **on the caller's authority** (its
+  the same folder, fsynced, then renamed in place, so nobody sees it half written. The temporary file is created
+  `0600` and given its final mode just before the rename (a file it replaces keeps its permission bits; a new one gets
+  `0666` less the umask, read from `/proc/self/status`, else `077`), so replacing a private file never exposes the new
+  content meanwhile. A crash can leave one: each write first removes this folder's temporaries of ours (exactly
+  `.grovy-` + 16 hex + `.tmp`, a regular file we own, untouched for 10 minutes), never anything else. The content is `text` (UTF-8, at most 4 M characters) or `from`, a stream (`grovy:stream`, its id;
+  the REPL turns a handle given for a `grovy:stream` argument into its id, and only there) read with `stream.get` **on the caller's authority** (its
   grants and the handle's origin), to its end: at most 100 MB, an open stream is waited for until the call's 30 s
   deadline (then `unavailable`; a failed stream is `failed`; either way nothing is made). Something already there is
   `conflict` with `data.exists` (the entry there, or null), checked before reading anything and again atomically at
@@ -2938,15 +2944,22 @@ it, swapped for a symlink after the path was resolved is `conflict`, and nothing
 - `files.rename {path, to, if_absent=true}`: both are entries (grants check both). Within one file system (the two
   folders' devices, and `EXDEV` for a bind mount); else `conflict` with `data.cross_device: true` and `data.steps`,
   the Callables that do it instead (`transfer.new {from, to, on_conflict}`, then `files.remove {path, recursive}`):
-  `run` them. Never replaces with `if_absent` (`renameat2` NOREPLACE; else a file or link is hard-linked then
+  `run` them. Not for a link: `transfer.new` takes a `grovy:path` (it would copy what the link points to), so a link
+  gets no steps, `data.link` (its target) and a sentence: make it again there. Two names of one file (hard links)
+  are `conflict` (`data.same_file`), since POSIX rename would silently do nothing. Never replaces with `if_absent` (`renameat2` NOREPLACE; else a file or link is hard-linked then
   unlinked, and a folder is checked then renamed: in that gap the only thing a racing creator can lose is an empty
   folder, since rename never replaces a non-empty one or a file with a folder). A folder into itself is `invalid`.
 - `files.remove {path, recursive?}` (`destructive`: the palette and the REPL ask first): a file or link is unlinked
   (a link itself, never its target); a folder needs to be empty (else `conflict`) unless `recursive`. The recursive
   walk is grovy's own over descriptors: each folder opened `O_NOFOLLOW` from its parent's descriptor and checked to be
-  the one lstat'ed (links inside are removed, never followed), never into another file system (a folder whose device
-  differs is left and reported; a mount point given as `path` itself is `conflict`; a bind mount of the same file
-  system is not told apart). What can't be removed is reported, not hidden: `failed` with `data.removed` (how many
+  the one lstat'ed (links inside are removed, never followed), and an emptied folder is removed only if its name
+  still names that folder. It never goes into a mount point: `/proc/self/mountinfo` is read once per remove, and a
+  folder that is a mount point (by path, or by the device and inode the mount shows), or on another device, is left and
+  reported; a mount point given as `path` itself is `conflict`; on Linux an unreadable mountinfo refuses the recursive
+  remove (`failed`); elsewhere (no mountinfo) only a change of device is seen. A mount made while it runs isn't seen.
+  It keeps at most 32 descriptors open however deep the tree (an ancestor's is closed, and opened again through `..`
+  checked to be the same folder by device and inode; a mismatch stops the walk, saying so), so the daemon's other
+  threads never run out of descriptors. What can't be removed is reported, not hidden: `failed` with `data.removed` (how many
   went), `data.remaining` (the first 100 `{path, why}`; the folders holding them stay too) and `data.more`. Something
   added meanwhile makes its folder remain, said the same way. It stops 3 s before the call's deadline (a plugin
   command has 30 s) the same way ("out of time": call it again), so it never goes on after the caller was told it
@@ -2954,6 +2967,14 @@ it, swapped for a symlink after the path was resolved is `conflict`, and nothing
 - Every write invalidates `files:FOLDER` for both ends, the entry's own key and those of followed folders inside it, so
   a live `files.list` hears at once (the poller is only for changes made outside grovy). Results: the entry made or
   moved, as `files.list` gives it; `{path, type, removed}` for a remove.
+- Refused outright (`denied`, whoever asks, the user too): renaming or removing your home folder, grovy's settings
+  folder (`~/.config/grovy`) or state folder, or any folder holding one of them.
+- A folder's contents count: a recursive remove, and the rename of a folder (its old place and its new one), are also
+  decided for the resource `grovy:tree` PATH, "the folder and everything below it" (`Api.authorize`, `grants.TREE`):
+  a deny or ask rule that could match anything below (`files.remove(/d/sub/keep/**)` against `/d/sub`) denies, and an
+  allow rule allows it only if it covers everything below (`/d/**`; a rule without a resource covers all). It can't
+  ask in the middle of a call: an ask rule inside makes it `denied` (`data.decision: "ask"`), saying to act on that on
+  its own. So a rule on something inside can't be bypassed by acting on a folder above it.
 - Authority: defaults allow (permissive, like every command); `files.remove` is a UX `destructive`, not a grant. An
   ask's OK is bound to the entry shown (`grovy:entry` has `version_key` `entry:PATH` and an `ident`: device, inode,
   type and change time, or none): a file put in its place, or changed, before the OK is asked about again.
@@ -2974,8 +2995,10 @@ result (`_` = the last). In a command's words an unquoted `$...` word (or the va
 (`--where`) or a watch's map that uses REPL names is sent as its core with each name bound by a `let` to a literal
 (the daemon has none of them). `run`: the value must be a Callable `{cmd, args}` or a list; each is shown, a
 `user_only` one refuses the whole run before anything is called, a `destructive` one needs a yes (interactive) or
-`--yes`; they run in order, the first failure stops the rest, saying how many ran (their results are kept). A destructive command typed as a line asks the same way when interactive (its arguments shown
-whole; `--yes` in its words doesn't ask); from stdin it runs as typed, like the CLI. `watch`
+`--yes`; they run in order, the first failure stops the rest, saying how many ran (their results are kept). A destructive command typed as a line, or one given `if_absent: false` (it replaces what is there; the registry
+has no per-call destructive), asks the same way when interactive: its arguments shown whole, a path argument as this
+machine will resolve it (canonical; an entry's folder canonical), `--yes` in its words doesn't ask; from stdin it runs
+as typed, like the CLI. `watch`
 uses the server's watch with the stages as one `map`. `follow` reads a stream (`cmdclient.read`, following) from a
 handle, its id, or a record with `content`. Output: a list of records with the same fields is a table (the command's
 `columns` first; `mtime`-like numbered columns as local time), a record of short fields `key  value` lines, anything

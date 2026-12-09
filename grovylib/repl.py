@@ -417,9 +417,28 @@ class Repl:
         return v
 
     @staticmethod
+    def _resolved(desc, args, machine):
+        """The arguments as you confirm them: on this machine, a path argument as the daemon will resolve it
+        (canonical; an entry's folder canonical, its last part kept), so `..` or a link shows what it names."""
+        if machine is not None:
+            return args
+        from . import corecmds   # (only for a destructive line)
+        props = (desc.get("args") or {}).get("properties") or {}
+        out = dict(args)
+        for k, v in args.items():
+            ref = (props.get(k) or {}).get("$ref")
+            if isinstance(v, str) and ref in ("grovy:path", "grovy:entry"):
+                try:
+                    if ref == "grovy:entry":
+                        out[k] = corecmds.canonical_entry(v, os.getcwd(), k)
+                    else:
+                        out[k] = os.path.realpath(os.path.join(os.getcwd(), os.path.expanduser(v)))
+                except Exception:   # (refused there too: the daemon says why)
+                    pass
+        return out
+
+    @staticmethod
     def _text(v):
-        if is_handle(v) and v.get("$stream") is not None:   # a handle in a command's words is its id (grovy:stream)
-            return str(v["$stream"])
         return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
 
     def _value(self, src):
@@ -457,6 +476,14 @@ class Repl:
         except CommandError as e:
             raise ReplError(e.code, e.message)
         opts["yes"] = yes
+        for k, v in list(args.items()):   # a stream handle given where a stream's id is taken: its id
+            if (props.get(k) or {}).get("$ref") == "grovy:stream" and isinstance(v, str) and v.startswith("{"):
+                try:
+                    h = json.loads(v)
+                except ValueError:
+                    continue
+                if is_handle(h) and isinstance(h.get("$stream"), str):
+                    args[k] = h["$stream"]
         for k, v in list(args.items()):   # a twig argument using REPL names gets them as literals
             if isinstance(props.get(k), dict) and "fn" in props[k] and isinstance(v, str):
                 args[k] = self.literal_core(v)
@@ -477,8 +504,10 @@ class Repl:
         desc = None
         if got is not None:
             name, args, opts, desc, machine = got
-            if desc.get("destructive") and self.interactive and not opts.get("yes"):
-                shown = tui.safe(json.dumps(args, ensure_ascii=False))   # what you confirm is shown whole
+            # destructive, or replacing what is there (if_absent: false: the registry has no per-call destructive)
+            risky = desc.get("destructive") or args.get("if_absent") is False
+            if risky and self.interactive and not opts.get("yes"):
+                shown = tui.safe(json.dumps(self._resolved(desc, args, machine), ensure_ascii=False))   # shown whole
                 if not self.confirm(f"{name} {shown}" + (f" @{machine}" if machine else "") + " (destructive)?"):
                     raise ReplError("denied", f"not confirmed: {name} didn't run")
             value = self.call(name, args, machine, opts["timeout"])

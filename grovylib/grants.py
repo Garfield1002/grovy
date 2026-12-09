@@ -19,6 +19,8 @@ In a resource, `*` matches anything but `/`, `**` anything, `?` one character bu
 own session (never matches for a caller outside one). A path (grovy:path) is matched in its canonical form (~ expanded,
 absolute, realpath), so a rule names it absolutely: `session.new(/home/me/dev/**)`. An entry (grovy:entry, what
 files.rename/remove act on) has its folder canonical and its last part as given: a link is named, not its target.
+A tree (grovy:tree, a folder and everything below it: a recursive remove, a folder renamed) is matched by
+Rule.matches_tree: a deny or ask rule that could match anything below counts, an allow rule only if it covers it all.
 
 Sources, for every caller that isn't the user: the built-in defaults (allow everything), then
 ~/.config/grovy/grants.json, then the session's own (given at start, kept in sessions.json). Any source may say
@@ -88,6 +90,61 @@ def _glob(pattern):
         out.append("[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c))
         i += 1
     return "".join(out)
+
+
+# A resource of this type is a folder and everything below it (a recursive remove, a folder renamed): decided by
+# Rule.matches_tree, so a rule on something inside can't be bypassed by acting on a folder above it.
+TREE = "grovy:tree"
+
+
+def _glob_tokens(pattern):
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            out.append("**")
+            i += 2
+        else:
+            out.append(pattern[i])
+            i += 1
+    return out
+
+
+def _glob_after(pattern, prefix):
+    """The positions in glob `pattern` (as tokens) a match can be at after reading `prefix`: empty when no string
+    starting with `prefix` can match it."""
+    toks = _glob_tokens(pattern)
+
+    def close(states):
+        out, todo = set(), list(states)
+        while todo:
+            i = todo.pop()
+            if i in out:
+                continue
+            out.add(i)
+            if i < len(toks) and toks[i] in ("*", "**"):
+                todo.append(i + 1)   # (matching nothing)
+        return out
+    states = close({0})
+    for ch in prefix:
+        nxt = set()
+        for i in states:
+            if i >= len(toks):
+                continue
+            t = toks[i]
+            if t == "**" or (t == "*" and ch != "/"):
+                nxt.add(i)
+            elif (t == "?" and ch != "/") or t == ch:
+                nxt.add(i + 1)
+        states = close(nxt)
+        if not states:
+            break
+    return states
+
+
+def _glob_rest(pattern, i):
+    """Whether what is left of glob `pattern` from token i on matches every string (only `**` tokens are left)."""
+    toks = _glob_tokens(pattern)
+    return i < len(toks) and all(t == "**" for t in toks[i:])
 
 
 # What a rule's `when` gets: the call being decided. `args` is Unknown where the arguments aren't known (a handle's
@@ -166,6 +223,22 @@ class Rule:
         else:
             rx = self._rx
         return any(isinstance(v, str) and rx.match(v) for v in value_names)
+
+    def matches_tree(self, name, path, caller, kind):
+        """For a tree resource (TREE: a folder and everything below it): an ask or deny rule covers it when it could
+        match the folder or anything below; an allow rule only when it matches the folder and everything below."""
+        if not self.command.match(name):
+            return False
+        if self.resource is None:
+            return True
+        pat = self.resource
+        if pat == "self" or pat.startswith("self/"):
+            if not caller.session:
+                return False
+            pat = caller.session + pat[4:]
+        if not (isinstance(path, str) and re.match(_glob(pat) + r"\Z", path)):
+            return kind != "allow" and bool(_glob_after(pat, path.rstrip("/") + "/"))
+        return kind != "allow" or any(_glob_rest(pat, i) for i in _glob_after(pat, path.rstrip("/") + "/"))
 
 
 def parse(obj, where):
@@ -397,14 +470,20 @@ def condition_input(caller, name, resources, args=None, value_names=None, now=No
             "now": time.time() if now is None else now}
 
 
-def decide_one(sets, name, value_names, caller, ctx=None):
+def decide_one(sets, name, value_names, caller, ctx=None, tree=False):
     """One resource (or none: value_names None): "deny" | "ask" | "allow", and the rule that decided it. `ctx`:
-    the condition input without its `resource` (condition_input), for rules that carry a `when`."""
+    the condition input without its `resource` (condition_input), for rules that carry a `when`. `tree`: the
+    resource is a folder and everything below it (TREE)."""
+    def hit(r, kind):
+        if tree and value_names:
+            return r.matches_tree(name, value_names[0], caller, kind)
+        return r.matches(name, value_names, caller)
+
     def first(rule_sets):
         for kind in ("deny", "ask", "allow"):
             for rules in rule_sets:
                 for r in rules[kind]:
-                    if r.matches(name, value_names, caller) and (
+                    if hit(r, kind) and (
                             r.when is None or r.applies(kind, dict(ctx or {}, resource=value_names[0] if value_names
                                                                    else None))):
                         return kind, r.text
@@ -429,9 +508,9 @@ def decide(sets, name, resources, caller, args=None, by=None):
         return d, (f"rule {rule}" if rule else "no rule allows it")
     worst, why = "allow", []
     rank = {"allow": 0, "ask": 1, "deny": 2}
-    for _, names in resources:
-        d, rule = decide_one(sets, name, names, caller, ctx)
-        label = names[0] if names else "?"
+    for t, names in resources:
+        d, rule = decide_one(sets, name, names, caller, ctx, tree=t == TREE)
+        label = (names[0] + "/**" if t == TREE else names[0]) if names else "?"
         if rank[d] > rank[worst]:
             worst, why = d, []
         if d == worst:

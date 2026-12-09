@@ -821,11 +821,11 @@ class TestEntryType(FilesCase):
         self.assertEqual(res("alias/x"), self.d + "/sub/x")         # a link above it is followed
         self.assertEqual(res("alias/"), self.d + "/alias")          # trailing slashes dropped
         self.assertEqual(res("sub/../ln"), self.d + "/ln")
-        self.assertEqual(res("alias/."), self.d + "/sub")           # . and .. name folders: canonical whole
         self.assertEqual(res("/"), "/")
-        with self.assertRaises(registry.CmdError) as c:
-            res("x\0y")
-        self.assertEqual(c.exception.code, "invalid")
+        for bad in ("x\0y", "alias/.", "..", "/..", "sub/.."):   # . and .. would name a whole folder by where you stand
+            with self.assertRaises(registry.CmdError) as c:
+                res(bad)
+            self.assertEqual(c.exception.code, "invalid", bad)
 
 
 class TestFilesWriteReview(FilesCase):
@@ -885,3 +885,232 @@ class TestReplCommandListError(SockCase):
             r.line(f"watch --count 1 files list {self.d}")
             r.line(f"files list {self.d}")
         self.assertEqual(r.err.getvalue().count("grovyd is busy"), 2, r.err.getvalue())
+
+
+
+class TestFilesWriteReview2(FilesCase):
+    """Adversarial review of shell-p3: each fails on the code before the fix."""
+
+    def test_a_bind_mount_inside_is_never_emptied(self):
+        """A bind mount of the same file system (same device) inside the tree: only mountinfo tells."""
+        out = self.d + "/outside"
+        os.makedirs(out)
+        with open(out + "/precious", "w") as f:
+            f.write("x")
+        t = self.d + "/t"
+        os.makedirs(t + "/mnt")
+        open(t + "/plain", "w").close()
+        real = self.mod._mounts_below
+        with mock.patch.object(self.mod, "_mounts_below", lambda p: (real(p) or set()) | {t + "/mnt"}), \
+                mock.patch.object(self.mod.os, "stat", self._as_mount(t + "/mnt", out)):
+            e = self.err("files.remove", {"path": t, "recursive": True})
+        self.assertEqual(e.code, "failed")
+        self.assertEqual([r["path"] for r in e.data["remaining"]], [t + "/mnt"])
+        self.assertIn("mount point", e.data["remaining"][0]["why"])
+        self.assertFalse(os.path.exists(t + "/plain"))
+        with mock.patch.object(self.mod, "_mounts_below", lambda p: {t}):   # the path itself a mount point
+            self.assertEqual(self.err("files.remove", {"path": t, "recursive": True}).code, "conflict")
+        with mock.patch.object(self.mod, "_mounts_below", lambda p: None), mock.patch.object(self.mod.sys, "platform",
+                                                                                            "linux"):
+            self.assertEqual(self.err("files.remove", {"path": t, "recursive": True}).code, "failed")
+        self.assertTrue(os.path.exists(t + "/mnt"))
+
+    def _as_mount(self, mnt, src):
+        """os.stat as if `src` were bind-mounted on `mnt`: the mount point shows the mounted folder's (dev, ino)."""
+        real = os.stat
+
+        def fake(p, *a, **k):
+            if p == mnt:
+                return real(src)
+            return real(p, *a, **k)
+        return fake
+
+    def test_mountinfo_is_read(self):
+        if not os.path.exists("/proc/self/mountinfo"):
+            self.skipTest("no /proc")
+        self.assertIn("/proc", self.mod._mounts_below("/"))
+        self.assertEqual(self.mod._unescape_mount("/a\\040b"), "/a b")
+
+    def test_a_link_across_file_systems_is_never_a_copy_of_its_target(self):
+        os.makedirs(self.d + "/bigdir/inner")
+        os.symlink(self.d + "/bigdir", self.d + "/lnk")
+        with mock.patch.object(self.mod, "_rename_noreplace", side_effect=OSError(errno.EXDEV, "cross")):
+            e = self.err("files.rename", {"path": self.d + "/lnk", "to": self.d + "/x"})
+        self.assertEqual((e.code, e.data["steps"], e.data["link"]), ("conflict", [], self.d + "/bigdir"))
+        self.assertIn("a link", e.message)
+
+    def test_a_rule_inside_a_folder_holds_against_the_folder(self):
+        keep = self.d + "/sub/keep"
+        os.mkdir(keep)
+        open(keep + "/precious", "w").close()
+        write_grants({"deny": [f"files.remove({keep}/**)", f"files.rename({keep}/**)"],
+                      "ask": [f"files.remove({self.d}/sub/asked)"]})
+        self.assertEqual(self.err("files.remove", {"path": self.d + "/sub", "recursive": True}).code, "denied")
+        self.assertEqual(self.err("files.rename", {"path": self.d + "/sub", "to": self.d + "/moved"}).code, "denied")
+        self.assertTrue(os.path.exists(keep + "/precious"))
+        # into a folder a rule protects below
+        os.mkdir(self.d + "/free")
+        self.assertEqual(self.err("files.rename", {"path": self.d + "/free", "to": keep + "/free"}).code, "denied")
+        # an ask on something inside: refused here (it can't ask mid-call), saying so
+        write_grants({"ask": [f"files.remove({self.d}/sub/keep)"]})
+        e = self.err("files.remove", {"path": self.d + "/sub", "recursive": True})
+        self.assertEqual((e.code, e.data["decision"]), ("denied", "ask"))
+        # a rule elsewhere doesn't get in the way, nor does an allow that covers the whole folder; never you
+        write_grants({"deny": [f"files.remove({self.d}/other/**)"], "allow": [f"files.remove({self.d}/**)"],
+                      "defaults": False})
+        self.call("files.remove", {"path": self.d + "/free", "recursive": True})
+        write_grants({"deny": [f"files.remove({keep}/**)"]})
+        self.call("files.remove", {"path": self.d + "/sub", "recursive": True}, U)
+        self.assertFalse(os.path.exists(self.d + "/sub"))
+
+    def test_grants_tree_matching(self):
+        from grovylib import grants as g
+        c = registry.Caller("local")
+        rule = lambda t: g.Rule(t)   # noqa: E731
+        self.assertTrue(rule("files.remove(/d/sub/keep/**)").matches_tree("files.remove", "/d/sub", c, "deny"))
+        self.assertTrue(rule("files.remove(/d/s*)").matches_tree("files.remove", "/d", c, "ask"))
+        self.assertFalse(rule("files.remove(/e/**)").matches_tree("files.remove", "/d", c, "deny"))
+        self.assertTrue(rule("files.remove(/d/**)").matches_tree("files.remove", "/d/x", c, "allow"))
+        self.assertFalse(rule("files.remove(/d/*)").matches_tree("files.remove", "/d/x", c, "allow"))
+        self.assertFalse(rule("files.remove(/d/x)").matches_tree("files.remove", "/d/x", c, "allow"))
+        self.assertTrue(rule("files.remove").matches_tree("files.remove", "/d/x", c, "allow"))
+
+    def test_a_deep_tree_holds_few_descriptors(self):
+        top = self.d + "/deep"
+        os.mkdir(top)
+        fd = os.open(top, os.O_RDONLY)
+        for _ in range(150):
+            os.mkdir("d", dir_fd=fd)
+            open("f", "w", opener=lambda n, fl: os.open(n, fl, dir_fd=fd)).close()
+            nfd = os.open("d", os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        os.close(fd)
+        most = [0]
+        real = os.listdir
+
+        def spy(x):
+            most[0] = max(most[0], len(os.listdir("/proc/self/fd")) if x != "/proc/self/fd" else 0)
+            return real(x)
+        with mock.patch.object(self.mod, "OPEN_MAX", 8), mock.patch.object(self.mod.os, "listdir", spy):
+            got = self.call("files.remove", {"path": top, "recursive": True})
+        self.assertEqual(got["removed"], 301)
+        self.assertFalse(os.path.exists(top))
+        self.assertLess(most[0], 60)   # (the test process's own descriptors, plus at most OPEN_MAX + a few)
+
+    def test_a_deep_tree_moved_meanwhile_stops(self):
+        top = self.d + "/deep"
+        os.makedirs(top + "/a/b/c/d")
+        os.makedirs(self.d + "/else")
+        open(self.d + "/else/keep", "w").close()
+        real = os.open
+        moved = []
+
+        def move_on_reopen(p, *a, **k):
+            if p == ".." and not moved:   # coming back up: the folder it is leaving was moved elsewhere meanwhile
+                os.rename(top + "/a/b/c/d", self.d + "/else/d")
+                moved.append(1)
+            return real(p, *a, **k)
+        with mock.patch.object(self.mod, "OPEN_MAX", 1), mock.patch.object(self.mod.os, "open", move_on_reopen):
+            e = self.err("files.remove", {"path": top, "recursive": True})
+        self.assertTrue(moved)
+        self.assertIn("stopped", e.data["remaining"][-1]["why"])
+        self.assertTrue(os.path.exists(self.d + "/else/keep"))   # never what the walk wasn't in
+        self.assertTrue(os.path.isdir(top + "/a/b/c"))
+
+    def test_a_folder_swapped_in_under_its_name_is_not_removed(self):
+        top = self.d + "/deep"
+        os.makedirs(top + "/a/b")
+        real = os.stat
+        seen = []
+
+        def swap(p, *a, **k):
+            if p == "b":
+                seen.append(1)
+                if len(seen) == 2:   # coming back to remove b, emptied: another (empty) folder has taken its name
+                    os.rename(top + "/a/b", self.d + "/b-moved")
+                    os.mkdir(top + "/a/b")
+            return real(p, *a, **k)
+        with mock.patch.object(self.mod.os, "stat", swap):
+            e = self.err("files.remove", {"path": top, "recursive": True})
+        self.assertIn("another folder", e.data["remaining"][0]["why"])
+        self.assertTrue(os.path.isdir(top + "/a/b"))
+
+    def test_a_replacing_write_is_private_until_renamed(self):
+        sec = self.d + "/secret"
+        with open(sec, "w") as f:
+            f.write("old")
+        os.chmod(sec, 0o600)
+        o = self.call("stream.new", {"open": True})
+        self.call("stream.send", {"writer": o["writer"], "text": "NEW SECRET"})
+        seen = []
+
+        def look():
+            time.sleep(0.5)
+            for n in os.listdir(self.d):
+                if n.startswith(".grovy-"):
+                    seen.append(stat.S_IMODE(os.stat(os.path.join(self.d, n)).st_mode))
+            self.call("stream.finish", {"writer": o["writer"]})
+        threading.Thread(target=look, daemon=True).start()
+        self.call("files.new", {"path": sec, "from": o["id"], "if_absent": False})
+        self.assertEqual(seen, [0o600])
+        self.assertEqual(stat.S_IMODE(os.stat(sec).st_mode), 0o600)
+        new = self.call("files.new", {"path": self.d + "/pub", "text": "x"})   # a new file: what the umask gives
+        self.assertEqual(int(new["mode"], 8), 0o666 & ~self.mod._umask())
+
+    def test_dot_and_dotdot_home_and_grovys_folders_are_refused(self):
+        os.makedirs(self.d + "/p/q")
+        c = registry.Caller("local", cwd=self.d + "/p/q")
+        self.assertEqual(self.err("files.remove", {"path": "..", "recursive": True}, c).code, "invalid")
+        self.assertEqual(self.err("files.rename", {"path": ".", "to": self.d + "/z"}, c).code, "invalid")
+        self.assertTrue(os.path.isdir(self.d + "/p/q"))
+        home = os.path.realpath(tempfile.mkdtemp(dir=TMP))   # (never the real one: a failing test would remove it)
+        os.mkdir(home + "/me")
+        with mock.patch.object(self.mod, "_home", lambda: home + "/me"):
+            for p in (home + "/me", home, os.path.realpath(core.state_dir()), os.path.realpath(core.config_dir())):
+                os.makedirs(p, exist_ok=True)
+                e = self.err("files.remove", {"path": p, "recursive": True})
+                self.assertEqual(e.code, "denied", p)
+                self.assertTrue(os.path.isdir(p))
+            self.assertEqual(self.err("files.rename", {"path": home + "/me", "to": home + "/old"}).code, "denied")
+        self.assertTrue(os.path.isdir(home + "/me"))
+
+    def test_renaming_onto_another_name_of_the_same_file_says_so(self):
+        os.link(self.d + "/a.txt", self.d + "/hl")
+        e = self.err("files.rename", {"path": self.d + "/a.txt", "to": self.d + "/hl", "if_absent": False})
+        self.assertEqual((e.code, e.data["same_file"]), ("conflict", True))
+
+    def test_stale_temporary_files_are_cleaned_never_others(self):
+        old = self.d + "/.grovy-0123456789abcdef.tmp"
+        young = self.d + "/.grovy-fedcba9876543210.tmp"
+        other = self.d + "/.grovy-notours.tmp"
+        for p in (old, young, other):
+            open(p, "w").close()
+        past = time.time() - 3600
+        os.utime(old, (past, past))
+        os.utime(other, (past, past))
+        self.call("files.new", {"path": self.d + "/n", "text": "x"})
+        self.assertEqual((os.path.exists(old), os.path.exists(young), os.path.exists(other)), (False, True, True))
+
+
+class TestReplReview2(SockCase):
+    def test_a_handle_is_an_id_only_where_a_stream_is_taken(self):
+        code, out, err = self.repl(f"stream new --text streamed\n"
+                                   f"files new {self.d}/t.txt --text=$1.stream\n"
+                                   f"files new {self.d}/s.txt --from $1.stream\n", as_json=True)
+        self.assertEqual(read(self.d + "/s.txt"), b"streamed")
+        self.assertTrue(read(self.d + "/t.txt").startswith(b'{"$stream"'))   # text is the value as written
+
+    def test_overwriting_and_removing_confirm_what_the_path_names(self):
+        os.makedirs(self.d + "/p/q")
+        asked = []
+        r = repl.Repl(out=io.StringIO(), err=io.StringIO(), interactive=True,
+                      confirm=lambda q: asked.append(q) or False)
+        cwd = os.getcwd()
+        os.chdir(self.d + "/p/q")
+        self.addCleanup(os.chdir, cwd)
+        r.line("files remove ../q")
+        self.assertIn(self.d + "/p/q", asked[-1])   # resolved, not "../q"
+        r.line(f"files new {self.d}/a.txt --text x --no-if-absent")
+        self.assertEqual(len(asked), 2)   # replacing asks too
+        self.assertEqual(read(self.d + "/a.txt"), b"hello")

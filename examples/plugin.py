@@ -62,6 +62,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.invalidate(key, ...)   what `key` names changed: watches over read commands depending on it are recomputed
                              (watchers hear only if the result really changed).
     grovy.watched(key)       whether someone watches a read command depending on `key` now (poll only then)
+    grovy.authorize(call, [(type, value)])   the grants' answer for this call's caller on more resources: (allow|ask|deny, why)
+
     grovy.fn(input=SCHEMA, doc="")   the schema of a twig function argument (where, sort_by): the caller gives
                              source or a core, checked against `input` before your command runs.
     grovy.where(call, items, label=None)   items through the call's own `where` / `sort_by` arguments, as grovy's

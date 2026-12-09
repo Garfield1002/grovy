@@ -350,6 +350,15 @@ class Api:
         from . import jobs
         return jobs.Jobs(self, noun, run, **options)
 
+    def authorize(self, call, resources):
+        """What the grants say about the caller of `call` (a call this plugin was given) running that same command on
+        more resources than its arguments named: [(domain type, canonical value)], e.g. [("grovy:tree", "/a/b")] for a
+        folder and everything below it. Returns (decision, why): "allow", "ask" or "deny". It never asks anyone:
+        treat anything but "allow" as a refusal (or an ask the caller should make on its own)."""
+        self._alive("authorize")
+        store = self._host.store
+        return store.registry.decide(store, call.caller, call.name, [(str(t), v) for t, v in resources], call)
+
     def invalidate(self, *keys):
         """What the keys name may have changed: watches over read commands that depend on them (depends=[...]) are
         recomputed, and watchers hear only if the result really changed. Cheap; usable from any thread."""
