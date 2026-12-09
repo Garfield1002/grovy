@@ -18,18 +18,27 @@ Commands:
     exec.remove {job}    forget a finished one (its output streams go with it)
 
 `done` means the program ran and exited, whatever its exit code (exit_code says how it went; `failed` is for a
-program that couldn't start, or one stopped by its time_limit). Who may: everyone the grants allow (the defaults allow
-it, without asking), except a caller that may run inside a container of its own (Api.contained: a session started in
-a launcher, or one grovy can't tell about, another machine's session): the program would run here, outside it. The
-program's folder (cwd: grovy:path, else the caller's own folder, else your home) and the program itself are checked
-against the grants (a deny of `exec.new(/usr/bin/rm)` refuses that program, of `exec.new(DIR)` that folder) and against grovy's
-own folders (never anyone's but yours).
+program that couldn't start, or one stopped by its time_limit).
+
+Who may. A program can do anything you can, as you: exec.new has your full power (defined full_power=True,
+grants.FULL_POWER), and nothing grovy decides about its caller holds the program to anything. So: everyone the grants
+allow (the defaults allow it, without asking), except another machine's callers (but you), a session you narrowed
+(grants of its own, in grants.json "sessions" or given at its start) whose own grants don't name exec.new in an allow
+rule, a rule a session made unless grants.json names exec.new for it (it would ask; a rule never asks), and a caller
+that may run inside a container of its own (Api.contained: a session started in a launcher or by one, or one grovy
+can't tell about): the program would run here, outside it. The program's folder (cwd: grovy:path, else the caller's
+own folder, else your home) and the program itself are checked against the grants (a deny of `exec.new(/usr/bin/rm)`
+refuses that program, of `exec.new(DIR)` that folder) and against grovy's own folders (never anyone's but yours);
+both are easy to get round for whoever may run some program (a copy of it elsewhere, `sh -c`, an interpreter), and
+the arguments are never looked at: a convenience, not a boundary.
 
 The process. Its own session and process group (setsid: no terminal; Ctrl-C at grovyd's never reaches it), stdin from
 nothing (/dev/null), from `input` (text) or from a grovy stream (read as it grows, on the caller's authority), the
 environment of grovyd with `env` added (GROVY_*/CCS_* only by you); a session's program gets that session's
-GROVY_SESSION and GROVY_SOCK, so what it asks grovy is asked as that session, never as `local`. When the program
-exits, what it left running in its group is stopped (TERM, then KILL); what left the group (setsid, a double fork into
+GROVY_SESSION and GROVY_SOCK, so that what it asks grovy through them is asked as that session. That is advisory
+only: the program is grovyd's child, in no pane, so one that unsets them (or opens grovy's shared socket) is `local`
+to grovy, with your terminal's power (no session grants, no asks for a session acting on another, private addresses
+open to http.get). When the program exits, what it left running in its group is stopped (TERM, then KILL); what left the group (setsid, a double fork into
 another group) is not followed. Output: each stream keeps what objects.py allows a stream (STREAM_MAX in all, the last
 OPEN_WINDOW while it is open); past that the output is still read (the program never blocks on it) but dropped, counted
 in `dropped`, and the stream ends failed, saying so.
@@ -226,9 +235,13 @@ def setup(grovy):
     lock = threading.Lock()
     boot = boot_id()
 
+    leftover = []   # [(job id, pgid, processes)]: groups the last grovyd left running, sent SIGTERM at load
+
     def on_interrupted(rec):
         """grovyd stopped without stopping it (a crash, a kill, SIGHUP, an in-place restart): its group, if it is
-        still the one it started (same boot, the same process at its pid, or none at all while the group lives)."""
+        still the one it started (same boot, the same process at its pid, or none at all while the group lives), gets
+        SIGTERM now; the KILL for what is still there comes after setup, all groups together (sweep_leftovers), so
+        many stubborn ones never hold the start up."""
         if rec.get("was") != "running":
             return
         pr = (rec.get("progress") or {}).get("_proc")
@@ -242,17 +255,27 @@ def setup(grovy):
         if not n:
             return
         signal_group(pgid, _signal.SIGTERM)
-        end = time.monotonic() + 1.0
-        while group_alive(pgid) and time.monotonic() < end:
-            _reap(pgid)
-            time.sleep(0.05)
-        killed = group_alive(pgid) and signal_group(pgid, _signal.SIGKILL)
-        end = time.monotonic() + 1.0
-        while time.monotonic() < end and _reap(pgid) is False:
-            time.sleep(0.02)
+        leftover.append((rec["id"], pgid, n))
         rec["progress"] = dict(rec.get("progress") or {}, stopped_at_start=n)
-        grovy.log(f"exec {rec['id']}: {n} process(es) of group {pgid} left running by the last grovyd: "
-                  f"{'killed' if killed else 'stopped'}")
+
+    def sweep_leftovers(groups):
+        """After setup, on a thread of its own: one shared grace for every group sent SIGTERM at load, then SIGKILL
+        for what is left, and the processes of ours (an in-place restart keeps them) collected."""
+        end = time.monotonic() + LEFT_GRACE
+        while time.monotonic() < end and any(group_alive(g) for _, g, _ in groups):
+            for _, g, _ in groups:
+                _reap(g)
+            time.sleep(0.05)
+        for jid, g, n in groups:
+            killed = group_alive(g) and signal_group(g, _signal.SIGKILL)
+            try:
+                grovy.log(f"exec {jid}: {n} process(es) of group {g} left running by the last grovyd: "
+                          f"{'killed' if killed else 'stopped'}")
+            except RuntimeError:
+                pass
+        end = time.monotonic() + 1.0
+        while time.monotonic() < end and any(_reap(g) is False for _, g, _ in groups):
+            time.sleep(0.02)
 
     def _reap(pid):
         """An in-place restart keeps our children: collect the one at `pid` once it has exited. False while it runs
@@ -460,6 +483,9 @@ def setup(grovy):
 
     jobs = grovy.jobs("job", run, running=10 ** 6, prefix="exec", cancel_verb="stop", present=present,
                       on_interrupted=on_interrupted, kept=KEPT)
+    if leftover:
+        threading.Thread(target=sweep_leftovers, args=(list(leftover),), name="grovy-exec-leftovers",
+                         daemon=True).start()
 
     @grovy.on("stop")
     def stopping():   # grovyd stops on purpose: none of its programs outlives it
@@ -522,11 +548,12 @@ def setup(grovy):
             "time_limit": {"type": "number", "minimum": 0.01, "maximum": TIME_LIMIT_MAX,
                            "description": f"seconds: past them it is stopped (TERM, KILL {STOP_GRACE:g}s later) "
                                           "and fails"}}},
-        handles=True, positional=["argv"],
+        handles=True, positional=["argv"], full_power=True, rest=True,
         returns={"type": "object", "required": ["job", "state", "stdout", "stderr", "log", "result", "cancel"]},
         doc="Run a program on this machine, as a job: answers at once with its id, a watch of its state, its stdout "
             "and stderr (streams), its log, its result (a promise of the final record: exit_code, signal) and how to "
-            "stop it. Never a shell (argv as given). Refused to a session that may run in a container.")
+            "stop it. Never a shell (argv as given). The program has your full power: refused to a session that may run in "
+            "a container, to one whose own grants don't name exec.new, to another machine's callers.")
     def new(call):
         a = call.args
         why = grovy.contained(call.caller)

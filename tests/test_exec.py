@@ -310,11 +310,11 @@ class TestWho(ExecCase):
         self.assertEqual(self.err("exec.new", {"argv": ["true"], "cwd": self.d}, S("a")).code, "denied")
         self.assertEqual(self.run_it(["true"], S("b"))[2]["exit_code"], 0)
         # on the program itself, and on its folder
-        write_grants({"sessions": {"b": {"deny": [f"exec.new({SLEEP})"]}}})
+        write_grants({"sessions": {"b": {"allow": ["exec.new"], "deny": [f"exec.new({SLEEP})"]}}})
         e = self.err("exec.new", {"argv": ["sleep", "0"], "cwd": self.d}, S("b"))
         self.assertEqual(e.code, "denied")
         self.assertIn(SLEEP, e.message)
-        write_grants({"sessions": {"b": {"deny": [f"exec.new({self.d})"]}}})
+        write_grants({"sessions": {"b": {"allow": ["exec.new"], "deny": [f"exec.new({self.d})"]}}})
         self.assertEqual(self.err("exec.new", {"argv": ["true"], "cwd": self.d}, S("b")).code, "denied")
         # the folder it defaults to (the caller's) is checked as if it had been given
         e = self.err("exec.new", {"argv": ["true"]}, registry.Caller("session", "b", cwd=self.d))
@@ -348,7 +348,10 @@ class TestWho(ExecCase):
         js.kept = 3
         runs = [self.run_it(["true"])[0] for _ in range(5)]
         self.assertEqual([x["job"] for x in self.call("exec.list")], [r["job"] for r in runs[2:]])
-        self.assertEqual(self.err("stream.get", {"stream": runs[0]["stdout"]["$stream"]}, U).code, "not_found")
+        # its output isn't removed under a reader: it expires a while later (jobs.EVICTED_TTL)
+        self.assertEqual(self.call("stream.get", {"stream": runs[0]["stdout"]["$stream"]}, U)["state"], "closed")
+        s0 = self.store.objects.streams[runs[0]["stdout"]["$stream"]]
+        self.assertLessEqual(s0.expires, time.time() + jobs_mod.EVICTED_TTL + 1)
         self.assertEqual(self.call("stream.get", {"stream": runs[4]["stdout"]["$stream"]})["state"], "closed")
         # a running one is never dropped: past the history, it is the cap that answers
         j = self.start(["sleep", "30"])
@@ -396,7 +399,7 @@ class TestRestart(ExecCase):
             self.restart()
         rec = self.call("exec.get", {"job": j["job"]})
         self.assertEqual((rec["state"], rec["stopped_at_start"]), ("interrupted", 3))
-        self.assertEqual(group_pids(pid), [])
+        until(lambda: group_pids(pid) == [])
         p = self.call("promise.get", {"promise": j["result"]["$promise"]})
         self.assertEqual(p["state"], "rejected")
         self.assertEqual(self.call("stream.get", {"stream": j["stdout"]["$stream"]})["state"], "failed")
@@ -619,14 +622,151 @@ class TestExecOnAPeer(unittest.TestCase):
                   machine="pc")
         self.assertEqual(e.code, "denied")
         self.assertIn("another machine", e.message)
-        # a hub's program (local there) may; pc's own grants decide
+        # nor a hub's program (local there): only you, forwarded by the hub
         L = registry.Caller("local", cwd="/")
-        j = c.call("exec.new", {"argv": ["true"], "cwd": self.d}, caller=L, machine="pc")
-        self.assertEqual(c.call("promise.get", {"promise": j["result"]["$promise"], "wait": 20}, caller=L)["state"],
-                         "resolved")
-        write_grants({"peers": {"hub": {"deny": ["exec.new"]}}})
-        self.assertEqual(c.err("exec.new", {"argv": ["true"], "cwd": self.d}, caller=L, machine="pc").code,
-                         "denied")
+        e = c.err("exec.new", {"argv": ["true"], "cwd": self.d}, caller=L, machine="pc")
+        self.assertEqual(e.code, "denied")
+        self.assertIn("another machine", e.message)
+
+
+REG2 = dict(REG, **{
+    "narrow": {"cwd": "/n", "created": 10, "grants": {"deny": ["env.*"]}},
+    "named": {"cwd": "/n", "created": 11, "grants": {"allow": ["exec.new"], "deny": ["env.*"]}},
+    "kid_of_boxed": {"cwd": "/k", "created": 12, "starter": {"session": "boxed", "created": 3}},
+    "kid_of_gone": {"cwd": "/k", "created": 13, "starter": {"session": "gone", "created": 99}},
+    "kid_of_a": {"cwd": "/k", "created": 14, "starter": {"session": "a", "created": 1}},
+    "grandkid": {"cwd": "/k", "created": 15, "starter": {"session": "kid_of_boxed", "created": 12}},
+    "kid_recorded": {"cwd": "/k", "created": 16, "starter": {"session": "gone", "created": 98,
+                                                              "contained": "it ran in a box"}},
+    "kid_recorded_free": {"cwd": "/k", "created": 17, "starter": {"session": "gone", "created": 97,
+                                                                   "contained": False}},
+    "restarting": {"cwd": "/k", "created": 18, "starting": 1.0}})
+
+
+class TestFullPower(ExecCase):
+    """Review round 2: a program has the user's full power, so exec.new is held to more than the grants say."""
+
+    def setUp(self):
+        super().setUp()
+        self.reg.stop()
+        self.reg = mock.patch.object(sessions, "registry", lambda: dict(REG2))
+        self.reg.start()
+        self.store.rules = mock.Mock(authority_ok=lambda rid: True)
+
+    def new(self, caller):
+        return self.call("exec.new", {"argv": ["true"], "cwd": self.d}, caller)
+
+    def test_a_narrowed_session_needs_exec_new_named_in_its_own_grants(self):
+        e = self.err("exec.new", {"argv": ["true"], "cwd": self.d}, S("narrow"))
+        self.assertEqual(e.code, "denied")
+        self.assertIn("grants of its own", e.message)
+        self.assertEqual(self.run_it(["true"], S("named"))[2]["exit_code"], 0)   # its own grants name it
+        self.assertEqual(self.run_it(["true"], S("a"))[2]["exit_code"], 0)       # not narrowed: as before
+        # narrowed in grants.json: by name (or noun) only, never by an allow-all
+        for rules, ok in (({"deny": ["env.*"]}, False), ({"allow": ["*"]}, False), ({"allow": ["*.new"]}, False),
+                          ({"allow": ["exec.*"]}, True), ({"allow": ["exec.new"]}, True)):
+            write_grants({"sessions": {"a": rules}})
+            if ok:
+                self.assertEqual(self.run_it(["true"], S("a"))[2]["exit_code"], 0, rules)
+            else:
+                self.assertEqual(self.err("exec.new", {"argv": ["true"], "cwd": self.d}, S("a")).code, "denied",
+                                 rules)
+        # what exec.new makes possible isn't checked again for a narrowed session: say what it costs
+        self.assertIn("full power", self.call("command.get", {"name": "exec.new"})["doc"])
+        self.assertTrue(self.call("command.get", {"name": "exec.new"}).get("full_power"))
+
+    def test_a_rule_a_session_made_asks(self):
+        rule = registry.Caller.for_rule("r1", S("b"))
+        e = self.err("exec.new", {"argv": ["true"], "cwd": self.d}, rule)
+        self.assertEqual(e.code, "denied")
+        self.assertIn("a rule never asks", e.message)
+        self.assertEqual(self.store.registry.decide(self.store, rule, "exec.new", [])[0], "ask")
+        # grants.json allows it by name for that session: its rules may too
+        write_grants({"sessions": {"b": {"allow": ["exec.new"]}}})
+        self.assertEqual(self.run_it(["true"], rule)[2]["exit_code"], 0)
+        drop_grants()
+        # a rule of yours, or of your terminal's programs: as before
+        self.assertEqual(self.run_it(["true"], registry.Caller.for_rule("r2", L))[2]["exit_code"], 0)
+
+    def test_another_machines_callers_are_refused_but_you(self):
+        for p in ("peer:hub/local", "peer:hub/plugin:x", "peer:hub/rule:r1@local", "peer:hub/unknown"):
+            e = self.err("exec.new", {"argv": ["true"], "cwd": self.d}, registry.Caller(p, via="peer"))
+            self.assertEqual(e.code, "denied", p)
+            self.assertIn("another machine", e.message, p)
+        # a grant can't open it either
+        write_grants({"peers": {"hub": {"allow": ["exec.new"]}}})
+        self.assertEqual(self.err("exec.new", {"argv": ["true"], "cwd": self.d},
+                                  registry.Caller("peer:hub/local", via="peer")).code, "denied")
+
+    def test_a_session_started_by_a_contained_one_is_contained(self):
+        for name, why in (("kid_of_boxed", "boxed"), ("grandkid", "boxed"), ("kid_of_gone", "gone"),
+                          ("kid_recorded", "box"), ("restarting", "being started")):
+            e = self.err("exec.new", {"argv": ["true"], "cwd": self.d}, S(name))
+            self.assertEqual(e.code, "denied", name)
+            self.assertIn(why, e.message, name)
+            self.assertTrue((e.data or {}).get("contained"), name)
+        for name in ("kid_of_a", "kid_recorded_free"):
+            self.assertEqual(self.run_it(["true"], S(name))[2]["exit_code"], 0, name)
+
+    def test_stubborn_groups_left_by_a_crash_dont_hold_the_start_up(self):
+        with mock.patch.object(self.mod.Proc, "stop", lambda *a, **k: None):
+            js = [self.start(["sh", "-c", "trap '' TERM; sleep 60"], U) for _ in range(11)]
+            pids = [self.call("exec.get", {"job": j["job"]}, U)["pid"] for j in js]
+            self.host.unload("exec")
+            time.sleep(0.3)
+            t0 = time.monotonic()
+            self.restart()
+            took = time.monotonic() - t0
+        self.assertIn("exec", self.host.loaded, self.host.failed.get("exec"))
+        self.assertLess(took, 5)
+        for j in js:
+            self.assertEqual(self.call("exec.get", {"job": j["job"]}, U)["state"], "interrupted")
+        until(lambda: all(group_pids(p) == [] for p in pids), 15)
+
+    def test_a_refused_new_doesnt_make_room(self):
+        import gc
+        from grovylib import jobs as jobs_mod
+        js = [o for o in gc.get_objects() if isinstance(o, jobs_mod.Jobs) and o.api is self.host.apis["exec"]][0]
+        js.kept = 3
+        runs = [self.run_it(["true"], S("a"))[0] for _ in range(2)]
+        j = self.start(["sleep", "30"], S("a"))
+        with mock.patch.object(jobs_mod, "ACTIVE_MAX", 1):
+            self.assertEqual(self.err("exec.new", {"argv": ["true"], "cwd": self.d}, S("a")).code, "unavailable")
+        self.assertEqual([x["job"] for x in self.call("exec.list", {}, S("a"))],
+                         [r["job"] for r in runs] + [j["job"]])
+        self.call("exec.stop", {"job": j["job"], "force": True}, S("a"))
+
+
+class TestRestOfTheLine(TestFrontends):
+    """Review round 2: only exec.new's argv takes the rest of the line as it is; grovy's options never come from it."""
+
+    def test_only_a_command_defined_with_rest_takes_options_verbatim(self):
+        git = self.call("command.get", {"name": "git.link.get"})
+        args, opts = cmdcli.parse_args(git, ["s1", "main", "--json", "--timeout", "5"])
+        self.assertEqual(args, {"session": "s1", "names": ["main"]})
+        self.assertEqual((opts["json"], opts["timeout"]), (True, 5.0))
+        arc = self.call("command.get", {"name": "archive.new"})
+        args, opts = cmdcli.parse_args(arc, ["o.tgz", "a", "--json", "b"])
+        self.assertEqual(args["from"][-1:], [args["from"][-1]])
+        self.assertEqual(len(args["from"]), 2)
+        self.assertTrue(opts["json"])
+        ex = self.call("command.get", {"name": "exec.new"})
+        self.assertEqual(cmdcli.parse_args(ex, ["ls", "--json"])[0], {"argv": ["ls", "--json"]})
+
+    def test_the_repl_keeps_the_programs_own_options(self):
+        r, out, err = self.repl("exec new echo apt-get install --yes --wait=5 pkg --machine x", as_json=True)
+        self.assertTrue(r.results and "job" in r.results[-1], err)
+        rec = self.call("exec.get", {"job": r.results[-1]["job"]})
+        self.assertEqual(rec["argv"], ["echo", "apt-get", "install", "--yes", "--wait=5", "pkg", "--machine", "x"])
+        self.settle(r.results[-1])
+
+    def test_the_cli_keeps_the_programs_own_machine_option(self):
+        out, err = io.BytesIO(), io.BytesIO()
+        fake_out = mock.Mock(buffer=out, isatty=lambda: False)
+        fake_err = mock.Mock(buffer=err, isatty=lambda: False)
+        with mock.patch("sys.stdout", fake_out), mock.patch("sys.stderr", fake_err):
+            code = cmdcli.dispatch(["exec", "new", "--wait", "--cwd", self.d, "echo", "ssh", "--machine", "x"], ())
+        self.assertEqual((code, out.getvalue()), (0, b"ssh --machine x\n"), err.getvalue())
 
 
 if __name__ == "__main__":

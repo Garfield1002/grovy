@@ -12,9 +12,13 @@
   let anyone but you read or change grovy's own settings and state (your grants, plugins, login token); your other
   secrets (`~/.ssh`...) are yours to protect with grants. Code running as you can
   still get around this: Claude's own permission prompts are the real boundary.
-- **Sessions can run programs through grovy** (`exec`), like any command your grants allow, except a session in a
-  container, or one grovy can't tell about: grovy would run the program outside the container. To stop a session
-  running some or all programs, deny `exec.new` for it in your [grants](guide.md#grants).
+- **Sessions can run programs through grovy** (`exec`), and a program can do anything you can: a session that may
+  run programs has your full power. Grovy's other limits on it (its own grants, the block on reaching your local
+  network, hidden secret values) are not boundaries once it can run programs. So sessions may by default, except a
+  session in a container (or one grovy can't tell about, or one such a session started), a session you gave
+  [grants](guide.md#grants) of its own unless they allow `exec.new` by name, rules a session made, and other
+  computers (only you may run programs on a joined PC). To stop a session running programs, deny `exec.new` for it;
+  denying one program (`exec.new(/usr/bin/rm)`) is easy to get round (a copy, `sh -c`), so it is a convenience only.
 - **grovy only touches the sessions it started.** Your other Claude windows and tmux sessions are left alone.
 - **Pages are sandboxed.** Claude can publish pages but can't share them; only you can, from the phone. Pages can't
   see grovy or your login, or send data out (one exception, and other limits, in [`DESIGN.md`](DESIGN.md)).

@@ -22,7 +22,7 @@ import json
 import re
 import threading
 
-from . import grants, schema
+from . import core, grants, schema
 
 NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31}){1,3}")
 # The approved verbs (docs/commands.md, "Naming"): a core command with another verb fails a test; a plugin's loads
@@ -136,8 +136,11 @@ class Call:
 class Command:
     def __init__(self, name, fn, args=None, doc="", returns=None, read=False, destructive=False, user_only=False,
                  columns=None, positional=None, files=None, owner="grovy", handles=False, depends=None, caller_independent=False,
-                 volatile=None, every=0, user_only_args=None, other_session=None, search=None):
+                 volatile=None, every=0, user_only_args=None, other_session=None, search=None,
+                 full_power=False, rest=False):
         self.name, self.fn, self.doc, self.owner = name, fn, doc, owner
+        # it has the user's full power (exec.new: any program): grants.FULL_POWER's limits on top of the grants
+        self.full_power = bool(full_power)
         # a search provider (grovylib/search.py): search.find calls it as its own caller; None if it isn't one
         self.search = search_spec(name, search, not destructive and not handles)
         # what it names of another session asks you first by default (grants.OTHER_SESSION_ASKS): "ask" (anyone outside
@@ -165,6 +168,11 @@ class Command:
         props = self.args.get("properties") or {}
         req = self.args.get("required") or []
         self.positional = list(positional) if positional is not None else [k for k in props if k in req]
+        # the CLI's last positional (a list of text) takes the rest of the line as it is, options included
+        # (exec.new's argv: `grovy exec new grep -n x`); every other list stops at an option (cmdcli.parse_args)
+        self.rest = bool(rest)
+        if self.rest and not (self.positional and (props.get(self.positional[-1]) or {}).get("type") == "array"):
+            raise ValueError(f"{name}: rest is for a last positional that is a list")
 
     @property
     def verb(self):
@@ -186,6 +194,10 @@ class Command:
             d["user_only_args"] = self.user_only_args
         if self.other_session:
             d["other_session"] = self.other_session
+        if self.full_power:
+            d["full_power"] = True
+        if self.rest:
+            d["rest"] = True
         if self.search is not None:
             d["search"] = {"kinds": list(self.search["kinds"]), "budget": self.search["budget"]}
         return d
@@ -290,6 +302,87 @@ def _started_by(resources):
     return out
 
 
+def contained(caller):
+    """Why `caller` may run inside a container or sandbox of its own, or None when it surely doesn't: for what would
+    escape one (starting a process on this machine, on grovyd's side of it: exec.new). Never a guess.
+
+    None for you, `local` and a plugin. `local` is any process outside every pane: a program a contained session
+    started proves nothing (identity.py), but nothing at grovy's side tells it from your terminal; don't hand a
+    contained session a way to start programs outside it (exec is refused to it, and so to what it starts). None for
+    a session of this machine whose sessions.json entry names no launcher, isn't being (re)started (`starting`: its
+    entry is written after tmux starts it), wasn't started by a contained session (its `starter`, followed back, or
+    the reason recorded when it was started), while sessions start without a GROVY_CLAUDE wrapper (read from grovyd's
+    own environment: a wrapper given only to some sessions some other way isn't seen). A reason for anyone else: a
+    session in a launcher, one grovy can't look up, one started by a session that was contained or that grovy can't
+    tell about any more, another machine's session (its hub doesn't say), a rule whose creator is gone. A rule is its
+    creator. Cheap (it reads sessions.json); never raises."""
+    try:
+        return _contained(caller)
+    except Exception as e:   # (a sessions.json entry of an unexpected shape): can't tell
+        return f"whether this caller runs in a container can't be told ({type(e).__name__})"
+
+
+def _contained(caller):
+    seen = 0
+    while isinstance(caller, Caller) and getattr(caller, "rule", None) is not None and seen < 8:
+        caller, seen = caller.creator, seen + 1
+    if not isinstance(caller, Caller) or getattr(caller, "rule", None) is not None:
+        return "who this acts for can't be told (a rule whose creator is gone)"
+    p = str(caller.principal)
+    if caller.is_user or p == "local" or p.startswith("plugin:"):
+        return None
+    if p.startswith("peer:"):   # HUB/PRINCIPAL, a rule's ending @ITS-CREATOR's
+        who = p.partition("/")[2]
+        who = who.rpartition("@")[2] if who.startswith("rule:") else who
+        if who in ("local", "unknown") or who.startswith("plugin:"):
+            return None if who != "unknown" else "who this acts for on the other machine can't be told"
+        return (f"{p[len('peer:'):]} is a session on another machine: whether it runs in a container there "
+                "isn't something its machine tells this one")
+    if p != "session" or not caller.session:
+        return f"whether {caller.describe()} runs in a container can't be told"
+    from . import sessions
+    try:
+        reg = sessions.registry()
+    except (OSError, ValueError) as ex:
+        return f"sessions.json can't be read ({ex}): whether session {caller.session} runs in a container can't be told"
+    if core.env("CLAUDE") is not None:
+        return (f"sessions start through GROVY_CLAUDE ({core.env('CLAUDE')[:80]}), a wrapper grovy can't see into: "
+                f"whether session {caller.session} runs in a container can't be told")
+    name, chain = caller.session, set()
+    while True:
+        cur = sessions.canonical_name(reg, name)
+        e = reg.get(cur)
+        via = "" if name == caller.session else f" (it was started by session {name}, and so on back)"
+        if not isinstance(e, dict):
+            return f"session {name} isn't in sessions.json: whether it runs in a container can't be told{via}"
+        if e.get("starting"):
+            return f"session {name} is being started: what it runs in isn't recorded yet (try again in a moment){via}"
+        lch = e.get("launcher")
+        if lch:
+            lname = lch.get("name") if isinstance(lch, dict) else None
+            return (f"session {name} runs in a container (launcher {lname or '?'}): what it starts here would run "
+                    f"outside it{via}")
+        st = e.get("starter")
+        if st is None:
+            return None
+        if isinstance(st, dict) and isinstance(st.get("contained"), str):
+            return (f"session {cur} was started by session {st.get('session')}, which may run in a container "
+                    f"({st['contained'][:200]})")
+        if isinstance(st, dict) and st.get("contained") is False:
+            return None   # its starter surely didn't, when it started this one
+        chain.add(cur)
+        sname = st.get("session") if isinstance(st, dict) else None
+        if not isinstance(sname, str):
+            return f"session {cur}'s starter can't be read: whether it runs in a container can't be told"
+        se = reg.get(sessions.canonical_name(reg, sname))
+        if not isinstance(se, dict) or se.get("created") != st.get("created"):
+            return (f"session {cur} was started by session {sname}, which is gone: whether that one ran in a "
+                    "container can't be told")
+        if sessions.canonical_name(reg, sname) in chain or len(chain) > 32:
+            return None   # (a loop of starters: each was checked already)
+        name = sname
+
+
 class Registry:
     def __init__(self):
         self.lock = threading.Lock()
@@ -375,6 +468,9 @@ class Registry:
         if caller.principal.startswith("peer:"):   # forwarded by another machine (grovylib/peercmds.py)
             if name in grants.NOT_FORWARDED:
                 return "deny", f"{name} can't be called from another machine (it would act here later on its behalf)"
+            if cmd is not None and cmd.full_power:   # (grants.FULL_POWER)
+                return "deny", (f"{name} can't be called from another machine but by you: it has your full power "
+                                "here, past what this machine's grants say")
             fwd = caller.principal[len("peer:"):]
             if "@" in fwd and not getattr(caller, "peer_view", False):   # a rule: its own grants and its creator's
                 hub, _, rest = fwd.partition("/")
@@ -405,6 +501,7 @@ class Registry:
         own, names = None, [caller.session] if caller.principal == "session" and caller.session else []
         if names and store is not None:
             own, names = _own_grants(caller.session)
+        session_names = names
         try:
             sets = grants.sources(caller, own, names, also=grants.declared(name, cmd.other_session)
                                   if cmd is not None and cmd.other_session else None)
@@ -423,8 +520,31 @@ class Registry:
                 except Exception:
                     names = [value]
             named.append((ref, names))
-        return grants.decide(sets, name, named, caller, args=call.args if call is not None else None,
-                             by=lambda: _started_by(resources))
+        args = call.args if call is not None else None
+        d, why = grants.decide(sets, name, named, caller, args=args, by=lambda: _started_by(resources))
+        if d == "allow" and cmd is not None and cmd.full_power and caller.principal == "session":
+            return self._full_power(caller, name, named, own, session_names, args, resources, why)
+        return d, why
+
+    @staticmethod
+    def _full_power(caller, name, named, own, names, args, resources, why):
+        """grants.FULL_POWER for a session of this machine (or a rule it made: its creator, via_rule set) the grants
+        allow: refused when the user narrowed it, unless its own grants name the command; a rule asks, unless
+        grants.json names the command for it."""
+        by = lambda: _started_by(resources)   # noqa: E731
+        try:
+            mine = grants.own_sets(own, names) if caller.session else [{"allow": [], "ask": [], "deny": []}]
+            if mine and not grants.explicit(mine, name, named, caller, args, by):
+                return "deny", (f"session {caller.session} has grants of its own, which don't name {name} in an allow "
+                                f"rule: {name} has your full power (a program can do anything you can), so a narrowed "
+                                f"session needs it allowed by name (\"allow\": [\"{name}\"])")
+            rule = getattr(caller, "via_rule", None)
+            if rule is not None and not grants.explicit(mine + grants.file_sets(names), name, named, caller, args, by):
+                return "ask", (f"rule {rule} was made by session {caller.session}, and {name} has your full power: "
+                               f"a session's rule may only where grants.json allows {name} by name")
+        except grants.GrantsError as e:
+            return "deny", grants.unreadable(e)
+        return "allow", why
 
     def authorize(self, store, caller, name, resources, call=None):
         """"allow", "ask" or "deny" (see decide). The one place grants are decided, for calls and (phase 3) for a

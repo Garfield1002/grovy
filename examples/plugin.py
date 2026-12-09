@@ -57,6 +57,10 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              other_session="ask" or "ask_sessions": by default, acting on another session's things
                              asks the user first (as typing into one, or as stopping one: then only a session acting
                              on another's asks), except on a session the caller started (needs an in_session type).
+                             full_power=True: it gives its caller your full power (as running a program does):
+                             refused to another machine's callers and to a session with grants of its own that don't
+                             name it; a rule a session made asks. rest=True: on the command line its last positional
+                             (a list of text) takes the rest of the line as it is, options included.
                              search=: it is a search provider, so `grovy search` / search.find (and the page's
                              Search) look in it too, as the caller, under the caller's grants (only a command that
                              changes nothing can be one). search=True: it takes {query, limit} and returns {"hits":

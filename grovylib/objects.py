@@ -834,6 +834,25 @@ class Objects:
         if later:
             later()
 
+    def linger(self, oid, seconds):
+        """Let object `oid` live at most `seconds` more: its TTL shortened (never lengthened), so what still reads it
+        (a job's output its history pushed out) has time to finish. Gone already: nothing."""
+        until = time.time() + float(seconds)
+        with self.cond:
+            o = self.streams.get(oid) or self.promises.get(oid) or self.cells.get(oid)
+            if o is None or o.gone is not None or (o.expires is not None and o.expires <= until):
+                return
+            o.ttl, o.expires = float(seconds), until
+            if isinstance(o, Promise):
+                self.dirty_files.add("promises")
+            elif isinstance(o, Cell) and o.persistent:
+                self.dirty_files.add("cells")
+        if isinstance(o, Stream):
+            with o.io:
+                self._save_stream(o)
+        else:
+            self._flush()
+
     def sweep(self):
         """Drop what has outlived its TTL (the daemon's loop calls this). Decided under cond, files removed after."""
         t = time.time()

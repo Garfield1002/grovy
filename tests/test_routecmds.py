@@ -621,7 +621,8 @@ class TestStarterActsWithoutAsking(RouteCmdCase):
 
     def test_a_session_acts_on_its_own_child_only(self):
         self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))
-        self.assertEqual(sessions.registry()["kid"]["starter"], {"session": "a", "created": 100})
+        self.assertEqual({k: sessions.registry()["kid"]["starter"][k] for k in ("session", "created")},
+                         {"session": "a", "created": 100})
         self.kid_live()
         for name in grants.CROSS_SESSION + grants.SESSION_ONLY:
             if name != "prompt.cancel":   # (names a prompt: its session, as below)
@@ -651,6 +652,43 @@ class TestStarterActsWithoutAsking(RouteCmdCase):
         self.assertEqual(c.exception.code, "denied")
         self.assertIn("a rule never asks", c.exception.message)
 
+    def test_whether_the_starter_may_run_in_a_container_is_recorded(self):
+        """(exec review, round 2) a contained session starting an uncontained child must not get exec through it:
+        the starter's containment goes with the child, even once the starter is gone."""
+        self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))   # GROVY_CLAUDE: can't tell
+        st = sessions.registry()["kid"]["starter"]
+        self.assertIn("GROVY_CLAUDE", st["contained"])
+        os.environ.pop("GROVY_CLAUDE")
+        self.assertIsNone(registry.contained(S("a")))
+        self.assertIn("started by session a", registry.contained(S("kid")))
+        self.call("session.new", {"name": "kid2", "path": self.folder}, S("a"))   # a surely isn't now
+        self.assertIs(sessions.registry()["kid2"]["starter"]["contained"], False)
+        self.assertIsNone(registry.contained(S("kid2")))
+
+    def test_a_session_being_restarted_is_contained_until_its_entry_is_written(self):
+        """(exec review, round 2) its entry is rewritten after tmux starts it: until then it isn't read as what the
+        new process runs in."""
+        os.environ.pop("GROVY_CLAUDE")
+        self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))
+        seen = []
+        real = tmuxctl.tmux
+
+        def tmux(*a, **k):
+            if a[0] == "new-session":
+                seen.append(registry.contained(S("kid")))
+            return real(*a, **k)
+        with mock.patch.object(tmuxctl, "tmux", tmux):
+            sessions.resume_session("kid", fresh=True)
+        self.assertIn("being started", seen[0])
+        self.assertNotIn("starting", sessions.registry()["kid"])
+        self.assertIsNone(registry.contained(S("kid")))
+        # tmux failing to start it: the mark goes (the old entry stands for the stopped session)
+        with mock.patch.object(tmuxctl, "tmux", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no tmux"))
+                               if a[0] == "new-session" else real(*a, **k)):
+            with self.assertRaises(RuntimeError):
+                sessions.resume_session("kid", fresh=True)
+        self.assertNotIn("starting", sessions.registry()["kid"])
+
     def test_the_starter_must_still_be_the_same_session(self):
         self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))
         self.kid_live()
@@ -666,7 +704,8 @@ class TestStarterActsWithoutAsking(RouteCmdCase):
     def test_kept_across_resume_but_not_by_a_new_session_of_the_name(self):
         self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))
         sessions.resume_session("kid", fresh=True)   # resumed (and Update session): still a's child
-        self.assertEqual(sessions.registry()["kid"]["starter"], {"session": "a", "created": 100})
+        self.assertEqual({k: sessions.registry()["kid"]["starter"][k] for k in ("session", "created")},
+                         {"session": "a", "created": 100})
         self.assertEqual(self.dec(S("a")), "allow")
         self.call("session.remove", {"session": "kid"})                     # you forget it, and start your own
         self.call("session.new", {"name": "kid", "path": self.folder})

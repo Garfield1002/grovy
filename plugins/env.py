@@ -18,6 +18,7 @@ program on this computer, a rule, another machine's caller) sees every name, and
 PLAIN (PATH, HOME, LANG, ...): the others are `hidden: true` with value null. A program on this computer running as
 you can read grovyd's /proc/PID/environ itself; grovy is never the channel that hands secrets to a session (one in
 a container could not read it) or to another machine. Grants can deny these commands, never widen what is shown.
+Not a boundary against a caller that may run programs (exec.new: `printenv`): that one has your full power.
 """
 import os
 import re

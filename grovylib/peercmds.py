@@ -410,6 +410,8 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
     if not caller.is_user and name in grants.NOT_FORWARDED:   # the peer always refuses it: never ask the user first
         raise CmdError("denied", f"{name} can't be called on another machine (it would start, drive or act there later "
                                  "on its own): only you can, from the phone")
+    if not caller.is_user and cmd is not None and cmd.full_power:   # the peer refuses it too (grants.FULL_POWER)
+        raise CmdError("denied", f"{name} can't be called on another machine but by you: it has your full power there")
     if args is not None and not isinstance(args, dict):
         raise CmdError("invalid", f"{name}: arguments are one JSON object of named fields")
     if not caller.is_user and cmd is not None and cmd.user_only_args and args:   # as registry.call does

@@ -509,25 +509,33 @@ class Repl:
             return None
         name, rest = found
         words = raw[len(raw) - len(rest):]
+        desc = self.describe(name, machine)
+        # grovy's options stop where a verbatim rest begins (`exec new ssh --machine x`: the program's own words)
+        head, tail = cmdcli.split_rest(desc, words)
         try:
-            m = cmdcli._opt(words, "machine", str)
+            m = cmdcli._opt(head, "machine", str)
         except CommandError as e:
             raise ReplError(e.code, e.message)
         if m is not None:
             if machine is not None and m != machine:
                 raise ReplError("invalid", f"two machines: @{machine} and --machine {m}")
-            machine = m
-        desc = self.describe(name, machine)
+            if m != machine:
+                machine = m
+                desc = self.describe(name, machine)
+                head, more = cmdcli.split_rest(desc, head)
+                tail = more + tail
         props = (desc.get("args") or {}).get("properties") or {}
-        yes = "yes" not in props and "--yes" in words   # (a destructive command typed here asks first: --yes doesn't)
-        words = [w for w in words if not (yes and w == "--yes")]
+        yes = "yes" not in props and "--yes" in head   # (a destructive command typed here asks first: --yes doesn't)
+        head = [w for w in head if not (yes and w == "--yes")]
+        words = head + tail
         for i in _fn_words(desc, words):   # a twig argument: values go in as literals ($x), never as spliced text
             if "${" in words[i]:
                 raise ReplError("invalid", f"{words[i][:60]}: ${{...}} inside a twig argument would be its text "
                                            "spliced into the source; write $x there (sent as a literal)")
         words = [self.expand(w) for w in words]
         try:
-            words, wait = cmdclient.wait_flag(desc, words)   # --wait, as the CLI: a job's promise, followed
+            front, wait = cmdclient.wait_flag(desc, words[:len(head)])   # --wait, as the CLI: a job's promise, followed
+            words = front + words[len(head):]
             args, opts = cmdcli.parse_args(desc, words)
         except CommandError as e:
             raise ReplError(e.code, e.message)

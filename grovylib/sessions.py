@@ -37,6 +37,21 @@ def registry():
     return reg if isinstance(reg, dict) else {}
 
 
+def _new_session(name, cwd, argv):
+    # Multiple trailing args => tmux execs them directly, no shell, so paths/names are never interpolated.
+    return tmuxctl.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxctl.tmux_name(name), "-c", cwd,
+                        "-x", "200", "-y", "50", "-e", f"GROVY_SESSION={name}",
+                        # its own socket (the daemon opens it at the next reconcile, see the refresh below; until then
+                        # the client falls back to the shared one, where its process still identifies it)
+                        *(["-e", f"GROVY_SOCK={core.session_sock_path(name)}"] if core.session_sock_path(name) else []),
+                        "-e", f"GROVY_STATE_DIR={core.state_dir()}",
+                        "-e", f"GROVY_PERMISSION_TIMEOUT={core.PERMISSION_TIMEOUT}",
+                        "-e", f"PYTHONPATH={claude.session_pythonpath()}",
+                        *(["-e", f"GROVY_WIDGETS={core.env('WIDGETS')}"] if core.env("WIDGETS") is not None else []),
+                        *(["-e", f"GROVY_HOME={core.home_env()}"] if core.home_env() else []),
+                        "--", *argv)
+
+
 def start_session(name, cwd, extra_args=(), grants=None, starter=None):
     """Create the tmux session running claude. Returns pane id. Never touches other sessions. `grants`: this
     session's own rules ({"allow", "ask", "deny", "defaults"}, grovylib/grants.py), kept for its resumes; None keeps
@@ -59,18 +74,18 @@ def start_session(name, cwd, extra_args=(), grants=None, starter=None):
     # The ⚙ → Model default is added here, not remembered in the registry's args: a resume or Update then starts with
     # whatever it is at that moment. A session's own --model (picked in New session) is remembered and wins.
     argv = [claude.claude_cmd(), "--settings", settings, *claude.model_args(extra_args), *extra_args]
-    # Multiple trailing args => tmux execs them directly, no shell, so paths/names are never interpolated.
-    r = tmuxctl.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxctl.tmux_name(name), "-c", cwd,
-                     "-x", "200", "-y", "50", "-e", f"GROVY_SESSION={name}",
-                     # its own socket (the daemon opens it at the next reconcile, see the refresh below; until then
-                     # the client falls back to the shared one, where its process still identifies it)
-                     *(["-e", f"GROVY_SOCK={core.session_sock_path(name)}"] if core.session_sock_path(name) else []),
-                     "-e", f"GROVY_STATE_DIR={core.state_dir()}",
-                     "-e", f"GROVY_PERMISSION_TIMEOUT={core.PERMISSION_TIMEOUT}",
-                     "-e", f"PYTHONPATH={claude.session_pythonpath()}",
-                     *(["-e", f"GROVY_WIDGETS={core.env('WIDGETS')}"] if core.env("WIDGETS") is not None else []),
-                     *(["-e", f"GROVY_HOME={core.home_env()}"] if core.home_env() else []),
-                     "--", *argv)
+    # Its entry is rewritten once tmux runs it (below): until then a stopped session's old one is marked `starting`,
+    # so nothing reads that as what the new process runs in (registry.contained refuses exec meanwhile)
+    with registry_locked() as reg:
+        if isinstance(reg.get(name), dict):
+            reg[name]["starting"] = time.time()
+    try:
+        r = _new_session(name, cwd, argv)
+    except BaseException:
+        with registry_locked() as reg:
+            if isinstance(reg.get(name), dict):
+                reg[name].pop("starting", None)
+        raise
     pane = r.stdout.strip()
     try:
         tmuxctl.tmux("set-option", "-t", "=" + tmuxctl.tmux_name(name) + ":", "@grovy_state", core.state_dir())
@@ -82,6 +97,9 @@ def start_session(name, cwd, extra_args=(), grants=None, starter=None):
         # check_started() report the real "claude exited immediately". Only a tagging failure on a
         # still-live session is a genuine error worth raising.
         if tmuxctl.tmux("has-session", "-t", "=" + tmuxctl.tmux_name(name), check=False).returncode == 0:
+            with registry_locked() as reg:
+                if isinstance(reg.get(name), dict):
+                    reg[name].pop("starting", None)
             raise
     with registry_locked() as reg:
         prev = reg.get(name, {})
