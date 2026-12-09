@@ -72,24 +72,23 @@ def info(name):
 def claude_argv(name, extra_args, settings=None):
     """(argv, session id) of the headless claude of session `name`. `extra_args` are the session's own flags
     (--resume ID, --fork-session, --model, --permission-mode ...). The id is known up front: --session-id for a new
-    conversation (and a fork), the --resume id otherwise. grovy's context (widget guide, the user's instructions, an
-    issue's note) is the appended system prompt: claude doesn't deliver SessionStart at startup to the stream."""
+    conversation (and a fork), the --resume id otherwise. grovy's context (widget guide, the user's instructions) is the
+    appended system prompt: claude doesn't deliver SessionStart at startup to the stream. An issue's note isn't (it may
+    hold text a stranger wrote): see Runner.run_hook."""
     extra = list(extra_args)
     argv = [claude.claude_cmd(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--permission-prompt-tool", "stdio", "--settings", settings or claude.hook_settings(name, kind="sdk")]
-    context = claude.session_context(name)
+    context = claude.session_context(name, issue=False)
     if context:
         argv += ["--append-system-prompt", context]
     argv += claude.model_args(extra) + extra
-    sid = None
-    if "--resume" in extra and extra.index("--resume") + 1 < len(extra) and "--fork-session" not in extra:
-        sid = extra[extra.index("--resume") + 1]
-    elif "--session-id" in extra and extra.index("--session-id") + 1 < len(extra):
-        sid = extra[extra.index("--session-id") + 1]
-    else:
-        sid = str(uuid.uuid4())
-        argv += ["--session-id", sid]
-    return argv, sid
+    _, resumed, rid = claude.split_resume(extra)
+    if resumed and "--fork-session" not in extra:   # claude refuses --session-id here; `--continue` has no id we know
+        return argv, rid
+    if "--session-id" in extra and extra.index("--session-id") + 1 < len(extra):
+        return argv, extra[extra.index("--session-id") + 1]
+    sid = str(uuid.uuid4())
+    return argv + ["--session-id", sid], sid
 
 
 class NotApplied(OSError):
@@ -208,6 +207,7 @@ class Runner:
         self.stopped = False         # a Stop/StopFailure (or /clear, /compact finishing) was handled this turn
         self.pending_start = False   # a prompt was written and claude hasn't said "running" for it yet
         self.cmd_turn = False        # that prompt was /clear or /compact: SessionStart ends it like a Stop
+        self.note_due = False        # an issue's note is to go with the next UserPromptSubmit (after each SessionStart)
         # The status line:
         self.models = {}             # resolved model id -> display name (from initialize)
         self.model_id = None
@@ -427,7 +427,17 @@ class Runner:
             if event == "UserPromptSubmit":
                 self.pending_start = False
         try:
-            return hook.handle(self.name, payload, post=self.outbox.post, ask=self.outbox.ask, context=False)
+            out = hook.handle(self.name, payload, post=self.outbox.post, ask=self.outbox.ask, context=False)
+            if event == "SessionStart":
+                self.note_due = True
+            elif event == "UserPromptSubmit" and not payload.get("agent_id") and self.note_due:
+                # What a TUI session gets as SessionStart context, as UserPromptSubmit context: not in the system prompt
+                self.note_due = False
+                from . import issues
+                note = issues.context_for(self.name)
+                if note:
+                    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": note}}
+            return out
         except Exception as e:
             print(f"grovy sdk-run: hook {event}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             return None
@@ -441,8 +451,12 @@ class Runner:
         for k in ("agent_id", "blocked_path", "decision_reason", "title", "description"):
             if req.get(k) is not None:
                 payload[k] = req[k]
-        out = hook.handle(self.name, payload, post=self.outbox.post, context=False,
-                          ask=lambda msg, timeout: self.ask_permission(rid, msg))
+        try:
+            out = hook.handle(self.name, payload, post=self.outbox.post, context=False,
+                              ask=lambda msg, timeout: self.ask_permission(rid, msg))
+        except Exception as e:   # this thread dying would leave claude waiting forever for an answer: no decision is a deny
+            print(f"grovy sdk-run: permission request: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            out = None
         self.perm_socks.pop(rid, None)
         if rid in self.cancelled:   # claude no longer waits for an answer
             self.cancelled.discard(rid)
@@ -582,7 +596,8 @@ class Runner:
                 raise RuntimeError(f"claude isn't accepting input: {e}")
             return {"ok": True}
         if op == "interrupt":
-            self.request({"subtype": "interrupt"}, timeout=10)
+            # like the TUI's Esc, end the turn only: without this an interrupt also stops running background agents
+            self.request({"subtype": "interrupt", "spare_background_tasks": True}, timeout=10)
             return {"ok": True}
         if op == "control":
             req = msg.get("request")
@@ -632,7 +647,7 @@ class Runner:
         self.ready = True
         self.learn(sid)
         fork = "--fork-session" in self.extra
-        source = "resume" if "--resume" in self.extra and not fork else "startup"
+        source = "resume" if claude.split_resume(self.extra)[1] and not fork else "startup"
         with self.hook_cv:   # claude never sends SessionStart at startup to a stream: say it ourselves, in order
             self.hookq.append((None, {"input": {"hook_event_name": "SessionStart", "session_id": self.sid,
                                                 "transcript_path": self.transcript, "cwd": self.cwd,

@@ -302,7 +302,7 @@ class NewProjects:
 
     def start_project(self, path, token, text="", ask=False, trust=False, kind="sdk"):
         """The first session in a project new_project made; a clone's only once you've said to trust it. An SDK
-        session (the default) has no trust dialog to answer: once it has started, grovy records the trust itself
+        session (the default) has no trust dialog to answer: before it starts, grovy records the trust itself
         (what accepting the dialog does), on that same say-so; a terminal one gets its dialog answered."""
         if kind not in ("tui", "sdk"):
             return 400, "kind must be tui or sdk"

@@ -21,7 +21,17 @@ import uuid
 
 LOG = open(os.environ["FAKE_LOG"], "a")
 ARGV = sys.argv[1:]
-SID = ARGV[ARGV.index("--session-id") + 1] if "--session-id" in ARGV else ARGV[ARGV.index("--resume") + 1]
+RESUME = [a for a in ARGV if a in ("-c", "--continue", "-r", "--resume") or a.startswith("--resume=")]
+if "--session-id" in ARGV and RESUME and "--fork-session" not in ARGV:   # what claude 2.1.335 does
+    sys.exit("Error: --session-id can only be used with --continue or --resume if --fork-session is also specified.")
+if "--session-id" in ARGV:
+    SID = ARGV[ARGV.index("--session-id") + 1]
+elif "--resume" in ARGV:
+    SID = ARGV[ARGV.index("--resume") + 1]
+elif "-r" in ARGV:
+    SID = ARGV[ARGV.index("-r") + 1]
+else:
+    SID = next((a[len("--resume="):] for a in ARGV if a.startswith("--resume=")), None) or str(uuid.uuid4())
 CWD = os.getcwd()
 N = [0]
 

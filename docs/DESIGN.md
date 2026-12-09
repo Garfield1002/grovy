@@ -1691,10 +1691,13 @@ argv, and `SessionLifecycle.create(..., kind=)` takes the kind (default `"sdk"`:
 `claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` with the
 session's own flags (`--resume`, `--fork-session`, `--model`, `--permission-mode`; the ⚙ → Model default as for the TUI),
 `--session-id UUID` for a new conversation or a fork (so the id is known at once; verified that claude accepts it with
-`--resume --fork-session`), and `--settings` of a file with the auto-mode hints and the attachments folder but no hooks and
+`--resume --fork-session`; never with `--continue`/`-c`/`-r`/`--resume ID`/`--resume=ID` alone, which claude refuses: `claude.split_resume`
+recognises every form, and the registry forgets them all so `grovy resume` adds its own `--resume ID`; after `--continue` the id is learned from the stream), and `--settings` of a file with the auto-mode hints and the attachments folder but no hooks and
 no status line (`claude.sdk_settings`). Claude's own system prompt is kept; grovy's context (widget guide, the user's
-`instructions.md`, an issue's note: `claude.session_context`, the same text the SessionStart hook gives a TUI session) goes in
-`--append-system-prompt`. When claude exits the runner exits, and reconcile marks the session exited. SIGHUP/SIGTERM
+`instructions.md`: `claude.session_context(name, issue=False)`, the same text the SessionStart hook gives a TUI session) goes in
+`--append-system-prompt`. An issue's note is **not** there: it can quote text a stranger wrote (a pull request's title), which
+must not become system-prompt text. It goes in as `additionalContext` of the first main-agent UserPromptSubmit callback after each
+SessionStart (start, `/clear`, `/compact`; `Runner.run_hook`), where a TUI session gets it as SessionStart context. When claude exits the runner exits, and reconcile marks the session exited. SIGHUP/SIGTERM
 (tmux kill) terminate claude. claude's stderr goes to the pane.
 
 **Hooks.** `initialize` registers a callback for every event in `claude.HOOK_EVENTS` but PermissionRequest. Each
@@ -1723,7 +1726,8 @@ so a reconnect can't leave two cards. A decision already delivered is not asked 
 then forgets the request). A decision lost with the daemon (written, never received) is asked again: the user decides
 twice, never zero times with an effect.
 *Interrupt.* `Store.interrupt` of an SDK session is allowed with a card open (the TUI refuses: there it is answered in the
-UI). It sends claude the interrupt; claude cancels the request itself, and the card is expired too (only the main agent's:
+UI). It sends claude the interrupt with `spare_background_tasks: true` (as the TUI's Esc, it ends the turn only: verified on claude 2.1.335 with a
+background Agent running `sleep`, a bare interrupt kills the background agents and their commands (`task_updated` status `killed`), with the flag they carry on); claude cancels the request itself, and the card is expired too (only the main agent's:
 a background agent's card, `agent_id` set, stays, as it does at the end of a turn). The ■ button shows while a card is open,
 but the session is set `working` ("interrupting") only if a main turn was running when it was tapped (working, or a main-agent
 card open) and nothing changed while the runner answered (the turn didn't end, no queued prompt started); with only a background
@@ -1753,7 +1757,8 @@ asking for steering, so nothing is taken from the queue for nobody). A permissio
 restarting daemon simply asks again. Messages queued while the daemon is down are applied when it is back.
 
 **Daemon to runner.** The runner listens on `<state>/sdk/NAME.sock` (`core.sdk_sock_path`, with the same long-path fallback to
-`$XDG_RUNTIME_DIR` as the daemon's own socket; renamed with the session) for one JSON line: `{"op":"prompt","text"}` (a user
+`$XDG_RUNTIME_DIR` as the daemon's own socket, decided by the longest possible name so a rename never changes the folder: `os.rename`
+can't cross filesystems; renamed with the session) for one JSON line: `{"op":"prompt","text"}` (a user
 message, written whole: no chunked typing and no 20,000-character limit), `{"op":"interrupt"}`, and
 `{"op":"control","request":{"subtype":...}}` for any control request (answered `{"ok":true,"response":...}`). `Store.paste` and
 `Store.key` default to a dispatch on the session's `kind`: the TUI as before, or `sdkrun.command` (Escape is an interrupt, any
@@ -1835,14 +1840,15 @@ questions, steering, subagents, background tasks, the steps view and Rewind work
 | A user skill named like a refused built-in is not offered or sent: the filter is by name | grovy |
 | The startup/resume SessionStart hook isn't delivered over the stream: grovy synthesizes it (`/clear` and `/compact` are delivered); hooks in the user's settings.json, including their SessionStart, still run | inherent / grovy (the synthesis) |
 | No SessionStart context after `/clear` (the system prompt keeps it; adding it again would duplicate it) | grovy |
-| An edit of `instructions.md` reaches a running session only on Update (the context is in `--append-system-prompt` at start; the SDK fingerprint includes the guide, the instructions and an issue's note, so Update is offered) | inherent |
+| An edit of `instructions.md` reaches a running session only on Update (the context is in `--append-system-prompt` at start; the SDK fingerprint includes the guide and the instructions, so Update is offered) | inherent |
+| An issue's note reaches an SDK session as context of its first prompt (after each start, `/clear`, `/compact`), not in the system prompt: it can quote a stranger's text | grovy |
 | The workspace-trust dialog is skipped, and the folder's hooks, MCP servers and settings run at once: grovy enforces trust itself (see "Trust") | inherent / grovy (enforcement) |
 | The trust write to `~/.claude.json` isn't locked against a concurrent writer (a write of Claude's in that instant could be lost; trust is only added) | grovy |
 | A request over `MAX_REVIEW` can only be denied (the card offers only Deny; the TUI card points at the terminal) | grovy, same as the TUI |
 | No "always allow" suggestions on the card (`permission_suggestions` are passed on, not shown); the TUI card has none either | grovy, same as the TUI |
 | Permission cards never expire, and no request is auto-answered: nothing to fall back to | grovy |
 | An Allow tapped in the instant claude withdraws the request (`control_cancel_request`) can show as allowed though claude never received it; the card ends `failed` and the session is `working` until the result frame ends the turn (not `unknown`) | inherent (race) |
-| An SDK built-in command may run longer than `CONFIRM_TIMEOUT` with no UserPromptSubmit: the reconcile reaper leaves an SDK session's in-flight prompt alone while its tmux session lives (the result frame is the receipt: `Store.turn_ended`), where a Terminal session's becomes `unconfirmed` | grovy |
+| An SDK built-in command may run longer than `CONFIRM_TIMEOUT` with no UserPromptSubmit: the reconcile reaper gives an SDK session's in-flight prompt `states.COMMAND_TIMEOUT` (600 s) while its tmux session lives (the result frame is the receipt: `Store.turn_ended`), where a Terminal session's becomes `unconfirmed` after 30 s. A lost `turn_ended` can therefore block the queue for at most that long | grovy |
 | A lone surrogate in claude's tool input or output can't be written as UTF-8: the event log and state file escape it (`core.json_text`), and the runner writes ASCII JSON to claude (a plain `ensure_ascii=False` dropped permission answers silently) | grovy |
 | Queued messages are never typed (steering is how a message reaches a working session), as for the TUI | grovy |
 | Rate limits come only from `rate_limit_event` (`unifiedWindows`: five-hour and weekly, sent at the start of a turn), so they appear after the first reply and are as fresh as the last turn; `get_usage` isn't used | grovy |
@@ -2281,7 +2287,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   because the scope and the monitored `user@UID.service` have the same owner. Setting the property later
   (`systemctl set-property`) does **not** set the attribute; it has to be given at creation. Sessions already running
   are moved too (their already-running children stay where they were), and a resumed session's new Claude is moved
-  on the next pass. Without `busctl`/`journalctl` or a user manager, nothing is done.
+  on the next pass. systemd fails the whole call if any listed PID has exited (an SDK session lists the runner and claude's children, which come and go), so it is retried with a fresh child list and then with the pane's process alone; a session whose shielding still failed is not marked done (`oom_pid` unset) and the next pass tries again, up to `manage.OOM_TRIES` passes (the warning is printed once). Without `busctl`/`journalctl` or a user manager, nothing is done.
 * **Say so.** The session remembers its scopes. When its tmux session vanishes, the daemon asks the user journal
   (`journalctl --user -u SCOPE`) whether the OOM killer took it, and if so records a `Killed` event ("killed by the
   out-of-memory killer"), which the chat shows and the notifier sends.

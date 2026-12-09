@@ -135,8 +135,8 @@ class Api:
         """Send a message to a session, with exactly the rules of the phone's Send button (queued while Claude is busy,
         never forced). Returns (status, result); the result is a copy."""
         self._alive("send")
+        code, res = self._host.store.enqueue(session, text, False)   # not under the lock: it may ask an SDK runner (a socket round trip)
         with self._host.store.lock:
-            code, res = self._host.store.enqueue(session, text, False)
             return code, copy.deepcopy(res)
 
     def stop_if_quiet(self, session, seconds, why="stopped while idle"):

@@ -156,7 +156,7 @@ def cmd_doctor(_):
         info(f"daemon not running ({e}): start it with `grovy serve`")
     live, reg = tmuxctl.tmux_managed(), sessions.registry()
     for n in sorted(live):
-        hs = os.path.join(sd, "hooks", f"{n}.json")
+        hs = os.path.join(sd, "hooks", f"{n}{'.sdk' if sessions.kind_of(reg.get(n)) == 'sdk' else ''}.json")
         check(f"session {n}: hooks file", os.path.exists(hs), hs)
     for n in sorted(set(reg) - set(live)):
         info(f"session {n}: exited (grovy resume {n} / grovy forget {n})")

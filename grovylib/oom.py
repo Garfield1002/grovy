@@ -31,8 +31,17 @@ def oom_protect(name, pid):
     """Move a running Claude into a new scope that systemd-oomd only picks when nothing else is left (the D-Bus call
     `systemd-run --scope` makes; ManagedOOMPreference only takes effect when given at creation). Commands it starts
     from then on are in that scope too. Returns the unit name, or None."""
+    # systemd fails the whole call if any listed PID has exited (a child of claude can, between listing and the call):
+    # try again with a fresh list, then with the pane's process alone.
+    for pids in (with_children(pid), with_children(pid), [str(int(pid))]):
+        unit = _start_scope(name, pid, pids)
+        if unit:
+            return unit
+    return None
+
+
+def _start_scope(name, pid, pids):
     unit = f"grovy-{name}-{int(pid)}.scope"
-    pids = with_children(pid)
     try:
         r = subprocess.run(["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail",

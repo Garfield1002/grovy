@@ -1801,6 +1801,18 @@ class TestNewBackend(unittest.TestCase):
         self.assertEqual(self.started, [("start", "a", "sdk")])
         self.assertTrue(projects.folder_trusted(self.proj))                    # recorded, as accepting the dialog does
 
+    def test_a_quoted_tilde_path_is_checked_for_trust_as_started(self):
+        """`grovy new a '~/proj'` (no shell expansion): the check looked at the literal path, found no folder, and let an
+        untrusted one start; start_session resolves it. One normalised path is used for the check, the trust and the start."""
+        self.assertEqual(self.run_new("a", "~/proj")[0], 1)    # untrusted, no terminal, no --trust: refused
+        self.assertEqual(self.started, [])
+        self.assertFalse(projects.folder_trusted(self.proj))
+        paths = []
+        with mock.patch.object(sessions, "start_session", lambda name, path, *a, **k: paths.append(path)):
+            self.assertEqual(self.run_new("--trust", "a", "~/proj")[0], 0)
+        self.assertEqual(paths, [os.path.realpath(self.proj)])
+        self.assertTrue(projects.folder_trusted(self.proj))
+
     def test_trust_is_recorded_before_the_runner_starts(self):
         """claude rewrites ~/.claude.json at start-up: the write must not race it. (A refused start leaves the trust.)"""
         seen = []

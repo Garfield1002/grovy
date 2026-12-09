@@ -4,7 +4,8 @@ import sys
 from . import claude, commands, core, newproject, projects, sessions, states
 
 
-CONFIRM_TIMEOUT = 30     # seconds for UserPromptSubmit to confirm an injected prompt
+OOM_TRIES = 3         # reconcile passes that try to shield one session's Claude from the OOM killer before giving up
+CONFIRM_TIMEOUT = 30    # seconds for UserPromptSubmit to confirm an injected prompt
 
 
 class Lifecycle:
@@ -301,11 +302,12 @@ class SessionLifecycle:
                         if p["status"] not in ("pending", "deciding") and core.now() - p["created"] > 3600]:
                 del self.perms[pid]
             for p in self.prompts:
-                limit = states.COMMAND_TIMEOUT if p.get("command") in ("clear", "compact") else CONFIRM_TIMEOUT
                 # An SDK session's built-in command can run for minutes with no UserPromptSubmit (it fires none): the
-                # result frame is its receipt (store.turn_ended), so it is not reaped while the runner is alive.
+                # result frame is its receipt (store.turn_ended), so it gets the long timeout while its runner lives
+                # (and is still reaped then: a lost turn_ended must not block the queue forever).
                 sdk_up = p["session"] in live and (self.sessions.get(p["session"]) or {}).get("kind") == "sdk"
-                if p["status"] == "injected" and core.now() - p["updated"] > limit and not sdk_up:
+                limit = states.COMMAND_TIMEOUT if sdk_up or p.get("command") in ("clear", "compact") else CONFIRM_TIMEOUT
+                if p["status"] == "injected" and core.now() - p["updated"] > limit:
                     p["status"], p["updated"] = "unconfirmed", core.now()
                     p["error"] = "no UserPromptSubmit seen; check the terminal"
                     changed.add(p["session"])
@@ -352,14 +354,21 @@ class SessionLifecycle:
         for name, pid in todo:
             scope = self.oom.scope(pid)
             scopes = [scope] if scope else []
+            failed = False
             if scope and not scope.startswith("grovy-"):
                 new = self.oom.protect(name, pid)
                 if new:
                     scopes.append(new)
-                else:
-                    print(f"grovyd: couldn't shield {name} from the OOM killer", file=sys.stderr)
+                else:   # not recorded as done (oom_pid): the next reconcile tries again, up to OOM_TRIES passes (each is
+                    # up to three busctl calls: a permanent failure must not repeat them forever); the warning only once
+                    tries = self._oom_tries[(name, pid)] = self._oom_tries.get((name, pid), 0) + 1
+                    failed = tries < OOM_TRIES
+                    if tries == 1:
+                        print(f"grovyd: couldn't shield {name} from the OOM killer", file=sys.stderr)
             with self.lock:
                 s = self.sessions.get(name)
                 if s:
-                    s["oom_pid"], s["scopes"] = pid, scopes
+                    s["scopes"] = scopes
+                    if not failed:
+                        s["oom_pid"] = pid
                     self._save_state()

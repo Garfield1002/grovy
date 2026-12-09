@@ -158,9 +158,10 @@ def sock_path():
 
 def sdk_sock_path(name):
     """The Unix socket of an SDK session's runner (grovylib/sdkrun.py), where the daemon sends prompts and interrupts.
-    Same length rule as sock_path."""
+    Same length rule as sock_path, judged by the longest possible name (a rename must never move the socket to another
+    folder: os.rename can't cross filesystems)."""
     p = os.path.join(state_dir(), "sdk", name + ".sock")
-    if len(p.encode()) < 100:
+    if len(os.path.join(state_dir(), "sdk", "x" * 32 + ".sock").encode()) < 100:
         return p
     import hashlib
     rt = os.environ.get("XDG_RUNTIME_DIR") or state_dir()

@@ -103,10 +103,7 @@ def start_session(name, cwd, extra_args=(), kind="tui"):
     with registry_locked() as reg:
         prev = reg.get(name, {})
         args = list(extra_args)
-        if "--resume" in args:  # remember the session's own flags (e.g. permission mode), not the resume id
-            i = args.index("--resume")
-            del args[i:i + 2]
-        args = [a for a in args if a != "--fork-session"]
+        args = [a for a in claude.split_resume(args)[0] if a != "--fork-session"]   # the session's own flags (e.g. permission mode), not which conversation
         reg[name] = {"name": name, "cwd": cwd, "created": prev.get("created", time.time()),
                      "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
                      "config": claude.session_fingerprint(name, kind),

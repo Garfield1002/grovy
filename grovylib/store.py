@@ -98,6 +98,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.lifecycle = lifecycle or manage.Lifecycle()
         self.notifier = notifier
         self.oom = oom          # OomGuard or None (tests, systems without systemd)
+        self._oom_tries = {}       # (session, pid) -> failed shielding passes so far (manage.OOM_TRIES)
         self.sessions = {}      # name -> runtime dict
         self.events = {}        # name -> deque of event records
         self.perms = {}         # id -> permission dict (includes threading.Event under "_ev")

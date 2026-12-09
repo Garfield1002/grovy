@@ -139,6 +139,7 @@ def cmd_new(a):
     if a.tui and a.sdk:
         core.die("--tui and --sdk are opposites: pick one")
     kind = "tui" if a.tui else "sdk"
+    a.path = os.path.realpath(os.path.expanduser(a.path))   # as start_session resolves it: the trust check must see the same folder
     try:
         extra = [x for x in args if x != "--"][:20]
         # SDK: claude runs headless, with no workspace-trust dialog, and runs the folder's hooks and MCP servers as it is.
