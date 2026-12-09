@@ -81,6 +81,38 @@ class TestLineFind(UtilCase):
             self.assertIn(self.err("files.line.find", {"query": "root", "path": self.t, "after": bad}).code,
                           ("invalid", "conflict", "not_found", "failed"), bad)
 
+    def test_a_cursor_with_dot_dot_is_refused_never_a_way_past_the_grants(self):
+        # A file that exists outside the searched folder, under a deny rule: a forged `after` reaching it through
+        # ".." (or "." or "//") is invalid, for files.line.find and files.find alike, never its lines.
+        write(self.d + "/secret/key", "SECRET=hunter2\n")
+        write_grants({"allow": ["*"], "deny": [f"files.line.find({self.d}/secret/**)",
+                                               f"files.line.find({self.d}/secret)",
+                                               f"files.find({self.d}/secret/**)"]})
+        self.assertEqual(self.err("files.line.find", {"query": "SECRET", "path": self.d + "/secret"}).code, "denied")
+        for bad in (f"0:{self.t}/../secret/key", f"0:{self.t}/./../secret/key", f"0:{self.t}//../secret/key",
+                    f"0:{self.t}/sub/../../secret/key",
+                    "0:b64:" + base64.b64encode(f"{self.t}/../secret/key".encode()).decode()):
+            e = self.err("files.line.find", {"query": "SECRET", "path": self.t, "after": bad})
+            self.assertEqual(e.code, "invalid", bad)
+        for bad in (f"{self.t}/../secret/key", f"{self.t}/./a.py", f"{self.t}//a.py"):
+            self.assertEqual(self.err("files.find", {"path": self.t, "after": bad}).code, "invalid", bad)
+        self.assertEqual(self.call("files.find", {"path": self.t, "after": f"{self.t}/a.py"})["next"], None)
+
+    def test_a_resumed_file_keeps_max_depth_and_where(self):
+        write(self.t + "/sub/c.txt", "TODO\n")
+        self.assertEqual(self.err("files.line.find", {"query": "TODO", "path": self.t, "max_depth": 1,
+                                                      "after": f"0:{self.t}/sub/c.py"}).code, "invalid")
+        got = self.call("files.line.find", {"query": "TODO", "path": self.t, "where": '_.name.glob("*.txt")',
+                                            "after": f"0:{self.t}/sub/c.py"})
+        self.assertEqual([os.path.relpath(i["path"], self.t) for i in got["items"]], ["sub/c.txt"])
+
+    def test_a_cursor_through_a_folder_the_grants_refuse_is_denied(self):
+        write_grants({"allow": ["*"], "deny": [f"files.line.find({self.t}/sub)"]})   # the folder, not what's in it
+        got = self.call("files.line.find", {"query": "TODO", "path": self.t})
+        self.assertNotIn("c.py", " ".join(i["path"] for i in got["items"]))
+        self.assertEqual(self.err("files.line.find", {"query": "TODO", "path": self.t, "after":
+                                                      f"0:{self.t}/sub/c.py"}).code, "denied")
+
     def test_big_files_and_long_lines_are_said(self):
         write(self.t + "/big.txt", "TODO\n" * 1000)
         got = self.call("files.line.find", {"query": "TODO", "path": self.t, "max_size": 100})
@@ -100,6 +132,48 @@ class TestLineFind(UtilCase):
             got = self.call("files.line.find", {"query": "^(a+)+$", "path": self.t, "regex": True})
             self.assertLess(time.monotonic() - t, 15)
         self.assertTrue(any("took over" in s["why"] for s in got["skipped"]), got["skipped"])
+
+    def test_a_literal_search_holds_a_block_never_the_file(self):
+        # A 24 MB file (most of it one long line, some non-ASCII): a literal is searched a block at a time, so the
+        # daemon's memory is about a block's, not three times the file's (list + join + its text).
+        import tracemalloc
+        p = self.d + "/huge.txt"
+        with open(p, "w") as f:
+            f.write("é" * (6 << 20) + "NEEDLE at the end of a long line\n")
+            for n in range(200000):
+                f.write(f"line {n} {'NEEDLE' if n == 199990 else 'hay'} ééé\n")
+        tracemalloc.start()
+        try:
+            got = self.call("files.line.find", {"query": "needle", "path": p, "ignore_case": True,
+                                                "max_size": 64 << 20})
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([(i["line"], i["column"]) for i in got["items"]], [(1, (6 << 20) + 1), (200000 - 8, 13)])
+        self.assertTrue(got["items"][0]["text"].startswith("…éé"), got["items"][0]["text"][:10])
+        self.assertLess(peak, 16 << 20, f"peak {peak >> 20} MB for a {os.path.getsize(p) >> 20} MB file")
+
+    def test_a_regex_under_a_short_deadline_still_moves_on(self):
+        # A call whose time is shorter than FILE_TIME (a CLI --timeout, a provider's budget): the page that began on
+        # the slow file skips it, said, rather than giving back the same `next` forever.
+        write(self.t + "/evil.txt", "a" * 40 + "!\n")
+        write(self.t + "/z.txt", "aaa\n")
+        nxt, seen, skipped = None, [], []
+        with mock.patch.object(self.mod, "FIND_SLACK", 7.5):
+            for _ in range(4):
+                c = registry.Caller("local", cwd="/")
+                c.deadline = time.monotonic() + 8   # (0.5 s for the page)
+                a = {"query": "^(a+)+$", "path": self.t, "regex": True}
+                got = self.store.registry.call(self.store, "files.line.find", dict(a, **({"after": nxt} if nxt else {})), c)
+                seen += [os.path.basename(i["path"]) for i in got["items"]]
+                skipped += [s for s in got["skipped"] if "took over" in s["why"]]
+                self.assertNotEqual(got["next"], nxt)
+                nxt = got["next"]
+                if nxt is None:
+                    break
+        self.assertIsNone(nxt)
+        self.assertEqual(seen, ["z.txt"])
+        self.assertEqual([os.path.basename(s["path"]) for s in skipped], ["evil.txt"])
 
     def test_grants_refused_inside_are_skipped(self):
         write_grants({"allow": ["*"], "deny": [f"files.line.find({self.t}/sub/**)"]})
@@ -148,6 +222,13 @@ class TestDiff(UtilCase):
         got = self.call("files.diff.get", {"path": self.d + "/x", "to": self.d + "/z"})
         self.assertEqual((got["binary"], got["diff"], got["same"]), (True, None, False))
 
+    def test_lines_beginning_with_plus_plus_or_minus_minus_are_counted(self):
+        write(self.d + "/x", "keep\n-- gone\n--- gone too\n")
+        write(self.d + "/y", "keep\n++ added line\n+++ another\n")
+        got = self.call("files.diff.get", {"path": self.d + "/x", "to": self.d + "/y"})
+        self.assertIn("\n+++ added line\n", got["diff"])
+        self.assertEqual((got["added"], got["removed"]), (2, 2))
+
     def test_too_slow_is_unavailable_never_a_stuck_call(self):
         write(self.d + "/x", "a\n")
         write(self.d + "/y", "b\n")
@@ -180,6 +261,23 @@ class TestParts(UtilCase):
         self.assertEqual(self.err("files.get", {"path": self.d, "head": 1}).code, "invalid")
         self.assertNotIn("range", self.call("files.get", {"path": self.d + "/n.txt"}))
 
+    def test_tail_never_serves_its_range_of_another_file(self):
+        # The file replaced (an editor's save, logrotate) between counting tail's lines and serving them: a
+        # conflict, never the bytes at that range of the new file.
+        p = self.d + "/n.txt"
+        real = self.mod.span
+
+        def racy(*a, **k):
+            r = real(*a, **k)
+            write(p + ".new", "".join(f"NEW-{i:04d} xxxxxxxxxxxxxxxxxxxx\n" for i in range(100)))
+            os.replace(p + ".new", p)
+            return r
+        for part in ({"tail": 2}, {"head": 3}):
+            with mock.patch.object(self.mod, "span", racy):
+                self.assertEqual(self.err("files.get", dict(part, path=p)).code, "conflict", part)
+        self.assertEqual(self.err("stream.new", {"identity": {"dev": 1, "ino": 1, "size": 1, "mtime_ns": 1,
+                                                              "ctime_ns": 1}}).code, "invalid")
+
     def test_a_part_is_still_its_files_original_bytes(self):
         got = self.call("files.get", {"path": self.d + "/n.txt", "head": 1})
         with open(self.d + "/n.txt", "a") as f:
@@ -208,6 +306,26 @@ class TestSetAndLinks(UtilCase):
             self.assertEqual(pm("+X", 0o644, True), 0o755)
             self.assertEqual(pm("+X", 0o644, False), 0o644)
             self.assertEqual(pm("o+t"), 0o1644)
+            # What GNU chmod gives (umask 022), each once wrong: = without who sets no umask bit nor keeps one; X
+            # looks at the mode the clause before left; a folder keeps set-id bits a mode doesn't name.
+            for spec, cur, d, want in (("=r", 0o666, False, 0o444), ("=", 0o666, False, 0), ("=w", 0o666, False, 0o200),
+                                       ("=rX", 0o666, True, 0o555), ("a-x+X", 0o755, False, 0o644),
+                                       ("a-x+X", 0o755, True, 0o755), ("=r", 0o4755, True, 0o4444),
+                                       ("a=", 0o2775, True, 0o2000), ("u=rwx,go=", 0o4755, True, 0o4700),
+                                       ("0755", 0o2775, True, 0o2755), ("00755", 0o2775, True, 0o755),
+                                       ("755", 0o2775, False, 0o755), ("g-s", 0o2775, True, 0o775),
+                                       ("g=u", 0o1777, True, 0o1777), ("u=g,o-g", 0o6711, False, 0o2110),
+                                       ("=u", 0o6711, True, 0o6755)):
+                self.assertEqual(oct(pm(spec, cur, d)), oct(want), (spec, oct(cur), d))
+            self.assertEqual(self.err("files.set", {"path": self.d + "/a.txt", "mode": "17777"}).code, "invalid")
+            p, q = self.d + "/a.txt", self.d + "/sub"
+            os.chmod(p, 0o666)
+            self.assertEqual(self.call("files.set", {"path": p, "mode": "=r"})["mode"], "0444")
+            os.chmod(p, 0o755)
+            self.assertEqual(self.call("files.set", {"path": p, "mode": "a-x+X"})["mode"], "0644")
+            os.chmod(q, 0o2775)
+            self.assertEqual(self.call("files.set", {"path": q, "mode": "0755"})["mode"], "2755")
+            os.chmod(q, 0o755)
 
     def test_touch_times_a_link_itself_never_its_target(self):
         got = self.call("files.set", {"path": self.d + "/a.txt", "mtime": 1000000000})
@@ -254,6 +372,35 @@ class TestUsage(UtilCase):
         with mock.patch.object(self.mod, "FIND_SCAN", 2):
             v = self.settle(self.call("files.usage.new", {"path": self.d}))
         self.assertEqual(v["bytes"], self.call("files.usage.get", {"path": self.d})["bytes"])
+
+    def test_jobs_stop_when_their_grant_is_revoked(self):
+        # A hash or usage job outlives its call: revoking the grant it ran on stops it (denied), as transfers do.
+        write_grants({"allow": ["*"]})
+        write(self.d + "/sub/x/more", "c" * (3 << 20))
+        real_hash, real_usage = self.mod.hash_file, self.mod.usage
+
+        def hash_then_revoke(*a, **k):
+            write_grants({"allow": ["*"], "deny": [f"files.hash.new({self.d}/**)"]})
+            return real_hash(*a, **k)
+
+        def usage_then_revoke(*a, **k):
+            write_grants({"allow": ["*"], "deny": [f"files.usage.new({self.d}/sub/x/**)"]})
+            return real_usage(*a, **k)
+        with mock.patch.object(self.mod, "GRANT_EVERY", 0, create=True), mock.patch.object(self.mod, "BLOCK", 1 << 16), \
+                mock.patch.object(self.mod, "FIND_SCAN", 2):
+            for cmd, args, patch in (("files.hash.new", {"path": self.d + "/sub/x/more"}, ("hash_file", hash_then_revoke)),
+                                     ("files.usage.new", {"path": self.d}, ("usage", usage_then_revoke))):
+                write_grants({"allow": ["*"]})
+                with mock.patch.object(self.mod, *patch):
+                    job = self.call(cmd, args)
+                    end = time.monotonic() + 20   # (read as you: its promise is now denied to its owner)
+                    while (r := self.call("files.job.get", {"job": job["job"]}, U))["state"] in ("queued", "running"):
+                        self.assertLess(time.monotonic(), end)
+                        time.sleep(0.05)
+                self.assertEqual(r["state"], "failed", (cmd, r))
+                self.assertEqual(r["error"]["code"], "denied", (cmd, r))
+        write_grants({"allow": ["*"]})
+        self.assertEqual(self.settle(self.call("files.hash.new", {"path": self.d + "/sub/x/more"}))["size"], 3 << 20)
 
     def test_a_job_refuses_a_tree_the_grants_say_something_inside_of(self):
         write_grants({"allow": ["*"], "deny": [f"files.usage.new({self.d}/sub/**)"]})

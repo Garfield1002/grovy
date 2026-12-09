@@ -350,12 +350,17 @@ def stream_new(call):
         raise CmdError("invalid", "a path stream is that file, as it is now: no data, text or open")
     if ("offset" in a or "length" in a) and "path" not in a:
         raise CmdError("invalid", "offset and length are a part of a file (path)")
+    if "identity" in a and "path" not in a:
+        raise CmdError("invalid", "identity is a file's (path)")
     span = None
     if "path" in a and ("offset" in a or "length" in a):
         span = (a.get("offset", 0), a.get("length", 1 << 62))
+    ident = a.get("identity")
+    if ident is not None:
+        ident = tuple(ident[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns"))
     sid, writer = call.store.objects.stream_new(
         call.caller, "stream.new", call.resources, name=a.get("name"), ctype=a.get("type"), data=_bytes(a),
-        open_=a.get("open", False), path=a.get("path"), ttl=a.get("ttl"), span=span)
+        open_=a.get("open", False), path=a.get("path"), ttl=a.get("ttl"), span=span, identity=ident)
     return dict(call.store.objects.get(sid)["value"], stream={"$stream": sid}, id=sid, writer=writer)
 
 
@@ -604,6 +609,13 @@ def build(reg):
                               "this offset (cut at its end)"},
                    "length": {"type": "integer", "minimum": 0, "description": "with path: at most this many of its "
                               "bytes"},
+                   "identity": {"type": "object", "additionalProperties": False,
+                                "required": ["dev", "ino", "size", "mtime_ns", "ctime_ns"],
+                                "properties": {k: {"type": "integer", "minimum": 0}
+                                               for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")},
+                                "description": "with path: the file as you saw it (its stat): another file there "
+                                               "now, or this one changed, is a conflict (an offset you computed "
+                                               "from it stays right)"},
                    "open": {"type": "boolean", "default": False,
                             "description": "stays open for stream.send until stream.finish"},
                    "ttl": {"type": "number", "minimum": 1, "maximum": objects.TTL_MAX,

@@ -1039,11 +1039,13 @@ class Objects:
             (p["dev"], p["ino"], p["size"], p["mtime_ns"], p["ctime_ns"])
 
     def stream_new(self, caller, command="stream.new", resources=(), name=None, ctype=None, data=b"", open_=False,
-                   path=None, ttl=None, inside=False, span=None):
+                   path=None, ttl=None, inside=False, span=None, identity=None):
         """A stream: (its read handle id, its Writer id). From bytes (`data`, then closed unless `open_`), or from
         `path` (an absolute, canonical path to a regular file: served from disk, its original bytes or nothing).
         `span`: (offset, length) of that file only (a part of it: its bytes there, read from disk; the whole file
         must still be as it was, as for the whole). Past the end: cut at it.
+        `identity`: (dev, ino, size, mtime_ns, ctime_ns) of the file as the caller saw it (the stat a span was
+        computed from): another file there now, or this one changed since, is a conflict, never a part of it.
         `inside`: the Writer is this daemon's own (a plugin's), so an open stream fails when the daemon restarts."""
         name = core.safe_filename(name or (os.path.basename(path) if path else "stream"))
         ctype = ctype if isinstance(ctype, str) and ctype.strip() else "application/octet-stream"
@@ -1068,6 +1070,10 @@ class Objects:
                     raise CmdError("invalid", f"{path}: changed while being opened (a symlink?)")
             finally:
                 os.close(fd)
+            if identity is not None and tuple(identity) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                                                            st.st_ctime_ns):
+                raise CmdError("conflict", f"{path}: changed since it was read (replaced, or written to): call it "
+                                           "again")
             s.path = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
                       "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
             s.size = st.st_size
