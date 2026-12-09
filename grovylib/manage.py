@@ -213,7 +213,7 @@ class SessionLifecycle:
     def forget(self, name, if_version=None):
         """Remove an ended session from the list (its conversation stays resumable from ＋). `if_version`: only if its
         version is still that (an ask's OK)."""
-        if if_version is not None:
+        if if_version is not None:   # (a quick answer; checked again below, where it is removed)
             with self.lock:
                 why = self.objects.check_version(if_version, "session:" + name)
             if why:
@@ -224,10 +224,16 @@ class SessionLifecycle:
             if self.issues[name].get("tag"):
                 return 409, f"{name} belongs to the {self.issues[name]['tag']} plugin: close it from there"
             return 409, f"{name} is an issue: open it and use ⋯ → Finish issue (or Discard) instead"
-        with sessions.registry_locked() as reg:
-            if reg.pop(name, None) is None and name not in self.sessions:
-                return 404, "unknown session"
+        # One critical section from the version check to the removal (Store.lock, then the registry's: rename's
+        # order): an ask's OK can't remove a session of this name that changed after the check.
         with self.lock:
+            why = None if if_version is None else self.objects.check_version(if_version, "session:" + name)
+            if why:
+                return 409, why
+            with sessions.registry_locked() as reg:
+                known = reg.pop(name, None) is not None
+            if not known and name not in self.sessions:
+                return 404, "unknown session"
             self.sessions.pop(name, None)
             self.live.pop(name, None)
             self.objects.touch("session:" + name)
@@ -287,13 +293,15 @@ class SessionLifecycle:
         core.atomic_write_json(self.pins_path, self.pins)
 
     def kill(self, name, if_version=None):
-        if if_version is not None:   # an ask's OK was for that session as it was (not a new one of the same name)
-            with self.lock:
-                why = self.objects.check_version(if_version, "session:" + name)
-            if why:
-                return 409, why
         try:
-            self.lifecycle.kill(name)
+            if if_version is not None:   # an ask's OK was for that session as it was (not a new one of the same name)
+                with self.lock:   # held across the (bounded) tmux kill, as rename holds it: checked where it's done
+                    why = self.objects.check_version(if_version, "session:" + name)
+                    if why:
+                        return 409, why
+                    self.lifecycle.kill(name)
+            else:
+                self.lifecycle.kill(name)
         except (ValueError, RuntimeError) as e:
             return 409, str(e)
         self.reconcile()

@@ -508,6 +508,7 @@ class Plugins:
             self.loaded.append(name)
         if self.loaded:
             log(f"plugins loaded: {', '.join(self.loaded)}")
+        self._changed()
         if any(self.handlers.values()):
             self.thread = threading.Thread(target=self._run, name="grovy-plugins", daemon=True)
             self.thread.start()
@@ -569,11 +570,19 @@ class Plugins:
             self.loaded.remove(name)
             self._drop(name)
         log(f"plugin {name} unloaded")
+        self._changed()
         return True
 
     def warn(self, plugin, msg):
         self.warnings.setdefault(plugin, []).append(msg)
         log(f"plugin {plugin}: warning: {msg}")
+        self._changed()
+
+    def _changed(self):
+        """plugin.list's watchers recompute (what is loaded, what failed, the warnings)."""
+        objs = getattr(self.store, "objects", None)
+        if objs is not None:
+            objs.invalidate("plugin")
 
     def listing(self):
         """The plugins: loaded ones with their commands and warnings, then the ones that failed, and why."""

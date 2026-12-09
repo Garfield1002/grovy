@@ -538,5 +538,6 @@ fail-closed grant conditions, `rule(stream, fn)` and at-most-once rules, twig ve
 
 * Exact fuel costs, rate-limit defaults, causation depth (as built in 6b: where 200k, watch map 100k, rule 100k,
   condition 10k fuel; a rule's burst 5 then one per 12 s, 60 acting runs a minute for all, chain 8; tune with use). (Retention, phase 3: TTL 24 h after the last change, at
-  most 30 days; open window 16 MB; 100 MB a stream, 1 GB in all; recomputation at most every 0.1 s.)
+  most 30 days, 7 for a stream not made by you; open window 16 MB; 100 MB a stream, 1 GB in all, 500 streams and
+  256 MB per caller other than you; recomputation at most every 0.1 s.)
 * Live pages through a read-only watch: needs the user's agreement (page sandbox).

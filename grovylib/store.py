@@ -99,6 +99,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.peers = None       # peers.Peers in grovyd: other machines' sessions (empty without peers.json)
         self.registry = corecmds.new_registry()   # every command grovy offers (registry.py, docs/commands.md)
         self.objects = objects.Objects(self, os.path.join(sdir, "objects"))   # watches, streams, promises (objects.py)
+        self.registry.on_change = lambda: self.objects.invalidate("command")   # (a plugin's commands come and go)
         # needs-you / finished / failed, as a stream of JSON records (records.py): notification.list, rules
         self.notifications = records.RecordLog(os.path.join(sdir, "notifications.jsonl"),
                                                on_append=lambda: self.objects.invalidate("notification"))
@@ -106,6 +107,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.rules = None       # rules.Rules once grovyd starts them (rule.* commands; None: not running)
         self.grant_asks = {}    # id -> a call held for the user's OK (asks.py): in memory only, never across a restart
         self.ask_pushed = {}    # (principal, session) -> when an ask of theirs last sent a push (asks.NOTIFY_GAP)
+        self.ask_done = deque()   # ids of decided asks, oldest first (asks.KEEP_MAX)
+        self.ask_done_by = {}   # (principal, session) -> the ids of its decided asks (asks.KEEP_PER_CALLER)
         self.panes = identity.Panes(sdir)   # which session a process on the shared socket belongs to (identity.py)
         self.socks = None       # grovyd's per-session sockets (grovyd.SessionSocks): sync(names) after reconcile
         self.issues_path = os.path.join(sdir, "issues.json")

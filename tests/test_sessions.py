@@ -1,6 +1,7 @@
 """Split out of the old test_grovy.py: pages, live widgets, steps, tasks and OOM. Shared bootstrap/fixtures are in tests/_base.py."""
 from _base import *  # noqa: F401,F403  (bootstrap env + grovy/grovylib modules + StoreCase, ev, slow, ...)
 from _base import StoreCase, ev, slow  # noqa: F401  explicit for readability
+import contextlib
 
 
 class TestPages(StoreCase):
@@ -98,6 +99,73 @@ class TestRename(StoreCase):
             hook.cmd_hook("a")
         self.assertEqual(regs["jean"]["claude_session_id"], "NEW")
 
+
+
+class TestVersionedRemoval(StoreCase):
+    """An ask's OK (if_version) is checked in the critical section that removes the session: a change landing just
+    after the check can't slip in before the removal."""
+
+    def _toucher(self, name):
+        done = threading.Event()
+
+        def run():
+            with self.store.lock:
+                self.store.objects.touch("session:" + name)
+            done.set()
+        return done, run
+
+    def test_kill(self):
+        v = self.store.objects.version_of("session:b")
+        done, run = self._toucher("b")
+        seen = []
+
+        class Fake:
+            @staticmethod
+            def kill(name):
+                threading.Thread(target=run, daemon=True).start()   # the change racing the kill
+                time.sleep(0.2)
+                seen.append(done.is_set())
+        real = self.store.objects.check_version
+
+        def check(*a):
+            got = real(*a)
+            threading.Thread(target=run, daemon=True).start()
+            time.sleep(0.2)
+            return got
+        self.store.lifecycle = Fake()
+        with mock.patch.object(self.store.objects, "check_version", check):
+            self.assertEqual(self.store.kill("b", if_version=v)[0], 200)
+        self.assertEqual(seen, [False])   # nothing changed it between the check and the kill
+
+    def test_forget(self):
+        self.live.pop("b")
+        self.store.reconcile()
+        v = self.store.objects.version_of("session:b")
+        done, run = self._toucher("b")
+        seen = []
+        real_locked = sessions.registry_locked
+
+        @contextlib.contextmanager
+        def locked():
+            seen.append(done.wait(0.3))   # (the removal, after the check): could the change land here?
+            with real_locked() as reg:
+                reg["b"] = {"cwd": "/b"}
+                yield reg
+        real = self.store.objects.check_version
+        calls = []
+
+        def check(*a):
+            got = real(*a)
+            calls.append(1)
+            if len(calls) == 1:   # right after a check: something changes it
+                threading.Thread(target=run, daemon=True).start()
+                time.sleep(0.2)
+            return got
+        with mock.patch.object(self.store.objects, "check_version", check), \
+                mock.patch.object(sessions, "registry_locked", locked):
+            code, msg = self.store.forget("b", if_version=v)
+        # either refused (the change was seen by the check where it's removed) or removed before the change ran
+        self.assertTrue(code == 409 or seen == [False], (code, msg, seen))
 
 
 class TestOomGuard(StoreCase):

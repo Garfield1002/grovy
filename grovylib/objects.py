@@ -44,9 +44,12 @@ DISK_MAX = 1 << 30             # all byte streams together
 READ_MAX = 1 << 20             # bytes in one stream.get answer
 TTL = 24 * 3600                # default lifetime, after the last activity
 TTL_MAX = 30 * 24 * 3600
+TTL_MAX_OTHERS = 7 * 24 * 3600     # a stream made by anyone but you (a session, a script, a rule) is kept at most this
 VALUE_MAX = 256 * 1024         # JSON bytes in a cell's or a promise's value
 VALUES_MAX = 32 << 20          # JSON bytes in all cells' and promises' values together
 COUNT_MAX = 10000              # streams, promises, cells: each
+STREAMS_PER_CALLER = 500       # streams one caller other than you may keep at once (a rule's count as its creator's)
+DISK_PER_CALLER = 256 << 20    # bytes of byte streams one caller other than you may keep
 DERIVED_MAX = 512              # distinct derived watches computed at once
 SUBS_PER_CALLER = 32           # live watches one caller (other than the user) may hold; the user's: WATCH_PER_CLIENT
 LOCAL_SUBS_MAX = 128           # live watches of every session-less socket caller together (each counted per connection)
@@ -126,6 +129,14 @@ def caller_from(d):
 def _caller_key(c):
     """Who a watch is for: principal and session. Not cwd: a caller's own claim, and the arguments are resolved."""
     return json.dumps([c.principal, c.session])
+
+
+def _quota_key(caller):
+    """Whose share a stream counts against (STREAMS_PER_CALLER, DISK_PER_CALLER): None for you (only the global
+    caps), a rule's creator's, else the caller's own (principal and session)."""
+    if caller is not None and getattr(caller, "rule", None) is not None and caller.creator is not None:
+        return _quota_key(caller.creator)
+    return None if caller is None or caller.is_user else _caller_key(caller)
 
 
 def origin(caller, command, resources=()):
@@ -245,6 +256,8 @@ class Stream(_Obj):
         self.inside = False    # its Writer lives in this daemon (a plugin's): it can't outlive a restart
         self.created = self.updated = time.time()
         self.io = threading.Lock()   # orders this stream's file work: appends, its meta file, its removal
+        # whose share it counts against (STREAMS_PER_CALLER, DISK_PER_CALLER; None: yours)
+        self.qkey = _quota_key(caller_from(origin_.get("caller") if isinstance(origin_, dict) else None))
 
     def snapshot(self):
         d = {"state": self.state, "size": self.size, "earliest": self.earliest, "name": self.name, "type": self.type}
@@ -404,6 +417,7 @@ class Objects:
         self.streams, self.promises, self.cells = {}, {}, {}
         self.secrets = {}     # hash of a Writer / Resolver / Cell id -> its object
         self.disk = 0         # bytes byte streams keep (or have reserved) on disk
+        self.quota = {}       # quota key -> [streams, bytes on disk] (STREAMS_PER_CALLER, DISK_PER_CALLER)
         self.vbytes = 0       # JSON bytes of all cells' and promises' values
         self.dirty_files = set()   # "promises", "cells": to write, after cond is released
         self.grants_gen = 0
@@ -644,7 +658,7 @@ class Objects:
                     wait = None if ready or not due else \
                         min(d.every - (now - d.computed) for d in due)
                     self.cond.wait(wait)
-                d = ready[0]
+                d = min(ready, key=lambda x: x.computed)   # the one waiting longest: slow ones can't starve the rest
                 d.dirty, d.computing, d.computed = False, True, now
                 cause, d.cause = d.cause, None
                 self.running += 1
@@ -695,8 +709,9 @@ class Objects:
         self.vbytes -= o.vbytes
         if isinstance(o, Stream):
             if not o.path:
-                self.disk -= o.size - o.earliest
-            self.invalidate("stream:" + o.id)
+                self._disk_add(o, -(o.size - o.earliest))
+            self._quota_count(o, -1)
+            self.invalidate("stream:" + o.id, "streams")
         elif isinstance(o, Promise):
             self.dirty_files.add("promises")
         elif isinstance(o, Cell) and o.persistent:
@@ -985,6 +1000,9 @@ class Objects:
         name = core.safe_filename(name or (os.path.basename(path) if path else "stream"))
         ctype = ctype if isinstance(ctype, str) and ctype.strip() else "application/octet-stream"
         s = Stream(secrets.token_hex(16), origin(caller, command, resources), _ttl(ttl), name, ctype[:100])
+        if s.qkey is not None and s.ttl > TTL_MAX_OTHERS:
+            raise CmdError("invalid", f"ttl: at most {TTL_MAX_OTHERS} seconds ({TTL_MAX_OTHERS // 86400} days) for a "
+                                      "stream not made by you")
         s.inside = bool(inside)
         w = secrets.token_hex(16)
         s.whash = _secret(w)
@@ -1013,8 +1031,12 @@ class Objects:
         with self.cond:
             if len(self.streams) >= COUNT_MAX:
                 raise CmdError("unavailable", f"too many streams ({COUNT_MAX}): remove some, or wait for them to expire")
+            if s.qkey is not None and self.quota.get(s.qkey, (0, 0))[0] >= STREAMS_PER_CALLER:
+                raise CmdError("unavailable", f"too many streams of yours ({STREAMS_PER_CALLER}): remove some "
+                                              "(stream.remove), or wait for them to expire")
             self._disk_room(s, len(data))
-            self.disk += len(data)   # reserved now, written below (outside cond)
+            self._disk_add(s, len(data))   # reserved now, written below (outside cond)
+            self._quota_count(s, 1)        # (counted now: two at once can't both take the last place)
         try:
             os.makedirs(self.sdir, mode=0o700, exist_ok=True)
             with s.io:
@@ -1024,18 +1046,40 @@ class Objects:
                 core.atomic_write_json(os.path.join(self.sdir, s.id + ".json"), s.meta())
         except (CmdError, OSError) as e:   # nothing of it may stay: not its bytes, nor their count
             with self.cond:
-                self.disk -= len(data) - s.earliest   # (what the window dropped was given back already)
+                self._disk_add(s, -(len(data) - s.earliest))   # (what the window dropped was given back already)
+                self._quota_count(s, -1)
             _unlink(self._stream_files(s.id))
             raise e if isinstance(e, CmdError) else CmdError("failed", f"writing the stream failed: {e.strerror or e}")
         with self.cond:
             s.n, s.changes = self._next(), 1
             self.streams[s.id], self.secrets[s.whash] = s, s
+            self.invalidate("streams")
         return s.id, w
+
+    def _disk_add(self, s, n):
+        """Under cond: byte stream `s` keeps `n` more bytes on disk (less, if negative): the total, and its owner's."""
+        self.disk += n
+        if s.qkey is not None:
+            self.quota.setdefault(s.qkey, [0, 0])[1] += n
+            self._quota_tidy(s.qkey)
+
+    def _quota_count(self, s, n):
+        """Under cond: one stream more (or less) for its owner's share."""
+        if s.qkey is not None:
+            self.quota.setdefault(s.qkey, [0, 0])[0] += n
+            self._quota_tidy(s.qkey)
+
+    def _quota_tidy(self, k):
+        if self.quota.get(k) == [0, 0]:
+            del self.quota[k]
 
     def _disk_room(self, s, n):
         """Under cond: whether `n` more bytes fit in stream `s` and on the disk budget."""
         if s.size + n > STREAM_MAX:
             raise CmdError("invalid", f"stream too large (max {STREAM_MAX >> 20} MB)", {"size": s.size})
+        if s.qkey is not None and self.quota.get(s.qkey, (0, 0))[1] + n > DISK_PER_CALLER:
+            raise CmdError("unavailable", f"your streams hold too much ({DISK_PER_CALLER >> 20} MB): remove streams "
+                                          "you're done with, or wait for them to expire")
         if self.disk + n > DISK_MAX:
             raise CmdError("unavailable", f"grovy's stream storage is full ({DISK_MAX >> 30} GB): remove streams "
                                           "you're done with, or wait for them to expire")
@@ -1048,7 +1092,7 @@ class Objects:
             while s.gone is None and s.state == "open" and s.size - (s.earliest + SEG) >= OPEN_WINDOW:
                 drop.append(self._seg_path(s.id, s.earliest // SEG))
                 s.earliest += SEG
-                self.disk -= SEG
+                self._disk_add(s, -SEG)
         _unlink(drop)
         return bool(drop)
 
@@ -1069,7 +1113,7 @@ class Objects:
                 if not data:
                     return {"size": s.size}
                 self._disk_room(s, len(data))
-                self.disk += len(data)
+                self._disk_add(s, len(data))
                 start = s.size
             err, written = None, 0
             try:
@@ -1077,9 +1121,9 @@ class Objects:
             except CmdError as e:
                 err, written = e, e.data["written"]
             with self.cond:
-                self.disk -= len(data) - written   # what wasn't written isn't kept
+                self._disk_add(s, -(len(data) - written))   # what wasn't written isn't kept
                 if s.gone is not None:   # removed meanwhile: _detach counted only what it saw
-                    self.disk -= written
+                    self._disk_add(s, -written)
                 s.size = start + written   # (what is on disk, also for the removal waiting on s.io)
                 s.updated = time.time()
                 s.refresh()
@@ -1114,6 +1158,24 @@ class Objects:
         s = self._by_secret(writer, Stream, "writer")
         with self.cond:
             later = self._detach(s, CmdError("not_found", "the stream was removed")) if s.gone is None else None
+        if later:
+            later()
+
+    def stream_list(self):
+        """Every stream, oldest first: who made it, its state, size and bytes kept on disk (stream.list: yours)."""
+        with self.cond:
+            ss = sorted(self.streams.values(), key=lambda x: x.created)
+            out = [dict(s.snapshot(), id=s.id, stream={"$stream": s.id}, created=s.created, expires=s.expires,
+                        disk=0 if s.path else s.size - s.earliest, origin=s.origin) for s in ss]
+        for d in out:
+            d["who"] = caller_from(d.pop("origin").get("caller")).describe()
+        return out
+
+    def stream_remove_id(self, sid):
+        """Remove stream `sid` now, by its id (stream.remove: yours alone, any stream)."""
+        o = self._find(handle_id(sid), (Stream,))
+        with self.cond:
+            later = self._detach(o, CmdError("not_found", "the stream was removed")) if o.gone is None else None
         if later:
             later()
 
@@ -1244,6 +1306,11 @@ class Objects:
                 s = None
             mine = sorted(segs.get(sid, []))
             if s is not None and not s.path:
+                if mine:   # the window unlinks segments before rewriting the meta: a crash in between left it behind
+                    s.earliest = max(s.earliest, mine[0] * SEG)
+                stale = [i for i in mine if i * SEG < s.earliest]   # before what it keeps: not kept, nor counted
+                _unlink([self._seg_path(sid, i) for i in stale])
+                mine = [i for i in mine if i * SEG >= s.earliest]
                 s.size = s.earliest
                 if mine:   # what is on disk is what was written (a torn last append included)
                     try:
@@ -1259,7 +1326,8 @@ class Objects:
             if s.path:
                 s.size = int(s.path.get("size") or 0)
             else:
-                self.disk += s.size - s.earliest
+                self._disk_add(s, s.size - s.earliest)
+            self._quota_count(s, 1)
             if s.state == "open" and s.inside:   # its Writer was the old daemon: readers keep what was written
                 s.state, s.error = "failed", dict(INTERRUPTED)
                 core.atomic_write_json(os.path.join(self.sdir, n), s.meta())

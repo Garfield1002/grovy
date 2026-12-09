@@ -242,7 +242,10 @@ def model_get(call):
 
 
 def model_set(call):
-    return _err(*claude.set_default_model(call.args.get("model")))
+    try:
+        return _err(*claude.set_default_model(call.args.get("model")))
+    finally:
+        call.store.objects.invalidate("model")   # (model.get's watchers)
 
 
 def theme_get(call):
@@ -250,7 +253,10 @@ def theme_get(call):
 
 
 def theme_set(call):
-    return _err(*appearance.set_theme(call.args.get("theme")))
+    try:
+        return _err(*appearance.set_theme(call.args.get("theme")))
+    finally:
+        call.store.objects.invalidate("appearance")   # (theme.get's and extension.list's watchers)
 
 
 def extension_list(call):
@@ -258,7 +264,10 @@ def extension_list(call):
 
 
 def extension_set(call):
-    return _err(*appearance.set_extension(call.args["name"], call.args["on"]))
+    try:
+        return _err(*appearance.set_extension(call.args["name"], call.args["on"]))
+    finally:
+        call.store.objects.invalidate("appearance")
 
 
 # ------------------------------------------------------------------ projects
@@ -425,20 +434,21 @@ def define(reg):
                    "answers": {"type": "object", "additionalProperties": True,
                                "description": "for answer: {question text: answer}"}}, ["permission", "decision"]),
                user_only=True, doc="Answer a permission request or a question. Yours alone: only the phone answers.")
-    reg.define("model.get", model_get, read=True, caller_independent=True,
+    reg.define("model.get", model_get, read=True, caller_independent=True, depends=["model"],
                doc="The model new sessions start with (⚙ → Model; null: Claude Code's own choice), and the choices.")
     reg.define("model.set", model_set, _obj({"model": {"type": ["string", "null"], "maxLength": 100,
                                                        "description": "a model name, or null for Claude Code's own"}},
                                             ["model"]),
                user_only=True, doc="Set the model new sessions start with (⚙ → Model). Yours alone.")
-    reg.define("theme.get", theme_get, read=True, caller_independent=True,
+    reg.define("theme.get", theme_get, read=True, caller_independent=True, depends=["appearance"],
                doc="The phone's theme (null: grovy's default look) and the themes there are.")
     reg.define("theme.set", theme_set, _obj({"theme": {"type": ["string", "null"], "maxLength": 32,
                                                        "description": "a theme's name, or null for the default"}},
                                             ["theme"]),
                user_only=True, doc="Set the phone's theme, for every device; it applies when a page next loads. "
                                    "Yours alone.")
-    reg.define("extension.list", extension_list, read=True, caller_independent=True, columns=["name", "on"],
+    reg.define("extension.list", extension_list, read=True, caller_independent=True, depends=["appearance"],
+               columns=["name", "on"],
                doc="The page extensions turned off in ⚙ → Extensions (which ones exist only the page knows).")
     reg.define("extension.set", extension_set, _obj({"name": TEXT(64, "the extension's name"),
                                                      "on": {"type": "boolean"}}, ["name", "on"]),

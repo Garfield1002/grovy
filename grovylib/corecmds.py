@@ -321,8 +321,18 @@ def stream_finish(call):
 
 
 def stream_remove(call):
-    call.store.objects.stream_remove(call.args["writer"])
+    a = call.args
+    if ("writer" in a) == ("stream" in a):
+        raise CmdError("invalid", "writer (the stream's writer) or stream (its id: yours alone), one of them")
+    if "stream" in a:
+        call.store.objects.stream_remove_id(a["stream"])
+    else:
+        call.store.objects.stream_remove(a["writer"])
     return {"status": "removed"}
+
+
+def stream_list(call):
+    return call.store.objects.stream_list()
 
 
 def ask_list(call):
@@ -354,8 +364,8 @@ def notification_list(call):
                        {"earliest": e.args[0]})
     sees = _sees_all_of(call.caller)
     if sees is not True:   # another session's notification: that it happened, not what it said (as session.get)
-        got["records"] = [r if r.get("session") == sees else dict({k: v for k, v in r.items() if k != "text"},
-                                                                  limited=True)
+        got["records"] = [r if sees is not None and r.get("session") == sees else   # (None: no session's is yours)
+                          dict({k: v for k, v in r.items() if k != "text"}, limited=True)
                           for r in got["records"]]
     return got
 
@@ -478,9 +488,16 @@ def build(reg):
                    "writer": writer,
                    "error": {"type": "string", "maxLength": 2000, "description": "it failed: why"}}},
                doc="End an open stream: closed, or failed with an error.")
-    reg.define("stream.remove", stream_remove, {"type": "object", "required": ["writer"], "properties": {
-                   "writer": writer}},
-               destructive=True, doc="Remove a stream now, with its writer: every copy of its id stops working.")
+    reg.define("stream.remove", stream_remove, {"type": "object", "properties": {
+                   "writer": writer,
+                   "stream": {"type": "string", "maxLength": 32, "description": "its id instead (yours alone)"}}},
+               destructive=True, user_only_args=["stream"],
+               doc="Remove a stream now, with its writer (or, yours alone, by its id: stream.list): every copy of its "
+                   "id stops working.")
+    reg.define("stream.list", stream_list, read=True, user_only=True, depends=["streams"],
+               columns=["id", "who", "state", "size", "disk", "name"],
+               doc="Every stream grovy keeps: who made it, its state, size and bytes on disk, when it expires. "
+                   "Remove one with stream.remove --stream ID.")
     reg.define("notification.list", notification_list, {"type": "object", "properties": {
                    "from": {"type": "integer", "minimum": 1,
                             "description": "the first record's number (next, from the last read); omitted: the latest"},
@@ -488,7 +505,8 @@ def build(reg):
                read=True, depends=["notification"], columns=["n", "session", "kind", "text"],
                doc="Notifications (needs you, finished, failed) as numbered records: read from `from`, then from "
                    "`next`; watch it to hear of more. Another session's come without their text.")
-    reg.define("ask.list", ask_list, read=True, user_only=True, columns=["id", "who", "command", "why"],
+    reg.define("ask.list", ask_list, read=True, user_only=True, depends=["ask"],
+               columns=["id", "who", "command", "why"],
                doc="Calls waiting for your OK (a grant said ask): who asks, the command and its arguments.")
     reg.define("ask.answer", ask_answer, {"type": "object", "required": ["ask", "decision"], "properties": {
                    "ask": {"type": "string", "maxLength": 64, "description": "the ask's id (ask.list)"},
@@ -496,13 +514,14 @@ def build(reg):
                user_only=True, doc="Allow or refuse one call waiting for your OK. It covers that call only.")
     reg.define("command.list", command_list, {"type": "object", "properties": {
                    "noun": {"type": "string", "maxLength": 64, "description": "only commands on this noun"}}},
-               read=True, columns=["name", "doc"], positional=["noun"], caller_independent=True,
+               read=True, columns=["name", "doc"], positional=["noun"], caller_independent=True, depends=["command"],
                doc="The commands this grovy offers.")
     reg.define("command.get", command_get, {"type": "object", "required": ["name"], "properties": {
                    "name": {"type": "string", "maxLength": 128}}},
-               read=True, caller_independent=True, doc="One command's description and argument schema.")
+               read=True, caller_independent=True, depends=["command"],
+               doc="One command's description and argument schema.")
     reg.define("plugin.list", plugin_list, read=True, columns=["name", "state", "commands", "warnings"],
-               caller_independent=True,
+               caller_independent=True, depends=["plugin", "command"],
                doc="The daemon plugins: loaded ones with their commands and any warnings (a verb outside grovy's "
                    "list), and the ones that failed to load, with why.")
     from . import rules   # (rule.*: grovylib/rules.py)

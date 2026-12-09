@@ -1,6 +1,7 @@
 """Split out of the old test_grovy.py: the HTTP/SSE server, TLS, tmux integration. Shared bootstrap/fixtures are in tests/_base.py."""
 from _base import *  # noqa: F401,F403  (bootstrap env + grovy/grovylib modules + StoreCase, ev, slow, ...)
 from _base import StoreCase, ev, slow  # noqa: F401  explicit for readability
+import signal
 
 
 class TestHttp(unittest.TestCase):
@@ -1089,6 +1090,44 @@ class TestTmuxIntegration(unittest.TestCase):
         self.assertEqual(out.strip(), "GROVY_SESSION=it3")
         sessions.kill_session("it3")
 
+
+
+class TestStopSignals(unittest.TestCase):
+    def test_handler_only_starts_a_thread_that_ends_serve_forever(self):
+        stopped = threading.Event()
+        httpd = types.SimpleNamespace(shutdown=stopped.set)
+        old = signal.getsignal(signal.SIGUSR1)
+        self.addCleanup(signal.signal, signal.SIGUSR1, old)
+        grovyd.stop_on_signals(httpd, (signal.SIGUSR1,))
+        os.kill(os.getpid(), signal.SIGUSR1)
+        self.assertTrue(stopped.wait(5))
+
+    @slow
+    def test_sigterm_and_sighup_run_the_cleanup(self):
+        # systemd sends SIGTERM, `tmux respawn-pane -k` SIGHUP: both used to kill grovyd without its cleanup
+        # (asks refused, rules stopped, notifications flushed, pid file removed): only Ctrl-C ran it.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory(dir=TMP) as d:
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    port = s.getsockname()[1]
+                env = dict(os.environ, GROVY_STATE_DIR=d, GROVY_PLUGINS="0", GROVY_UPDATE_CHECK="off")
+                p = subprocess.Popen([sys.executable, os.path.join(ROOT, "grovy.py"), "serve", "--bind", "127.0.0.1",
+                                      "--port", str(port)], env=env, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                try:
+                    pid = os.path.join(d, "grovyd.pid")
+                    end = time.monotonic() + 15
+                    while not os.path.exists(pid) and time.monotonic() < end:
+                        time.sleep(0.05)
+                    self.assertTrue(os.path.exists(pid))
+                    p.send_signal(sig)
+                    p.wait(10)
+                    self.assertFalse(os.path.exists(pid), "the cleanup didn't run")
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
 
 
 class TestServiceUnitSync(unittest.TestCase):

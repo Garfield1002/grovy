@@ -377,6 +377,26 @@ class TestAsks(StoreCase):
         self.assertEqual(self.store.registry.call(self.store, "x.stop", {"session": "b"}, registry.Caller.user()), "stopped")
         self.assertEqual(self.store.asks(), [])
 
+    def test_decided_asks_are_capped_and_cut(self):
+        # A caller hanging up at once used to leave each ask an hour with up to 20k characters of arguments.
+        big = "x" * 20000
+        for _ in range(asks.KEEP_PER_CALLER + 15):
+            a = self.store.ask_open(registry.Caller("session", "a"), "x.stop", {"session": "b", "t": big},
+                                    [("grovy:session", "b")])
+            self.store._ask_end(a, "gone")
+        kept = list(self.store.grant_asks.values())
+        self.assertEqual(len(kept), asks.KEEP_PER_CALLER)
+        self.assertTrue(all(len(x["args"]["t"]) < asks.DECIDED_ARGS + 100 for x in kept))
+        with mock.patch.object(asks, "KEEP_MAX", 30):
+            for i in range(60):
+                a = self.store.ask_open(registry.Caller("session", f"s{i}"), "x.stop", {"session": "b"},
+                                        [("grovy:session", "b")])
+                self.store.ask_answer(a["id"], "deny")
+            self.assertLessEqual(len(self.store.grant_asks), 30)
+            self.assertLessEqual(len(self.store.ask_done_by), 30)
+        a = self.store.ask_open(registry.Caller("session", "z"), "x.stop", {"session": "b"}, [("grovy:session", "b")])
+        self.assertEqual([x["id"] for x in self.store.asks()], [a["id"]])   # a waiting one is never dropped
+
 
 class TestSharedSocketIdentity(unittest.TestCase):
     """The shared socket: a process inside a session's pane is that session; anything else is "local"; never the user."""

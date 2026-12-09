@@ -256,11 +256,12 @@ def widget_get(call):
 
 
 def define(reg):
-    reg.define("widget.list", widget_list, read=True, caller_independent=True, columns=["name", "from", "doc"],
+    reg.define("widget.list", widget_list, read=True, caller_independent=True, depends=["widget"],
+               columns=["name", "from", "doc"],
                doc="The ```widget types the phone draws (grovy's and yours, ~/.config/grovy/widgets/*.json), and "
                    "any widget file that couldn't be loaded, with why.")
     reg.define("widget.get", widget_get, {"type": "object", "required": ["name"], "properties": {
                    "name": {"type": "string", "maxLength": 31, "description": "the widget type"}}},
-               read=True, caller_independent=True,
+               read=True, caller_independent=True, depends=["widget"],
                doc="One widget type: its one-line doc, the JSON Schema a ```widget block of it must match, and an "
                    "example.")

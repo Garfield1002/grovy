@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import ssl
@@ -1431,11 +1432,16 @@ class Http(http.server.BaseHTTPRequestHandler):
             return wrap(*store.create(body.get("name"), body.get("path"), body.get("ask"),
                                       body.get("resume"), body.get("fork"), body.get("model")))
         if path == "/api/model":   # ⚙ → Model: what new sessions start with
-            return claude.set_default_model(body.get("model"))
-        if path == "/api/extensions":   # ⚙ → Extensions
-            return appearance.set_extension(body.get("name"), body.get("on"))
-        if path == "/api/theme":   # ⚙ → Theme
-            return appearance.set_theme(body.get("theme"))
+            try:
+                return claude.set_default_model(body.get("model"))
+            finally:
+                store.objects.invalidate("model")   # (model.get's watchers)
+        if path in ("/api/extensions", "/api/theme"):   # ⚙ → Extensions, ⚙ → Theme
+            try:
+                return appearance.set_extension(body.get("name"), body.get("on")) if path == "/api/extensions" \
+                    else appearance.set_theme(body.get("theme"))
+            finally:
+                store.objects.invalidate("appearance")   # (theme.get's and extension.list's watchers)
         if path == "/api/update":   # "Check now" in the Settings sheet: ask GitHub right away, then report
             update.check_for_update(force=True)
             return 200, update.update_status()
@@ -1612,6 +1618,17 @@ def pid_path():
     return os.path.join(core.state_dir(), "grovyd.pid")
 
 
+def stop_on_signals(httpd, sigs=(signal.SIGTERM, signal.SIGHUP)):
+    """SIGTERM (systemd) and SIGHUP (tmux respawn-pane -k, a closed terminal) stop the daemon the way Ctrl-C does:
+    serve_forever returns and serve()'s cleanup runs (asks refused, rules stopped, notifications flushed). The
+    handler only starts a thread that asks serve_forever to return: it takes no lock, so a signal arriving while
+    one is held can't deadlock."""
+    def stop(signum, frame):
+        threading.Thread(target=httpd.shutdown, name="grovy-stop", daemon=True).start()
+    for s in sigs:
+        signal.signal(s, stop)
+
+
 def restart_daemon(httpd):
     """Restart grovyd from the code on disk, if it loads: /api/restart and the command grovy.restart (user-only).
     Returns (status, JSON body)."""
@@ -1753,6 +1770,9 @@ class HttpServer(http.server.ThreadingHTTPServer):
                 m.append(None)
         if m != self.index_mtime:
             self.page = load_index()
+            st = getattr(self, "store", None)
+            if st is not None and self.index_mtime is not None:   # themes, extensions, widget files: their read
+                st.objects.invalidate("appearance", "widget")    # commands' watchers recompute
             self.index_mtime = m
 
 
@@ -1810,6 +1830,7 @@ def serve(bind, port):
     sock.url = url
     sock.tls_cert = tls_paths[0] if tls_paths else None
 
+    stop_on_signals(httpd)   # (from here: one arriving before serve_forever ends it as soon as it starts)
     try:
         core.atomic_write_json(pid_path(), {"pid": os.getpid()})
     except OSError as e:
@@ -1859,6 +1880,10 @@ def serve(bind, port):
                 httpd.reload_tls()
             except Exception as e:
                 print(f"grovyd: HTTPS certificate reload error: {e}", file=sys.stderr)
+            try:   # edited theme, extension or widget files reach the page and watches even with no page loading
+                httpd.refresh_index()
+            except Exception as e:
+                print(f"grovyd: page reload error: {e}", file=sys.stderr)
             try:
                 update.check_for_update()   # ask GitHub for the newest tag, at most once a day (opt-out: GROVY_UPDATE_CHECK=off)
             except Exception as e:
