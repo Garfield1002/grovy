@@ -996,6 +996,10 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
 | R2H.9 | lookup threads piled up after timeouts | fixed: 16 at once |
 | R2H.10 | Accept-Encoding sent twice; a long multibyte name over NAME_MAX; `jobs-NOUN` depended on creation order | fixed (`jobs.kind` remembers the kind in `data_dir()`) |
 
+Second pass (branch `fix3-http`): a head dripped a byte at a time is cut (`HEAD_TIME_MAX`, a request's deadline);
+lookups capped per caller (4) with yours uncounted; `.%00`, `..%3B` segments refused; a failure right after a pump
+slot is reserved gives it back.
+
 Not changed: an encoded slash (`%2F`) is refused outright, so an API naming things with it (GitLab's
 `group%2Fproject`) needs its other form (a numeric id).
 

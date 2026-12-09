@@ -2354,7 +2354,8 @@ this machine or its networks is closed by default.
   other than http/https, `user:password@`, a control character, over 8 KB, an IPv6 zone, and paths servers read
   differently: an encoded `/` or `\` (`%2F`, `%5C`, or a literal `\`) anywhere in the path (`..%2f` climbs on
   some servers; an API that names things with `%2F`, such as GitLab's `group%2Fproject`, needs its other form, a
-  numeric id), and a segment that is `.` or `..` before a `;` (`..;/`, a path parameter to Tomcat-style servers).
+  numeric id), and a segment that isn't literally `.` or `..` but reads as one once decoded, NULs removed and cut at
+  its first `;` (`..;/` to Tomcat-style servers, `.%00` to Jetty, `..%3B` to servers that decode first).
   **A deny rule on a URL is best effort; an allow-list is the reliable form**: a server may still read two
   canonical URLs as one resource (case-insensitive paths, its own rewrites), which can step around a deny but never
   into an allow-list's outside.
@@ -2369,8 +2370,9 @@ this machine or its networks is closed by default.
   Teredo) is classed by the IPv4 one. **An address of this machine's own interfaces is `loopback`** even when
   public (`is_local()`: a socket can be bound to it; kept 10 s): a service listening on 0.0.0.0 is reached through
   it as through 127.0.0.1 (a machine with `net.ipv4.ip_nonlocal_bind` set classes every public address loopback:
-  closed, never a guess). Lookups at once: at most 16 (`RESOLVING_MAX`; a timed-out lookup keeps its thread
-  until it ends), more `unavailable`. An address the grants refuse is skipped, never connected to (a name resolving
+  closed, never a guess). Lookups at once: at most 4 of one caller's (`RESOLVING_OWNER`) and 16 in all
+  (`RESOLVING_MAX`; a timed-out lookup keeps its thread until it ends: a silent DNS server holds its slot), more
+  `unavailable`; yours aren't counted, so nobody's stuck lookups block yours. An address the grants refuse is skipped, never connected to (a name resolving
   to both a refused and an allowed address uses the allowed one); none left: `denied`, `data {address, decision}`.
   A hop after the first is also authorized as its `http:url` (the first was, by the dispatcher). Redirects: at most
   `redirects` (0: the 3xx is the answer; past it `failed`); 303 (and 301/302 after a POST) become a GET without a
@@ -2409,8 +2411,11 @@ this machine or its networks is closed by default.
 * **Limits.** `timeout` (0.1-300 s) bounds the lookup, the connection and each read; the head must also come
   within the call's deadline (`unavailable`). `max_bytes`: a Content-Length over it is refused before reading
   (`invalid`); a body without one is cut there (the stream gets that much and fails; `done` rejected `invalid`;
-  a download fails and keeps nothing). A body shorter than its Content-Length is `failed` ("cut short"). A body
-  that brings fewer than 1 KB (`SLOW_BYTES`) in 60 s (`SLOW_WINDOW`, or `timeout` if longer) is cut
+  a download fails and keeps nothing). A body shorter than its Content-Length is `failed` ("cut short"). An answer
+  head must be whole within 60 s from the lookup (`HEAD_TIME_MAX`, or 3 × `timeout`) and, for a request, before
+  its call's deadline (a head dripped a byte per read timeout would otherwise never end, and a request's thread
+  would keep reading after its call gave up): cut, `unavailable`; a head the cut leaves parseable is never used. A
+  body that brings fewer than 1 KB (`SLOW_BYTES`) in 60 s (`SLOW_WINDOW`, or `timeout` if longer) is cut
   (`unavailable`, "too slow": a server dripping a byte per read timeout), and one taking over an hour in all (a
   request's: its stream lives that long anyway) or a day (a download's). Bodies being pumped at once: 8 per caller
   other than you, 32 in all (`unavailable`); downloads: the job helper's caps (8 active per owner; 4 running at
