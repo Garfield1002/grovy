@@ -82,3 +82,8 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
     can't be routed by its argument (paths have no `pc:` form).
 19. **The REPL's command list is cached** per machine; an unknown `NOUN VERB` asks again (at most every 5 s), so a
     plugin loaded since is found. Watching `command.list` (key `command`) would be the reactive form.
+20. **An `ask` grant on a command that makes a handle refuses instead of asking** (`registry.py` `call`, the
+    `handles` branch: the handle's origin is re-checked on every use and an OK covers one call). So
+    `{"ask": ["files.get"]}` makes `files get` simply `denied` ("needs a grant that allows it"), while
+    `{"ask": ["files.list"]}` asks on the phone. Consistent with the design, surprising at the prompt: a user who
+    wants "ask before reading my files" can't express it for content. Lazy content handles (7) would remove this.
