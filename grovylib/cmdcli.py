@@ -779,6 +779,15 @@ def _no_such_verb(words, machine=None):
     return None
 
 
+def search_words(words):
+    """`search WORDS... [--opts]` as `search find "WORDS..." [--opts]` (the words before the first option are the
+    query), or None when it isn't that (`search` alone: its help; `search find ...`: as written)."""
+    if len(words) < 2 or words[0] != "search" or words[1] == "find" or words[1].startswith("-"):
+        return None
+    n = next((i for i, w in enumerate(words) if i and w.startswith("--")), len(words))
+    return ["search", "find", " ".join(words[1:n])] + list(words[n:])
+
+
 def dispatch(words, legacy):
     """cli.main's hook: run `words` as a command if they name one and aren't an older subcommand (`legacy`: the
     argparse subcommands, and the older `page` operations). Returns an exit code, or None to let argparse go on."""
@@ -792,6 +801,8 @@ def dispatch(words, legacy):
                                    and not words[1].startswith("-")):
         return None
     words = list(words)
+    if words[0] == "search" and "search" not in legacy:   # `grovy search WORDS...`: search.find, the words one query
+        words = search_words(words) or words
     try:
         machine = _opt(words, "machine", str)   # another machine's command: grovy session list --machine pc
         got = lookup(words, machine)

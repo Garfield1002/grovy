@@ -202,6 +202,24 @@ class Proc:
         self.wait(grace)
 
 
+def search_hits(result, q):
+    """search.find's programs (docs/DESIGN.md, "Search"): every word in its command line, folder or state."""
+    out = []
+    for j in result:
+        line = " ".join(j.get("argv") or [])
+        score = q.match(line, j.get("cwd"), j.get("state"), j["job"], "program exec")
+        if score:
+            out.append({"kind": "program", "title": line[:200], "score": score, "id": "exec:" + j["job"],
+                        "snippet": f"{j['job']} · {j.get('state')} · {j.get('cwd')}",
+                        "data": {"job": j["job"], "state": j.get("state"), "exit_code": j.get("exit_code")},
+                        "actions": [{"label": "details", "cmd": "exec.get", "args": {"job": j["job"]}},
+                                    {"label": "stop", "cmd": "exec.stop", "args": {"job": j["job"]}}]})
+    return out
+
+
+SEARCH = {"kinds": ["program"], "args": lambda q: {}, "hits": search_hits, "budget": 3}
+
+
 def setup(grovy):
     running = {}   # job id -> Proc, while its program runs (grovyd stopping stops these)
     forced = set()   # job ids exec.stop --force was asked for
@@ -576,7 +594,7 @@ def setup(grovy):
                       "where": grovy.fn(input=RECORD, doc="only those for which this twig gives true, e.g. "
                                                           "'_.state == \"running\"'"),
                       "sort_by": grovy.fn(input=RECORD, doc="order by this twig's value, e.g. '-_.created'")}},
-                  read=True, depends=["exec"], returns={"type": "array", "items": RECORD},
+                  read=True, depends=["exec"], returns={"type": "array", "items": RECORD}, search=SEARCH,
                   columns=["job", "state", "exit_code", "signal", "argv"],
                   doc="The programs you started (all of them, for you), oldest first.")
     def list_(call):

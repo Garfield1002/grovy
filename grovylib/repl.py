@@ -19,6 +19,8 @@ A line is one of:
     !PROG ARGS... [< EXPR] [2>&1] [&]        run a program (exec.new, never a shell) in this REPL's folder, its
                                              output as it comes; Ctrl-C stops it; its record ($N) has exit_code.
                                              < $3: stdin from a stream (or text); &: in the background
+    search WORDS [--kind file], ? WORDS      everything grovy knows (search.find): sessions, messages, commands,
+                                             files by name, processes, pages, machines, ...; `run $N.hits.0.actions.0`
     cd [DIR | -], pwd                        this REPL's folder: relative paths in commands are from it
     ls find grep cat head tail du diff       short for the files commands a shell has (files list, files find,
     sha256sum md5sum chmod ln TARGET LINK    files line find, files get, files usage get, files diff get, files hash
@@ -633,6 +635,9 @@ class Repl:
             return True
         if text.startswith("!") and (self._shell_escape(text) or re.match(r"!(\.{0,2}/|~/)", text)):
             return self.bang(text[1:], machine)
+        if text.startswith("?") or (word == "search" and "search" not in self.bindings):
+            text = self.search_line(text)
+            word, rest = "search", text[len("search"):].strip()
         if WORD.fullmatch(text) and text not in self.bindings and self._is_noun(text, machine):
             return self.help(text, machine)   # `files`: what can be done to one (as `grovy files` does)
         if word == "let":
@@ -663,6 +668,25 @@ class Repl:
             return self.follow(f"${len(self.results)}")
         self.show(value, desc, order=self._order)
         return True
+
+    @staticmethod
+    def search_line(text):
+        """`? WORDS [--opts] [| twig]` and `search WORDS ...` as `search find "WORDS" ...`: the words before the
+        first option are one query (search.find). `search find ...` and `search` alone stay as they are."""
+        stages = split_pipes(text)
+        head = stages[0].strip()
+        try:
+            ws = shell_words(head[1:] if head.startswith("?") else head[len("search"):])
+        except ValueError as e:
+            raise ReplError("invalid", f"can't read the line: {e}")
+        if not ws or ws[0].startswith("-") or (not head.startswith("?") and ws[0] == "find"):
+            if head.startswith("?"):
+                raise ReplError("invalid", "? WORDS: what to search for (search WORDS does the same)")
+            return text
+        n = next((i for i, w in enumerate(ws) if w.startswith("--")), len(ws))
+        words = [w[1:-1] if len(w) > 1 and w[0] in "'\"" and w[-1] == w[0] else w for w in ws[:n]]
+        new = "search find " + quoted(" ".join(words)) + "".join(" " + w for w in ws[n:])
+        return " | ".join([new] + stages[1:])
 
     def cd(self, rest):
         """`cd [DIR | -]`: this REPL's folder (no DIR: your home; -: the one before). Relative paths in commands are
@@ -745,29 +769,32 @@ class Repl:
             self.say("(nothing to run)", "dim")
             return True
         for i, c in enumerate(calls, 1):
-            if not (isinstance(c, dict) and isinstance(c.get("cmd"), str) and set(c) <= {"cmd", "args"}
-                    and isinstance(c.get("args", {}), dict)):
+            # (a label is for people; machine: where it runs, as search.find's hits from another machine say)
+            if not (isinstance(c, dict) and isinstance(c.get("cmd"), str)
+                    and set(c) <= {"cmd", "args", "label", "machine"}
+                    and isinstance(c.get("args", {}), dict) and isinstance(c.get("machine", ""), str)):
                 raise ReplError("invalid", f"run: #{i} isn't a Callable {{cmd, args}}: {compact(c)}")
+        where = [c.get("machine") or machine for c in calls]
         descs = []
-        for c in calls:
-            d = self.describe(c["cmd"], machine)
+        for c, m in zip(calls, where):
+            d = self.describe(c["cmd"], m)
             if d.get("user_only"):
                 raise ReplError("denied", f"{c['cmd']} is yours alone: it runs only from the phone (nothing ran)")
             descs.append(d)
         risky = [c["cmd"] for c, d in zip(calls, descs) if d.get("destructive")]
-        for i, c in enumerate(calls, 1):
+        for i, (c, m) in enumerate(zip(calls, where), 1):
             flag = " (destructive)" if c["cmd"] in risky else ""
             shown = (tui.safe(json.dumps(c.get("args", {}), ensure_ascii=False)) if c["cmd"] in risky
                      else compact(c.get("args", {}), 200))   # what you confirm is shown whole
-            self.say(f"  {i}. {c['cmd']} {shown}{flag}" + (f" @{machine}" if machine else ""))
+            self.say(f"  {i}. {c['cmd']} {shown}{flag}" + (f" @{m}" if m else ""))
         if risky and not yes and not self.confirm(f"run {len(calls)} call{'s' if len(calls) > 1 else ''}, "
                                                   f"{len(risky)} destructive?"):
             raise ReplError("denied", "not confirmed: nothing ran" + ("" if self.interactive else
                                                                        " (run --yes to run without asking)"))
         out = []
-        for i, (c, d) in enumerate(zip(calls, descs), 1):
+        for i, (c, m) in enumerate(zip(calls, where), 1):
             try:
-                out.append(self.call(c["cmd"], c.get("args") or {}, machine))
+                out.append(self.call(c["cmd"], c.get("args") or {}, m))
             except CommandError as e:
                 ran = f"{i - 1} of {len(calls)} ran" if i > 1 else "none ran"
                 if out:   # what did run is kept: its results are the next $N

@@ -37,6 +37,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **A shell:** `grovy twig` runs commands, keeps their results and lets you filter, watch and act on them, here or on another machine, and copies files between machines. [guide →](docs/guide.md#the-shell)
 - **File tools:** grep, find, du, diff, hashes, head/tail, chmod and links, as commands with their shell names in `grovy twig`. [guide →](docs/guide.md#the-shell)
 - **Files:** list, read, make, rename and remove files on any of your machines, never overwriting by surprise. [guide →](docs/guide.md#the-shell)
+- **Search:** one search over sessions, messages, commands, files, processes, pages and your other machines, and whatever plugins add: `grovy search WORDS`, or ⋯ → Search everything. [guide →](docs/guide.md#search)
 - **Rules:** run commands when something changes, e.g. when a session goes idle. [guide →](docs/guide.md#rules)
 - **Machines:** each computer's CPU, memory and disks, and which ones are online; a rule can warn you when a disk fills up. [guide →](docs/guide.md#machines)
 - **Run programs as jobs:** start one, close the terminal, follow its output, stop it, or wait for it like a normal command (`!make` in the shell). [guide →](docs/guide.md#running-programs)

@@ -637,6 +637,24 @@ def common_args(max_default, max_max):
     }}
 
 
+def search_hits(result, q):
+    """search.find's downloads (docs/DESIGN.md, "Search"): every word in its URL, file or state."""
+    out = []
+    for d in result:
+        score = q.match(d.get("url"), d.get("to"), d.get("state"), d["download"], "download")
+        if score:
+            out.append({"kind": "download", "title": f"{d.get('url')} → {d.get('to')}", "score": score,
+                        "id": "download:" + d["download"], "snippet": f"{d['download']} · {d.get('state')}",
+                        "data": {"download": d["download"], "state": d.get("state")},
+                        "actions": [{"label": "details", "cmd": "http.download.get", "args": {"download": d["download"]}},
+                                    {"label": "cancel", "cmd": "http.download.cancel",
+                                     "args": {"download": d["download"]}}]})
+    return out
+
+
+SEARCH = {"kinds": ["download"], "args": lambda q: {}, "hits": search_hits, "budget": 3}
+
+
 def setup(grovy):
     def check_url(value, call):
         try:
@@ -1045,7 +1063,7 @@ def setup(grovy):
     @grovy.define("download.list", args={"type": "object", "properties": {
                       "where": grovy.fn(input=RECORD, doc="only those for which this twig gives true"),
                       "sort_by": grovy.fn(input=RECORD, doc="order by this twig's value, e.g. '-_.created'")}},
-                  read=True, depends=["http.download"], returns={"type": "array", "items": RECORD},
+                  read=True, depends=["http.download"], returns={"type": "array", "items": RECORD}, search=SEARCH,
                   columns=["download", "state", "bytes", "total", "url", "to"],
                   doc="Your downloads (all of them, for you), oldest first.")
     def dl_list(call):

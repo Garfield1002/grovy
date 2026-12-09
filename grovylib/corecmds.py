@@ -11,7 +11,7 @@ import re
 import threading
 import time
 
-from . import core, fns, manage, objects, registry, states
+from . import core, fns, manage, objects, registry, search, states
 from .registry import CmdError, unwrap
 
 SESSION = {"$ref": "grovy:session"}
@@ -551,7 +551,7 @@ def build(reg):
 
     reg.define("session.list", session_list, {"type": "object", "properties": _where_args(SESSION_ITEM, "sessions")},
                read=True, columns=["name", "state", "cwd"],
-               depends=["session"], caller_independent=True,
+               depends=["session"], caller_independent=True, search=search.SESSIONS,
                doc="This machine's sessions: name, state, folder, and what the phone shows for each.")
     reg.define("session.get", session_get, one(), read=True, depends=["session:{session}"], volatile=["now"],
                doc="One session in detail: its state and pages, and from the phone its recent events, pending "
@@ -574,7 +574,7 @@ def build(reg):
     reg.define("page.list", page_list, {"type": "object", "properties": {
                    "session": dict(SESSION, description="only this session's pages"), **_where_args(PAGE_ITEM, "pages")}},
                read=True, columns=["id", "session", "name", "title", "version"], depends=["page"],
-               caller_independent=True,
+               caller_independent=True, search=search.PAGES,
                doc="Pages Claude published, newest first.")
     reg.define("page.get", page_get, {"type": "object", "required": ["page"], "properties": {"page": PAGE}},
                read=True, depends=["page"], caller_independent=True,
@@ -671,6 +671,7 @@ def build(reg):
     reg.define("command.list", command_list, {"type": "object", "properties": {
                    "noun": {"type": "string", "maxLength": 64, "description": "only commands on this noun"}}},
                read=True, columns=["name", "doc"], positional=["noun"], caller_independent=True, depends=["command"],
+               search=search.COMMANDS,
                doc="The commands this grovy offers.")
     reg.define("command.get", command_get, {"type": "object", "required": ["name"], "properties": {
                    "name": {"type": "string", "maxLength": 128}}},
@@ -688,6 +689,7 @@ def build(reg):
     widgets.define(reg)
     from . import routecmds   # (phase 7: what the older routes do: prompt.*, permission.*, session.new, ...)
     routecmds.define(reg)
+    search.define(reg)   # (search.find and session.history.find: grovylib/search.py)
     return reg
 
 

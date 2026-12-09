@@ -283,3 +283,18 @@ class TestReplNames(SockCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLineFindInSearch(UtilCase):
+    def test_file_contents_are_a_search_provider(self):
+        write(self.d + "/s/notes.md", "first\nthe Quokka plan\n")
+        got = self.call("search.find", {"query": "quokka plan", "path": self.d + "/s", "kinds": ["text"]})
+        src = next(p for p in got["providers"] if p["source"] == "files.line.find")
+        self.assertEqual(src["state"], "ok", got["providers"])
+        hit = next(h for h in got["hits"] if h["kind"] == "text")
+        self.assertEqual(hit["data"]["path"], os.path.realpath(self.d + "/s/notes.md"))
+        self.assertEqual(hit["data"]["line"], 2)
+        self.assertEqual(hit["actions"][0]["cmd"], "files.get")
+        # no folder to search (the phone, no path): asked nothing, never a home-wide grep
+        got = self.call("search.find", {"query": "quokka", "kinds": ["text"]}, U)
+        self.assertFalse([h for h in got["hits"] if h["kind"] == "text"])

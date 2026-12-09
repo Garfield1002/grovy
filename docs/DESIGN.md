@@ -2867,6 +2867,81 @@ forwarded like any command; neither takes a `machine` argument.
 window varies (¼ to 10 s for a call; 2 s under a watch). Disks are local only (no NFS/SMB/sshfs); a container's overlay
 root isn't a disk here. A peer's version needs a call to it. No per-process numbers (that's `taskmgr`, later).
 
+### Search (`search.find`, `grovylib/search.py`)
+
+One query over everything grovy knows, answered as ranked, typed hits: `search.find {query, kinds?, limit, after?,
+path?, machines?}` → `{query, hits, next, providers, kinds, here}`. A hit is `{kind, title, snippet, source (the
+provider command), location (the machine), score (0..1), id, data (what it names: {session}, {path}, ...), actions:
+[Callable {cmd, args, label, machine?}]}`; `actions[0]` opens it. The CLI is `grovy search WORDS [--kind K]` (the
+words before the first option are the query: `cmdcli.search_words`), the REPL `search WORDS` or `? WORDS`
+(`Repl.search_line`; `run $N.hits.0.actions.0` acts on a hit: `run` accepts a Callable's `label` and `machine`), the
+page `grovy.search` / ⋯ → Search everything (`extensions/search.js`, Ctrl+/), MCP and scripts the command.
+
+**Providers come from the registry, not a list beside it.** A command becomes a provider by declaring `search=` when
+it is defined (`registry.search_spec`; plugins pass it to `grovy.define`, `examples/plugin.py`). Native form,
+`search=True` (or `{"kinds": [...]}`): it takes `{query, limit}` and answers `{hits, more}` (or a list of hits). Adapted
+form: `{"kinds", "args": fn(q) -> its arguments (None: nothing to ask this time), "hits": fn(result, q) -> hits or
+{hits, more}, "budget": seconds}` turns an existing list command into one (`session.list`, `page.list`,
+`command.list`, `machine.list` in `search.py`; `files.find`, `files.line.find` (contents: only below the call's
+`path` or the CLI's folder, never a guessed one), `taskmgr.process.list`, `transfer.list`, `http.server.list`,
+`http.download.list`, `exec.list`, `archive.job.list` in their plugins). `q` gives `text`, `words`, `want` (how many to give), `path`, `cwd`, `is_user`,
+`match(title, *more)` (every word must appear; the title counts more, its start most) and `snippet(text)`. Only a
+command that looks can be one (not destructive, no handles). Unloading a plugin removes its commands, so its
+providers. A file-content search (`grep`-like, path+line+text hits) joins with one keyword on its define:
+`search={"kinds": ["text"], "args": lambda q: {"pattern": q.text, "path": q.path or q.cwd, "limit": q.want},
+"hits": lambda r, q: [{"title": f"{m['path']}:{m['line']}", "snippet": m["text"], "data": {"path": m["path"],
+"line": m["line"]}, "actions": [{"cmd": "files.get", "args": {"path": m["path"]}}]} for m in r["items"]]}` (adjust the
+field names to its answer). Page extensions add page-side providers with `grovy.searcher(name, fn, {kinds})`; the
+page's `grovy.search` merges them into the first page (`index.html`, `pageSearch`).
+
+**Authority.** Every provider is called through the dispatcher **as the caller** (`registry.call`, `ask=False`): the
+grants decide per provider exactly as for a direct call, and one they refuse (or would ask about) is `denied` in
+`providers`. A hit's first action is checked too (`search.Checker`: `registry.decide` on its resolved arguments): a
+hit whose open action the caller isn't *allowed* (deny or ask: the snippet would already show it) is left out; its
+other actions the grants refuse are taken off. You pass (everything); another machine's hits are checked there.
+`session.history.find` (recent prompts and replies, the in-memory `HISTORY` events) shows only the sessions whose
+conversation the caller may see (yours all; a session its own), like `session.history.get`.
+
+**Isolation.** Providers run at once, each on its own thread with its budget (default 5 s; at most what is left of
+the call's `DEADLINE`, 25 s, or of the caller's own wait). `Caller.deadline` carries the budget into a plugin's
+`call.deadline`, so `files.find` ends its page in time instead of walking for 25 s. A provider that raises, is
+refused, finds its plugin slots taken, or doesn't answer in time is a state in `providers` (`failed`, `denied`,
+`unavailable`, `timeout`; `skipped`: it had nothing to ask, e.g. files with no folder for a caller without one), with
+its error: never a guess, never silently dropped. Its thread is left to finish (its answer is ignored). For a caller
+other than you, plugin providers run `OTHERS_AT_ONCE` (2) at a time: a session's plugin slots are 3
+(`plugins.OTHER_PER_CALLER`), and one is left for whatever else it does. A hit that isn't one (no title, a bad kind)
+is counted (`bad_hits`), not shown.
+
+**Ranking and paging.** Scores are each provider's (clamped) or `q.match`; ties order by kind, title, machine,
+source, id. A page is a merge of the providers' streams: a complete answer is sorted here, a partial one (`more`)
+keeps the provider's order (its own ranking, so its prefix is stable as it is asked for more). `next` (opaque) records
+how many of each provider's hits the pages so far used, plus a fingerprint of query/kinds/path/machines (another
+search's `next` is `invalid`); the next page asks each provider for that many plus a page and goes on from there, so
+with the same data no hit repeats or is skipped. A provider that can't go deeper (gave nothing new) ends the paging.
+Hits that are the same thing (machine, kind, id) are shown once per page.
+
+**Other machines.** Each peer that is `online` is one more provider: its own `search.find`, forwarded as usual
+(`peercmds`, the caller's principal, the peer's grants), with the time left as the forwarded call's wait. Its hits
+keep their provider's name as `source`, get `location` = the peer, and their actions `machine` = the peer. A forwarded
+search isn't forwarded on (one hop). `machines` limits where it looks (this machine by its `here` name).
+
+**Watchable.** `search.find` is a read command whose `depends` is the union of its providers' own keys (formatted
+with the arguments each would get) plus `command` (providers come and go) and `peers`; `every=2`. A watch over it
+therefore changes when a session, page, transfer, process, server or a plugin's own key changes. A provider without
+depends (`files.find`, a peer's) can't make it change: its status says `live: false`. The keys are taken when the
+watch starts: a provider loaded later makes it recompute (`command`) but its own keys join only a new watch.
+
+**Images and other non-text things.** What is feasible with the standard library is searching their *names and
+metadata*: files by name already cover images; a plugin could add width/height/format from the header bytes (PNG,
+GIF, JPEG SOF; no EXIF parsing needed for that), and attachments (`uploads.py`) by name and size. grovy doesn't look
+at what an image shows (no OCR, no captioning): a hit never claims to.
+
+**Limitations.** Messages are the recent in-memory history only (`HISTORY` events a session); older ones:
+`session.history.get --q`. Files by name walk at most `SEARCH_DEPTH` (5) levels below the folder, depth first in name
+order, within the budget (a huge tree gives a partial, `more` page). Page searchers answer on the first page only.
+Docs, git branches/commits and other machines' files need providers of their own (not wired yet). A page that ran
+past a provider's `WANT_MAX` (500) hits stops there.
+
 ### Objects: watches, streams, promises (phase 3)
 
 **Objects and grants together.** A watch never asks: a grant saying `ask` for its read command refuses the watch at

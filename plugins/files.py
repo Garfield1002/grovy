@@ -39,6 +39,7 @@ The folder is opened once (O_DIRECTORY | O_NOFOLLOW) and listed from that descri
 descriptor is the canonical path the grants saw (Linux /proc/self/fd, macOS F_GETPATH; elsewhere its device and
 inode against the path's): a symlink swapped in after the path was resolved is a conflict, never its contents.
 """
+import json
 import os
 import re
 import stat
@@ -1901,6 +1902,60 @@ def span(grovy, call, path, deadline):
         os.close(fd)
 
 
+SEARCH_DEPTH = 5   # how deep search.find looks for files by name (files.find's max_depth)
+
+
+def search_args(q):
+    """search.find's files by name (docs/DESIGN.md, "Search"): every word of the query in the name, below q.path,
+    else where the CLI runs, else (you, on the phone) your home folder; else nothing to ask."""
+    root = q.path or q.cwd or (os.path.expanduser("~") if q.is_user else None)
+    if root is None:
+        return None
+    where = " && ".join("_.name.lower().contains(%s)" % json.dumps(w) for w in q.words) or "true"
+    return {"path": root, "where": where, "limit": max(1, min(q.want, ENTRIES_MAX)), "max_depth": SEARCH_DEPTH}
+
+
+def search_hits(result, q):
+    hits = []
+    for e in result.get("items") or []:
+        folder = e.get("type") == "dir"
+        hits.append({"kind": "file", "title": e["name"], "id": "file:" + e["path"],
+                     "score": q.match(e["name"]) * (0.95 if folder else 1.0),
+                     "snippet": e["path"] + (" (folder)" if folder else ""),
+                     "data": {"path": e["path"], "type": e.get("type")},
+                     "actions": [{"label": "list" if folder else "get", "cmd": "files.list" if folder else "files.get",
+                                  "args": {"path": e["path"]}}]})
+    return {"hits": hits, "more": result.get("next") is not None}
+
+
+def text_search_args(q):
+    """search.find's file contents (files.line.find): the query as literal text, case-insensitive, below q.path or
+    where the CLI runs, never a guessed folder (no home-wide grep for the phone: give path), SEARCH_DEPTH deep."""
+    root = q.path or q.cwd
+    if root is None or not q.text.strip():
+        return None
+    return {"query": q.text.strip(), "path": root, "ignore_case": True, "max_depth": SEARCH_DEPTH,
+            "limit": max(1, min(q.want, ENTRIES_MAX))}
+
+
+def text_search_hits(result, q):
+    hits = []
+    for m in result.get("items") or []:
+        hits.append({"kind": "text", "title": f"{os.path.basename(m['path'])}:{m['line']}", "id": f"text:{m['path']}:{m['line']}",
+                     "score": 0.8 * (q.match(m["text"]) or 0.5), "snippet": q.snippet(m["text"]),
+                     "data": {"path": m["path"], "line": m["line"], "column": m.get("column")},
+                     "actions": [dict(m["open"], label="get")] if isinstance(m.get("open"), dict)
+                     else [{"label": "get", "cmd": "files.get", "args": {"path": m["path"]}}]})
+    return {"hits": hits, "more": result.get("next") is not None}
+
+
+TEXT_SEARCH = {"kinds": ["text"], "args": text_search_args, "hits": text_search_hits, "budget": 8}
+
+
+SEARCH = {"kinds": ["file"], "args": search_args, "hits": search_hits,
+          "budget": 8}   # (files.find ends its page FIND_SLACK = 5 s before: 3 s of walking)
+
+
 def setup(grovy):
     _poller["grovy"] = grovy
 
@@ -1991,7 +2046,7 @@ def setup(grovy):
                                    "description": "the next of the page before: go on from there"},
                          "sort_by": grovy.fn(ENTRY, "order by this twig's value: only for a result that fits in "
                                                     "one page (else invalid)")}},
-                 positional=["path"], returns=find_ret,
+                 positional=["path"], returns=find_ret, search=SEARCH,
                  doc="Every file, folder and link below a folder, depth first in name order, a page at a time "
                      "({items, next, skipped}: call again with after=next until next is null). Never follows a link "
                      "nor goes into another file system; what the grants refuse inside is skipped, and said. A "
@@ -2139,7 +2194,7 @@ def setup(grovy):
                                    "description": "matching lines a page holds at most"},
                          "after": {"type": "string", "maxLength": 65600,
                                    "description": "the next of the page before: go on from there"}}},
-                 positional=["query", "path"], columns=["path", "line", "text"], returns={
+                 positional=["query", "path"], columns=["path", "line", "text"], search=TEXT_SEARCH, returns={
                      "type": "object", "required": ["items", "next", "skipped"], "properties": {
                          "items": {"type": "array", "items": {"type": "object", "additionalProperties": True, "properties": {
                              "kind": {"const": "line"}, "path": {"type": "string"}, "line": {"type": "integer"},

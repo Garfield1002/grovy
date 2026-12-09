@@ -26,6 +26,7 @@ Commands (docs/commands.md: every action named, typed, documented, called the sa
   corecmds.py    grovy's own commands (session.*, page.*, stream.*, ask.*, command.*, notification.*; rule.* are in
                  rules.py) and domain types
   machinecmds.py machine.list / machine.get: availability, cpu, load, memory, disks (Known, quantised), the sampler
+  search.py      search.find (one query over every provider: a command defined with search=) and session.history.find
   hostinfo.py    the only host-specific reads (Linux /proc, statvfs) behind machine.get
   routecmds.py   phase 7's commands for what the older HTTP routes do (prompt.*, permission.*, session.new/restart/
                  cancel, model/theme/extension, project.*, issue.*, grovy.*, login.get)

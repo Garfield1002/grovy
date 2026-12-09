@@ -38,7 +38,7 @@ in `index.html`) and they drift. One registry makes the CLI, the page, a future 
 * Lowercase, dotted, **noun first, verb last**: `session.stop`, `page.remove`, `github.pr.list`. On the CLI the dots
   are words: `grovy session stop t1`. Today's `grovy ls/new/kill/…` stay as aliases.
 * Core owns the top-level nouns `session page permission prompt issue project machine extension plugin theme model
-  rule stream grovy widget`. **A plugin's or extension's names are forced to start with its own name** (`git.pull`,
+  rule stream grovy widget search`. **A plugin's or extension's names are forced to start with its own name** (`git.pull`,
   `voice.toggle`): no collisions, and the name says where the code lives. Built-in plugins follow the same rule.
 * **Approved verbs** (PowerShell's idea): `list get new remove set rename start stop restart resume send answer cancel
   finish open find` (`open`: page-only; `find`: everything below something, paged: `files.find`). `remove`, never `delete`/`rm`; `stop`, not `kill`. A test fails on a core command

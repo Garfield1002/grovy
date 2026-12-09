@@ -266,7 +266,8 @@ class TestCoreCommands(StoreCase):
 
     def test_core_names_use_approved_verbs(self):
         nouns = {"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
-                 "theme", "model", "rule", "stream", "grovy", "command", "ask", "notification", "widget", "login", "promise"}
+                 "theme", "model", "rule", "stream", "grovy", "command", "ask", "notification", "widget", "login", "promise",
+                 "search"}
         # user-only: answering what only you may answer (a session never answers its own ask or permission), your
         # consents (trusting a folder, merging into your branch), the phone's own settings, grovy itself
         yours = {"ask.list", "ask.answer", "permission.answer", "model.set", "theme.set", "extension.set",

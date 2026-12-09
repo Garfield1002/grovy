@@ -42,12 +42,13 @@ QUIET_VERBS = ("pull", "push", "fetch", "merge")
 # Nouns that are grovy's own (docs/commands.md, "Naming"): a plugin of that name can't define commands.
 CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "project", "machine", "extension", "plugin",
                         "theme", "model", "rule", "stream", "grovy", "command", "ask", "grant", "login", "cell",
-                        "promise", "watch", "notification", "widget"})
+                        "promise", "watch", "notification", "widget", "search"})
 # A route's (status, value) answer from a command function: the error code each status becomes.
 STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
 GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
 DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "user_only_args", "handles", "depends",
-               "caller_independent", "columns", "positional", "files", "volatile", "every", "other_session"}
+               "caller_independent", "columns", "positional", "files", "volatile", "every", "other_session",
+               "search"}
 
 
 def log(msg):
@@ -664,7 +665,9 @@ class PluginCall:
         self.session = call.caller.session   # the calling session, as identified (never what it claims)
         self.resources = [tuple(r) for r in getattr(call, "resources", None) or []]   # what its arguments named
         self.cwd = call.caller.cwd
-        self.deadline = deadline
+        # a caller with less time (a search provider's budget, Caller.deadline) brings its deadline forward
+        mine = getattr(call.caller, "deadline", None)
+        self.deadline = min(deadline, mine) if isinstance(mine, (int, float)) else deadline
         self.method, self.path, self.query, self.body = "CALL", call.name, call.args, call.args
 
 

@@ -1277,6 +1277,23 @@ def cleanup(grovy):
     return run
 
 
+def search_hits(result, q):
+    """search.find's archive jobs (docs/DESIGN.md, "Search"): every word in its archive, destination or state."""
+    out = []
+    for j in result:
+        score = q.match(j.get("path"), j.get("to"), j.get("op"), j.get("state"), j["job"], "archive")
+        if score:
+            what = "making" if j.get("op") == "new" else "extracting"
+            out.append({"kind": "archive", "title": f"{what} {j.get('path')}", "score": score, "id": "archive:" + j["job"],
+                        "snippet": f"{j['job']} · {j.get('state')}", "data": {"job": j["job"], "state": j.get("state")},
+                        "actions": [{"label": "details", "cmd": "archive.job.get", "args": {"job": j["job"]}},
+                                    {"label": "cancel", "cmd": "archive.job.cancel", "args": {"job": j["job"]}}]})
+    return out
+
+
+SEARCH = {"kinds": ["archive"], "args": lambda q: {}, "hits": search_hits, "budget": 3}
+
+
 def setup(grovy):
     def run(ctx):
         forbidden = frozenset() if ctx.owner == "user" else frozenset(grovy.own_folders())
@@ -1505,7 +1522,7 @@ def setup(grovy):
     @grovy.define("job.list", args={"type": "object", "properties": {
                       "where": grovy.fn(input=RECORD, doc="only those for which this twig gives true"),
                       "sort_by": grovy.fn(input=RECORD, doc="order by this twig's value, e.g. '-_.created'")}},
-                  read=True, depends=["archive.job"], returns={"type": "array", "items": RECORD},
+                  read=True, depends=["archive.job"], returns={"type": "array", "items": RECORD}, search=SEARCH,
                   columns=["job", "op", "state", "bytes", "path"],
                   doc="Your archive jobs (all of them, for you), oldest first.")
     def job_list(call):

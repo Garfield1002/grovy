@@ -1017,6 +1017,20 @@ class TestPeerCommands(PeerLink):
         code, r = self.post("/api/cmd/session.get", {"session": "pc%3Aa".replace("%3A", ":")})
         self.assertEqual((code, r["result"]["session"]["name"]), (200, "pc:a"))
 
+    def test_search_reaches_other_machines_by_forwarding(self):
+        res = self.call("search.find", {"query": "a", "kinds": ["session"]})
+        self.assertEqual(sorted((h["location"], h["title"]) for h in res["hits"]), [("hub", "a"), ("pc", "a")])
+        pc = next(h for h in res["hits"] if h["location"] == "pc")
+        act = pc["actions"][0]
+        self.assertEqual(act["machine"], "pc")   # its action runs there
+        self.assertEqual(self.call(act["cmd"], act["args"], machine=act["machine"])["session"]["cwd"], "/pc/a")
+        self.assertEqual([s["state"] for s in res["providers"] if s["machine"] == "pc"], ["ok"])
+        only = self.call("search.find", {"query": "a", "kinds": ["session"], "machines": ["hub"]})
+        self.assertEqual([h["location"] for h in only["hits"]], ["hub"])
+        # a session's search is forwarded as that session, under the peer's grants for it; and never on again
+        got = self.call("search.find", {"query": "a", "kinds": ["session"]}, caller=S("a"))
+        self.assertEqual({s["machine"] for s in got["providers"]}, {"hub", "pc"})
+
     def test_machine_lists_that_machines_own(self):
         names = [s["name"] for s in self.call("session.list", machine="pc")]
         self.assertEqual(names, ["pc:a"])

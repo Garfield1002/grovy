@@ -624,6 +624,23 @@ class CapError(Exception):
     pass
 
 
+def search_hits(result, q):
+    """search.find's HTTP servers (docs/DESIGN.md, "Search"): every word in its id, url, folder or state."""
+    out = []
+    for s in result:
+        score = q.match("http server " + str(s.get("url")), s["server"], s.get("root"), s.get("state"))
+        if score:
+            out.append({"kind": "http-server", "title": s.get("url") or s["server"], "score": score,
+                        "id": "http-server:" + s["server"], "snippet": f"{s.get('root')} · {s.get('state')}",
+                        "data": {"server": s["server"], "url": s.get("url"), "state": s.get("state")},
+                        "actions": [{"label": "details", "cmd": "http.server.get", "args": {"server": s["server"]}},
+                                    {"label": "stop", "cmd": "http.server.stop", "args": {"server": s["server"]}}]})
+    return out
+
+
+SEARCH = {"kinds": ["http-server"], "args": lambda q: {}, "hits": search_hits, "budget": 3}
+
+
 def setup(grovy):
     def run(ctx):
         with _handover_cv:
@@ -792,7 +809,7 @@ def setup(grovy):
                       "where": grovy.fn(input=RECORD, doc="only those for which this twig gives true, e.g. "
                                                           "'_.state == \"serving\"'"),
                       "sort_by": grovy.fn(input=RECORD, doc="order by this twig's value, e.g. '-_.created'")}},
-                  read=True, depends=["http.server"], returns={"type": "array", "items": RECORD},
+                  read=True, depends=["http.server"], search=SEARCH, returns={"type": "array", "items": RECORD},
                   columns=["server", "state", "url", "served", "root"],
                   doc="Your HTTP servers (all of them, for you), oldest first.")
     def list_(call):

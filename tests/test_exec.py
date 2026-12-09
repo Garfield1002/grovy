@@ -189,6 +189,18 @@ class TestRun(ExecCase):
         self.assertEqual(rec["program"], p)
 
 
+class TestInSearch(ExecCase):
+    def test_programs_are_found_by_search_and_only_by_their_owner(self):
+        j, _, _ = self.run_it(["echo", "zebrafish"])
+        got = self.call("search.find", {"query": "zebrafish", "kinds": ["program"]})
+        hit = next(h for h in got["hits"] if h["kind"] == "program")
+        self.assertEqual(hit["data"]["job"], j["job"])
+        self.assertEqual(hit["actions"][0], {"label": "details", "cmd": "exec.get", "args": {"job": j["job"]}})
+        other = self.call("search.find", {"query": "zebrafish", "kinds": ["program"]},
+                          registry.Caller("session", "a"))
+        self.assertFalse([h for h in other["hits"] if h["kind"] == "program"])
+
+
 class TestStopping(ExecCase):
     def test_time_limit(self):
         j = self.start(["sleep", "30"], time_limit=0.3)
