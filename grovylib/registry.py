@@ -373,6 +373,12 @@ class Registry:
             if a is None:
                 raise CmdError("denied", f"{name}: needs your OK on the phone, but too many of this caller's calls "
                                          "are already waiting for it")
+            told = getattr(caller, "on_ask", None)   # a socket client that reads interim lines (progress: true)
+            if told is not None:
+                try:
+                    told({"id": a["id"], "command": name, "why": str(why)[:500], "note": note})
+                except Exception:
+                    pass
             answer = store.ask_wait(a)
             if answer != "allow":
                 raise CmdError("denied", {"deny": f"{name}: you said no on the phone",
