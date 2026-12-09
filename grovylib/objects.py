@@ -624,6 +624,8 @@ class Objects:
         o.n, o.changes = self._next(), o.changes + 1
         if isinstance(o, Stream):
             self.invalidate("stream:" + o.id)
+        elif isinstance(o, Promise):
+            self.invalidate("promise:" + o.id)
         self.cond.notify_all()
 
     def _drop_derived(self, d):
@@ -714,6 +716,7 @@ class Objects:
             self.invalidate("stream:" + o.id, "streams")
         elif isinstance(o, Promise):
             self.dirty_files.add("promises")
+            self.invalidate("promise:" + o.id)
         elif isinstance(o, Cell) and o.persistent:
             self.dirty_files.add("cells")
         self.cond.notify_all()
@@ -912,6 +915,21 @@ class Objects:
             snap = p.snapshot()
         self._flush()
         return snap
+
+    def promise_get(self, pid, wait=0.0):
+        """A promise's state ({state, value | error}, as its watch gives it): after its origin is checked, and, with
+        `wait` (seconds), once it has settled or the wait is over (then still pending: never a guess)."""
+        p = self.access(pid, (Promise,))
+        end = time.monotonic() + max(0.0, float(wait or 0))
+        with self.cond:
+            while p.state == "pending" and p.gone is None:
+                left = end - time.monotonic()
+                if left <= 0:
+                    break
+                self.cond.wait(left)
+            if p.gone is not None:
+                raise p.gone
+            return p.snapshot()
 
     # ------------------------------------------------------------ streams
     def _seg_path(self, sid, i):

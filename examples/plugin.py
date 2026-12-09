@@ -54,9 +54,25 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              what the user just asked your command to do, never later or for another caller.
     grovy.invalidate(key, ...)   what `key` names changed: watches over read commands depending on it are recomputed
                              (watchers hear only if the result really changed).
-    grovy.cell(value)        a value others can watch (`grovy watch`): .handle to hand out, .set(value), .remove().
-    grovy.stream(name=None, type=None, path=None)   bytes others can read: open (.write, .close) or, with path, a file
-                             as it is now (its original bytes or nothing; never copied). .handle, .url (a download).
+    grovy.fn(input=SCHEMA, doc="")   the schema of a twig function argument (where, sort_by): the caller gives
+                             source or a core, checked against `input` before your command runs.
+    grovy.where(call, items, label=None)   items through the call's own `where` / `sort_by` arguments, as grovy's
+                             list commands do: run on the caller's twig budget, never a guess (a condition that isn't
+                             true or false is invalid for the whole call). plugins/files.py uses both.
+    grovy.cell(value, caller=None)   a value others can watch (`grovy watch`): .handle to hand out, .set(value), .remove().
+    grovy.stream(name=None, type=None, path=None, caller=None)   bytes others can read: open (.write, .close) or, with
+                             path, a file as it is now (its original bytes or nothing; never copied). .handle, .url.
+    grovy.promise(caller=None)   one value, later: .handle to hand out ({"$promise": id}), .resolve(value) or
+                             .reject(code, message), once. Holders read it with `grovy promise get ID --wait S`. Pending
+                             when grovyd restarts: rejected ("interrupted"), never resolved later.
+                             caller= (all three): a call you were given (or its .caller): the object is that caller's
+                             (revoked when their grant for that call is), not your plugin's.
+    grovy.principal(caller)  a stable id for who a caller is ("user", "local", "session:<stable id>", ...; a rule's is
+                             its creator's), to remember who owns what across restarts and renames; None: can't tell.
+    grovy.jobs(noun, run)    work that outlives its call, as grovy's transfer plugin does it (grovylib/jobs.py): a
+                             record kept in data_dir(), a watchable state, a log stream, a result promise, a cancel
+                             Callable; owner-only; `interrupted` (never re-run) if grovyd restarts. run(ctx) gets
+                             ctx.args, ctx.progress(**f), ctx.log(record), ctx.check() (cancel), ctx.partial(path).
     (Defined commands and types live while the plugin is loaded: a plugin that fails to load leaves none behind.)
     grovy.sessions(), grovy.session(name)   the session list / one session's detail (copies)
     grovy.send(session, text)               send a message, with the phone's rules (never forced)

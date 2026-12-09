@@ -198,7 +198,7 @@ def route(store, name, args, machine=None):
     claims, resources, used = set(), [], []
 
     def fn(ref, v):
-        if ref == "grovy:stream":
+        if ref in ("grovy:stream", "grovy:promise"):   # a hub handle standing for a peer's: there
             px = ps.handles.get(v) if ps else None
             if px is None:
                 return v
