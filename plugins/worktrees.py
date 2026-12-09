@@ -190,9 +190,10 @@ def _make_parents(real_dest, rel):
     return True
 
 
-def copy_included(repo, dest, seconds=CREATE_SECONDS):
+def copy_included(repo, dest, seconds=CREATE_SECONDS, protected=None):
     """Copy those files into the new worktree (never over a file that is there, never through a link, for at most
-    `seconds`; one file already being copied isn't cut short). Returns (copied, [problems])."""
+    `seconds`; one file already being copied isn't cut short). Returns (copied, [problems]). protected: grovy.protected
+    when the caller isn't the user: a file in grovy's own folders (GROVY_HOME kept in the repository) is skipped."""
     copied, problems = 0, []
     real_repo, real_dest = os.path.realpath(repo), os.path.realpath(dest)
     deadline = time.monotonic() + seconds
@@ -206,6 +207,9 @@ def copy_included(repo, dest, seconds=CREATE_SECONDS):
                 problems.append(f"{rel}: it is in a folder that is a link, skipped")
                 continue
             if os.path.lexists(dst):
+                continue
+            if protected is not None and protected(os.path.realpath(src)):
+                problems.append(f"{rel}: in grovy's own folders (only you can copy it), skipped")
                 continue
             if os.path.islink(src):
                 if not inside(os.path.realpath(src), real_repo):
@@ -437,7 +441,8 @@ def setup(grovy):
                     copied, problems = 0, [f"making the worktree took {int(time.monotonic() - started)}s: "
                                            ".worktreeinclude's files were not copied"]
                 else:
-                    copied, problems = copy_included(repo, dest, left)
+                    copied, problems = copy_included(repo, dest, left,
+                                                       None if getattr(WHO, "user", True) else grovy.protected)
             except Fail as e:   # the worktree is made; only the extras failed
                 copied, problems = 0, [str(e)]
         return {"path": dest, "branch": name, "created_branch": name not in heads, "copied": copied, "problems": problems}

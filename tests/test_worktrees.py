@@ -227,6 +227,26 @@ class TestCreate(WorktreesCase):
         self.assertEqual(mod.copy_included(self.repo, wt)[0], 0)
         self.assertEqual(self.read(keep), "MINE")
 
+    def test_worktreeinclude_skips_grovys_own_files_for_others(self):
+        """Review of protect.py: with GROVY_HOME in the repository, a session's worktree.new could list grovy/peers.json
+        in .worktreeinclude and get the peers' tokens copied where it reads them. Skipped (grovy.protected) unless
+        the user makes the worktree."""
+        self.write(".gitignore", "grovy/\n", root=self.repo)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "ignore")
+        self.write(".worktreeinclude", "grovy/\n")
+        self.write("grovy/peers.json", "SECRET")
+        mod = sys.modules["grovy_plugin_worktrees"]
+        cfg = os.path.join(os.path.realpath(self.repo), "grovy")
+        from grovylib import core, protect
+        with mock.patch.object(core, "config_dir", lambda: cfg):   # (GROVY_HOME there)
+            dest = tempfile.mkdtemp(dir=TMP)
+            copied, problems = mod.copy_included(self.repo, dest, protected=protect.protected)
+            self.assertEqual(copied, 0)
+            self.assertFalse(os.path.exists(os.path.join(dest, "grovy", "peers.json")))
+            self.assertTrue(any("grovy's own" in p for p in problems), problems)
+            self.assertEqual(mod.copy_included(self.repo, tempfile.mkdtemp(dir=TMP))[0], 1)   # yours: copied
+
     def test_worktreeinclude_never_copies_through_a_link_in_the_worktree(self):
         """A branch can track `conf -> /elsewhere`; a copy into conf/ must not land there (or make folders there)."""
         self.write(".gitignore", ".env\n")

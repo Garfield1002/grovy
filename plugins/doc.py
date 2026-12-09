@@ -96,6 +96,22 @@ class Conflict(DocError):
     status = 409
 
 
+class Denied(DocError):
+    status = 403
+
+
+WHO = threading.local()   # .user: whether the route or command running on this thread is the user's (the phone)
+PROTECTED = [None]        # grovy.protected, set by setup()
+
+
+def guard(full):
+    """grovy's own settings or state (GROVY_HOME kept in a session's folder: peers.json's tokens, the login token) are
+    the user's alone: no one else reads or writes them through a session's folder. Denied."""
+    check = PROTECTED[0]
+    if check is not None and not getattr(WHO, "user", True) and check(full):
+        raise Denied("that file is in grovy's own folders: only you can read or change it")
+
+
 class Unknown(LookupError):
     """No hook has said where the session works yet."""
 
@@ -138,6 +154,7 @@ def resolve_in(base, rel):
     full = os.path.join(base_real, rel)
     if os.path.realpath(full) != full:
         raise NotFound("no such file here")
+    guard(full)
     return full
 
 
@@ -326,6 +343,7 @@ def atomic_write(cwd, rel, data, what="file"):
     parent = os.path.dirname(full)
     if os.path.realpath(parent) != parent:   # a symlinked folder would place the write outside the tree
         raise NotFound(f"can't write the {what} here")
+    guard(full)
     tmp = full + f".tmp.{secrets.token_hex(6)}"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -341,6 +359,7 @@ def atomic_write(cwd, rel, data, what="file"):
 
 
 def setup(grovy):
+    PROTECTED[0] = getattr(grovy, "protected", None)   # (a test's stand-in API may lack it)
 
     def working_dir(session):
         """The folder the session last reported working in, or raise. Mirrors extensions/git.js's gate."""
@@ -359,6 +378,8 @@ def setup(grovy):
     def answer(fn):
         def run(request):
             args = request.body if request.method == "POST" else request.query
+            # a route is the phone's (behind the login); a command says who calls
+            WHO.user = getattr(getattr(request, "caller", None), "is_user", True)
             if not isinstance(args, dict):
                 return 400, {"error": "expected a JSON object"}
             try:
@@ -379,6 +400,9 @@ def setup(grovy):
         base_real = os.path.realpath(cwd)
         found, scanned, cut = [], 0, False
         for root, dirs, files in os.walk(base_real, followlinks=False):
+            if not getattr(WHO, "user", True) and PROTECTED[0] and PROTECTED[0](root):   # grovy's own: not listed for others
+                dirs[:] = []
+                continue
             dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
             scanned += len(dirs)
             for f in files:
