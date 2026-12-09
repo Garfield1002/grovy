@@ -4,8 +4,11 @@ Phase 1's slice (docs/commands.md, "Migration"): sessions and pages. Each comman
 older HTTP route and socket message call, so the two paths can't drift apart while both exist. Phase 2 adds the
 asks (`ask.list`, `ask.answer`): user_only, so only you answer them.
 """
+import collections
 import difflib
 import os
+import threading
+import time
 
 from . import core, fns, manage, objects, registry, states
 from .registry import CmdError, unwrap
@@ -370,6 +373,31 @@ def notification_list(call):
     return got
 
 
+NOTE_RATE = (10, 60.0)   # notification.new: at most 10 a minute for each caller other than you (a rule: its creator)
+_notes, _notes_lock = {}, threading.Lock()
+
+
+def notification_new(call):
+    """A notification of the caller's own: the phone, push and the notifier get it like grovy's, as a record."""
+    a, c = call.args, call.caller
+    while c.rule is not None and c.creator is not None:   # a rule speaks for its creator
+        c = c.creator
+    if not c.is_user:
+        key, now = (c.principal, c.session), time.monotonic()
+        with _notes_lock:
+            q = _notes.setdefault(key, collections.deque())
+            while q and now - q[0] > NOTE_RATE[1]:
+                q.popleft()
+            if len(q) >= NOTE_RATE[0]:
+                raise CmdError("unavailable", f"notification.new: at most {NOTE_RATE[0]} a minute for "
+                                              f"{c.describe()}: try again later")
+            q.append(now)
+    session = c.session if c.principal == "session" else None
+    text = a["text"] if c.is_user or session else f"{call.caller.describe()}: {a['text']}"   # never passed off as grovy's own
+    n = call.store._notify(session, a["kind"], text)
+    return {"n": n, "session": session, "kind": a["kind"], "text": text[:300]}
+
+
 def command_list(call):
     out = []
     for name in call.store.registry.names():
@@ -505,6 +533,14 @@ def build(reg):
                read=True, depends=["notification"], columns=["n", "session", "kind", "text"],
                doc="Notifications (needs you, finished, failed) as numbered records: read from `from`, then from "
                    "`next`; watch it to hear of more. Another session's come without their text.")
+    reg.define("notification.new", notification_new, {"type": "object", "required": ["text"], "properties": {
+                   "text": {"type": "string", "maxLength": 300, "description": "what to say"},
+                   "kind": {"enum": ["done", "error"], "default": "done",
+                            "description": "done (it finished, or just news) or error (something failed)"}}},
+               positional=["text"], columns=["n", "kind", "text"],
+               doc="Send a notification (to the phone, push, the notifier, and notification.list), e.g. a rule's "
+                   "action. A session's is shown as its own; anyone else's says who sent it. At most "
+                   f"{NOTE_RATE[0]} a minute for a caller other than you.")
     reg.define("ask.list", ask_list, read=True, user_only=True, depends=["ask"],
                columns=["id", "who", "command", "why"],
                doc="Calls waiting for your OK (a grant said ask): who asks, the command and its arguments.")
@@ -524,6 +560,8 @@ def build(reg):
                caller_independent=True, depends=["plugin", "command"],
                doc="The daemon plugins: loaded ones with their commands and any warnings (a verb outside grovy's "
                    "list), and the ones that failed to load, with why.")
+    from . import machinecmds   # (machine.*: grovylib/machinecmds.py)
+    machinecmds.define(reg)
     from . import rules   # (rule.*: grovylib/rules.py)
     rules.define(reg)
     from . import widgets   # (widget.*: grovylib/widgets.py)
