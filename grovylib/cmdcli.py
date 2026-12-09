@@ -14,7 +14,7 @@ import json
 import os
 import sys
 
-from . import tui
+from . import cmdclient, tui
 from .cmdclient import CommandError, call, check_timeout, request
 
 
@@ -194,8 +194,9 @@ def run(name, words, desc=None, machine=None):
     as_json = "--json" in words
     try:
         desc = desc or describe(name, machine)
+        words, wait = cmdclient.wait_flag(desc, words)   # --wait: the promise its result hands out (a job's)
         args, opts = parse_args(desc, words)
-        res = call(name, args, timeout=opts["timeout"], machine=machine)
+        res = call(name, args, timeout=opts["timeout"], machine=machine, wait=wait)
     except CommandError as e:
         return _fail(e, as_json)
     if as_json:
