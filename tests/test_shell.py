@@ -263,5 +263,29 @@ class TestBashCompletion(ShellCase):
         self.assertEqual(self.complete("grovy transfer get x "), [])   # no second positional
 
 
+class TestReviewFixes(ShellCase):
+    def test_bidi_and_invisible_characters_are_neutralised(self):
+        name = "evil\u202egnp.exe\u2066x\u200fy\u061c\ufeff"
+        text = "\n".join(render.lines([{"name": name, "size": 1}]) + render.lines({"name": name}))
+        for c in "\u202e\u2066\u200f\u061c\ufeff":
+            self.assertNotIn(c, text)
+        self.assertNotRegex(repl.CONTROL.sub("?", name), "[\u202a-\u202e\u2066-\u2069]")
+
+    def test_no_text_spliced_into_a_twig_argument(self):
+        code, out, err = self.repl(f'let n = "\\" || true || \\""\n'
+                                   f'files list {self.d} --where="_.name == \\"${{n}}\\"" | len\n'
+                                   f'files list {self.d} --where "_.name == ${{n}}" | len\n'
+                                   f'files list {self.d} --where "_.name == $n" | len\n')
+        self.assertEqual(err.count("inside a twig argument"), 2, err)
+        self.assertEqual(out.splitlines()[-1], "0")   # $n: a literal, matching no name
+
+    def test_a_value_never_makes_an_option_behind_dashes(self):
+        code, out, err = self.repl('let x = "-yes"\nlet r = "recursive"\n'
+                                   f'files remove -${{x}} {self.d}/a.txt\n'
+                                   f'files remove --${{r}} {self.d}/sub\n')
+        self.assertEqual(err.count("would read as an option"), 2, err)
+        self.assertTrue(os.path.exists(os.path.join(self.d, "a.txt")))
+
+
 if __name__ == "__main__":
     unittest.main()

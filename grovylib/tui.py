@@ -38,12 +38,15 @@ def visible_len(s):
     return len(_ANSI.sub("", s))
 
 
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+# control characters, lone surrogates, and the invisible and bidi ones index.html marks (INVIS): a name with U+202E
+# must not visually reorder a table row
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\xad؜᠎​-‏‪-‮⁠-⁩﻿]")
 
 
 def safe(text):
     """One line of text that can't move the cursor or restyle the terminal: control characters (escape sequences
-    included) become "?". Every table cell goes through it, whatever terminal.clean already did."""
+    included) become "?", and so do the invisible and bidi characters (U+202E…) that could reorder what a line shows.
+    Every table cell goes through it, whatever terminal.clean already did."""
     return _CONTROL.sub("?", str(text))
 
 
