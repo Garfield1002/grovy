@@ -105,6 +105,9 @@ class TestPlugins(StoreCase):
         call = lambda args: self.store.registry.call(self.store, "worktime.total.get", args, registry.Caller.user())  # noqa: E731
         self.assertEqual(list(call({})), ["a"])               # and as a command
         self.assertEqual(list(call({"session": "a"})), ["a"])
+        found = self.store.registry.call(self.store, "search.find", {"query": "a", "kinds": ["worktime"]},
+                                         registry.Caller.user())   # its search provider
+        self.assertEqual([h["data"]["session"] for h in found["hits"]], ["a"])
         self.assertEqual(host.warnings, {})
 
     def test_review_findings(self):

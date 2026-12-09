@@ -197,7 +197,17 @@ twig› files list --where 'glob(_.name, "*.py") && _.size > bytes("1M")'
 twig› files list --where '_.mtime > now - 3600'     # changed in the last hour (now: seconds, this computer's clock)
 twig› files get ${dir}/notes.md                     # a value inside a word
 twig› help files.list                               # any command's arguments; help twig: the language
+twig› ? zebra                                       # search everything (search zebra does the same)
 ```
+
+### Search
+
+One search looks everywhere at once: sessions, what you and Claude said recently, commands, files by name (below
+where you are; your home folder from the phone), processes, copies, web servers, pages, your other machines, and
+whatever your plugins and extensions add. On the phone: ⋯ → **Search everything** (or Ctrl+/); tap a hit to open it.
+In a terminal: `grovy search zebra crossing`, or `? zebra` in `grovy twig`. Add `--kind file` (or session, message,
+command, process, page, ...) for one kind. If something couldn't be searched (it failed, took too long, or isn't
+allowed), it says so under the hits. Sessions only find what their grants let them open.
 
 Files can be made, renamed and removed too. Nothing is ever overwritten unless you say so (`--no-if-absent`),
 `files remove` asks first, and a link is renamed or removed itself, never what it points to:

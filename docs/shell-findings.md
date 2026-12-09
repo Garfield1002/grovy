@@ -808,3 +808,40 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
     `peercmds._send`, encode the body first and, past `peers.BODY_MAX` (= `grovyd.MAX_BODY`, 256 KB), raise
     `CmdError("invalid", f"{p.name}: the call is {n} bytes, more than a machine takes ({BODY_MAX}): send less at
     once")` before connecting: nothing ran.
+
+## Search: `search.find` (branch `search`)
+
+What a multimodal search over every provider exposed in grovy's primitives (DESIGN.md, "Search").
+
+### Fixed in grovy
+1. **No deadline reached a command.** `registry.call` carries no deadline: a plugin's `call.deadline` was always
+   now + 30 s, so `files.find` under a 5 s search budget walked for 25 s. Added `Caller.deadline` (None by default):
+   `plugins.PluginCall` brings its deadline forward to it. Generic: any caller with less time can say so.
+2. **A Callable had no place to say where it runs.** A hit from another machine needs one; `run` in the REPL refused
+   anything but `{cmd, args}`. Callables may now carry `label` (for people) and `machine` in the REPL's `run`;
+   search's hits from peers set `machine`. Rule actions and `grovy.key`/menu bindings don't read `machine` yet (open).
+3. **"Changes nothing" and "watchable" are one flag (`read`).** `files.find` changes nothing but isn't `read` (a
+   snapshot: nothing invalidates it). A provider is therefore defined as one that *looks* (not destructive, no
+   handles), not as a read command. Open: a `pure` flag separate from `read` would say it directly (MCP's
+   readOnlyHint is false for files.find today).
+
+### Worked around (cost named)
+4. **Plugin slots cap fan-out.** A caller other than you has 3 plugin slots (`plugins.OTHER_PER_CALLER`); a search
+   that called every plugin provider at once got `unavailable` for the rest. It runs them 2 at a time for such
+   callers (the third slot stays for what else the session does); a slow one delays the others within their budget.
+5. **No cancellation of a call in flight.** A provider past its budget is reported `timeout`, but its thread (and its
+   plugin slot) runs on until it returns (up to 30 s). The page debounces typing (250 ms) and drops stale answers,
+   but each keystroke-search that gets through still costs the server its full fan-out. A cancel token on `Call`
+   (checked by `files.find`'s walk, `fns` budgets) would end them.
+6. **Watch dependencies are fixed when the watch starts** (`objects._deps` runs once per derived watch). A watch over
+   search.find is recomputed when a provider comes or goes (`command`), but a newly loaded provider's own keys only
+   join a new watch.
+7. **An ask can't be waited for in a fan-out.** Providers are called with `ask=False`: one the grants ask about is
+   `denied` in `providers`; a hit whose open action would ask is hidden (its snippet would already show it).
+
+### Open (decisions)
+8. **Messages beyond memory.** `session.history.find` reads the in-memory history (600 events a session); older
+   prompts and replies need `session.history.get --q`, which scans the whole event log (up to 50 MB) per session.
+   An index (or a log per session) would let search reach them cheaply.
+9. **Ranking across providers** is a shared 0..1 scale (`Query.match`, or a provider's own score): a provider that
+   scores generously outranks others. Weighting per kind is a policy decision for the user.

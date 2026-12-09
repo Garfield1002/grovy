@@ -611,6 +611,23 @@ def lstat_at_path(p):
         return None
 
 
+def search_hits(result, q):
+    """search.find's transfers (docs/DESIGN.md, "Search"): every word in its id, paths or state."""
+    out = []
+    for t in result:
+        score = q.match(t["transfer"], t.get("from"), t.get("to"), t.get("state"), "transfer copy")
+        if score:
+            out.append({"kind": "transfer", "title": f"{t.get('from')} → {t.get('to')}", "score": score,
+                        "id": "transfer:" + t["transfer"], "snippet": f"{t['transfer']} · {t.get('state')}",
+                        "data": {"transfer": t["transfer"], "state": t.get("state")},
+                        "actions": [{"label": "details", "cmd": "transfer.get", "args": {"transfer": t["transfer"]}},
+                                    {"label": "cancel", "cmd": "transfer.cancel", "args": {"transfer": t["transfer"]}}]})
+    return out
+
+
+SEARCH = {"kinds": ["transfer"], "args": lambda q: {}, "hits": search_hits, "budget": 3}
+
+
 def setup(grovy):
     def run(ctx):   # grovy's own folders are never walked into for anyone but you (a bind mount of one in the tree)
         return Copy(ctx, frozenset() if ctx.owner == "user" else frozenset(grovy.own_folders())).run()
@@ -687,7 +704,7 @@ def setup(grovy):
                       "where": grovy.fn(input=RECORD, doc="only those for which this twig gives true, e.g. "
                                                           "'_.state == \"running\"'"),
                       "sort_by": grovy.fn(input=RECORD, doc="order by this twig's value, e.g. '-_.created'")}},
-                  read=True, depends=["transfer"], returns={"type": "array", "items": RECORD},
+                  read=True, depends=["transfer"], search=SEARCH, returns={"type": "array", "items": RECORD},
                   columns=["transfer", "state", "bytes", "from", "to"],
                   doc="Your transfers (all of them, for you), oldest first.")
     def list_(call):

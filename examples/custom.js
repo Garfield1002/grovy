@@ -93,6 +93,12 @@
      grovy.disable(name)                turn off a built-in extension, e.g. grovy.disable("context-bar") (or switch
                                         it off in ⚙ → Extensions, which needs no code)
      grovy.extensions                   the named extensions, whether each is on, and their about lines
+     grovy.search(query, {kinds, limit, after})   search everything (grovyd's search.find, as you, plus every page
+                                        searcher): {hits: [{kind, title, snippet, score, data, actions}], next,
+                                        providers: [{source, state, error}], kinds}. ⋯ → Search everything uses it
+     grovy.searcher(name, fn, {kinds})  add a page-side search provider: fn(query, {kinds}) returns (or resolves to)
+                                        [{kind, title, snippet, score 0..1, data, run() or actions: [{cmd, args}]}]
+                                        within 2 s; a hit's run() is what tapping it does. First page only
      grovy.newSessionStep(fn)           ＋ → New session, after a folder is picked: fn(folder, {machine, done, back})
                                         returns the nodes of a step to show instead (or nothing to carry on); done(path)
                                         carries on with that folder, back() returns to New session. May be async.

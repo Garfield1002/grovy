@@ -84,6 +84,9 @@ class Caller:
         # A rule's actions (grovylib/rules.py) run as principal "rule:ID" (`rule` = ID) on its `creator`'s current
         # authority, never more; `cause` is the causation chain they carry (loop bounds).
         self.rule, self.creator, self.cause = rule, creator, cause
+        # time.monotonic() by which the caller needs its answer, if it is sooner than the usual (a search provider's
+        # budget): a plugin's call.deadline comes forward to it, so a walk (files.find) ends its page in time
+        self.deadline = None
 
     @classmethod
     def for_rule(cls, rid, creator, cause=None):
@@ -133,8 +136,10 @@ class Call:
 class Command:
     def __init__(self, name, fn, args=None, doc="", returns=None, read=False, destructive=False, user_only=False,
                  columns=None, positional=None, files=None, owner="grovy", handles=False, depends=None, caller_independent=False,
-                 volatile=None, every=0, user_only_args=None, other_session=None):
+                 volatile=None, every=0, user_only_args=None, other_session=None, search=None):
         self.name, self.fn, self.doc, self.owner = name, fn, doc, owner
+        # a search provider (grovylib/search.py): search.find calls it as its own caller; None if it isn't one
+        self.search = search_spec(name, search, not destructive and not handles)
         # what it names of another session asks you first by default (grants.OTHER_SESSION_ASKS): "ask" (anyone outside
         # that session, like typing into it) or "ask_sessions" (only another session, like stopping it); None: no ask
         if other_session not in (None, *grants.OTHER_SESSION_ASKS):
@@ -181,7 +186,44 @@ class Command:
             d["user_only_args"] = self.user_only_args
         if self.other_session:
             d["other_session"] = self.other_session
+        if self.search is not None:
+            d["search"] = {"kinds": list(self.search["kinds"]), "budget": self.search["budget"]}
         return d
+
+
+SEARCH_KEYS = {"kinds", "args", "hits", "budget"}
+SEARCH_BUDGET = 5.0      # seconds a search provider gets by default (search.find, grovylib/search.py)
+SEARCH_BUDGET_MAX = 20.0
+KIND_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+
+
+def search_spec(name, spec, looks):
+    """A command's `search` declaration (docs/DESIGN.md, "Search"), normalized: None (it isn't a search provider) or
+    {kinds, args, hits, budget}. True is the native form: the command takes {query, limit} and answers {hits, more}
+    (or a list of hits); its kind is its noun. A dict may give kinds (a list, or one string), args(q) -> the
+    command's arguments for the query q (None: nothing to ask it this time), hits(result, q) -> its hits (a list, or
+    {hits, more}), and budget (seconds it gets)."""
+    if spec is None or spec is False:
+        return None
+    if not looks:
+        raise ValueError(f"{name}: a search provider only looks (not destructive, no handles)")
+    if spec is True:
+        spec = {}
+    if not isinstance(spec, dict) or set(spec) - SEARCH_KEYS:
+        raise ValueError(f"{name}: search is True or a dict of {', '.join(sorted(SEARCH_KEYS))}")
+    kinds = spec.get("kinds", [name.split(".")[0]])
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    if not isinstance(kinds, (list, tuple)) or not kinds or not all(isinstance(k, str) and KIND_RE.fullmatch(k)
+                                                                    for k in kinds):
+        raise ValueError(f"{name}: search kinds are lowercase names, e.g. ['file']")
+    for k in ("args", "hits"):
+        if spec.get(k) is not None and not callable(spec[k]):
+            raise ValueError(f"{name}: search {k} is a function")
+    budget = spec.get("budget", SEARCH_BUDGET)
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 < budget <= SEARCH_BUDGET_MAX:
+        raise ValueError(f"{name}: search budget is seconds (more than 0, at most {SEARCH_BUDGET_MAX:g})")
+    return {"kinds": list(dict.fromkeys(kinds)), "args": spec.get("args"), "hits": spec.get("hits"),
+            "budget": float(budget)}
 
 
 class DomainType:
@@ -273,6 +315,8 @@ class Registry:
         for p in cmd.positional + cmd.files:
             if p not in props:
                 raise ValueError(f"{name}: {p!r} is not an argument")
+        if cmd.search is not None and cmd.search["args"] is None and "query" not in props:
+            raise ValueError(f"{name}: a search provider without args(q) takes a `query` argument")
         with self.lock:
             if name in self.commands:
                 raise ValueError(f"{name}: already defined")

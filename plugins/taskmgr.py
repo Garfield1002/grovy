@@ -374,6 +374,25 @@ def parse(value, call=None):
     return sess or None, int(pid), int(start) if start else None
 
 
+def search_hits(result, q):
+    """search.find's processes (docs/DESIGN.md, "Search"): every word in the name, the command line or the session."""
+    out = []
+    for p in result:
+        name = p["name"] if isinstance(p.get("name"), str) else "?"
+        argv = " ".join(p["argv"]) if isinstance(p.get("argv"), list) else ""
+        score = q.match(name, argv, p.get("session"), str(p.get("pid")))
+        if score:
+            out.append({"kind": "process", "title": f"{name} ({p['pid']})", "score": score, "id": "process:" + p["process"],
+                        "snippet": f"{p['session']} · " + (argv or (p["state"] if isinstance(p.get("state"), str) else "")),
+                        "data": {"process": p["process"], "session": p["session"], "pid": p["pid"]},
+                        "actions": [{"label": "details", "cmd": "taskmgr.process.get", "args": {"process": p["process"]}},
+                                    {"label": "stop", "cmd": "taskmgr.process.stop", "args": {"process": p["process"]}}]})
+    return out
+
+
+SEARCH = {"kinds": ["process"], "args": lambda q: {}, "hits": search_hits, "budget": 4}
+
+
 def setup(grovy):
     sampler = Sampler(grovy)
 
@@ -485,7 +504,7 @@ def setup(grovy):
         "session": {"$ref": "grovy:session", "description": "only this session's processes"},
         "where": grovy.fn(input=item, doc="only the processes for which this twig gives true, e.g. '_.cpu ?? 0 > 50'"),
         "sort_by": grovy.fn(input=item, doc="order by this twig's value, e.g. '-(_.rss ?? 0)'")}},
-        read=True, depends=["taskmgr"], returns={"type": "array", "items": PROCESS},
+        read=True, depends=["taskmgr"], search=SEARCH, returns={"type": "array", "items": PROCESS},
         columns=["process", "name", "state", "cpu", "rss"],
         doc="The processes running in grovy's sessions (each session pane's process tree): name, command line, "
             "state, cpu (whole percent of one core; it moves only by 5 or more), rss (bytes, whole MB; it moves only by "

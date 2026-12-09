@@ -211,6 +211,8 @@ def lines(v, desc=None, order=None, width=None):
         return [f"unknown: {tui.safe(u.get('reason') if isinstance(u, dict) else u)}"]
     if isinstance(v, list) and not v:
         return ["(none)"]
+    if isinstance(v, dict) and isinstance(v.get("hits"), list) and isinstance(v.get("providers"), list):
+        return search_lines(v, width)
     if isinstance(v, list) and all(isinstance(r, dict) and not is_handle(r) for r in v):
         keys = _ordered(v[0], order)
         if all(list(r) == list(v[0]) or set(r) == set(keys) for r in v):
@@ -233,6 +235,30 @@ def lines(v, desc=None, order=None, width=None):
     if isinstance(v, str):
         return [tui.safe(line) for line in v.split("\n")]
     return pretty(v).split("\n")
+
+
+def search_lines(v, width=None):
+    """A search's answer (search.find): its hits as a table (the machine only when they come from more than one),
+    then what wasn't searched and why (a provider that failed, was refused or ran out of time: never left unsaid),
+    and how to see more."""
+    hits = [h for h in v["hits"] if isinstance(h, dict)]
+    where = {h.get("location") for h in hits}
+    out = []
+    if hits:
+        rows = [[compact(h.get("kind"), 14), compact(h.get("title"), 50), compact(h.get("snippet"), 70)]
+                + ([compact(h.get("location"), 20)] if len(where) > 1 else []) for h in hits]
+        out, _ = tui.table(rows, header=["KIND", "TITLE", "SNIPPET"] + (["MACHINE"] if len(where) > 1 else []),
+                           cut_start=(), total=width)
+    else:
+        out = ["(no hits)"]
+    bad = [p for p in v["providers"] if isinstance(p, dict) and p.get("state") not in ("ok", "skipped")]
+    for p in bad:
+        at = f" @{p.get('machine')}" if p.get("machine") and len(where) > 1 else ""
+        out.append(tui.safe(f"not searched: {p.get('source')}{at}: {p.get('state')}"
+                            + (f" ({_one_line(p.get('error'), 120) or ''})" if p.get("error") else "")))
+    if v.get("next"):
+        out.append(tui.safe(f"more: --after {v['next']}"))
+    return out
 
 
 # ----------------------------------------------------------------------------------- field order from twig source

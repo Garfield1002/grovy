@@ -260,7 +260,9 @@ def machine_list(call):
 
 
 def define(reg):
+    from . import search
     reg.define("machine.list", machine_list, read=True, caller_independent=True, depends=["peers"],
+               search=search.MACHINES,
                returns={"type": "array", "items": LIST_ITEM}, columns=["name", "state", "last_seen", "error"],
                doc="This machine and the other machines it reaches (grovy peer ls): whether each answers (online; "
                    "connecting; stale: its lists fail; offline), when it last did, and its grovy version if known.")

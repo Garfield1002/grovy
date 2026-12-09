@@ -36,6 +36,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **Scriptable:** every action is a command, for you, your scripts and Claude alike: `grovy help`. [guide →](docs/guide.md#commands)
 - **A shell:** `grovy twig` runs commands, keeps their results and lets you filter, watch and act on them, here or on another machine, and copies files between machines. [guide →](docs/guide.md#the-shell)
 - **Files:** list, read, make, rename and remove files on any of your machines, never overwriting by surprise. [guide →](docs/guide.md#the-shell)
+- **Search:** one search over sessions, messages, commands, files, processes, pages and your other machines, and whatever plugins add: `grovy search WORDS`, or ⋯ → Search everything. [guide →](docs/guide.md#search)
 - **Rules:** run commands when something changes, e.g. when a session goes idle. [guide →](docs/guide.md#rules)
 - **Machines:** each computer's CPU, memory and disks, and which ones are online; a rule can warn you when a disk fills up. [guide →](docs/guide.md#machines)
 - **Copy files as jobs:** start a copy, close the terminal, follow or cancel it from anywhere. [guide →](docs/guide.md#copying-files)

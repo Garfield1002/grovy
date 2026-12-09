@@ -54,6 +54,15 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              other_session="ask" or "ask_sessions": by default, acting on another session's things
                              asks the user first (as typing into one, or as stopping one: then only a session acting
                              on another's asks), except on a session the caller started (needs an in_session type).
+                             search=: it is a search provider, so `grovy search` / search.find (and the page's
+                             Search) look in it too, as the caller, under the caller's grants (only a command that
+                             changes nothing can be one). search=True: it takes {query, limit} and returns {"hits":
+                             [...], "more": bool}, each hit {title, snippet, kind, score 0..1, data, actions: [{cmd,
+                             args, label}]} (actions[0] opens it: a hit whose actions[0] the caller may not run isn't
+                             shown). Or adapt a list command: search={"kinds": ["note"], "args": lambda q: {},
+                             "hits": lambda result, q: [...], "budget": 3}: q.text, q.words, q.want (how many),
+                             q.match(title, *more) (0 if a word is missing), q.snippet(text). Unloading the plugin
+                             removes it. See the worktime example below and docs/DESIGN.md ("Search").
     grovy.type(name, schema, resolve, complete)   a domain type PLUGIN:NAME for {"$ref": "PLUGIN:NAME"} arguments:
                              resolve(value, call) gives the canonical value or raises grovy.Error("not_found", ...);
                              complete(prefix, call) lists candidates for pickers and tab completion. in_session=True:
@@ -151,7 +160,12 @@ def setup(grovy):
 
     @grovy.define("total.get", args={"type": "object", "properties": {
                       "session": {"$ref": "grovy:session", "description": "only this session"}}},
-                  read=True, depends=["worktime"], doc="Seconds each session has spent working since grovy started.")
+                  read=True, depends=["worktime"], doc="Seconds each session has spent working since grovy started.",
+                  # in `grovy search NAME` too: a hit per session whose name matches, opening this command for it
+                  search={"kinds": ["worktime"], "args": lambda q: {}, "hits": lambda result, q: [
+                      {"title": f"{s}: {sec // 60} min working", "score": q.match(s), "data": {"session": s},
+                       "actions": [{"cmd": "worktime.total.get", "args": {"session": s}}]}
+                      for s, sec in result.items() if q.match(s)]})
     def total_get(call):
         t, s = totals(), call.args.get("session")
         return t if s is None else {s: t.get(s, 0)}
