@@ -258,6 +258,7 @@ class Stream(_Obj):
         self.io = threading.Lock()   # orders this stream's file work: appends, its meta file, its removal
         # whose share it counts against (STREAMS_PER_CALLER, DISK_PER_CALLER; None: yours)
         self.qkey = _quota_key(caller_from(origin_.get("caller") if isinstance(origin_, dict) else None))
+        self.lingering = False   # (Objects.linger) kept a while for a reader: out of its owner's share
 
     def snapshot(self):
         d = {"state": self.state, "size": self.size, "earliest": self.earliest, "name": self.name, "type": self.type}
@@ -269,7 +270,7 @@ class Stream(_Obj):
         return {"id": self.id, "origin": self.origin, "ttl": self.ttl, "expires": self.expires, "name": self.name,
                 "type": self.type, "state": self.state, "error": self.error, "earliest": self.earliest,
                 "path": self.path, "inside": self.inside, "created": self.created, "updated": self.updated,
-                "whash": self.whash, "size": self.size if self.path else None}
+                "whash": self.whash, "size": self.size if self.path else None, "lingering": self.lingering}
 
 
 def _resources_key(resources):
@@ -872,6 +873,12 @@ class Objects:
             if o is None or o.gone is not None or (o.expires is not None and o.expires <= until):
                 return
             o.ttl, o.expires = float(seconds), until
+            if isinstance(o, Stream) and o.qkey is not None:   # no longer its owner's: never in the way of new ones
+                if not o.path:
+                    self.quota.setdefault(o.qkey, [0, 0])[1] -= o.size - o.earliest
+                self._quota_count(o, -1)
+                self._quota_tidy(o.qkey)
+                o.qkey, o.lingering = None, True
             if isinstance(o, Promise):
                 self.dirty_files.add("promises")
             elif isinstance(o, Cell) and o.persistent:
@@ -1414,6 +1421,8 @@ class Objects:
                 s.expires, s.whash, s.state, s.error = m.get("expires"), m["whash"], m["state"], m.get("error")
                 s.earliest, s.path, s.inside = int(m.get("earliest") or 0), m.get("path"), bool(m.get("inside"))
                 s.created, s.updated = m.get("created") or t, m.get("updated") or t
+                if m.get("lingering") is True:
+                    s.qkey, s.lingering = None, True
             except (KeyError, TypeError, ValueError):
                 s = None
             mine = sorted(segs.get(sid, []))

@@ -1054,6 +1054,11 @@ stop. Joining the two views is deferred (below).
   are read only before that rest, in the CLI and the REPL.
 - **Interrupted-job cleanup ran in setup()** (10 s): 11 groups ignoring TERM failed exec's load. Now TERM at load,
   one shared grace and the KILL on a thread after setup.
+- **Round 3 (branch `fix3-exec`).** A narrowed session could start a child with a layer allowing exec.new (now
+  `by_session`-tagged layers never count as yours; a session's rules need grants.json); a restart rebuilt the
+  sessions.json entry without `aliases`, dropping grants.json sections under old names (now every other field is
+  kept); lingering evicted streams filled the 500-per-caller cap (now out of the owner's share); a dead start's
+  `starting` mark is cleared by reconcile; the leftover sweep re-checks a group before KILL.
 - **History eviction** happened before the cap refusal, and removed streams possibly being read: now after the
   checks, and evicted handles linger an hour (Api objects' `.linger(seconds)`) instead.
 - **taskmgr doesn't list exec's processes.** Needs an Api for processes grovy started (or a principal-owned process

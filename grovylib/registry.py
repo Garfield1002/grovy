@@ -529,17 +529,17 @@ class Registry:
     @staticmethod
     def _full_power(caller, name, named, own, names, args, resources, why):
         """grants.FULL_POWER for a session of this machine (or a rule it made: its creator, via_rule set) the grants
-        allow: refused when the user narrowed it, unless its own grants name the command; a rule asks, unless
-        grants.json names the command for it."""
+        allow: refused when it is narrowed, unless the grants the user gave it name the command (never a layer a
+        session wrote: grants.own_sets); a rule asks, unless grants.json names the command for it."""
         by = lambda: _started_by(resources)   # noqa: E731
         try:
-            mine = grants.own_sets(own, names) if caller.session else [{"allow": [], "ask": [], "deny": []}]
-            if mine and not grants.explicit(mine, name, named, caller, args, by):
+            narrowed, mine = grants.own_sets(own, names) if caller.session else (True, [])
+            if narrowed and not grants.explicit(mine, name, named, caller, args, by):
                 return "deny", (f"session {caller.session} has grants of its own, which don't name {name} in an allow "
                                 f"rule: {name} has your full power (a program can do anything you can), so a narrowed "
                                 f"session needs it allowed by name (\"allow\": [\"{name}\"])")
             rule = getattr(caller, "via_rule", None)
-            if rule is not None and not grants.explicit(mine + grants.file_sets(names), name, named, caller, args, by):
+            if rule is not None and not grants.explicit(grants.file_sets(names), name, named, caller, args, by):
                 return "ask", (f"rule {rule} was made by session {caller.session}, and {name} has your full power: "
                                f"a session's rule may only where grants.json allows {name} by name")
         except grants.GrantsError as e:
