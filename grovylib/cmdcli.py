@@ -107,6 +107,8 @@ def coerce(sch, raw, field, files=()):
             return int(text) if t == "integer" else float(text)
         except ValueError:
             raise CommandError("invalid", f"--{field}: a number, not {text!r}")
+    if t == "array" and _text_items(sch) and not text.lstrip().startswith("["):
+        return [coerce(sch["items"], raw, field, files)]   # a list of paths or names: one word is a list of one
     try:
         return json.loads(text)
     except ValueError:
@@ -115,12 +117,19 @@ def coerce(sch, raw, field, files=()):
         raise CommandError("invalid", f"--{field}: JSON ({t}), not {text[:60]!r}")
 
 
+def _text_items(sch):
+    """Whether a list's items are words (text, or a path or id): what a word on the command line can be."""
+    it = sch.get("items") if isinstance(sch, dict) else None
+    return isinstance(it, dict) and ("$ref" in it or it.get("type") == "string")
+
+
 def parse_args(desc, words):
     """(args dict, options) from the words after `grovy NOUN VERB`. Options: json, timeout."""
     props = (desc.get("args") or {}).get("properties") or {}
     positional = list(desc.get("positional") or [])
     files = list(desc.get("files") or [])
     args, opts, i = {}, {"json": False, "timeout": 30.0}, 0
+    rest = None   # a list positional taking the words left
     while i < len(words):
         w = words[i]
         if w == "--json":
@@ -157,13 +166,20 @@ def parse_args(desc, words):
                 args[field] = coerce(_prop(props, field), val, field, files)
                 if field in positional:
                     positional.remove(field)
+        elif rest is not None:   # the last positional is a list: it takes every word left (`archive new o.tgz a b`)
+            args[rest].append(coerce(_prop(props, rest)["items"], w, rest, files))
         else:
             while positional and positional[0] in args:
                 positional.pop(0)
             if not positional:
                 raise CommandError("invalid", f"unexpected {w!r}", {"name": desc["name"]})
             f = positional.pop(0)
-            args[f] = coerce(_prop(props, f), w, f, files)
+            sub = _prop(props, f)
+            if not positional and sub.get("type") == "array" and _text_items(sub) and not w.lstrip().startswith("["):
+                rest = f
+                args[f] = [coerce(sub["items"], w, f, files)]
+            else:
+                args[f] = coerce(sub, w, f, files)
         i += 1
     if desc.get("read"):   # a read command's folder not given is where you are (`files list`, as `ls`)
         for k in (desc.get("args") or {}).get("required") or []:

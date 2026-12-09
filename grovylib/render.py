@@ -213,7 +213,10 @@ def lines(v, desc=None, order=None, width=None):
         return ["(none)"]
     if isinstance(v, list) and all(isinstance(r, dict) and not is_handle(r) for r in v):
         keys = _ordered(v[0], order)
-        if all(list(r) == list(v[0]) or set(r) == set(keys) for r in v):
+        given = desc.get("columns") or []
+        # the same fields, or every record has the command's columns (a failed job's record has more fields)
+        if all(list(r) == list(v[0]) or set(r) == set(keys) for r in v) or (
+                given and all(all(c in r for c in given) for r in v)):
             cols = [c for c in (desc.get("columns") or []) if c in keys]
             cols = cols or [k for k in keys if all(_scalar(r[k]) for r in v)][:8] or keys[:8]
             if len(cols) < len(keys) and desc.get("columns") is None and len(keys) <= 8:

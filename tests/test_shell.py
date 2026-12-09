@@ -287,5 +287,25 @@ class TestReviewFixes(ShellCase):
         self.assertTrue(os.path.exists(os.path.join(self.d, "a.txt")))
 
 
+class TestReplWait(ShellCase):
+    def test_wait_follows_a_jobs_promise_as_the_cli_does(self):
+        """It said `unknown option --wait` in the REPL (branch archive): only the CLI knew it."""
+        code, out, err = self.repl(f"cd {self.d}\n"
+                                   "archive new a.tar a.txt sub --wait | _.state\n"
+                                   "archive list a.tar | _.items.map(_.name)\n"
+                                   "watch archive list a.tar --wait\n", as_json=True)
+        lines = [json.loads(x) for x in out.splitlines()]
+        self.assertEqual(lines[:2], ["done", ["a.txt", "sub"]], err)
+        self.assertIn("not in a watch", lines[2]["error"]["message"])
+
+    def test_records_with_the_columns_are_a_table_when_some_have_more_fields(self):
+        """`archive job list` (and transfer list) printed every record whole once one had failed: a failed job's
+        record has `failures`, so the fields differed and it wasn't a table."""
+        out = render.lines([{"job": "a", "state": "done"}, {"job": "b", "state": "failed", "failures": [1]}],
+                           {"columns": ["job", "state"]}, width=80)
+        self.assertEqual(out[0].split(), ["JOB", "STATE"])
+        self.assertEqual(out[2].split(), ["b", "failed"])
+
+
 if __name__ == "__main__":
     unittest.main()

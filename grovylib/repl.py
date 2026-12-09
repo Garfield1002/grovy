@@ -522,19 +522,20 @@ class Repl:
                                            "spliced into the source; write $x there (sent as a literal)")
         words = [self.expand(w) for w in words]
         try:
+            words, wait = cmdclient.wait_flag(desc, words)   # --wait, as the CLI: a job's promise, followed
             args, opts = cmdcli.parse_args(desc, words)
         except CommandError as e:
             raise ReplError(e.code, e.message)
-        opts["yes"] = yes
+        opts["yes"], opts["wait"] = yes, wait
         for k, v in list(args.items()):   # a twig argument using REPL names gets them as literals
             if isinstance(props.get(k), dict) and "fn" in props[k] and isinstance(v, str):
                 args[k] = self.literal_core(v)
         return name, args, opts, desc, machine
 
-    def call(self, name, args, machine, timeout=30.0):
+    def call(self, name, args, machine, timeout=30.0, wait=None):
         def asking(info):
             self.say(f"waiting on your phone: {name} needs your OK ({tui.safe(info.get('why') or '')})", "yellow")
-        return cmdclient.call(name, args, timeout=timeout, machine=machine, on_ask=asking)
+        return cmdclient.call(name, args, timeout=timeout, machine=machine, on_ask=asking, wait=wait)
 
     # ---- lines
     def value_of(self, text, machine):
@@ -553,7 +554,7 @@ class Repl:
                 shown = tui.safe(json.dumps(self._resolved(desc, args, machine), ensure_ascii=False))   # shown whole
                 if not self.confirm(f"{name} {shown}" + (f" @{machine}" if machine else "") + " (destructive)?"):
                     raise ReplError("denied", f"not confirmed: {name} didn't run")
-            value = self.call(name, args, machine, opts["timeout"])
+            value = self.call(name, args, machine, opts["timeout"], opts.get("wait"))
         else:
             if self._explicit is not None:   # (a default --machine applies to commands only)
                 raise ReplError("invalid", f"@{self._explicit} goes before a command (twig runs here)")
@@ -786,7 +787,9 @@ class Repl:
         got = self.parse_command(stages[0], machine) if stages[0] else None
         if got is None:
             raise ReplError("invalid", "watch COMMAND [| twig]: a read command (grovy help to list them)")
-        name, args, _, desc, machine = got
+        name, args, wopts, desc, machine = got
+        if wopts.get("wait") is not None:
+            raise ReplError("invalid", "--wait follows a job's promise once: not in a watch")
         if not desc.get("read"):
             raise ReplError("invalid", f"{name} isn't a read command: only those can be watched")
         mapped = None

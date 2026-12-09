@@ -258,6 +258,34 @@ Between two machines, use `copy` in `grovy twig`: `copy ~/report.pdf pc:~/report
 files through your terminal, so it stops if you close it or press Ctrl-C: the file being copied then isn't left half
 written, and the ones already copied stay. It copies files and folders (not links), at most 100 MB a file.
 
+### Archives
+
+Make, look into and extract archives (tar, tar.gz, tar.bz2, tar.xz, zip, or one file .gz/.bz2/.xz), as jobs like
+copies:
+
+```sh
+grovy archive new ~/backup.tar.gz ~/notes ~/data    # one or more files and folders
+grovy archive list ~/download.zip                    # what's inside, and anything it wouldn't extract
+grovy archive open ~/download.zip ~/unpacked         # --on_conflict skip / replace (default: fail, placing nothing)
+grovy archive job list                               # yours; grovy watch archive job get ID to follow one
+```
+
+Extracting is safe whatever the archive: nothing lands outside the folder, links that lead out and device files are
+left out (the log says which), and it stops at 8 GB or 200,000 entries (`--max_bytes`, `--max_entries`) or when the
+disk is nearly full. Everything is unpacked aside first and only put in place at the end: if it's cancelled, damaged
+or grovy restarts, nothing is left behind.
+
+### Programs and the environment
+
+```sh
+grovy env get                       # host, user, OS, shell, PATH, clock and time zone (--machine pc: that one's)
+grovy env program get python3       # which: what the name runs, and every match on PATH
+grovy env var list                  # grovy's environment variables
+```
+
+This is grovy's own environment, the one it runs programs with. Values that may be secrets (tokens, keys) show
+only on your phone; sessions and other machines see their names.
+
 ### Serving a folder
 
 `grovy http server new FOLDER` serves a folder's files over HTTP (to preview a site Claude built, say). It answers
