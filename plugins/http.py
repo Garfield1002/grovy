@@ -15,6 +15,10 @@ Commands:
     http.server.remove {server}  forget a stopped one
 
 How a request is served (everything else is refused, never guessed):
+- The URL is a capability: every path must start with /SECRET/ (32 random hex characters per server, in `url`;
+  constant-time compare), else 404 before the grants or the disk are looked at. A loopback port is open to every
+  account on the machine: the secret, not loopback, is what keeps others out. A Host header that isn't an IP
+  literal, localhost, or names another port is 400 (DNS rebinding).
 - GET and HEAD only (others: 405); one request per connection (HTTP/1.0 style, `Connection: close`); no Range
   (the whole file, `Accept-Ranges: none`); no request body is read.
 - The path is percent-decoded once to bytes; a backslash, a NUL or another control byte, a `.` or `..` part, or a
@@ -29,18 +33,22 @@ How a request is served (everything else is refused, never guessed):
   (HTML, every name escaped; no dotfiles, no links), else 404.
 - Content-Type from the name (mimetypes; else application/octet-stream), `X-Content-Type-Options: nosniff`,
   Content-Length from the open file (a file that grows meanwhile is sent as it was; one that shrinks ends short).
-- Limits: CONN_MAX connections at once (more: 503 at once), a request line of LINE_MAX bytes, the stdlib's 100
-  headers of 64 KB, HEAD_TIME s to send the request head, IO_TIME s for any one read or write after that.
+- Limits: OWNER_MAX servers per owner other than you, SERVERS_MAX for all of them (yours are never counted);
+  CONN_MAX connections at once (more: 503 at once), a request line of LINE_MAX bytes, the stdlib's 100
+  headers of 64 KB, HEAD_TIME s to send the request head, IO_TIME s for any one read or write after that
+  (files are sent CHUNK bytes at a time: a reader slower than CHUNK per IO_TIME is cut).
 - Authority is re-checked: before each request and every GRANT_EVERY s, the caller who started it must still be
   allowed http.server.new on the root (grovy.authorized); when that no longer holds, the server stops (failed:
   "no longer allowed"), as its handles stop working.
 A daemon restart ends every server (its record says interrupted; never restarted on its own).
 """
 import errno
+import hmac
 import html
 import ipaddress
 import mimetypes
 import os
+import secrets
 import socket
 import socketserver
 import stat
@@ -50,14 +58,16 @@ import urllib.parse
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-SERVERS_MAX = 16      # servers running at once on this machine (all owners together)
+SERVERS_MAX = 16      # servers running at once for owners other than you, all together (yours aren't counted)
+OWNER_MAX = 4         # servers one owner other than you may run at once
 CONN_MAX = 32         # connections one server handles at once (more: 503)
 LINE_MAX = 8192       # bytes of the request line (more: 414)
 HEAD_TIME = 10.0      # seconds a client has to send its request line and headers
 IO_TIME = 30.0        # seconds any one read or write may wait once the request is in
 TICK = 0.25           # seconds between two looks at stop / unload while no connection comes
 GRANT_EVERY = 2.0     # seconds between two re-checks of the caller's authority while no request comes
-CHUNK = 256 * 1024    # bytes read and sent at a time
+CHUNK = 16 * 1024     # bytes read and sent at a time (IO_TIME applies to each: a reader slower than CHUNK per IO_TIME
+                      # is cut)
 LIST_MAX = 5000       # entries a listing shows (more: it says how many are left out)
 PATH_SHOWN = 1000     # characters of a request's path in the log
 START_WAIT = 10.0     # seconds a server job waits for its bound socket (handed over by new())
@@ -91,7 +101,7 @@ SHOWN = {"queued": "starting", "done": "stopped", "cancelled": "stopped", "faile
          "interrupted": "interrupted"}
 
 _lock = threading.Lock()
-_slots = {"n": 0}       # servers bound now (reserved by new() before binding)
+_slots = {}             # owner other than you -> servers bound now (reserved by new() before binding)
 _handover = {}          # job id -> (Server, call): the bound socket new() hands to the job's thread
 _handover_cv = threading.Condition(_lock)
 
@@ -148,10 +158,11 @@ class Server(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = True   # (TIME_WAIT only: Linux never lets two listeners share a port this way)
     request_queue_size = 64
 
-    def __init__(self, address, family, rootfd, root, listing, forbidden):
+    def __init__(self, address, family, rootfd, root, listing, forbidden, secret, owner):
         self.address_family = family
         HTTPServer.__init__(self, address, Handler, bind_and_activate=False)
         self.rootfd, self.root, self.listing, self.forbidden = rootfd, root, listing, forbidden
+        self.secret, self.owner = secret.encode(), owner   # the capability: every URL starts /SECRET/
         self.ctx = None          # the job's ctx, once it runs
         self.allowed = lambda: True
         self.revoked = False     # a request found the caller's authority gone: the job stops
@@ -185,8 +196,8 @@ class Server(socketserver.ThreadingMixIn, HTTPServer):
             self.shutdown_request(request)
             self.note(None, client_address, "-", "-", 503, 0)
             return
-        self.show()
         try:
+            self.show()
             socketserver.ThreadingMixIn.process_request(self, request, client_address)
         except BaseException:
             self._leave(request)
@@ -249,12 +260,16 @@ class Server(socketserver.ThreadingMixIn, HTTPServer):
         self.show()
 
     def show(self):
+        """The counts into the record. Never raises: a failed save must not leak a connection slot."""
         ctx = self.ctx
         if ctx is not None:
             with self.mu:
                 f = {"served": self.served, "bytes": self.sent, "connections": len(self.conns),
                      "last_request": self.last_request, "last_error": self.last_error}
-            ctx.progress(**f)
+            try:
+                ctx.progress(**f)
+            except Exception:
+                pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -265,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         BaseHTTPRequestHandler.setup(self)
-        self.status, self.sent, self.error, self.started = None, 0, None, False
+        self.status, self.sent, self.error, self.started, self.shown = None, 0, None, False, None
         self.connection.settimeout(min(HEAD_TIME, IO_TIME))
         self.head_by = time.monotonic() + HEAD_TIME
         # a client trickling its head byte by byte: cut at HEAD_TIME whatever each read waits
@@ -288,7 +303,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.timer.cancel()
             if self.status is not None:
-                path = getattr(self, "path", "") or ""
+                path = getattr(self, "shown", None) or getattr(self, "path", "") or ""
                 self.server.note(self, self.client_address, getattr(self, "command", None) or "-",
                                  path[:PATH_SHOWN], self.status, self.sent, self.error)
         self.close_connection = True
@@ -344,11 +359,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self, body=True):
         srv = self.server
-        if not srv.allowed():
-            self.error = "no longer allowed"
-            return self.send_error(403, "no longer allowed")
         try:
-            parts, is_dir_url = self.parts()
+            rest = self.gate()   # (nothing below runs, nothing on disk is touched, without the capability)
+            if rest is None:
+                return
+            if not srv.allowed():
+                self.error = "no longer allowed"
+                return self.send_error(403, "no longer allowed")
+            parts, is_dir_url = self.parts(rest)
             self.serve(parts, is_dir_url, body)
         except Refused as e:
             self.send_error(e.status, e.why)
@@ -357,12 +375,49 @@ class Handler(BaseHTTPRequestHandler):
                 self.error = f"{self.path[:200]}: {e.strerror or e}"
                 self.send_error(500)
 
-    def parts(self):
-        """The request's path as name parts (bytes), or Refused. Whether it ended with / (a folder's URL)."""
+    def gate(self):
+        """The Host header and the capability. Returns the path after /SECRET (starting with /), or None when a
+        redirect was sent; raises Refused. A Host that isn't an IP literal, localhost or the bound address (a name
+        an attacker's DNS points here: rebinding) is refused; so is a path not starting with the server's secret."""
+        srv = self.server
+        host = self.headers.get("Host")
+        if host is not None:
+            h, port = host.strip(), None
+            if h.startswith("["):
+                name, _, tail = h[1:].partition("]")
+                if tail.startswith(":"):
+                    port = tail[1:]
+                elif tail:
+                    raise Refused(400, "unknown Host")
+            else:
+                name, sep, port = h.rpartition(":") if h.count(":") == 1 else (h, "", None)
+                if not sep:
+                    name, port = h, None
+            ok = name.lower() == "localhost"
+            try:
+                ipaddress.ip_address(name)
+                ok = True
+            except ValueError:
+                pass
+            if not ok or (port is not None and port != str(srv.server_port)):
+                raise Refused(400, "unknown Host (use the server's URL)")
         raw = self.path
         if not raw.startswith("/"):
             raise Refused(400, "the path must start with /")   # (absolute-form and * are not served)
         raw = raw.split("#", 1)[0].split("?", 1)[0]
+        seg, sep, rest = raw[1:].partition("/")
+        if not hmac.compare_digest(seg.encode("latin-1", "replace"), srv.secret):
+            self.shown = "(without the server's secret)"
+            raise Refused(404, "not found")
+        self.shown = "/" + rest
+        if not sep:
+            self.redirect("/" + seg + "/")
+            return None
+        return "/" + rest
+
+    def parts(self, raw):
+        """The path (after the secret) as name parts (bytes), or Refused. Whether it ended with / (a folder's
+        URL)."""
         if "\\" in raw:
             raise Refused(400, "a backslash isn't served")
         b = urllib.parse.unquote_to_bytes(raw)
@@ -390,7 +445,9 @@ class Handler(BaseHTTPRequestHandler):
             root = srv.rootfd
             if root is None:
                 raise Refused(503, "stopping")
-            fd = os.dup(root)   # (ours to close; the root's own stays open while this handler counts as a user)
+            # its own descriptor of the root (ours to close; never a dup: a dup shares the directory offset with every
+            # other request's, so two listings at once would each get part of the entries)
+            fd = os.open(".", DIR_FLAGS, dir_fd=root)
         try:
             for p in parts[:-1]:
                 try:
@@ -412,7 +469,8 @@ class Handler(BaseHTTPRequestHandler):
             if stat.S_ISDIR(st.st_mode):
                 self._check_dir(fd)
                 if not is_dir_url:   # (built from the parts: never "//host", which a browser takes for a host)
-                    return self.redirect("/" + "".join(urllib.parse.quote(p) + "/" for p in parts))
+                    return self.redirect("/" + srv.secret.decode() + "/" +
+                                         "".join(urllib.parse.quote(p) + "/" for p in parts))
                 return self.folder(fd, body)
             if not stat.S_ISREG(st.st_mode):
                 raise Refused(403, "only files and folders are served")
@@ -491,33 +549,34 @@ class Handler(BaseHTTPRequestHandler):
                 os.close(ifd)
         if not self.server.listing:
             raise Refused(404, "no index.html (and listing is off)")
-        entries = []
+        # names first (no stat): only what could be fetched (no dotfile, no control character or backslash, which a
+        # request refuses), sorted; then stat in that order only until LIST_MAX are shown
         with os.scandir(fd) as it:
-            for e in it:
-                if e.name.startswith("."):
-                    continue
-                try:
-                    s = os.stat(e.name, dir_fd=fd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISDIR(s.st_mode):
-                    if (s.st_dev, s.st_ino) in self.server.forbidden:
-                        continue
-                    entries.append((e.name, True))
-                elif stat.S_ISREG(s.st_mode):
-                    entries.append((e.name, False))
-        entries.sort()
-        more = max(0, len(entries) - LIST_MAX)
-        shown = self.path.split("?", 1)[0].split("#", 1)[0]
-        title = html.escape(urllib.parse.unquote(shown, errors="backslashreplace"))
+            names = sorted(e.name for e in it if not e.name.startswith(".") and "\\" not in e.name
+                           and not any(ord(c) < 0x20 or ord(c) == 0x7f for c in e.name))
+        entries, i = [], 0
+        while i < len(names) and len(entries) < LIST_MAX:
+            n = names[i]
+            i += 1
+            try:
+                s = os.stat(n, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(s.st_mode):
+                if (s.st_dev, s.st_ino) not in self.server.forbidden:
+                    entries.append((n, True))
+            elif stat.S_ISREG(s.st_mode):
+                entries.append((n, False))
+        more = len(names) - i
+        title = html.escape(urllib.parse.unquote(self.shown, errors="backslashreplace"))
         rows = []
-        for n, d in entries[:LIST_MAX]:
+        for n, d in entries:
             href = urllib.parse.quote(n.encode("utf-8", "surrogateescape")) + ("/" if d else "")
             text = html.escape(n.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")) + \
                 ("/" if d else "")
             rows.append(f'<li><a href="{html.escape(href)}">{text}</a></li>')
         if more:
-            rows.append(f"<li>({more} more not shown)</li>")
+            rows.append(f"<li>({more} more names not shown)</li>")
         page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
                 f"<title>{title}</title><h1>{title}</h1><ul>" + "".join(rows) + "</ul>").encode("utf-8")
         self.headers_for(200, "text/html; charset=utf-8", len(page))
@@ -534,10 +593,37 @@ def _family(bind):
     return socket.AF_INET6 if ip.version == 6 else socket.AF_INET
 
 
-def _url(bind, port):
+def _url(bind, port, secret):
     ip = ipaddress.ip_address(bind)
     host = ("127.0.0.1" if ip.version == 4 else "::1") if ip.is_unspecified else bind
-    return f"http://[{host}]:{port}/" if ":" in host else f"http://{host}:{port}/"
+    return (f"http://[{host}]:{port}/" if ":" in host else f"http://{host}:{port}/") + secret + "/"
+
+
+def _reserve(owner):
+    """A server slot for `owner` (yours aren't counted), or grovy.Error unavailable."""
+    if owner == "user":
+        return
+    with _lock:
+        if _slots.get(owner, 0) >= OWNER_MAX:
+            raise CapError(f"you have {OWNER_MAX} servers running already: stop one first")
+        if sum(_slots.values()) >= SERVERS_MAX:
+            raise CapError(f"{SERVERS_MAX} servers of sessions and scripts are running already: stop one first")
+        _slots[owner] = _slots.get(owner, 0) + 1
+
+
+def _release(owner):
+    if owner == "user":
+        return
+    with _lock:
+        n = _slots.get(owner, 0) - 1
+        if n > 0:
+            _slots[owner] = n
+        else:
+            _slots.pop(owner, None)
+
+
+class CapError(Exception):
+    pass
 
 
 def setup(grovy):
@@ -576,19 +662,17 @@ def setup(grovy):
         finally:
             srv.close()
             srv.show()
-            with _lock:
-                _slots["n"] -= 1
+            _release(srv.owner)
 
     def unclaimed(sid):
         """A socket no job took (it was stopped before it ran): closed, its slot given back."""
         with _lock:
             got = _handover.pop(sid, None)
-            if got is not None:
-                _slots["n"] -= 1
         if got is not None:
             got[0].close()
+            _release(got[0].owner)
 
-    jobs = grovy.jobs("server", run, running=SERVERS_MAX, prefix="http.server", cancel_verb="stop", present=present)
+    jobs = grovy.jobs("server", run, running=10 ** 6, prefix="http.server", cancel_verb="stop", present=present)
     JOB = {"$ref": "http:server"}
 
     grovy.type("server", {"type": "string", "maxLength": 32}, resolve=jobs.resolve, complete=jobs.complete,
@@ -638,12 +722,16 @@ def setup(grovy):
                 if p == "/":
                     break
                 p = os.path.dirname(p)
-            with _lock:
-                if _slots["n"] >= SERVERS_MAX:
-                    raise grovy.Error("unavailable", f"{SERVERS_MAX} servers are running already: stop one first")
-                _slots["n"] += 1
+            owner = grovy.principal(call)
+            if owner is None:
+                raise grovy.Error("unavailable", "who you are can't be told for sure now: try again in a moment")
             try:
-                srv = Server((bind, port), family, rootfd, root, a["listing"], forbidden)
+                _reserve(owner)
+            except CapError as e:
+                raise grovy.Error("unavailable", str(e))
+            try:
+                secret = secrets.token_hex(16)
+                srv = Server((bind, port), family, rootfd, root, a["listing"], forbidden, secret, owner)
                 try:
                     srv.server_bind()
                     srv.server_activate()
@@ -657,15 +745,14 @@ def setup(grovy):
                     raise grovy.Error("failed", f"can't listen on {bind} port {port}: {e.strerror}",
                                       dict(where, errno=errno.errorcode.get(e.errno, "")))
                 port = srv.server_address[1]
-                url = _url(bind, port)
+                url = _url(bind, port, secret)
                 got = jobs.new(call, {"root": root, "bind": bind, "port": port, "url": url, "listing": a["listing"]},
                                progress={"phase": "starting", "served": 0, "bytes": 0, "connections": 0,
                                          "last_request": None, "last_error": None})
             except BaseException:
                 if srv is not None:
                     srv.server_close()
-                with _lock:
-                    _slots["n"] -= 1
+                _release(owner)
                 raise
         except BaseException:
             if srv is None or srv.rootfd is not None:

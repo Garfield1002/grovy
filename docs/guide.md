@@ -225,16 +225,18 @@ grovy rule new --watch '{"cmd": "transfer.get", "args": {"transfer": "ID"}, "map
 with the address once it listens, and keeps serving after you close the terminal, until you stop it:
 
 ```sh
-grovy http server new ~/site                         # http://127.0.0.1:PORT/ (--port 8000, --listing true for folder lists)
+grovy http server new ~/site                         # http://127.0.0.1:PORT/SECRET/ (--port 8000, --listing true for folder lists)
 grovy http server list                               # yours: state, address, requests served
 grovy watch http server get ID                       # follow it: serving, requests, the last error
 grovy stream get REQUESTS --follow                   # one line per request (REQUESTS: the "requests" it gave)
 grovy http server stop ID
 ```
 
-It serves only what is inside the folder: never a symlink, never a name starting with `.` (`.git`, `.env`, `.ssh`),
-never grovy's own files, and only to this machine. Making it reachable from other devices (`--bind 0.0.0.0`) is
-yours alone: only the phone can ask for it. If grovy restarts, the server shows `interrupted` and isn't started again.
+Its address ends with a secret: whoever has the whole address can read what it serves, and nobody else (other
+people logged in to the same computer included). It serves only what is inside the folder: never a symlink, never
+a name starting with `.` (`.git`, `.env`, `.ssh`), never grovy's own files. It listens on this computer only;
+making it reachable from other devices (`--bind 0.0.0.0`, then visit it by IP address) is yours alone: only the
+phone can ask for it. Sessions may start one without asking you unless your grants say otherwise (see Grants). If grovy restarts, the server shows `interrupted` and isn't started again.
 
 An app that only speaks MCP can use the same commands as tools: `claude mcp add grovy -- grovy mcp` (off unless you
 add it; grovy's own sessions don't need it).

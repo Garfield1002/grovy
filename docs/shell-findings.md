@@ -303,6 +303,31 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
     with grovy on `localhost:7333`. Grovy's cookie is HttpOnly and its API refuses cross-origin calls, so this is any
     local dev server's exposure; a `CSP: sandbox` header would isolate served pages but break ordinary sites
     (storage, same-origin fetches). Not added; documented.
+13. **No declared "ask before" for a command that leaves authority running** (found in review). On a shared host a
+    session could serve `~` under the permissive defaults; the capability URL keeps other accounts out, but the
+    user never decided. `other_session` asks only across sessions; a plain default ask (a new mode for any caller
+    but you) would turn into a deny for `http.server.new`, because it makes handles whose origin is re-checked on
+    every use, and the server re-checks `grovy.authorized` while it runs: an OK covers one call, never a lifetime.
+    *Not done; documented* (DESIGN "HTTP servers": grant `deny`/`allow` patterns to require or scope it).
+    **Proposed:** consent that lasts as long as what it created: an OK on a handle-making call records a grant-like
+    "approved origin" (that caller, that command, those resources, until the job ends), which the origin re-checks
+    and `grovy.authorized` accept; then `other_session`'s sibling `ask="others"` could be declared by plugins.
+
+### From the adversarial review of phase 6 (fixed)
+
+14. **Loopback is not private on a shared host.** Any account could read a served folder. Every server now has a
+    capability prefix (`/SECRET/`, constant-time compare, 404 before anything else); `url` carries it.
+15. **DNS rebinding**: no Host check. A Host that isn't an IP literal, `localhost`, or the server's port is 400.
+16. **A dup'd root shared its directory offset**: concurrent listings each got part of the entries. Each request
+    opens its own descriptor of the root (`openat(root, ".")`).
+17. **Caps let two sessions take every slot, the user's too.** The user is exempt; others 4 each, 16 together.
+18. **One 256 KB `sendall` per IO_TIME** cut readers slower than ~8.7 KB/s; sent 16 KB at a time now.
+19. **A failing progress save leaked a connection slot** (`show()` ran outside the `try` that releases it); `show()`
+    never raises now.
+20. **Listings**: names with a control character or backslash (unfetchable) are skipped; only the names shown are
+    stat'ed. Hard links inside the root are served (documented).
+21. **Job cell publishes could land out of order** (a handler's progress view taken before `stopped`, set after it).
+    One publish at a time per Jobs (`publish_lock`, outside `self.lock`).
 
 ## Phase 5: taskmgr.process.*
 

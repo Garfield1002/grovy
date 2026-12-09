@@ -2080,7 +2080,8 @@ are the caller's (revoking the caller's grant for that command on those resource
   A frontend that disconnects (a CLI killed, a phone that closes the tab) leaves it running. At most `RUNNING` (2)
   of one kind run at once; the rest are `queued`. ctx: `args`, `id`, `progress(**fields)` (merged into the record;
   watchers hear at most every 0.25 s, the last change of a burst at the end of that interval even if nothing
-  follows, and the end at once; jobs.json is rewritten on every state change and at most
+  follows, and the end at once; one publish at a time per kind, taking the view and setting the cell in the same
+  order, so an older view never lands after a newer one; jobs.json is rewritten on every state change and at most
   every 2 s for progress), `log(record)` (at most 8 MB of records per job: past it they are dropped and `log_full` says so; the counts stay
   whole), `check()`/`cancelled()` (cancel asked, or the plugin unloaded), `partial_name(name)`/`partial(path)`/
   `settled(path)`, `Failed(message, data)`. Options: `running` (how many at once), `prefix` (the commands' and
@@ -2169,7 +2170,8 @@ noun `server`, prefix `http.server`, cancel verb `stop`, `present` mapping the j
 allows) binds the port **in the call** (so a port in use is `conflict` with `data {address, port}`, an address not
 of this machine `invalid`, another bind error `failed` with `data.errno`, a `bind` that isn't an IP literal
 `invalid`), then starts the job, hands it the bound socket, and answers `{server, url, address, port, state
-($watch), requests ($stream: the log), result ($promise), stop, watch}`. `http.server.get` (read, on
+($watch), requests ($stream: the log), result ($promise), stop, watch}`. `url` is a **capability**:
+`http://ADDRESS:PORT/SECRET/`, SECRET 32 random hex characters made per server. `http.server.get` (read, on
 `http.server:ID`), `.list` (`where`/`sort_by`, on `http.server`), `.stop` (waits until the port is closed, at most
 5 s), `.remove` (stopped ones). Domain type `http:server`, owner-only as every job.
 * **States** `starting` (queued, or running before it serves) → `serving` → `stopped` (stop; its promise resolves
@@ -2178,6 +2180,22 @@ of this machine `invalid`, another bind error `failed` with `data.errno`, a `bin
   real one), `url` (loopback for `0.0.0.0`/`::`), `listing`, `served`, `bytes`, `connections`, `last_request`,
   `last_error` (the last 5xx, why). The request log is one JSON line per answered request: `{time, method, path,
   status, bytes, remote}` (the job log's 8 MB cap applies; counts stay whole).
+* **The URL is the capability.** A loopback port is open to every account on the machine (a shared host has many;
+  the peers' design refused loopback ports for that reason, see "Other machines"), so loopback alone protects
+  nothing. Every request must start with `/SECRET/` (compared in constant time, `hmac.compare_digest`); anything
+  else is 404 before the grants or the file system are looked at (`/SECRET` alone redirects to `/SECRET/`).
+  Whoever has the URL can read what it serves: it is in the record (owner-only) and nowhere else; the request log
+  records paths after the secret, and requests without it as `(without the server's secret)`. A redirect or a
+  listing's links keep it (relative links, `Location` built with it).
+* **Host.** A `Host` header that isn't an IP literal, `localhost`, or carries another port is 400: a page on an
+  attacker's domain that rebinds its DNS to 127.0.0.1 is refused even before the secret (which it doesn't have
+  either). Serving on a LAN address means visiting it by IP, not by name.
+* **Who may start one.** Under the default grants (permissive) a session may serve any folder its grants allow,
+  `~` included, without asking you: the secret keeps other accounts out, not the session's own reach. A declared
+  "ask by default" doesn't fit yet: `other_session` asks only across sessions, and an ask can't cover a command that
+  makes handles (each handle's origin is re-checked later, where an ask is a deny), nor `grovy.authorized`'s
+  re-checks. To require your OK, grant it: `{"deny": ["http.server.new"]}` for sessions, or name folders
+  (`{"allow": ["http.server.new(~/sites/**)"], "deny": ["http.server.new"]}`). docs/shell-findings.md.
 * **Exposure is yours.** `bind` is a `user_only_args` argument (now passable to `grovy.define`): anyone but you
   (a session, your terminal, a rule, another machine's caller) gets 127.0.0.1 and can't name an address at all,
   not even a loopback one (the check is on presence, before defaults; docs/shell-findings.md). You can bind
@@ -2188,23 +2206,29 @@ of this machine `invalid`, another bind error `failed` with `data.errno`, a `bin
   dropped) is percent-decoded once to bytes; a backslash (raw or encoded), a control byte (NUL included), a `.` or
   `..` part are `400`; a part starting with `.` is `404` (dotfiles never served: `.git`, `.env`, `~/.ssh`); a
   target that isn't origin-form (`http://...`, `*`) is `400`. The root is opened once at start (`O_DIRECTORY |
-  O_NOFOLLOW`, checked to be the canonical root, `/proc/self/fd`) and kept; each request walks from a dup of it,
-  one part at a time with `O_NOFOLLOW` relative to the folder's descriptor. **A symlink is never followed (403)**,
+  O_NOFOLLOW`, checked to be the canonical root, `/proc/self/fd`) and kept; each request opens its own descriptor
+  of it (`openat(root, ".")`: never a dup, whose shared directory offset made listings at once each get part of the
+  entries) and walks from it, one part at a time with `O_NOFOLLOW` relative to the folder's descriptor. **A symlink is never followed (403)**,
   wherever it points (inside the root too: the simplest rule that holds whatever changes on disk meanwhile; a link
   swapped in after start is refused the same). Only folders and regular files (opened `O_NONBLOCK`, so a fifo
   can't hang a thread) are served. A folder URL without `/` redirects (Location built from the decoded parts, so
   `//evil.com` stays a path); a folder serves its `index.html` (a regular file, not a link), else a listing if
-  `listing` (HTML, names escaped and percent-encoded, no dotfiles, no links, at most 5,000), else 404.
+  `listing` (HTML, names escaped and percent-encoded; no dotfiles, links, or names with a control character or a
+  backslash, which a request couldn't fetch; the names are sorted first and only the 5,000 shown are stat'ed, the
+  rest counted), else 404. Hard links inside the root are served like any file (a hard link is the file: no way to
+  tell where else it lives).
   Content-Type from `mimetypes` (else `application/octet-stream`), `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: no-referrer`, Content-Length from `fstat` (bytes past it are never sent; a file that shrank
   ends short).
 * **grovy's own folders** (the state folder, `data_dir()`'s grandparent, and `config_dir()`) are never served: each
   folder walked (and each folder a listing shows) is compared with them by device and inode (404); a root inside one
   is `invalid`.
-* **Limits.** 16 servers per machine (`unavailable`), 32 connections per server (the 33rd gets a 503 at once), a
+* **Limits.** Yours are never counted; an owner other than you may run 4 at once, and all of them together 16
+  (`unavailable`), so sessions can't take your servers' place. 32 connections per server (the 33rd gets a 503 at once), a
   request line of 8 KB (414), the stdlib's 100 headers of 64 KB, 10 s to send the request head (a timer shuts the
-  socket: a client trickling bytes can't keep a thread), 30 s for any read or write after that (a client that stops
-  reading is cut; a slow one that keeps reading holds its thread, within the connection cap). Stop closes the
+  socket: a client trickling bytes can't keep a thread), 30 s for any read or write after that: a file is sent 16 KB at a time, each
+  write with its own 30 s, so a client that stops reading is cut and one slower than 16 KB per 30 s is cut too; a
+  slow one that keeps up with that holds its thread, within the connection cap. Stop closes the
   listening socket and shuts down open connections; the root's descriptor is closed when the last handler leaves
   (never while one could still use its number).
 * **Authority while serving.** The starting call is kept in memory; before each request and every 2 s,

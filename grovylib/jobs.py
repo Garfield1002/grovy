@@ -116,6 +116,7 @@ class Jobs:
         # prefix: the commands' (and invalidation keys') prefix, PREFIX.get / PREFIX.CANCEL_VERB (default: noun);
         # present(view, record): the view as the plugin shows it (every reader: commands, the cell, the promise)
         self.prefix, self.cancel_verb, self.present = prefix or noun, cancel_verb, present
+        self.publish_lock = threading.Lock()   # (taken before self.lock, never inside it)
         self.trailing = set()   # ids with a publish to watchers scheduled (the last progress is always told)
         self.dir = api.data_dir()
         self.path = os.path.join(self.dir, "jobs.json")
@@ -284,6 +285,12 @@ class Jobs:
 
     def _tell(self, j, final=False):
         """Watchers hear: the read commands' keys, and the job's cell (rate-limited unless final)."""
+        # One publish at a time per Jobs: the view is taken and set in the cell in the same order, so an older view
+        # (a handler's progress) can never land after a newer one (stopped).
+        with self.publish_lock:
+            self._tell_locked(j, final)
+
+    def _tell_locked(self, j, final):
         now = time.monotonic()
         with self.lock:
             if not final and now - self.published.get(j["id"], 0) < PUBLISH:
