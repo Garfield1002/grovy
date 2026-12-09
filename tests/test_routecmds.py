@@ -688,6 +688,14 @@ class TestCliFallbackHardening(unittest.TestCase):
         self.assertFalse(cli.grovyd_running())
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "serve"])
         self.addCleanup(p.kill)
+        for _ in range(200):   # (until the child has exec'd: before that its command line is still this process's)
+            try:
+                with open(f"/proc/{p.pid}/cmdline", "rb") as f:
+                    if b"serve" in f.read():
+                        break
+            except OSError:
+                break
+            time.sleep(0.01)
         with open(pidfile, "w") as f:
             json.dump({"pid": p.pid}, f)
         self.assertTrue(cli.grovyd_running())
