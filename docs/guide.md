@@ -166,7 +166,7 @@ Everything else grovy can do is a command too, listed by `grovy help`:
 grovy help                     # what grovy can do, by topic
 grovy session list --json      # any command; --json for scripts
 grovy call session.get '{"session": "api"}'
-grovy watch session get api    # a line each time it changes
+grovy watch session get api    # shown again each time it changes (--json: a JSON line each)
 make | grovy stream new --name build.log   # prints an id: grovy stream get ID shows the output so far
 grovy stream list                          # every stream kept, who made it; grovy stream remove --stream ID
 grovy session list --where '_.state == "idle"'          # filters and watches take small twig functions

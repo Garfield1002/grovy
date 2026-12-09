@@ -13,6 +13,8 @@ bug at start-up, not a silently ignored constraint).
     minimum, maximum                                                              for numbers
     default          filled in for a missing property
     description, title, examples                                                  documentation only
+    format           how a frontend shows a number (display only, never validated against): "bytes" (4.0K),
+                     "time" (seconds since the epoch, as local time), "duration" (seconds, as 1h02m); grovylib/render.py
     oneOf            the one union form: a TAGGED union, each branch an object whose `tag` property is a const
     $ref             only to a named domain type, "grovy:session" or "PLUGIN:NAME" (see registry.DomainType), alone
                      (with documentation and a default at most): the domain type has its own schema
@@ -29,7 +31,8 @@ import json
 
 KEYWORDS = {"type", "enum", "const", "properties", "required", "additionalProperties", "items", "prefixItems",
             "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "default", "description",
-            "title", "examples", "oneOf", "$ref", "fn"}
+            "title", "examples", "oneOf", "$ref", "fn", "format"}
+FORMATS = {"bytes", "time", "duration"}   # `format`: display hints, only ever added to
 TYPES = {"string", "integer", "number", "boolean", "array", "object", "null"}
 TAG = "tag"
 MAX_DEPTH = 32   # values nested deeper than this are refused (a stack, not a recursion bomb)
@@ -115,6 +118,8 @@ def check_schema(s, path="schema", refs=None):
         for k in ("input", "env"):
             if k in f:
                 check_schema(f[k], f"{path}.fn.{k}", refs)
+    if "format" in s and s["format"] not in FORMATS:
+        raise ValueError(f"{path}.format: one of {', '.join(sorted(FORMATS))}, not {s['format']!r}")
     if "enum" in s and (not isinstance(s["enum"], list) or not s["enum"]):
         raise ValueError(f"{path}.enum: a non-empty list")
     for k in ("minItems", "maxItems", "minLength", "maxLength"):

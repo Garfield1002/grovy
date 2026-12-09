@@ -55,6 +55,23 @@ def _read_at(v, allowed=True):
     return v, False
 
 
+HANDLES = ("$stream", "$promise", "$watch")
+
+
+def handle_id(text):
+    """The id inside a handle given as JSON (`{"$promise": "ab12..."}`, as --json and the REPL show one), else the
+    text as it is: wherever an id is taken, its handle is taken too."""
+    t = text.strip() if isinstance(text, str) else text
+    if isinstance(t, str) and t.startswith("{") and t.endswith("}"):
+        try:
+            v = json.loads(t)
+        except ValueError:
+            return text
+        if isinstance(v, dict) and len(v) == 1 and next(iter(v)) in HANDLES and isinstance(next(iter(v.values())), str):
+            return next(iter(v.values()))
+    return text
+
+
 def coerce(sch, raw, field, files=()):
     """A command-line word as the value its schema wants. `@FILE` is read for JSON-typed fields, and for text only
     where the command says so (`files`): a title of "@notes" must not quietly become the file notes."""
@@ -72,6 +89,8 @@ def coerce(sch, raw, field, files=()):
     t = sch.get("type")
     if "$ref" in sch:
         t = "string"
+        if sch["$ref"] not in ("grovy:path", "grovy:entry"):
+            raw = handle_id(raw)
     if isinstance(t, list):   # nullable text is text
         t = "string" if "string" in t else None
     text_like = t == "string" or (t is None and "enum" in sch and all(isinstance(e, str) for e in sch["enum"]))
@@ -156,32 +175,23 @@ def timeout_arg(text):
         raise CommandError("invalid", f"--timeout: a number of seconds, not {text!r}")
 
 
-def _cell(v):
-    if v is None:
-        return ""
-    if isinstance(v, (dict, list)):
-        return json.dumps(v)
-    return str(v)
+def _tty(stream):
+    try:
+        return stream.isatty()
+    except (AttributeError, ValueError):
+        return False
 
 
-def render(desc, result):
-    """Print a result for a person."""
-    if isinstance(result, str):
+def render(desc, result, order=None):
+    """Print a result for a person (grovylib/render.py, shared with the REPL and `grovy watch`): text as it is, a
+    list of records as a table (cut to the terminal's width only on a terminal), a record as `key  value` lines,
+    numbers by the result schema's format hints."""
+    from . import render as r
+    if isinstance(result, str) and not isinstance(result, r.Shown):
         return print(result)
-    if isinstance(result, (int, float, bool)) or result is None:
-        return print(json.dumps(result))
-    if isinstance(result, list) and result and all(isinstance(r, dict) for r in result):
-        cols = list((desc or {}).get("columns") or [])
-        if not cols:
-            for r in result:
-                cols += [k for k in r if k not in cols and not isinstance(r[k], (dict, list))]
-            cols = cols[:6]
-        rows = [[_cell(r.get(c)) for c in cols] for r in result]
-        lines, _ = tui.table(rows, header=[c.upper() for c in cols], cut_start=())
-        return print("\n".join(lines))
     if isinstance(result, list) and not result:
         return print(tui.paint("(none)", "dim") if tui.color_on(sys.stdout) else "(none)")
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print("\n".join(r.lines(result, desc, order, None if _tty(sys.stdout) else 1 << 20)))
 
 
 def describe(name, machine=None):
@@ -235,7 +245,12 @@ def _usage(d):
         if k in (d.get("positional") or []):
             continue
         s = s if isinstance(s, dict) else {}
-        opt = f"--{k} {type_label(s).upper()}" if s.get("type") != "boolean" else f"--{k}"
+        if s.get("type") == "boolean":
+            opt = f"--{k}"
+        elif isinstance(s.get("enum"), list):   # the values themselves, as they are typed (never upper-cased)
+            opt = f"--{k} " + "|".join(e if isinstance(e, str) else json.dumps(e) for e in s["enum"] if e is not None)
+        else:
+            opt = f"--{k} {type_label(s).upper()}"
         words.append(opt if k in req else f"[{opt}]")
     return " ".join(words)
 
@@ -391,6 +406,10 @@ def cmd_help(a):
     if not got:
         if topic:
             return 0
+        sub = _subcommand_help(target)
+        if sub:   # `grovy help ls`: one of the older subcommands
+            print(sub, end="")
+            return 0
         print(f"no commands on {target!r}" if target else "no commands")
         return 3 if target else 0
     if topic:
@@ -407,6 +426,15 @@ def cmd_help(a):
     if not target:
         print(helptopics.footer())
     return 0
+
+
+def _subcommand_help(name):
+    """argparse's help for one of grovy's older subcommands (`grovy help ls` = `grovy ls --help`), else None."""
+    import argparse
+    from . import cli
+    sub = next((a for a in cli.build_parser()._actions if isinstance(a, argparse._SubParsersAction)), None)
+    p = sub.choices.get(name) if sub is not None and name else None
+    return p.format_help() if p is not None else None
 
 
 def lookup(words, machine=None):
@@ -452,7 +480,9 @@ def _flag(words, name):
 
 def cmd_watch(words):
     """`grovy watch NOUN VERB [args]` (a read command, its arguments as `grovy NOUN VERB` takes them) or
-    `grovy watch --handle ID`: one JSON line per change, the first at once. --min SECONDS between lines,
+    `grovy watch --handle ID` (a handle's id, or the handle as JSON): the value again at each change, the first at
+    once, as `grovy NOUN VERB` prints it (a one-line value after the time; else a `── HH:MM:SS` line first);
+    --json: one JSON line per change ({"version", "result" | "value" | "error"}). --min SECONDS between lines,
     --count N to stop after N, --timeout SECONDS to stop after that long. Composed on the server: --map TWIG,
     --filter TWIG (only output changes are sent), --every 5m (the time, every 5 minutes), --spec JSON (a watch spec:
     {"zip": [...]} and the rest, DESIGN.md)."""
@@ -468,7 +498,8 @@ def cmd_watch(words):
         spec = _opt(words, "spec", lambda t: json.loads(_read_at(t)[0]))
         every = _opt(words, "every", str)
         machine = _opt(words, "machine", str)
-        _flag(words, "json")
+        as_json = _flag(words, "json")
+        desc = None
         if every is not None:
             if spec is not None or handle is not None or words:
                 raise CommandError("invalid", "--every watches the time alone (zip it with --spec)")
@@ -480,7 +511,7 @@ def cmd_watch(words):
         elif handle is not None:
             if words:
                 raise CommandError("invalid", f"unexpected {words[0]!r} (--handle watches that handle alone)")
-            it = watch(handle=handle, min_interval=mi, timeout=timeout, map=map_, filter=filter_)
+            it = watch(handle=handle_id(handle), min_interval=mi, timeout=timeout, map=map_, filter=filter_)
         else:
             got = lookup(words, machine)
             if got is None:
@@ -488,19 +519,55 @@ def cmd_watch(words):
                                               "grovy watch --handle ID")
             name, rest, desc = got
             args, _ = parse_args(desc, rest)
+            if map_ is not None:
+                desc = {"columns": None}   # the command's columns and formats are of what it returns, not the map's
             it = watch(name, args, min_interval=mi, timeout=timeout, map=map_, filter=filter_, machine=machine)
+        order = _map_order(map_)
         n = 0
         for m in it:
-            print(json.dumps(m, ensure_ascii=False), flush=True)
+            if as_json:
+                print(json.dumps(m, ensure_ascii=False), flush=True)
+            else:
+                _show_change(m, desc, order)
             n += 1
             if count is not None and n >= count:
                 it.close()
                 break
     except CommandError as e:
-        return _fail(e, False)
+        return _fail(e, "--json" in words)
     except KeyboardInterrupt:
         return 130
     return 0
+
+
+def _map_order(map_):
+    """The field order a watch's --map writes its records in (render.key_order), for showing them."""
+    if map_ is None:
+        return None
+    from . import render, twig
+    try:
+        return render.key_order(map_ if isinstance(map_, list) else twig.parse(map_)[0])
+    except Exception:
+        return None
+
+
+def _show_change(m, desc, order):
+    import time
+    from . import render
+    stamp = time.strftime("%H:%M:%S")
+    color = tui.color_on(sys.stdout)
+    if "error" in m:
+        code, msg = render.err_parts(m["error"])
+        print(f"{stamp}  error {code}: {msg}", file=sys.stderr, flush=True)
+        return
+    v = m["result"] if "result" in m else m.get("value")
+    ls = render.lines(v, desc, order, None if _tty(sys.stdout) else 1 << 20)
+    if len(ls) == 1:
+        print((tui.paint(stamp, "dim") if color else stamp) + "  " + ls[0], flush=True)
+        return
+    head = f"── {stamp}"
+    print(tui.paint(head, "dim") if color else head)
+    print("\n".join(ls), flush=True)
 
 
 def cmd_stream(verb, words):
@@ -510,17 +577,28 @@ def cmd_stream(verb, words):
     import os
     from . import cmdclient
     words = list(words)
+    if verb == "get" and ("--json" in words or any(w == "--wait" or w.startswith("--wait=") for w in words)):
+        return run("stream.get", words)   # the command itself: its result (data in base64), as JSON with --json
     as_json = _flag(words, "json")
     try:
         if verb == "get":
             start = _opt(words, "from", int, 0)
+            most = _opt(words, "max", int)
+            sid = _opt(words, "stream", str)
             follow = _flag(words, "follow")
-            if len(words) != 1:
-                raise CommandError("invalid", "grovy stream get ID [--from N] [--follow]")
+            if sid is not None:
+                words.insert(0, sid)
+            if len(words) != 1 or words[0].startswith("-") or (most is not None and most < 0):
+                raise CommandError("invalid", "usage: grovy stream get ID [--from N] [--max BYTES] [--follow] "
+                                              "(its bytes); --json or --wait S: the stream.get command's result")
             out = sys.stdout.buffer
-            for chunk in cmdclient.read(words[0], start, follow=follow):
+            for chunk in cmdclient.read(handle_id(words[0]), start, follow=follow):
+                if most is not None:
+                    chunk, most = chunk[:most], most - len(chunk[:most])
                 out.write(chunk)
                 out.flush()
+                if most == 0:
+                    break
             return 0
         path = _opt(words, "path", str)
         opts = {k: v for k, v in (("name", _opt(words, "name", str)), ("type", _opt(words, "type", str)),
@@ -569,6 +647,29 @@ def cmd_stream(verb, words):
 STREAM_CHUNK = 1 << 20
 
 
+def _wordish(w):
+    return w.replace("-", "").replace("_", "").isalnum()
+
+
+def _no_such_verb(words, machine=None):
+    """When words[0] is a noun with commands but what follows names none: that, with grovyd's did-you-mean, and the
+    not_found exit code. None when words[0] isn't a noun (argparse's own error then)."""
+    try:
+        cmds = call("command.list", noun=words[0], timeout=5.0, machine=machine)
+    except CommandError:
+        return None
+    if not cmds:
+        return None
+    n = 3 if len(words) > 2 and _wordish(words[2]) and any(
+        c.get("name", "").startswith(f"{words[0]}.{words[1]}.") for c in cmds if isinstance(c, dict)) else 2
+    name = ".".join(words[:n])
+    try:
+        describe(name, machine)
+    except CommandError as e:
+        return _fail(CommandError(e.code, f"{e.message} (grovy help {words[0]} lists them)"), "--json" in words)
+    return None
+
+
 def dispatch(words, legacy):
     """cli.main's hook: run `words` as a command if they name one and aren't an older subcommand (`legacy`: the
     argparse subcommands, and the older `page` operations). Returns an exit code, or None to let argparse go on."""
@@ -592,6 +693,10 @@ def dispatch(words, legacy):
         return None
     if got:
         return run(*got, machine=machine)
+    if len(words) >= 2 and words[0] not in legacy and all(_wordish(w) for w in words[:2]):
+        code = _no_such_verb(words, machine)   # `grovy files lst .`: say there's no files.lst, not "no 'files'"
+        if code is not None:
+            return code
     if len(words) == 1 or words[1].startswith("-"):   # `grovy session`: what can be done to one
         try:
             if call("command.list", noun=words[0], timeout=5.0, machine=machine):

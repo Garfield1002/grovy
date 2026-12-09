@@ -91,6 +91,8 @@ Python library: `grovy.call("session.list")`. CLI: `grovy session list`, `grovy 
 * Schema: a **JSON Schema subset**, validated by our own small validator: `type`, `enum`, `const`, `required`,
   `default`, `description`, `minimum`/`maximum`, `maxLength`, `items`, `prefixItems` (tuples),
   `additionalProperties` (maps), and **one union form: tagged `oneOf`** (each branch has a `const` discriminator).
+  `format` is a display hint only, for a result's numbers: `bytes`, `time` (seconds since the epoch), `duration`
+  (seconds); never validated against, an unknown value refused when the command is defined.
   No `pattern` (plugin regexes are a ReDoS risk), no untagged unions, no `$ref` except to named domain types.
   JSON Schema because MCP and the Claude API describe tool inputs with it.
 * **Domain types** = resource references (`Ref<T>`): core `session machine project path page issue stream`; plugins
@@ -102,8 +104,9 @@ Python library: `grovy.call("session.list")`. CLI: `grovy session list`, `grovy 
 ### Results and errors
 
 * A result is a JSON value; `returns` schema optional (docs; validated in tests/dev mode). **Frontends format**,
-  commands never return preformatted text (PowerShell's object pipeline): the CLI prints lists as tables (`columns`
-  hint), scalars as-is, else indented JSON; `--json` always raw.
+  commands never return preformatted text (PowerShell's object pipeline): the CLI, `grovy watch` and the REPL share
+  one renderer (`grovylib/render.py`): lists of records as tables (`columns` hint), records as `key  value` lines,
+  numbers by the result schema's `format` hints, scalars as-is, else indented JSON-like text; `--json` always raw.
 * Errors: `{"error": {"code", "message", "data"?}}`, codes and CLI exit codes:
   `invalid` 2 · `not_found` 3 · `denied` 4 · `conflict` 5 (wrong state, e.g. not hook-confirmed idle: how "never
   guess state" reaches callers; `data` carries the current state) · `unavailable` 6 (machine/peer/plugin down) ·

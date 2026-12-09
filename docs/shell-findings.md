@@ -54,7 +54,7 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P3.2 | an ask's OK named the path, not the file | fixed for entry; decide for `grovy:path` | `corecmds` |
 | P3.3 | a destructive REPL line ran without asking | fixed | `repl` |
 | P3.4 | a plugin command goes on after its caller gave up | fixed for files; open in general | `plugins` |
-| P3.5 | a handle isn't accepted where its id is | worked around | `repl.parse_command` |
+| P3.5 | a handle isn't accepted where its id is | fixed in the frontends (UA.2) | `cmdcli.handle_id` |
 | P3.6 | a plugin reads a stream only through the dispatcher | worked around | `files._pump` |
 | P3.7 | no one convention for "only if absent" | decide | files, transfer, `if_version` |
 | P3.8 | errors can't be acted on in the REPL | open | `repl` |
@@ -115,6 +115,9 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P7.6 | the cross-machine copy isn't a job | decide (= P3.12) | routing-proposal.md |
 | P7.7 | a transfer's conflict rejects as `failed` | worked around | `xcopy.same_machine` |
 | P7.8 | no name for "this machine" in `pc:/path` | open (= P2.9) | `xcopy.place` |
+| UA.1 | CLI/REPL rough edges from the hands-on review (pipes, quoting, help, errors) | fixed | `cmdcli`, `repl`, `cli` |
+| UA.2 | a handle is data, its id is what commands take | fixed in the frontends; open in the registry | `cmdcli.handle_id` |
+| UA.3 | `grovy help NOUN` only knows commands | fixed (topics `twig`, `watch`; older subcommands) | `helptopics` |
 
 ## Decisions for the user
 
@@ -693,3 +696,30 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 6. **Composition serves dotfiles** (low, by design, a decision for you). http.server refuses names starting with `.`
    in URLs, but `transfer.new ~/.aws ~/site/aws` then serving `~/site` publishes them under a plain name: each step
    is allowed on its own. Only growing the protected list (finding 2) or deny rules close it; noted, not changed.
+
+## UX pass A: the frontends and twig (branch `shell-ux-a`)
+
+From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used for real work).
+
+1. **Rough edges, fixed** (UA.1). `grovy stream get ID | head` and `grovy watch … | head` died with a
+   BrokenPipeError traceback (now exit 141, quiet; the REPL stops instead of printing "internal error" per line).
+   REPL completion inserted `with space.txt` unescaped, which then read as two words (now quoted as the word was
+   begun). `grovy stream get` refused the `--max`, `--wait` and `--stream ID` that `grovy help stream.get` lists,
+   ignored `--json` and said "grovy: grovy stream get …" (now bytes with `--from/--max/--follow/--stream`, the
+   command's JSON with `--json`/`--wait`). Usage lines upper-cased enum values (`"FAIL" | "SKIP"`, which don't
+   type). `grovy files lst .` was argparse's "invalid choice: 'files'" (now "no command 'files.lst': did you mean
+   files.list"); `grovy help twig` / `help watch` said "no commands on 'twig'"; the REPL's `help files.list` was a
+   twig error and a bare `files` an unbound variable. The REPL's local-time columns missed `ended`, `last_seen`,
+   `last_run`, `last_request` (superseded by format hints, UA.4).
+2. **Handles vs ids** (UA.2). Results carry handles (`{"$promise": id}`), commands take ids (`grovy:promise`, a
+   string of at most 32): `promise get $1.result` failed ("at most 32 characters"), and the REPL showed 8 hex digits,
+   so the id could only be found with `--json`. *Done (frontends):* `cmdcli.handle_id` takes a handle's id wherever
+   a domain type other than a path is taken (CLI and REPL, which shares `parse_args`); the REPL shows whole ids.
+   *Open (registry):* the dispatcher could accept a handle for its own kind of domain type (`grovy:promise` ←
+   `$promise`), so `grovy call`, the page and agents get it too; that is a schema/registry change, not made here.
+3. **Help that isn't about commands** (UA.3). twig, `watch` and the older subcommands had no `grovy help` entry;
+   topics now cover twig (syntax, every built-in: a test checks `twig.ARITY` against the list) and watch.
+4. **No shell escape** (noted). `!ls` parsed as twig's `not(ls)` ("unbound"). It is now refused with a reason: a
+   line means the same in every frontend (script, web REPL, `@pc`), and an OS command would run outside the
+   dispatcher, grants and the phone's view; it belongs to your own shell. `!x` on a binding stays twig.
+

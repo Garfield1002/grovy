@@ -546,7 +546,7 @@ class TestCommandCli(unittest.TestCase):
         self.assertIn("NAME", text)
         self.assertNotIn("/x", text)   # only the command's columns
         self.assertIn("plain text", text)
-        self.assertIn('"k": [', text)
+        self.assertIn("k  [1]", text)   # a record: `key  value` lines (grovylib/render.py)
 
     def test_older_subcommands_win(self):
         legacy = {"page", "ls", "kill"}

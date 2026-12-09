@@ -1823,11 +1823,32 @@ apart while both exist.
   `true`/`false`; `--flag=no` etc. for the other spellings), `--field @FILE` (`@-` stdin, `@@` a literal @) for JSON-typed fields and for the
   text fields a command lists in `files` (`page.new --html`; a `--title @notes` stays text), `--timeout` (finite,
   0 < t ≤ a week, checked by `cmdclient.check_timeout` for every caller), `--json`
-  (raw result on one line; an error as JSON on stdout too). `grovy call NAME '{json}'` and `grovy help [NOUN |
+  (raw result on one line; an error as JSON on stdout too; without it, `grovylib/render.py`, below). `grovy call NAME '{json}'` and `grovy help [NOUN |
   NAME]`. `cli.main` asks the daemon (`command.get`, one round trip) only when the first word isn't one of the older
   subcommands, or for `page` with an operation other than `publish`/`rm`/`ls`; the older subcommands always win. With
   grovyd down, only grovy's own nouns (`cmdcli.CORE_NOUNS`) say grovyd isn't reachable; any other word (a typo, an
-  older subcommand's operation, a plugin's noun) gets argparse's usage error.
+  older subcommand's operation, a plugin's noun) gets argparse's usage error. With grovyd up, a noun that has
+  commands followed by a verb that isn't one (`grovy files lst .`) is `not_found` with `command.get`'s did-you-mean,
+  never argparse's "invalid choice: 'files'". `grovy help twig` / `help watch` are topics (`helptopics.py`; twig's
+  lists every built-in, a test checks against `twig.ARITY`); `grovy help ls` (an older subcommand) is its argparse
+  help. Usage lines show an enum's values as they are typed (`--on_conflict fail|skip|replace`). Wherever a domain
+  type other than a path is taken, a handle given as JSON (`{"$promise": "…"}`, as `--json` and the REPL show one) is
+  its id (`cmdcli.handle_id`). Output into a pipe closed early (`… | head`) ends with exit 141 (SIGPIPE's), no
+  traceback (`cli.main`).
+* **One renderer** (`grovylib/render.py`) for `grovy NOUN VERB`, `grovy watch` and the REPL: a list of records with
+  the same fields is a table (the command's `columns`, else the order a twig record literal or `pick` wrote them,
+  `render.key_order`, else as they come; cut to the terminal's width only on a terminal, never in a pipe), a record
+  `key  value` lines (nested values on one line when short), a list of scalars one a line, anything else indented
+  JSON-like text; handles with their whole id, an Err `error CODE: message`, an Unknown `unknown: reason`, every
+  string through `tui.safe` (a top-level string result is printed as it is by the CLI, as before). Numbers follow
+  the `format` hint of the command's `returns` schema (`bytes` 4.0K in powers of 1024, `time` local time, a
+  record's to the second, `duration` 1h02m); a field with no hint by its name when that is unambiguous
+  (`render.FALLBACK`: `mtime created started ended last_seen …` time, `size rss bytes` bytes, `uptime elapsed`
+  duration), so commands with no `returns` (files.list) read well too. `grovy watch` prints each change as the
+  command prints it (a one-line value after `HH:MM:SS`, else a `── HH:MM:SS` line, then the value; an error on
+  stderr); `--json` keeps the JSON lines. *Limits:* twig records have no key order (its spec: code-point order),
+  so the order is recovered from the source only where it is visible (a record literal or `pick` list at the end
+  of the last stage, through map/filter/let/if); a record built any other way shows its fields in code-point order.
 
 ### The page layer (phase 4)
 
@@ -2676,7 +2697,8 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   `grovy.stream_open(name)` → `Writer` (`write`, `close`, `fail`, a context manager). CLI: `grovy watch NOUN VERB
   [args] [--min S] [--count N]` / `grovy watch --handle ID` (JSON lines), `grovy stream new [FILE | --path FILE]`
   (from stdin: `make | grovy stream new --name build.log`, the id printed at once, open until the pipe ends),
-  `grovy stream get ID [--from N] [--follow] > out`.
+  `grovy stream get ID [--from N] [--max BYTES] [--follow] > out` (the bytes; `--stream ID` too; with `--json` or
+  `--wait` it is the `stream.get` command itself, its result as JSON).
 
 **Limitations (phase 3).** Not yet on these objects (kept working on their older paths, for phases 4–5): live cards
 (`grovy.show`/`Live`/`liveNode`; a widget whose data is a watch), `grovy.download`'s `/xfile/` offers, uploads,
@@ -3123,12 +3145,21 @@ has no per-call destructive), asks the same way when interactive: its arguments 
 machine will resolve it (canonical; an entry's folder canonical), `--yes` in its words doesn't ask; from stdin it runs
 as typed, like the CLI. `watch`
 uses the server's watch with the stages as one `map`. `follow` reads a stream (`cmdclient.read`, following) from a
-handle, its id, or a record with `content`. Output: a list of records with the same fields is a table (the command's
-`columns` first; `mtime`-like numbered columns as local time), a record of short fields `key  value` lines, anything
-else indented JSON-like text; handles as `‹stream 1a2b3c4d›`; every string through `tui.safe`. A held call prints
-"waiting on your phone" (the socket's `progress` lines). History in `$STATE/twig_history` (0600); tab completion of
+handle, its id, or a record with `content`. Output is `grovylib/render.py`'s (the CLI's renderer, above: tables,
+records, format hints, the field order of the line's last twig); handles with their whole id (`‹promise 1a2b…›`: what you type to use one; a handle
+or `$N.result` given where a domain id is taken is its id, `cmdcli.handle_id`); every string through `tui.safe`. A
+held call prints "waiting on your phone" (the socket's `progress` lines). `help` lists the line forms; `help NOUN`,
+`help NOUN.VERB` (or `NOUN VERB`), `help twig` are `grovy help`'s; a bare noun (`files`, not a binding) shows its
+verbs. **No shell escape**: a line starting `!name` where `name` isn't a binding, keyword or built-in (`!ls`) is
+refused, saying so (`!x` is still twig's not). A line means the same in every frontend (a script, a future web REPL,
+`@pc`): an OS command would run outside the dispatcher, grants and the phone's view, on whichever machine the
+terminal happens to be, so it belongs to your own shell. A closed output (`grovy twig - | head`) ends the REPL
+(BrokenPipeError is never an "internal error" line). History in `$STATE/twig_history` (0600); tab completion of
 command words, options, enum values, domain values (`cmdclient.complete`) and, on this machine, paths (the daemon
-completes `grovy:path` for nobody: it is the terminal's own file system).
+completes `grovy:path` for nobody: it is the terminal's own file system). Completion reads the word under the cursor
+as the line will (`repl.word_at`: an escaped space or an open quote is inside it, whatever readline's delimiters
+cut) and inserts each candidate quoted the same way (`repl.quoted`: backslashes, or the open quote's escapes), so a
+name with a space or a quote reads back as that name.
 
 **Copying between machines** (`grovylib/xcopy.py`, the REPL's `copy [--on-conflict fail|skip|replace] SRC DST`,
 `xcopy.copy(src, dst, on_conflict, on_progress)` for scripts). A place is a path on the line's machine or

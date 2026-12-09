@@ -28,11 +28,11 @@ import shlex
 import sys
 import time
 
-from . import cmdcli, cmdclient, core, tui, twig
+from . import cmdcli, cmdclient, core, render as render_mod, tui, twig
+from .render import lines as render_lines
 from .cmdclient import CommandError
 
 HISTORY = "twig_history"
-TIME_COLS = {"mtime", "updated", "created", "last_event", "ts", "since", "started"}
 FUEL = twig.DEFAULT_FUEL
 HELP = __doc__.split("A line is one of:\n", 1)[1]
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -144,111 +144,15 @@ def _unrefs(msg):
 
 
 # ---------------------------------------------------------------------------------------------------- rendering
-def err_parts(e):
-    """(code, message) of an error value from anywhere (a command, twig, a peer): made safe to print, whatever shape."""
-    if isinstance(e, dict):
-        return tui.safe(e.get("code") or "failed"), tui.safe(e.get("message") or "")
-    return "failed", tui.safe(e)
+# (grovylib/render.py: the one renderer, shared with `grovy NOUN VERB` and `grovy watch`)
+err_parts, is_handle, compact, pretty = (render_mod.err_parts, render_mod.is_handle, render_mod.compact,
+                                         render_mod.pretty)
 
 
-def is_handle(v):
-    return isinstance(v, dict) and len(v) == 1 and next(iter(v)) in ("$stream", "$watch", "$promise", "$ref", "$call")
-
-
-def compact(v, width=60):
-    """One short line for a value (table cells, records' fields)."""
-    if is_handle(v):
-        k, hid = next(iter(v.items()))
-        return f"‹{k[1:]} {str(hid)[:8]}›"
-    if isinstance(v, dict) and set(v) == {"$err"}:
-        return f"‹err {err_parts(v['$err'])[0]}›"
-    if isinstance(v, dict) and set(v) == {"$unknown"}:
-        return "‹unknown›"
-    if v is None:
-        return "none"
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, (int, float)):
-        return twig.numstr(v)
-    if isinstance(v, str):
-        return tui.safe(v)
-    text = tui.safe(json.dumps(v, ensure_ascii=False, separators=(", ", ": ")))
-    return text if len(text) <= width else text[:width - 1] + "…"
-
-
-def _cell(col, v):
-    if col in TIME_COLS and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 1e8:
-        return time.strftime("%Y-%m-%d %H:%M", time.localtime(v))
-    return compact(v, 40)
-
-
-def _scalar(v):
-    return v is None or isinstance(v, (str, int, float, bool)) or is_handle(v)
-
-
-def pretty(v, indent=0):
-    """A value as indented, JSON-like text (handles short, strings quoted, control characters made safe)."""
-    pad = "  " * indent
-    one = _one_line(v)
-    if one is not None and len(one) + len(pad) <= 100:
-        return one
-    if isinstance(v, list):
-        return "[\n" + ",\n".join(pad + "  " + pretty(x, indent + 1) for x in v) + "\n" + pad + "]"
-    if isinstance(v, dict) and not is_handle(v):
-        return "{\n" + ",\n".join(f"{pad}  {_key(k)}: {pretty(x, indent + 1)}" for k, x in v.items()) + "\n" + pad + "}"
-    return one if one is not None else compact(v)
-
-
-def _key(k):
-    return k if WORD.fullmatch(k) else json.dumps(tui.safe(k), ensure_ascii=False)
-
-
-def _one_line(v, budget=200):
-    if is_handle(v) or (isinstance(v, dict) and set(v) in ({"$err"}, {"$unknown"})):
-        return compact(v)
-    if isinstance(v, str):
-        return json.dumps(tui.safe(v), ensure_ascii=False) if len(v) <= budget else None
-    if _scalar(v):
-        return compact(v)
-    if isinstance(v, list):
-        parts = [_one_line(x, budget) for x in v]
-        return None if None in parts else "[" + ", ".join(parts) + "]"
-    if isinstance(v, dict):
-        parts = [(k, _one_line(x, budget)) for k, x in v.items()]
-        return None if any(p is None for _, p in parts) else "{" + ", ".join(f"{_key(k)}: {p}" for k, p in parts) + "}"
-    return compact(v)
-
-
-def render(v, desc=None):
-    """Lines for a person: a list of records with the same fields as a table, a record of short fields as aligned
-    `key  value` lines, a list of scalars one a line, anything else as indented JSON-like text."""
-    if isinstance(v, dict) and set(v) == {"$err"}:
-        code, msg = err_parts(v["$err"])
-        return [f"error {code}: {_unrefs(msg)}"]
-    if isinstance(v, dict) and set(v) == {"$unknown"}:
-        u = v["$unknown"]
-        return [f"unknown: {tui.safe(u.get('reason') if isinstance(u, dict) else u)}"]
-    if isinstance(v, list) and not v:
-        return ["(none)"]
-    if isinstance(v, list) and all(isinstance(r, dict) and not is_handle(r) for r in v):
-        keys = list(v[0])
-        if all(list(r) == keys or set(r) == set(keys) for r in v):
-            cols = [c for c in ((desc or {}).get("columns") or []) if c in keys]
-            cols = cols or [k for k in keys if all(_scalar(r[k]) for r in v)][:8] or keys[:8]
-            if len(cols) < len(keys) and (desc or {}).get("columns") is None and len(keys) <= 8:
-                cols = keys
-            rows = [[_cell(c, r.get(c)) for c in cols] for r in v]
-            lines, _ = tui.table(rows, header=[c.upper() for c in cols], cut_start=())
-            return lines
-    if isinstance(v, list) and all(_scalar(x) for x in v):
-        return [compact(x, 200) if not isinstance(x, str) else tui.safe(x) for x in v]
-    if isinstance(v, dict) and v and not is_handle(v) and all(_scalar(x) or _one_line(x, 60) is not None
-                                                              for x in v.values()):
-        w = min(20, max(len(k) for k in v))
-        return [f"{tui.safe(k):<{w}}  " + (_cell(k, x) if _scalar(x) else _one_line(x, 60)) for k, x in v.items()]
-    if isinstance(v, str):
-        return [tui.safe(line) for line in v.split("\n")]
-    return pretty(v).split("\n")
+def render(v, desc=None, order=None, width=None):
+    """Lines for a person (render.lines), with twig's `__N` said as the REPL's `$N` in an error."""
+    out = render_lines(v, desc, order, width)
+    return [_unrefs(x) for x in out] if isinstance(v, dict) and set(v) == {"$err"} else out
 
 
 # ------------------------------------------------------------------------------------------------------ the REPL
@@ -263,18 +167,19 @@ class Repl:
         self._desc = {}        # (machine, name) -> command.get
         self.confirm = confirm or self._ask_tty
         self._explicit = None  # the machine a line names with @ (vs the REPL's default)
+        self._order = None     # the field order the last line's twig wrote its records in (render.key_order)
 
     # ---- output
     def say(self, text, style=None):
         print(tui.paint(text, style, stream=self.out) if style else text, file=self.out, flush=True)
 
-    def show(self, v, desc=None, label=True):
+    def show(self, v, desc=None, label=True, order=None):
         if self.as_json:
             print(json.dumps(v, ensure_ascii=False), file=self.out, flush=True)
             return
         if self.interactive and label:
             self.say(f"${len(self.results)}", "dim")
-        for line in render(v, desc):
+        for line in render(v, desc, order, None if self._tty() else 1 << 20):   # piped: never cut
             print(line, file=self.out)
         self.out.flush()
 
@@ -350,6 +255,7 @@ class Repl:
         if isinstance(got, dict) and set(got) == {"$err"}:
             code, msg = err_parts(got["$err"])
             raise ReplError("failed", _unrefs(f"twig: {code}: {msg}"))
+        self._order = render_mod.key_order(c)
         return got
 
     def stage(self, src, value):
@@ -478,14 +384,6 @@ class Repl:
         except CommandError as e:
             raise ReplError(e.code, e.message)
         opts["yes"] = yes
-        for k, v in list(args.items()):   # a stream handle given where a stream's id is taken: its id
-            if (props.get(k) or {}).get("$ref") == "grovy:stream" and isinstance(v, str) and v.startswith("{"):
-                try:
-                    h = json.loads(v)
-                except ValueError:
-                    continue
-                if is_handle(h) and isinstance(h.get("$stream"), str):
-                    args[k] = h["$stream"]
         for k, v in list(args.items()):   # a twig argument using REPL names gets them as literals
             if isinstance(props.get(k), dict) and "fn" in props[k] and isinstance(v, str):
                 args[k] = self.literal_core(v)
@@ -500,6 +398,7 @@ class Repl:
     def value_of(self, text, machine):
         """A line's value (a command, twig, or either through | stages): (value, desc or None)."""
         stages = split_pipes(text)
+        self._order = None
         if not stages[0]:
             raise ReplError("invalid", "nothing before |")
         got = self.parse_command(stages[0], machine)
@@ -549,6 +448,8 @@ class Repl:
             if not self.interactive:
                 raise   # a script stops (130): the next line may be a run --yes
             self.say("(interrupted)", "dim")
+        except BrokenPipeError:
+            raise   # the output was closed (`grovy twig - | head`): nothing more can be said
         except Exception as e:   # a bug here never ends the shell
             self.error("failed", f"internal error: {type(e).__name__}: {e}")
         return True
@@ -565,9 +466,14 @@ class Repl:
         rest = text[len(word):].strip()
         if word in ("exit", "quit") and not rest:
             return False
-        if word == "help" and not rest:
-            self.out.write(HELP)
-            return True
+        if word == "help":
+            return self.help(rest, machine)
+        if text.startswith("!") and self._shell_escape(text):
+            raise ReplError("invalid", "there is no shell escape here: a line runs grovy's commands (as "
+                                       f"{self.who()}, under its grants) or twig, where ! is `not`. Run "
+                                       f"{text[1:].split(None, 1)[0][:40]!r} in your shell")
+        if WORD.fullmatch(text) and text not in self.bindings and self._is_noun(text, machine):
+            return self.help(text, machine)   # `files`: what can be done to one (as `grovy files` does)
         if word == "let":
             m = re.match(r"let\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", text, re.S)
             if m and not self._parses(text):
@@ -591,8 +497,38 @@ class Repl:
             return self.copy(rest, machine)
         value, desc = self.value_of(text, machine)
         self.results.append(value)
-        self.show(value, desc)
+        self.show(value, desc, order=self._order)
         return True
+
+    def help(self, rest, machine):
+        """`help`: this shell's lines; `help NOUN`, `help NOUN.VERB` (or NOUN VERB), `help twig`: as `grovy help`."""
+        if not rest:
+            self.out.write(HELP)
+            return True
+        import contextlib
+        a = type("A", (), {"what": rest.split(), "json": False, "machine": machine})()
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
+            code = cmdcli.cmd_help(a)
+        if code:
+            self.failed = code
+        return True
+
+    def _is_noun(self, word, machine):
+        try:
+            return any(n.startswith(word + ".") for n in self.commands(machine))
+        except CommandError:
+            return False
+
+    def _shell_escape(self, text):
+        """`!ls`: a shell's escape, not twig's `!x` (a name of ours, a keyword, or not a name at all)."""
+        m = WORD.match(text[1:])
+        return bool(m) and m.group(0) not in self.bindings and m.group(0) not in twig.KEYWORDS \
+            and m.group(0) not in twig.ARITY and m.group(0) != "_"
+
+    @staticmethod
+    def who():
+        s = os.environ.get("GROVY_SESSION") or os.environ.get("CCS_SESSION")
+        return "session " + s if s else "local"
 
     @staticmethod
     def _parses(text):
@@ -870,11 +806,72 @@ def _completer(repl):
     def complete(text, i):
         if i == 0:
             try:
-                state["matches"] = candidates(readline.get_line_buffer()[:readline.get_begidx()] + text, text)
+                state["matches"] = completions(candidates, readline.get_line_buffer()[:readline.get_endidx()],
+                                               readline.get_begidx())
             except Exception:   # completion must never break the prompt
                 state["matches"] = []
         return state["matches"][i] if i < len(state["matches"]) else None
     return complete
+
+
+def word_at(buf):
+    """(start, raw, value, quote) of the word the cursor ends: where it starts in buf, as typed, what it reads as
+    (quotes and backslashes taken out) and the quote still open in it, if any."""
+    i, start, value, q, esc = 0, 0, [], None, False
+    while i < len(buf):
+        c = buf[i]
+        if esc:
+            value.append(c)
+            esc = False
+        elif q == "'":
+            if c == "'":
+                q = None
+            else:
+                value.append(c)
+        elif q == '"':
+            if c == "\\" and i + 1 < len(buf):
+                esc = True
+            elif c == '"':
+                q = None
+            else:
+                value.append(c)
+        elif c.isspace() or c in "|()[]{},":
+            start, value = i + 1, []
+        elif c in "'\"":
+            q = c
+        elif c == "\\":
+            esc = True
+        else:
+            value.append(c)
+        i += 1
+    return start, buf[start:], "".join(value), q
+
+
+SPECIAL = set(" \t\n'\"\\|()[]{},;&<>$*?!#`")
+
+
+def quoted(text, quote=None):
+    """A completion as it must be typed: inside an open quote, that quote's escapes; else a backslash before each
+    character the line would read otherwise (a space, a quote, |, $ ...)."""
+    if quote == "'":
+        return "'" + text.replace("'", "'\\''")
+    if quote == '"':
+        return '"' + "".join("\\" + c if c in '"\\$' else c for c in text)
+    return "".join("\\" + c if c in SPECIAL else c for c in text)
+
+
+def completions(candidates, buf, begidx):
+    """What readline puts in place of buf[begidx:] for each candidate. The word is the shell's (an escaped space or
+    a quote is inside it, whatever readline's delimiters cut), its candidates are given unquoted and come back
+    quoted the way the word was begun."""
+    start, raw, value, q = word_at(buf)
+    lead = buf[start:begidx] if begidx >= start else ""
+    out = []
+    for c in candidates(buf[:start] + raw + (q or ""), value):   # (the quote closed: shlex reads the words)
+        typed = quoted(c, q)
+        if typed.startswith(lead):
+            out.append(typed[len(lead):])
+    return out
 
 
 def _paths(text):

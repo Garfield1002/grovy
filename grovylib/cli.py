@@ -747,6 +747,21 @@ def build_parser():
 
 
 def main(argv=None):
+    """grovy's command line. Output into a pipe closed early (`grovy stream get ID | head`) ends it quietly, with the
+    exit code a shell gives a program killed by SIGPIPE (141), never a traceback."""
+    try:
+        return _main(argv)
+    except BrokenPipeError:
+        try:   # what is still buffered would fail again at exit: stdout goes nowhere from now on
+            fd = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(fd, sys.stdout.fileno())
+            os.close(fd)
+        except (OSError, ValueError, AttributeError):
+            pass
+        return 141
+
+
+def _main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["__complete"]:   # bash's tab (grovy completion bash)
         return completion.complete(argv[1:])
