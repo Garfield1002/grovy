@@ -2435,10 +2435,10 @@ multiplexer.
   values as typed (a deny there refuses at once), then on what they really name there: for anyone but the user the
   hub first asks the peer (`POST /api/peer/resolve/NAME`, `Registry.resolve`: nothing runs) for each argument's
   canonical value and the names a grant may match it by, so `page.remove(pc:a/*)` also covers `pc:<page id>` and
-  `session.get(pc:a)` an old name `pc:old` a renamed session still answers to (`Call.grant_names`). Every call routed to
-  pc names `("grovy:machine", "pc")` among its resources, so `*(pc)` matches it: one given `--machine`, one naming
-  `pc:x`, and one routed by a hub proxy of pc's stream or promise (before shell phase 7 that last kind named only the
-  handle, so `deny files.new(pc)` didn't bind `files.new --from HANDLE`). An ask goes to this phone (a command that makes a handle needs
+  `session.get(pc:a)` an old name `pc:old` a renamed session still answers to (`Call.grant_names`). A `machine` call
+  names `("grovy:machine", "pc")`, so `*(pc)` matches; so does one routed there by a hub handle (`stream.get(pc)`
+binds it). It is added only when no other argument names that machine already (`pc:a`): else an allow-list
+`session.get(pc:*)` with the defaults off would see a bare `pc` beside it and deny the very sessions it allows. An ask goes to this phone (a command that makes a handle needs
   allow). (Between the resolve and the call the name could move: the peer resolves again when it runs.) Then it sends
   `X-Grovy-Principal`: `user`, or `HUB/PRINCIPAL` (`peercmds.header_for`: HUB is the hub's short host name;
   `session:abc`, `local`, `plugin:git`, and a rule as `rule:ID@CREATOR`, its creator's id, so it can't hide who made

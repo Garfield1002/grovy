@@ -76,6 +76,10 @@ class Conflict(GitError):
     status = 409
 
 
+class Denied(GitError):
+    status = 403
+
+
 class Unknown(LookupError):
     pass
 
@@ -661,6 +665,10 @@ def setup(grovy):
         full = os.path.join(base, path)
         if os.path.realpath(full) != full:
             raise NotFound(f"no such file in the repository: {path[:100]}")
+        # grovy's own settings or state (GROVY_HOME kept in a repository a session works in: peers.json's tokens, the
+        # login token) are the user's alone: no one else reads them through the session's folder either
+        if not getattr(WHO, "user", True) and grovy.protected(full):
+            raise Denied(f"{path[:100]} is in grovy's own folders: only you can read it")
         # O_NOFOLLOW (the final component can't be swapped for a symlink between the check and here) and a regular-file
         # check on the open fd (never a FIFO, device or directory: O_NONBLOCK also keeps the open from blocking on one).
         try:

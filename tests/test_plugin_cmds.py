@@ -814,5 +814,45 @@ class TestCauseCrossesThreads(PluginCmdCase):
         self.assertEqual(self.mod.SEEN, [("r1",), None])
 
 
+class TestOwnFoldersInASessionsFolder(BuiltinCase):
+    """Review of protect.py: git.file.get and doc.* read and write files inside a session's folder with only the
+    session as resource, so the grants never saw the path: with GROVY_HOME in a repository some session works in, any
+    session read peers.json (whose tokens act as you on the peer) or wrote a notes file there. Refused to everyone but
+    you (grovy.protected)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = os.path.join(os.path.realpath(self.repo), "grovy")
+        os.makedirs(self.cfg)
+        with open(os.path.join(self.cfg, "peers.json"), "w") as f:
+            f.write('{"pc": {"token": "SECRET-PEER-TOKEN"}}')
+        with open(os.path.join(self.cfg, "instructions.md"), "w") as f:
+            f.write("# Mine\n\nBe brief.\n")
+        p = mock.patch.dict(os.environ, {"GROVY_HOME": self.cfg})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_git_file_get(self):
+        args = {"session": "a", "path": "grovy/peers.json"}
+        e = self.err("git.file.get", args, S)
+        self.assertEqual(e.code, "denied")
+        self.assertNotIn("SECRET", e.message)
+        self.assertIn("SECRET", self.call("git.file.get", args)["text"])   # you may
+        self.assertEqual(self.call("git.file.get", {"session": "a", "path": "a.txt"}, S)["text"], "one\ntwo\n")
+        sub = self.store.objects.subscribe(U, "git.file.get", args)   # your watch: a session can't join it
+        self.addCleanup(sub.close)
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.objects.subscribe(S, "git.file.get", args)
+        self.assertEqual(c.exception.code, "denied")
+
+    def test_doc_get_and_notes(self):
+        args = {"session": "a", "path": "grovy/instructions.md"}
+        self.assertEqual(self.err("doc.get", args, S).code, "denied")
+        self.assertEqual(self.err("doc.comment.new", dict(args, body="x"), S).code, "denied")
+        self.assertFalse(os.path.exists(os.path.join(self.cfg, "instructions.notes.json")))
+        self.assertNotIn("grovy/instructions.md", [x["path"] for x in self.call("doc.list", {"session": "a"}, S)["files"]])
+        self.assertIn("Be brief", self.call("doc.get", args)["text"])   # you may
+
+
 if __name__ == "__main__":
     unittest.main()

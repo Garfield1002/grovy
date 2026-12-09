@@ -458,7 +458,10 @@ rule(session.get("t1") |> _.context.used ?? 0 > 90,
 * **Checked on both sides, never amplified**: the hub checks the caller's grants (never-grantable included) first,
   then forwards the caller's **full principal id, attested by the hub** (`hub/session:abc`), not its own power:
   `user` stays `user`; anything else gets the peer's grants for that id if its `grants.json` names it, else the
-  peer's session defaults (a never-grantable command is refused again there). Today the hub calls peers with their
+  peer's session defaults (a never-grantable command is refused again there). The hub's grants see the machine as
+  `("grovy:machine", "pc")` when nothing else in the call names it (routed by a handle, or `--machine` with a stream
+  handle), so `stream.get(pc)` binds those too; a call naming `pc:a` is matched by `pc:a` alone (an allow-list
+  `session.get(pc:*)` allows it). Today the hub calls peers with their
   full token: without this a hub session would reach a peer as the user (confused deputy).
 * **Handles from a peer are proxied by the hub** as hub handles whose origin includes the remote one; they are never
   forwarded raw.

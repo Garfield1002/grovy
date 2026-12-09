@@ -1103,10 +1103,6 @@ class TestReviewFixes(StoreCase):
             sub.close()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestRecomputeResolvesAgain(StoreCase):
     def test_a_shared_watch_never_shows_what_its_arguments_name_now(self):
         """Review (shell-p1): a caller-independent watch recomputes as grovy and resolved its arguments again (a
@@ -1159,3 +1155,64 @@ class TestOwnFolders(StoreCase):
                 self.assertEqual(c.exception.code, "denied", (who.principal, p))
         self.assertIn("stream", self.store.registry.call(self.store, "stream.new", {"path": tok},
                                                          registry.Caller.user()))
+
+    def _moved_aside(self, path):
+        """`path` out of the way for this test (restored after it): the test puts a symlink there."""
+        saved = path + ".saved-by-test"
+        if os.path.lexists(path):
+            os.rename(path, saved)
+
+        def undo():
+            if os.path.islink(path):
+                os.unlink(path)
+            elif os.path.isdir(path):
+                shutil.rmtree(path)
+            if os.path.lexists(saved):
+                os.rename(saved, path)
+        self.addCleanup(undo)
+
+    def _refused(self, ref, path):
+        d, why = self.store.registry.decide(self.store, registry.Caller("session", "a"), "stream.new", [(ref, path)])
+        return d == "deny" and "grovy's own" in why
+
+    def test_a_symlinked_settings_folder_cant_be_moved_or_held(self):
+        """Review of protect.py: the roots were canonical paths compared as strings, so with ~/.config/grovy a symlink
+        (dotfiles) the link itself was neither in nor holding a root: a session could rename or remove it (grants.json
+        gone = the built-in defaults) or copy the folder above it. The configured paths and every symlink on the way
+        to them count too, by name and by device and inode."""
+        from grovylib import core, protect
+        cfg = core.config_dir()
+        self._moved_aside(cfg)
+        real = tempfile.mkdtemp(dir=TMP)
+        os.symlink(real, cfg)
+        with open(os.path.join(real, "grants.json"), "w") as f:
+            json.dump({"allow": ["*"]}, f)
+        self.assertTrue(self._refused("grovy:entry", cfg))                     # the link: renamed, removed
+        self.assertTrue(self._refused("grovy:entry", os.path.dirname(cfg)))    # the folder holding it
+        self.assertTrue(self._refused("grovy:tree", os.path.dirname(cfg)))
+        self.assertTrue(self._refused("grovy:tree", os.path.dirname(real)))    # holding the real one
+        self.assertTrue(self._refused("grovy:path", os.path.join(real, "grants.json")))
+        self.assertTrue(protect.protected(os.path.join(cfg, "grants.json")))   # what plugins ask
+        other = tempfile.mkdtemp(dir=TMP)
+        self.assertFalse(self._refused("grovy:entry", other))
+        self.assertFalse(self._refused("grovy:tree", other))
+        self.assertIsNone(protect.protected(other))
+        # XDG_CONFIG_HOME itself a link (to a link): each link on the way is grovy's too
+        base = os.environ["XDG_CONFIG_HOME"]
+        os.unlink(cfg)
+        self._moved_aside(base)
+        deep = tempfile.mkdtemp(dir=TMP)
+        os.mkdir(os.path.join(deep, "grovy"))
+        hop = os.path.join(TMP, "hop-" + os.path.basename(deep))
+        os.symlink(deep, hop)
+        self.addCleanup(os.unlink, hop)
+        os.symlink(hop, base)
+        self.assertTrue(self._refused("grovy:entry", base))
+        self.assertTrue(self._refused("grovy:entry", hop))
+        self.assertTrue(self._refused("grovy:tree", deep))
+        d, _ = self.store.registry.decide(self.store, registry.Caller.user(), "stream.new", [("grovy:entry", base)])
+        self.assertEqual(d, "allow")   # you may
+
+
+if __name__ == "__main__":
+    unittest.main()
