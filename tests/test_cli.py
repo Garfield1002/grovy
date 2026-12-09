@@ -797,7 +797,10 @@ class TestGraft(unittest.TestCase):
 
     def setUp(self):
         self.home = tempfile.mkdtemp(dir=TMP)
-        for p in (mock.patch.object(graft, "KEY", os.path.join(self.home, ".ssh", "grovy_tunnel")),
+        # HOME for every test here: graft.leave() and cleanup reach ~/.config/systemd/user/... by expanduser, and
+        # patching KEY/UNIT alone left the user's real tunnel link in their way
+        for p in (mock.patch.dict(os.environ, {"HOME": self.home}),
+                  mock.patch.object(graft, "KEY", os.path.join(self.home, ".ssh", "grovy_tunnel")),
                   mock.patch.object(graft, "UNIT", os.path.join(self.home, "grovy-tunnel.service"))):
             p.start()
             self.addCleanup(p.stop)
@@ -923,12 +926,18 @@ class TestGraft(unittest.TestCase):
         with open(graft.UNIT, "w") as f:
             f.write(graft.tunnel_unit("me@hub", "pc", 7334, path="/bin"))
         self.assertEqual(graft.from_unit(), {"trunk": "me@hub", "name": "pc"})
+        # leave() unlinks ~/.config/systemd/user/default.target.wants/grovy-tunnel.service: it used to be the real one
+        # (the suite removed the user's tunnel link at every run), so the link in the fake HOME (setUp) must go instead
+        wants = os.path.join(self.home, ".config", "systemd", "user", "default.target.wants", "grovy-tunnel.service")
+        os.makedirs(os.path.dirname(wants))
+        os.symlink(graft.UNIT, wants)
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": os.path.join(self.home, "st-grovy")}), \
                 mock.patch.object(shutil, "which", lambda x: None), mock.patch.object(graft, "remove_on_trunk") as rm, \
                 redirect_stdout(io.StringIO()):
             graft.leave({"trunk": "me@hub", "name": "pc"}, "now a trunk")
         rm.assert_called_once()
         self.assertFalse(os.path.exists(graft.UNIT))
+        self.assertFalse(os.path.lexists(wants))
 
     def test_add_script_refuses_an_empty_key(self):
         """An empty pattern would make `grep -v` drop every line of authorized_keys."""
