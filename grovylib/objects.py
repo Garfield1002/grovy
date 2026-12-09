@@ -272,6 +272,14 @@ class Stream(_Obj):
                 "whash": self.whash, "size": self.size if self.path else None}
 
 
+def _resources_key(resources):
+    """A call's resolved resources, comparable: [[type, value], ...] as canonical JSON."""
+    try:
+        return json.dumps([list(r) for r in resources or []], sort_keys=True)
+    except (TypeError, ValueError):
+        return "?"
+
+
 class Derived:
     """One computation of a read command, shared by every watcher with the same command, arguments and principal
     (or by everyone, for a command declared caller_independent)."""
@@ -285,6 +293,7 @@ class Derived:
         self.subs, self.volatile, self.independent = set(), [], False
         self.every = RECOMPUTE_EVERY   # at most this often (a costly read command may ask for less: Command.every)
         self.cause = self.vcause = None   # the causation chain of what dirtied it / of its current value
+        self.resources = None   # what its arguments named when it was made: every watcher was authorized on these
 
     def snapshot(self):
         return self.value
@@ -486,6 +495,12 @@ class Objects:
             if targets:
                 self.cond.notify_all()
 
+    def watched(self, key):
+        """Whether a derived watch someone follows depends on `key` now: a sampler (machine.get's) measures only
+        then. ("*" doesn't count: every watch depends on it.)"""
+        with self.cond:
+            return any(d.subs for d in self.by_dep.get(key, ()))
+
     def grants_changed(self):
         """Grants changed (phase 2 calls this): every live subscription re-checks its authorization at once; one no
         longer allowed gets a last "changed" whose reading is `denied`. Derived values are recomputed too."""
@@ -597,6 +612,7 @@ class Objects:
                     raise CmdError("unavailable", f"too many different watches ({DERIVED_MAX})")
                 d = self.derived[key] = Derived(key, name, rargs, self._deps(cmd, rargs))
                 d.volatile, d.independent = cmd.volatile, independent
+                d.resources = _resources_key(resources)
                 d.every = max(RECOMPUTE_EVERY, float(getattr(cmd, "every", 0) or 0))
                 d.value, d.hash, d.n, d.changes, d.computed = value, h, n0, 1, time.monotonic()
                 for k in d.deps:
@@ -674,15 +690,24 @@ class Objects:
     def _recompute(self, d, n0, caller, cause=None):
         value = h = None
         retry = False
+        info = {}
         try:
             try:
-                value = {"result": self.store.registry.call(self.store, d.name, d.args, caller, ask=False)}
+                value = {"result": self.store.registry.call(self.store, d.name, d.args, caller, ask=False, info=info)}
             except CmdError as e:
                 # unavailable (a plugin's slots all taken, a deadline): transient, not the watch's value; tried again
                 retry = e.code == "unavailable"
                 value = None if retry else e.to_json()
             except Exception as e:   # never the worker's end
                 value = CmdError("failed", f"{d.name}: {type(e).__name__}: {e}").to_json()
+            # The arguments are resolved again at every recompute (a path's realpath, a session's name): if they now
+            # name something else (a symlink swapped in), the result isn't what its watchers were authorized for
+            # (each was checked on the first call's resources; a caller-independent recompute runs as grovy, whom
+            # grants don't restrict). Never shown: the watch reads conflict until they name the same again.
+            if "resources" in info and d.resources is not None and _resources_key(info["resources"]) != d.resources:
+                retry = False
+                value = CmdError("conflict", f"{d.name}: its arguments name something else now than when it was "
+                                             "watched (a symlink changed?): watch it again").to_json()
             h = None if retry else _change_hash(value, d.volatile)
         finally:   # whatever happened, this thread's slot and the watch's flag are given back
             with self.cond:

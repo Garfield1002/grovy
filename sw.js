@@ -33,7 +33,7 @@ function line(m) {
 }
 
 function title(items) {
-  if (items.length === 1) { const m = items[0]; return m.title || `${m.session} ${TITLES[m.kind] || ""}`.trim(); }
+  if (items.length === 1) { const m = items[0]; return m.title || `${m.session || "grovy"} ${TITLES[m.kind] || ""}`.trim(); }
   const n = k => items.filter(m => m.kind === k).length, parts = [];
   if (n("input")) parts.push(`${n("input")} need${n("input") === 1 ? "s" : ""} you`);
   if (n("error")) parts.push(`${n("error")} failed`);

@@ -461,9 +461,6 @@ class TestPromiseApi(TransferCase):
 
 class TestRules(TransferCase):
     def test_a_rule_observes_completion(self):
-        ran = []
-        self.store.registry.define("test.send", lambda c: ran.append(c.args) or "ok",
-                                   {"type": "object", "properties": {"n": True}})
         rs = rules.Rules(self.store)
         self.store.rules = rs
         rs.start()
@@ -471,12 +468,17 @@ class TestRules(TransferCase):
         g = self.gate()
         t = self.start(S("a"))
         r = self.call("rule.new", {"watch": dict(t["watch"], map="_.state"),
-                                   "fn": 's => s == "done" ? [{cmd: "test.send", args: {n: 1}}] : []'}, S("a"))
+                                   "fn": 's => s == "done" ? [{cmd: "notification.new", '
+                                         'args: {text: "copy done"}}] : []'}, S("a"))
         until(lambda: self.call("rule.get", {"rule": r["id"]}, U)["evaluations"] >= 1)
-        self.assertEqual(ran, [])
+
+        def mine():
+            return [x for x in self.call("notification.list", {}, U)["records"] if "copy done" in x["text"]]
+        self.assertEqual(mine(), [])
         g.go.set()
-        until(lambda: ran)
-        self.assertEqual(ran, [{"n": 1}])
+        until(mine)
+        (n,) = mine()
+        self.assertEqual((n["kind"], n["session"]), ("done", "a"))
         # another session's rule can't watch it (it doesn't exist for that session)
         e = self.err("rule.new", {"watch": dict(t["watch"], map="_.state"), "fn": "s => []"}, S("b"))
         self.assertEqual(e.code, "not_found")

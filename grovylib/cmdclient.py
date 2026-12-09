@@ -41,14 +41,25 @@ def _session():
     return s or None
 
 
-def request(msg, timeout=30.0):
+def request(msg, timeout=30.0, on_ask=None):
+    """One socket `cmd` message. `on_ask(info)`: told when the call is held for your OK on the phone (an ask grant):
+    {id, command, why, note}, while it keeps waiting."""
     msg = dict(msg, type="cmd", session=_session(), timeout=timeout)
     try:
         msg["cwd"] = os.getcwd()
     except OSError:
         pass
+    interim = None
+    if on_ask is not None:
+        msg["progress"] = True
+
+        def interim(m):
+            if set(m) == {"asking"}:
+                on_ask(m["asking"] if isinstance(m["asking"], dict) else {})
+                return True
+            return False
     try:
-        reply = client.sock_request(msg, timeout=timeout)
+        reply = client.sock_request(msg, timeout=timeout, **({"interim": interim} if interim else {}))
     except TimeoutError:   # the command may still be running: only the wait is over
         raise CommandError("unavailable", f"no answer within {timeout:g}s (it may still finish: wait longer with "
                                           "--timeout, or timeout= in grovy.call)")
@@ -61,17 +72,18 @@ def request(msg, timeout=30.0):
     return reply
 
 
-def call(name, args=None, /, *, timeout=30.0, machine=None, **kwargs):
+def call(name, args=None, /, *, timeout=30.0, machine=None, on_ask=None, **kwargs):
     """Run one of grovy's commands and return its result: `grovy.call("session.list")`,
     `grovy.call("session.rename", session="t1", name="t2")` (the command's own `name`, not this one's: the first two
     parameters are positional only), or the arguments as a dict: `grovy.call("x.set", {"timeout": 5})` for an argument
     named like an option here. Raises CommandError. `timeout` (seconds) is yours to pick: how long to wait.
-    `machine`: run it on another machine (a peer, `pc`); a session or page named `pc:...` goes there by itself."""
+    `machine`: run it on another machine (a peer, `pc`); a session or page named `pc:...` goes there by itself.
+    `on_ask(info)`: called if a grant holds the call for your OK on the phone (it keeps waiting, up to `timeout`)."""
     if args is not None and not isinstance(args, dict):
         raise TypeError("args: a dict of named arguments")
     args = dict(args or {}, **kwargs)
     msg = {"name": name, "args": args, **({"machine": machine} if machine is not None else {})}
-    reply = request(msg, timeout=check_timeout(timeout))
+    reply = request(msg, timeout=check_timeout(timeout), **({"on_ask": on_ask} if on_ask else {}))
     err = reply.get("error")
     if isinstance(err, dict):
         raise CommandError(err.get("code") or "failed", err.get("message") or "", err.get("data"))

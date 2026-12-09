@@ -1105,3 +1105,31 @@ class TestReviewFixes(StoreCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRecomputeResolvesAgain(StoreCase):
+    def test_a_shared_watch_never_shows_what_its_arguments_name_now(self):
+        """Review (shell-p1): a caller-independent watch recomputes as grovy and resolved its arguments again (a
+        path's realpath), so a symlink swapped in after it was watched showed its watchers what they were never
+        authorized for (each was checked on the first call's resources). It reads conflict until they name the
+        same again."""
+        d = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        os.mkdir(os.path.join(d, "other"))
+        self.store.registry.define("test.where.get", lambda c: c.args["path"],
+                                   {"type": "object", "properties": {"path": {"$ref": "grovy:path"}}},
+                                   read=True, caller_independent=True, depends=["tw"])
+        real = os.path.join(d, "flip")
+        os.mkdir(real)
+        sub = self.store.objects.subscribe(registry.Caller("session", "a"), "test.where.get", {"path": real})
+        self.addCleanup(sub.close)
+        self.assertEqual(sub.next(5)["result"], real)
+        os.rmdir(real)
+        os.symlink(os.path.join(d, "other"), real)
+        self.store.objects.invalidate("tw")
+        m = sub.next(5)
+        self.assertEqual(m["error"]["code"], "conflict")
+        self.assertNotIn("result", m)
+        os.unlink(real)
+        os.mkdir(real)
+        self.store.objects.invalidate("tw")
+        self.assertEqual(sub.next(5)["result"], real)

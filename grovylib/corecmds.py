@@ -4,8 +4,12 @@ Phase 1's slice (docs/commands.md, "Migration"): sessions and pages. Each comman
 older HTTP route and socket message call, so the two paths can't drift apart while both exist. Phase 2 adds the
 asks (`ask.list`, `ask.answer`): user_only, so only you answer them.
 """
+import collections
 import difflib
 import os
+import re
+import threading
+import time
 
 from . import core, fns, manage, objects, registry, states
 from .registry import CmdError, unwrap
@@ -384,6 +388,55 @@ def notification_list(call):
     return got
 
 
+# notification.new, for each caller other than you (each rule on its own, a local program per connection): a burst of
+# NOTE_BURST, then one every NOTE_EVERY seconds, and at most NOTE_HOUR an hour ("failed" buzzes the phone)
+NOTE_BURST, NOTE_EVERY, NOTE_HOUR = 3, 60.0, 30
+_notes, _notes_lock = {}, threading.Lock()   # key -> [tokens, last refill, deque of send times this hour]
+# Out of a notification's text: control characters (new lines too: one line, so it can't fake another) and the
+# invisible and bidirectional formatting ones (it can't reorder what the phone shows).
+NOTE_STRIP = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def _note_key(caller):
+    if caller.rule is not None:
+        return ("rule", caller.rule)
+    if caller.principal == "local":
+        return ("local", id(caller.conn) if caller.conn is not None else None)
+    return (caller.principal, caller.session)
+
+
+def _note_room(caller):
+    now, key = time.monotonic(), _note_key(caller)
+    with _notes_lock:
+        b = _notes.setdefault(key, [float(NOTE_BURST), now, collections.deque()])
+        b[0] = min(float(NOTE_BURST), b[0] + (now - b[1]) / NOTE_EVERY)
+        b[1] = now
+        while b[2] and now - b[2][0] > 3600:
+            b[2].popleft()
+        if b[0] < 1 or len(b[2]) >= NOTE_HOUR:
+            raise CmdError("unavailable", f"notification.new: {caller.describe()} may send {NOTE_BURST} at once, then one "
+                                          f"a minute, at most {NOTE_HOUR} an hour: try again later")
+        b[0] -= 1
+        b[2].append(now)
+
+
+def notification_new(call):
+    """A notification: the phone, push and the notifier get it like grovy's, as a record."""
+    a, caller = call.args, call.caller
+    c = caller
+    while c.rule is not None and c.creator is not None:   # a rule's is filed under its creator's session
+        c = c.creator
+    text = " ".join(NOTE_STRIP.sub(" ", a["text"]).split())
+    if not text:
+        raise CmdError("invalid", "text: something to say")
+    if not caller.is_user:
+        _note_room(caller)
+        text = f"{caller.describe()}: {text}"   # who says it, always: never grovy's own words
+    session = c.session if c.principal == "session" else None
+    n = call.store._notify(session or "", a["kind"], text)   # ("": no session's)
+    return {"n": n, "session": session, "kind": a["kind"], "text": text[:300]}
+
+
 def command_list(call):
     out = []
     for name in call.store.registry.names():
@@ -528,6 +581,14 @@ def build(reg):
                read=True, depends=["notification"], columns=["n", "session", "kind", "text"],
                doc="Notifications (needs you, finished, failed) as numbered records: read from `from`, then from "
                    "`next`; watch it to hear of more. Another session's come without their text.")
+    reg.define("notification.new", notification_new, {"type": "object", "required": ["text"], "properties": {
+                   "text": {"type": "string", "maxLength": 300, "description": "what to say"},
+                   "kind": {"enum": ["done", "error"], "default": "done",
+                            "description": "done (it finished, or just news) or error (something failed)"}}},
+               positional=["text"], columns=["n", "kind", "text"],
+               doc="Send a notification (to the phone, push, the notifier, and notification.list), e.g. a rule's "
+                   "action, on one line. Anyone's but yours says who sent it. A caller other than you: "
+                   f"{NOTE_BURST} at once, then one a minute, at most {NOTE_HOUR} an hour.")
     reg.define("ask.list", ask_list, read=True, user_only=True, depends=["ask"],
                columns=["id", "who", "command", "why"],
                doc="Calls waiting for your OK (a grant said ask): who asks, the command and its arguments.")
@@ -547,6 +608,8 @@ def build(reg):
                caller_independent=True, depends=["plugin", "command"],
                doc="The daemon plugins: loaded ones with their commands and any warnings (a verb outside grovy's "
                    "list), and the ones that failed to load, with why.")
+    from . import machinecmds   # (machine.*: grovylib/machinecmds.py)
+    machinecmds.define(reg)
     from . import rules   # (rule.*: grovylib/rules.py)
     rules.define(reg)
     from . import widgets   # (widget.*: grovylib/widgets.py)
