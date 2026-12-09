@@ -2,6 +2,7 @@
 command interface (registry.call, the socket, HTTP /api/cmd, watches, rules), here and on a peer."""
 from _base import *  # noqa: F401,F403
 from grovylib import corecmds, grants, hostinfo, machinecmds, peercmds, registry, rules, schema, watches
+import collections  # noqa: E402
 
 import test_peers as tp
 
@@ -368,9 +369,11 @@ class TestNotificationNew(Case):
         for i in range(3):
             self.call("notification.new", {"text": str(i)}, caller=local)
         self.refuse("notification.new", {"text": "x"}, caller=local, code="unavailable")
-        # a chatty script can't silence a rule (each rule has its own), nor another connection
-        self.call("notification.new", {"text": "disk low"}, caller=registry.Caller.for_rule("r1", local))
-        self.call("notification.new", {"text": "x"}, caller=registry.Caller("local", conn=object()))
+        # one cap per principal: a fresh connection or a rule of the same caller buys no more (review finding)
+        self.refuse("notification.new", {"text": "x"}, caller=registry.Caller("local", conn=object()),
+                    code="unavailable")
+        self.refuse("notification.new", {"text": "disk low"}, caller=registry.Caller.for_rule("r1", local),
+                    code="unavailable")
         for i in range(12):
             self.call("notification.new", {"text": str(i)})   # yours aren't capped
         with mock.patch.object(corecmds, "NOTE_EVERY", 0.001):   # refilled at once: the hourly cap still holds
@@ -378,6 +381,46 @@ class TestNotificationNew(Case):
                 self.call("notification.new", {"text": str(i)}, caller=S("c"))
                 time.sleep(0.002)
             self.refuse("notification.new", {"text": "x"}, caller=S("c"), code="unavailable")
+
+
+class TestNotificationCaps(Case):
+    """notification.new's caps can't be multiplied (review finding: each rule had its own bucket, so 32 rules sent
+    32 times as much and recreating them gave fresh bursts; each local connection had its own, keyed by id(conn);
+    buckets were never dropped)."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.rules = mock.Mock(authority_ok=lambda rid: True)
+
+    def test_rules_share_their_creators_cap(self):
+        sent = 0
+        for i in range(20):
+            try:
+                self.call("notification.new", {"text": "spam"}, caller=registry.Caller.for_rule("r%d" % i, S("a")))
+                sent += 1
+            except registry.CmdError as e:
+                self.assertEqual(e.code, "unavailable")
+                self.assertIn("every other rule", e.message)
+        self.assertEqual(sent, corecmds.NOTE_BURST)
+        self.refuse("notification.new", {"text": "x"}, caller=S("a"), code="unavailable")   # the session's own too
+        self.call("notification.new", {"text": "x"}, caller=S("b"))   # another session's: its own
+        # your rules share one (they aren't you: yours are never capped)
+        for i in range(corecmds.NOTE_BURST):
+            self.call("notification.new", {"text": "x"}, caller=registry.Caller.for_rule("u%d" % i, U))
+        self.refuse("notification.new", {"text": "x"}, caller=registry.Caller.for_rule("u9", U), code="unavailable")
+        self.call("notification.new", {"text": "x"})
+
+    def test_local_programs_share_one_and_idle_buckets_go(self):
+        for i in range(corecmds.NOTE_BURST):
+            self.call("notification.new", {"text": "x"}, caller=registry.Caller("local", conn=object()))
+        self.refuse("notification.new", {"text": "x"}, caller=registry.Caller("local", conn=object()),
+                    code="unavailable")
+        old = time.monotonic() - 4000
+        for i in range(50):
+            corecmds._notes[("session", "gone%d" % i)] = [0.0, old, collections.deque([old])]
+        self.call("notification.new", {"text": "x"}, caller=S("b"))
+        self.assertFalse([k for k in corecmds._notes if k[1:] and str(k[1]).startswith("gone")])
+        self.assertIn(("local",), corecmds._notes)   # (still within its hour: kept)
 
 
 class TestMachineRule(Case):

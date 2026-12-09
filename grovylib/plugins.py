@@ -374,6 +374,26 @@ class Api:
         store = self._host.store
         return store.registry.decide(store, call.caller, call.name, [(str(t), v) for t, v in resources], call)
 
+    def protected(self, path, tree=False):
+        """Why a caller other than the user may not act on canonical `path` (tree=True: a folder and everything below
+        it, so one holding them counts too): it is in grovy's own folders (its settings: grants, plugins, peers; its
+        state: the login token, sessions, keys), or None when it isn't. The dispatcher already refuses a grovy:path
+        or grovy:entry argument there for anyone but the user, and grovy:tree resources you authorize(); use this for
+        paths you reach on your own (a walk, a served folder). Cheap; never raises."""
+        self._alive("protected")
+        from . import protect
+        try:
+            return protect.why(path, tree=bool(tree))
+        except Exception:
+            return "grovy's own folders can't be told apart now"
+
+    def own_folders(self):
+        """{(device, inode)} of grovy's own folders (see protected()): compare a folder met in a walk with them, so a
+        bind mount of one elsewhere is never read or written for anyone but the user."""
+        self._alive("own_folders")
+        from . import protect
+        return set(protect.ids())
+
     def invalidate(self, *keys):
         """What the keys name may have changed: watches over read commands that depend on them (depends=[...]) are
         recomputed, and watchers hear only if the result really changed. Cheap; usable from any thread."""

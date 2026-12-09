@@ -3,7 +3,7 @@ real HTTP requests (raw sockets, so every byte of the path is ours), watches, ru
 a hub and its peer."""
 from _base import *  # noqa: F401,F403
 from _base import StoreCase, slow  # noqa: F401
-from grovylib import grants, registry, rules  # noqa: E402
+from grovylib import core, grants, registry, rules  # noqa: E402
 
 U = registry.Caller.user()
 L = registry.Caller("local", cwd="/")
@@ -243,13 +243,18 @@ class TestServe(HttpCase):
         with open(os.path.join(state, "token-test"), "w") as f:
             f.write("SECRET")
         parent, name = os.path.split(state)
-        s = self.start(root=parent, listing=True)
+        # anyone else can't serve a folder holding them at all (TestTreesAndOwnFolders); you can, and even then
+        # they are hidden
+        self.assertEqual(self.err("http.server.new", {"root": parent}).code, "denied")
+        s = self.start(U, root=parent, listing=True)
         self.assertEqual(get(s, f"/{name}/token-test")[0], 404)
         self.assertNotIn(f'href="{name}/"'.encode(), get(s, "/")[2])
-        e = self.err("http.server.new", {"root": state})
+        e = self.err("http.server.new", {"root": state}, U)
         self.assertEqual(e.code, "invalid")
         self.assertIn("grovy's own folder", e.message)
-        self.assertEqual(self.err("http.server.new", {"root": os.path.join(state, "plugins")}).code, "invalid")
+        os.makedirs(os.path.join(state, "plugins"), exist_ok=True)
+        self.assertEqual(self.err("http.server.new", {"root": os.path.join(state, "plugins")}, U).code, "invalid")
+        self.assertEqual(self.err("http.server.new", {"root": state}).code, "denied")
 
     def test_listing_off_and_on_and_index(self):
         s = self.start()
@@ -345,6 +350,38 @@ class TestServe(HttpCase):
         self.assertEqual(len(self.call("http.server.list", {}, S("a"))), 1)
         self.assertEqual(self.call("http.server.get", {"server": s["server"]}, U)["who"], "session a")
         self.assertEqual(self.call("http.server.stop", {"server": s["server"]}, U)["state"], "stopped")
+
+
+class TestTreesAndOwnFolders(HttpCase):
+    """A server's root is a folder and everything below it (review: with a deny on ROOT/sub/**, GET /sub/b.css was
+    served), and grovy's own folders are never a root for anyone but you, nor anything holding them."""
+
+    def test_a_deny_below_the_root_refuses_it_and_revoking_stops_it(self):
+        write_grants({"deny": [f"*({self.root}/sub/**)"]})
+        self.assertEqual(self.err("files.get", {"path": self.root + "/sub/b.css"}, S("a")).code, "denied")
+        e = self.err("http.server.new", {"root": self.root}, S("a"))
+        self.assertEqual(e.code, "denied")
+        self.assertIn("inside it", e.message)
+        drop_grants()
+        s = self.start(S("a"))
+        self.assertEqual(get(s, "/sub/b.css")[0], 200)
+        write_grants({"deny": [f"*({self.root}/sub/**)"]})
+        self.assertEqual(get(s, "/sub/b.css")[0], 403)   # at once, before the next periodic check
+        rec = until(lambda: (lambda r: r if r["state"] == "failed" else None)(
+            self.call("http.server.get", {"server": s["server"]}, U)))
+        self.assertIn("no longer allowed", rec["error"]["message"])
+        until(lambda: port_free(s["port"]))
+        mine = self.start(U)   # you: never refused
+        self.assertEqual(get(mine, "/a.txt")[0], 200)
+
+    def test_grovys_own_folders_are_never_a_root(self):
+        cfg = os.path.realpath(core.config_dir())
+        os.makedirs(cfg, exist_ok=True)
+        for root in (cfg, os.path.realpath(core.state_dir()), os.path.dirname(cfg)):
+            for caller in (L, S("a")):
+                e = self.err("http.server.new", {"root": root}, caller)
+                self.assertEqual(e.code, "denied", (root, caller.principal))
+                self.assertIn("grovy's", e.message)
 
 
 class TestLimits(HttpCase):

@@ -32,7 +32,8 @@ Sources, for every caller that isn't the user: the built-in defaults (allow ever
 
 For each resource: deny > ask > allow > (nothing matched) deny. A call naming several: any deny denies it, any ask
 asks once for all of them. The user is never subject to grants; commands marked user_only (and NEVER) are never
-granted to anyone else, whatever the files say. A grants.json that can't be read or holds a bad rule denies every
+granted to anyone else, whatever the files say, nor is a path in grovy's own folders (protect.py, Registry.decide).
+A grants.json that can't be read or holds a bad rule denies every
 call that isn't the user's (fail closed), saying why.
 """
 import os

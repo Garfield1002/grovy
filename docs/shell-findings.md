@@ -656,3 +656,40 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
    xcopy maps a fail-mode transfer with conflicts to `conflict`. **Proposed:** the job's rejection carries the code.
 8. **No name for "this machine"** in `pc:/path`: a REPL started with `--machine pc` can't name a local path in
    `copy` (a bare path is the line's machine). Same root as P2.9 (no canonical machine identity).
+
+## Integration review (security, branch `shell`)
+
+1. **grovy's own folders were reachable through the file utilities** (critical). A session, a `local` program, a rule
+   or a forwarded caller could `files.new` over `~/.config/grovy/grants.json` (= `grant.set`), drop
+   `plugins/evil.py` (= `plugin.enable`: code in grovyd), `files.rename` a file into them (`to` was never guarded),
+   `files.get` / `transfer.new` the login token (= `login.get`: become you), and rewrite sessions.json or jobs. Only
+   http.server (by device and inode) and files.remove/rename's source refused them. *Done:* one definition,
+   `grovylib/protect.py` (settings, state, the default state with the peers' sockets, the sockets' folder), applied
+   by `Registry.decide` to every `grovy:path` / `grovy:entry` / `grovy:tree` resource for every caller but the user
+   (your rules too, like `NEVER`; grants can't open it), so every command taking a path is covered without knowing
+   it: files.*, transfer.new, http.server.new, stream.new `{path}`, share.new, session.new, worktrees, doc. Symlinks:
+   paths are canonical; bind mounts: each folder on the way and each folder a transfer or server walks into is
+   compared by device and inode. On the plugin Api: `grovy.protected(path, tree=)`, `grovy.own_folders()`.
+   *Inherent:* a hard link to one of their files made elsewhere is that file (documented). *Lesson:* "NEVER" commands
+   are only as never as the files they keep: a capability over files must know which files are the authority.
+2. **Your own secrets are not grovy's to protect** (open, a decision for you). `~/.ssh`, `~/.gnupg`, Claude's
+   credentials (`~/.claude/.credentials.json`), browser profiles, cloud CLIs' tokens are readable by any session
+   through `files.get` / `transfer.new` / `http.server.new` under the permissive defaults, exactly as Claude itself
+   can read them with its own tools. Not added to the protected list (that would be grovy guessing your policy);
+   grants.json `deny` rules (`*(/home/me/.ssh/**)`) do it, and now hold for folders above them too (finding 3).
+   *Proposed:* a default `deny` list for well-known secret folders, shipped off, offered by `grovy setup`.
+3. **transfer.new ignored what the grants say below a folder** (high). With `deny *(T/keep/**)`, copying into T with
+   `replace` overwrote T/keep/precious; with `deny *(P/secret/**)`, copying P copied the secret. *Done:* a folder's
+   `from` and `to` are decided as `grovy:tree` (a deny or ask rule on anything inside refuses, as files.remove does);
+   the `data.steps` a cross-device files.rename hands out inherit it.
+4. **http.server.new ignored tree denies** (high): `deny *(R/sub/**)`, yet `GET /SECRET/sub/b.css` was 200. *Done:*
+   the root is decided as `grovy:tree` at start and at every re-check (before each request, every 2 s): such a rule
+   refuses the server, and one added later stops it.
+5. **notification.new's caps multiplied** (medium): each rule had its own bucket (32 rules × 30 an hour; recreate them
+   for fresh bursts), each `local` connection its own (keyed by `id(conn)`, fresh per CLI call), and buckets were
+   never dropped. *Done:* one bucket per principal (all `local` programs share one), a rule charged on its own and on
+   its creator's (your rules share one), idle buckets (an hour without a send) dropped. *Cost:* a chatty session or
+   script can now silence its own rules' notifications (never anyone else's).
+6. **Composition serves dotfiles** (low, by design, a decision for you). http.server refuses names starting with `.`
+   in URLs, but `transfer.new ~/.aws ~/site/aws` then serving `~/site` publishes them under a plain name: each step
+   is allowed on its own. Only growing the protected list (finding 2) or deny rules close it; noted, not changed.

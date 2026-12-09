@@ -2,7 +2,7 @@
 the public interface: the registry, the socket, watches, rules, a restarted Store, a hub and its peer."""
 from _base import *  # noqa: F401,F403
 from _base import StoreCase, slow  # noqa: F401
-from grovylib import grants, registry, rules  # noqa: E402
+from grovylib import core, grants, registry, rules  # noqa: E402
 
 U = registry.Caller.user()
 L = registry.Caller("local", cwd="/")
@@ -733,3 +733,82 @@ class TestReviewFixes(TransferCase):
         with mock.patch.object(sessions, "registry", lambda: n.append(1) or real()):
             self.assertEqual(len(self.call("transfer.list", {}, S("a"))), 3)
         self.assertLessEqual(len(n), 2)
+
+
+def rd(p):
+    with open(p) as f:
+        return f.read()
+
+
+class TestTreesAndOwnFolders(TransferCase):
+    """transfer.new honours what the grants say below a folder it reads or writes (review: a deny on T/keep/** was
+    overwritten by copying into T with replace; a deny on P/secret/** was read by copying P), and grovy's own folders
+    are never read or written for anyone but you (it copied the login token out, and a file over grants.json)."""
+
+    def test_a_deny_below_a_folder_covers_copying_it(self):
+        tgt = os.path.join(self.d, "target")
+        os.makedirs(tgt + "/keep")
+        with open(tgt + "/keep/precious", "w") as f:
+            f.write("ORIGINAL")
+        src = os.path.join(self.d, "evil")
+        os.makedirs(src + "/keep")
+        with open(src + "/keep/precious", "w") as f:
+            f.write("CLOBBERED")
+        pub = os.path.join(self.d, "pub")
+        os.makedirs(pub + "/secret")
+        with open(pub + "/secret/k", "w") as f:
+            f.write("SECRET")
+        write_grants({"deny": [f"*({tgt}/keep/**)", f"*({pub}/secret/**)"]})
+        e = self.err("transfer.new", {"from": src, "to": tgt, "on_conflict": "replace"}, S("a"))
+        self.assertEqual(e.code, "denied")
+        self.assertEqual(rd(tgt + "/keep/precious"), "ORIGINAL")
+        self.assertEqual(self.err("transfer.new", {"from": pub, "to": self.d + "/out"}, S("a")).code, "denied")
+        self.assertFalse(os.path.exists(self.d + "/out"))
+        # an ask below is a refusal too (it can't be asked about as a whole)
+        write_grants({"ask": [f"transfer.new({pub}/secret/**)"]})
+        self.assertEqual(self.err("transfer.new", {"from": pub, "to": self.d + "/out"}, S("a")).code, "denied")
+        # a file on its own is only that file; and you are never refused
+        self.settle(self.call("transfer.new", {"from": pub + "/secret/k", "to": self.d + "/k"}, U), U)
+        self.settle(self.call("transfer.new", {"from": pub, "to": self.d + "/out"}, U), U)
+        self.assertEqual(rd(self.d + "/out/secret/k"), "SECRET")
+
+    def test_grovys_own_folders(self):
+        cfg = os.path.realpath(core.config_dir())
+        os.makedirs(cfg, exist_ok=True)
+        state = os.path.realpath(core.state_dir())
+        secret = os.path.join(state, "secret-for-test")
+        with open(secret, "w") as f:
+            f.write("TOKEN")
+        self.addCleanup(os.unlink, secret)
+        g = os.path.join(cfg, "grants.json")
+        for caller in (L, S("a")):
+            for args in ({"from": secret, "to": self.d + "/tok"},
+                         {"from": self.src + "/a.txt", "to": g, "on_conflict": "replace"},
+                         {"from": self.src, "to": cfg + "/plugins-for-test"},
+                         {"from": os.path.dirname(cfg), "to": self.d + "/cfgcopy"},   # a folder holding them
+                         {"from": self.src, "to": os.path.dirname(cfg)}):   # merged into one holding them
+                e = self.err("transfer.new", args, caller)
+                self.assertEqual(e.code, "denied", (caller.principal, args))
+                self.assertIn("grovy's", e.message)
+        self.assertFalse(os.path.exists(self.d + "/tok"))
+        self.assertFalse(os.path.exists(g))
+        self.assertFalse(os.path.exists(cfg + "/plugins-for-test"))
+
+    def test_a_bind_mount_of_them_in_the_tree_is_not_walked(self):
+        """One met inside the tree (a bind mount: the same device and inode as grovy's own) is neither read nor
+        written for anyone but you (simulated: the plugin Api's own_folders names a folder of the source)."""
+        sub = os.stat(os.path.join(self.src, "sub"))
+        with mock.patch.object(plugins.Api, "own_folders", lambda api: {(sub.st_dev, sub.st_ino)}):
+            p = self.settle(self.call("transfer.new", {"from": self.src, "to": self.dst}, S("a")), S("a"))
+            self.assertEqual(p["state"], "rejected")
+            self.assertFalse(os.path.exists(os.path.join(self.dst, "sub")))
+            self.assertEqual(rd(os.path.join(self.dst, "a.txt")), "alpha")
+            # the destination too
+            os.makedirs(self.d + "/d2/sub")
+            d2 = os.stat(self.d + "/d2/sub")
+        with mock.patch.object(plugins.Api, "own_folders", lambda api: {(d2.st_dev, d2.st_ino)}):
+            p = self.settle(self.call("transfer.new", {"from": self.src, "to": self.d + "/d2"}, S("a")), S("a"))
+            self.assertEqual(p["state"], "rejected")
+            self.assertEqual(os.listdir(self.d + "/d2/sub"), [])
+            p = self.settle(self.call("transfer.new", {"from": self.src, "to": self.d + "/d3"}, U), U)   # you: copied
+            self.assertEqual(p["state"], "resolved")

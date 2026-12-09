@@ -30,6 +30,7 @@ Commands (docs/commands.md: every action named, typed, documented, called the sa
                  cancel, model/theme/extension, project.*, issue.*, grovy.*, login.get)
   objects.py     watches (cells, and read commands recomputed on invalidation), streams, promises: handles, versions
   grants.py      grants: allow/ask/deny rules over command(resource), grants.json, never-grantable commands
+  protect.py     grovy's own folders (settings, state, sockets): no caller but the user reads or writes them
   identity.py    who is on the shared socket: a session's pane process, a local caller, or you
   asks.py        calls a grant holds for the user's OK on the phone (Store feature, in memory only)
   twig.py        twig, the pure expression language: parser, core, printer, type checker, evaluator (its twin for

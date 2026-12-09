@@ -1704,7 +1704,7 @@ apart while both exist.
   sockets: dropping those would blind the phone, and a same-UID process spoofing one is the honest limit below.
 * **Grants** (`grovylib/grants.py`, decided by `Registry.decide`): the user may run every command. Anyone else never
   a `user_only` command or one in `grants.NEVER` (reserved: `permission.answer`, `prompt.force`, `plugin.enable`,
-  `grant.*`, `login.get`), whatever the files say; the rest as rules in Claude Code's permission syntax decide:
+  `grant.*`, `login.get`), whatever the files say, nor anything in **grovy's own folders** (below); the rest as rules in Claude Code's permission syntax decide:
   `command` or `command(resource)`, command globs (`session.*`, `*`), resources from the call's domain-type arguments
   (`grovy:session` by its canonical name; `grovy:page` by id and `SESSION/NAME`), `*` not crossing `/`, `**`
   crossing it, `?`, and a leading `self` = the caller's own session (made for paths, when a path type comes).
@@ -2124,7 +2124,9 @@ are the caller's (revoking the caller's grant for that command on those resource
 
 **Transfers** (`plugins/transfer.py`, built-in): `transfer.new {from, to, on_conflict: fail|skip|replace}` (both
 `grovy:path`, so a grant on `transfer.new` is checked on each, canonical; it makes handles, so it needs a grant that
-allows, never one that asks) answers at once with `{transfer, state ($watch), log ($stream), result ($promise),
+allows, never one that asks; a folder is also decided as `grovy:tree` on `from` (all it reads) and `to` (all it may
+write below): a deny or ask rule on anything inside refuses it, as for files.remove, and grovy's own folders are never
+read or written for anyone but you, "Files and the twig shell") answers at once with `{transfer, state ($watch), log ($stream), result ($promise),
 cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.list` (read, `where`/`sort_by`, on
 `transfer`), `transfer.cancel`, `transfer.remove` (finished ones only: `conflict` otherwise). The domain type
 `transfer:job` resolves only the caller's own (you: all).
@@ -2223,9 +2225,12 @@ of this machine `invalid`, another bind error `failed` with `data.errno`, a `bin
   Content-Type from `mimetypes` (else `application/octet-stream`), `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: no-referrer`, Content-Length from `fstat` (bytes past it are never sent; a file that shrank
   ends short).
-* **grovy's own folders** (the state folder, `data_dir()`'s grandparent, and `config_dir()`) are never served: each
-  folder walked (and each folder a listing shows) is compared with them by device and inode (404); a root inside one
-  is `invalid`.
+* **grovy's own folders** (`grovy.own_folders()`: its settings, state and sockets' folders) are never served, to
+  anyone, you included: each folder walked (and each folder a listing shows) is compared with them by device and inode
+  (404); a root inside one is `invalid`. For anyone but you a root in them or holding them is `denied` before that.
+* **The root is a tree**: it is decided as `grovy:tree` ROOT too, at start and at every re-check below, so a deny or
+  ask rule on anything inside it (`*(ROOT/sub/**)`) refuses serving the folder above it (`denied`), and such a rule
+  added later stops a running server.
 * **Limits.** Yours are never counted; an owner other than you may run 4 at once, and all of them together 16
   (`unavailable`), so sessions can't take your servers' place. 32 connections per server (the 33rd gets a 503 at once), a
   request line of 8 KB (414), the stdlib's 100 headers of 64 KB, 10 s to send the request head (a timer shuts the
@@ -2236,7 +2241,7 @@ of this machine `invalid`, another bind error `failed` with `data.errno`, a `bin
   (never while one could still use its number).
 * **Authority while serving.** The starting call is kept in memory; before each request and every 2 s,
   `grovy.authorized(call)` (new in the Api: one `registry.authorize` of the call's caller, command and resources)
-  must still allow: when it doesn't, that request is 403 and the server stops `failed` ("no longer allowed"). So
+  and the root's tree must still allow: when it doesn't, that request is 403 and the server stops `failed` ("no longer allowed"). So
   revoking a session's grant on `http.server.new(ROOT)` takes a server down within a request, as it already did
   its handles.
 * Grovy's cookie is per host, not per port: a page served on `localhost:PORT` is same-site with grovy's page on
@@ -2551,9 +2556,11 @@ forwarded like any command; neither takes a `machine` argument.
   become spaces (it can't fake a second line or reorder what's shown). Anyone's but yours says who sent it, always
   (`session a: …`, `a program on this computer: …`, `rule R (made by session a): …`), never passed off as grovy's;
   a session's (and its rules') is filed under that session, anyone else's under none (`""` to the notifier and push,
-  whose title then says `grovy`); `input` ("needs you") is grovy's alone. A caller other than you gets a bucket of its
-  own (each rule its own, a `local` program one per connection, so a chatty script can't silence a disk rule):
-  `NOTE_BURST` (3) at once, then one every `NOTE_EVERY` (60 s), at most `NOTE_HOUR` (30) an hour, then
+  whose title then says `grovy`); `input` ("needs you") is grovy's alone. A caller other than you is capped per principal
+  (each session its own; every `local` program shares one, a new connection buys nothing), and a rule is charged both
+  on its own bucket and on its creator's (a session's rules share the session's; your rules share one), so making or
+  re-making rules buys no more (a chatty session can silence its own rules, never anyone else's): idle buckets (no
+  send for an hour) are dropped. `NOTE_BURST` (3) at once, then one every `NOTE_EVERY` (60 s), at most `NOTE_HOUR` (30) an hour, then
   `unavailable` ("failed" buzzes the phone). The notifier's own per-session gap still applies. A peer's notification
   of no session reaches the hub's phone as `pc: …` (the hub relays session-less ones too).
 
@@ -3066,6 +3073,24 @@ it, swapped for a symlink after the path was resolved is `conflict`, and nothing
   moved, as `files.list` gives it; `{path, type, removed}` for a remove.
 - Refused outright (`denied`, whoever asks, the user too): renaming or removing your home folder, grovy's settings
   folder (`~/.config/grovy`) or state folder, or any folder holding one of them.
+- **grovy's own folders** (`grovylib/protect.py`; on the plugin Api `grovy.protected(path, tree=)` and
+  `grovy.own_folders()`): its settings (`core.config_dir()`: grants.json, peers.json and the peers' tokens, the
+  `plugins/` grovyd runs, custom.js/css, themes, instructions.md), its state (`$GROVY_STATE_DIR` and the default
+  state folder, where the peers' sockets are: the login token, sessions.json, jobs, TLS and push keys, every plugin's
+  data) and its sockets' folder when it is outside the state ($XDG_RUNTIME_DIR). Writing grants.json would be
+  `grant.set`, a file in plugins/ `plugin.enable`, reading the token `login.get`: all `NEVER`. So `Registry.decide`
+  denies, for every caller but the user (your own rules too, as for `NEVER`; grants can't allow it), a `grovy:path`
+  or `grovy:entry` resource in or under one of them, and a `grovy:tree` resource in one or holding one (a folder
+  above them copied, served or moved as a whole), saying why. It reaches every command taking a path: files.new
+  /rename (both ends)/remove/get/list, transfer.new (`from` and `to`, and their trees), http.server.new (its root,
+  as a tree), stream.new `{path}`, share.new, session.new and project folders, worktrees, doc. Paths are canonical
+  (a symlink into them is them); each folder on the way is also compared with the roots by device and inode, so a
+  bind mount of one elsewhere is seen; inside a tree, transfers and HTTP servers compare every folder they enter the
+  same way (a bind mount of one met in the walk is a failed entry, never read or written). Listing a folder above
+  them (`files.list ~/.config`) shows the name `grovy`, nothing in it. The user keeps every access (they have it
+  anyway). Not covered: a hard link to one of their files made elsewhere (it is that file, indistinguishable), and
+  your own secrets outside grovy (`~/.ssh`, `~/.gnupg`, Claude's credentials): protecting those is your call
+  (grants.json `deny` rules), see docs/shell-findings.md.
 - A folder's contents count: a recursive remove, and the rename of a folder (its old place and its new one), are also
   decided for the resource `grovy:tree` PATH, "the folder and everything below it" (`Api.authorize`, `grants.TREE`):
   a deny or ask rule that could match anything below (`files.remove(/d/sub/keep/**)` against `/d/sub`) denies, and an

@@ -8,7 +8,9 @@
   still there. Your own Claude permission settings keep applying.
 - **A session can't act as you.** Each session talks to grovy on its own private channel, and only the phone counts
   as you: what only you may decide (like a request waiting for your OK) is answered there, never from a terminal.
-  You can also make sessions ask you before some grovy commands ([grants](guide.md#grants)). Code running as you can
+  You can also make sessions ask you before some grovy commands ([grants](guide.md#grants)). grovy's commands never
+  let anyone but you read or change grovy's own settings and state (your grants, plugins, login token); your other
+  secrets (`~/.ssh`...) are yours to protect with grants. Code running as you can
   still get around this: Claude's own permission prompts are the real boundary.
 - **grovy only touches the sessions it started.** Your other Claude windows and tmux sessions are left alone.
 - **Pages are sandboxed.** Claude can publish pages but can't share them; only you can, from the phone. Pages can't
