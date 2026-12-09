@@ -1133,3 +1133,29 @@ class TestRecomputeResolvesAgain(StoreCase):
         os.mkdir(real)
         self.store.objects.invalidate("tw")
         self.assertEqual(sub.next(5)["result"], real)
+
+
+class TestOwnFolders(StoreCase):
+    def test_a_session_never_reads_grovys_state_or_settings(self):
+        """Shell integration review: stream.new {path} (and share.new, anything taking a grovy:path) let a caller other
+        than the user read $STATE/token (= becoming the user) or grovy's settings (grants.json, peers.json). Only the
+        user may name grovy's own folders, whatever the grants say."""
+        from grovylib import core
+        state = core.state_dir()
+        tok = os.path.join(state, "token-test")
+        with open(tok, "w") as f:
+            f.write("SECRET")
+        self.addCleanup(os.unlink, tok)
+        cfg = core.config_dir()
+        os.makedirs(cfg, exist_ok=True)
+        g = os.path.join(cfg, "grants.json")
+        with open(g, "w") as f:   # a grants file that allows everything: it can't open grovy's own folders
+            json.dump({"allow": ["*"]}, f)
+        self.addCleanup(os.unlink, g)
+        for who in (registry.Caller("session", "a"), registry.Caller("local", None)):
+            for p in (tok, g):
+                with self.assertRaises(registry.CmdError) as c:
+                    self.store.registry.call(self.store, "stream.new", {"path": p}, who)
+                self.assertEqual(c.exception.code, "denied", (who.principal, p))
+        self.assertIn("stream", self.store.registry.call(self.store, "stream.new", {"path": tok},
+                                                         registry.Caller.user()))
