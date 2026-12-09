@@ -41,7 +41,7 @@ in `index.html`) and they drift. One registry makes the CLI, the page, a future 
   rule stream grovy widget`. **A plugin's or extension's names are forced to start with its own name** (`git.pull`,
   `voice.toggle`): no collisions, and the name says where the code lives. Built-in plugins follow the same rule.
 * **Approved verbs** (PowerShell's idea): `list get new remove set rename start stop restart resume send answer cancel
-  finish open` (`open`: page-only). `remove`, never `delete`/`rm`; `stop`, not `kill`. A test fails on a core command
+  finish open find` (`open`: page-only; `find`: everything below something, paged: `files.find`). `remove`, never `delete`/`rm`; `stop`, not `kill`. A test fails on a core command
   with another verb; a plugin with one loads, with a warning in the log and `plugin.list`. A remote's own verbs
   `pull push fetch merge` (git, GitHub, Overleaf: no approved word fits) are accepted from plugins without one.
 * Events/notifications are not commands (see watch/stream below).

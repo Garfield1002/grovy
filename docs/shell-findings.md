@@ -121,6 +121,7 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | UXB.4 | a job's failure had one code (`failed`) | fixed: `JobFailed(code=)` | `jobs.py` |
 | UXB.5 | scripts couldn't wait for a job | fixed: `call(wait=)`, `--wait` (client only) | `cmdclient`, `cmdcli` |
 | UXB.6 | a grant names one command: `deny files.list(X/**)` doesn't cover `files.find` | noted (`files.*`) | grants |
+| UXB.8 | `find` added to `registry.VERBS` (files.find; a list paged with a cursor isn't `list`'s shape) | decide (or rename to `files.tree.list`) | `registry.VERBS` |
 | UXB.7 | fixed dead bands were noise on a big machine | fixed: steps scale with the total | `machine.get` |
 
 ## Decisions for the user
