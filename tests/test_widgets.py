@@ -300,6 +300,28 @@ console.log(JSON.stringify({drawn: C.map(c => { try { return text(widgetNode(c))
                                       "item must be an object", "value must be a number", "field must be an object",
                                       "edges must be a list", "lines must be a list", "items must be a non-empty list"])
 
+    def test_without_the_schemas_synonyms_still_map(self):
+        """Third review: a page without the grovy-widgets meta (an older grovyd) drew status "in_progress" as todo and
+        a form's kind "checkbox" as a text box: the renderers' own checks now map the same synonyms as the schema
+        check, from a copy of WIDGET_SYNONYMS (kept the same, below)."""
+        got = self.run_js(r"""
+const all = n => n instanceof El ? [n, ...n.kids.flatMap(all)] : [];
+const nodes = s => all(widgetNode(s));
+console.log(JSON.stringify({
+  ck: nodes({type: "checklist", items: [{label: "a", status: "in_progress"}, {label: "b", status: "Completed"},
+    {label: "c", status: "toString"}]}).filter(n => /^ci /.test(n.a.class || "")).map(n => n.a.class),
+  form: nodes({type: "form", fields: [{name: "a", kind: "checkbox"}, {name: "b", kind: "Radio", options: ["x"]}]})
+    .filter(n => n.t === "input" || n.t === "select").map(n => n.t + ":" + (n.a.type || "")),
+  tone: nodes({type: "stats", items: [{label: "x", value: 1, tone: "success"}]}).filter(n => /^tv /.test(n.a.class || "")).map(n => n.a.class)}));""",
+            meta={"schemas": {}, "user": []})
+        self.assertEqual(got, {"ck": ["ci running", "ci done", "ci todo"], "form": ["input:checkbox", "select:"],
+                               "tone": ["tv ok"]})
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            page = re.search(r"const WIDGET_SYNONYMS = (\{.*?\});", f.read(), re.S).group(1)
+        with open(os.path.join(ROOT, "extensions", "widgets.js"), encoding="utf-8") as f:
+            mine = re.search(r"const SYNONYMS = (\{.*?\});", f.read(), re.S).group(1)
+        self.assertEqual(" ".join(mine.split()), " ".join(page.split()))
+
     def test_lenient_but_not_silently_wrong(self):
         """Second review of 7b: "multi":"true" (or 1) became a single choice, whose tap fills the message box at once;
         a required text given as a list was dropped (an empty note); a max that can't be read was dropped (3 of 100)."""
