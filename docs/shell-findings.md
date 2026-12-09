@@ -102,10 +102,10 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P5.14 | smaller review fixes | fixed | taskmgr |
 | P6.1–5 | job progress lost; authority at start; job prefixes; unload; plugin `user_only_args` | fixed | `jobs.py`, `plugins.py` |
 | P6.6 | `user_only_args` is presence-based | decide | registry |
-| P6.7 | a plugin can't hand a live object to its job | worked around | `http` hand-over table |
+| P6.7 | a plugin can't hand a live object to its job | fixed (httpclient): `jobs.new(context=)`; the server's hand-over table stays | `jobs.py` |
 | P6.8 | "port" isn't a resource | worked around | — |
 | P6.9 | a server's record is persisted though it can't survive | worked around | `jobs.json` |
-| P6.10 | HTTP client: authority (`grovy:url`, default) | decide | not implemented |
+| P6.10 | HTTP client: authority (`grovy:url`, default) | done (httpclient): `http:url` + `grovy:address`, non-public closed by default | `plugins/_http_client.py`, `grants.restricted` |
 | P6.11 | symlinks inside a served root are refused | open | `http` |
 | P6.12 | served pages are same-site with grovy | noted | DESIGN |
 | P6.13 | no "ask before" for a command that leaves authority running | decide | grants |
@@ -155,7 +155,7 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 9. **Error codes** (P1.12): `stream.new {path}` mapping EACCES to `not_found` (changes an existing command).
 10. **Peer protocol**: a forwarded session's stable id (P4.15), a version in the hello (P2.7), a size check on the
     hub before forwarding (P7.2).
-11. **HTTP client** (P6.10): a `grovy:url` resource and its default before any `http.request`.
+11. **HTTP client** (P6.10): built (branch httpclient). Confirm: `grovy:address` and the rule that the built-in allow-all doesn't cover a non-public address (HC.1), `local` counted with you (HC.2).
 
 ## Phase 1 (REPL, files.list / files.get)
 
@@ -808,3 +808,63 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
     `peercmds._send`, encode the body first and, past `peers.BODY_MAX` (= `grovyd.MAX_BODY`, 256 KB), raise
     `CmdError("invalid", f"{p.name}: the call is {n} bytes, more than a machine takes ({BODY_MAX}): send less at
     once")` before connecting: nothing ran.
+
+## HTTP client (branch `httpclient`)
+
+`http.get`, `http.request.send`, `http.download.*` (plugins/_http_client.py, part of the http plugin).
+
+| # | finding | status | where |
+|---|---|---|---|
+| HC.1 | a default that only an allow rule opens didn't exist | added: `grants.restricted` | `grants.py` |
+| HC.2 | `local` is in the "you" camp for addresses (per the spec) | decide | `grants.ADDRESS_OPEN` |
+| HC.3 | two job kinds in one plugin shared one jobs.json | fixed: a folder per extra kind | `Api.jobs`, `jobs.py` |
+| HC.4 | a job couldn't keep its call (to re-check authority) | fixed: `jobs.new(context=)` | `jobs.py` |
+| HC.5 | an ask can't be answered mid-request (a redirect's hop) | noted: refused, saying so | `_http_client.hop` |
+| HC.6 | a blocked read ignored cancel/revoke until its timeout | fixed: a guard shuts the socket | `Guard` |
+| HC.7 | render had no way to show a long text field or a header map | added: `format: "text"`, nested flat records | `render.py`, `schema.FORMATS` |
+| HC.8 | `user_only_args` lets others pass `false` | noted (fine for `insecure`) | registry |
+
+1. **A default that only an allow rule opens (HC.1).** The spec wanted non-public targets closed for everyone but
+   you and local, and openable by grants. In v2 a built-in `deny` (or `ask`) can never be loosened by an `allow`
+   (deny > ask > allow across sources), only by dropping every default (`"defaults": false`). *Added* the narrowest
+   rule that does it, one grovy-level concept and no new primitive: a resource of type `grovy:address` whose
+   value isn't `public/...` is **not covered by the built-in defaults' allow-all** (for a caller other than the user
+   and `local`); any allow rule of grants.json (with a resource pattern or a `when`) covers it as usual, a session's
+   own grants still only narrow. It is generic (`grovy:address`, not `http.*`): a later `net.*` helper (DNS lookup,
+   TCP reachability) gets the same default by naming the address it connects to. *Proposed:* the same shape for
+   other "closed unless granted" resources if they come (a secrets folder, P-integration 2), as a declared list of
+   restricted resource types rather than one constant.
+2. **`local` counts as you for addresses (HC.2).** Per the spec ("allowed only to the user/local by default"). A
+   `local` caller is any process of yours outside a session, which can reach those addresses itself anyway; a rule
+   made by `local` acts as `local`. If you'd rather scripts asked too, drop `local` from `grants.ADDRESS_OPEN`.
+3. **Two kinds of job in one plugin (HC.3).** `grovy.jobs("download")` beside `grovy.jobs("server")` in the http
+   plugin would have shared `data_dir()/jobs.json` (each overwriting the other's records on save) and each swept the
+   other's journals at start. *Fixed:* the first kind keeps `jobs.json` (existing records stay where they are), each
+   other kind gets `data_dir()/jobs-NOUN/`; a second helper for the same noun is an error.
+4. **A job can't keep its call (HC.4, = P6.7).** A download must authorize every hop and re-check its authority
+   while it runs (`grovy.authorize(call, ...)`, `grovy.authorized(call)`), which needs the PluginCall in the job's
+   thread. *Fixed* as proposed in P6.7: `jobs.new(call, args, progress, context=obj)` -> `ctx.context`, memory only
+   (a restart ends the job anyway), dropped when it ends. http.server keeps its hand-over table (it also hands a
+   bound socket that must exist before the call answers; moving it is a refactor for later).
+5. **An ask mid-request (HC.5).** `grovy.authorize` never asks; a redirect to a URL or address an `ask` rule covers
+   is refused (`denied`, `data.decision: "ask"`), saying to allow it in grants. The first URL's ask works (the
+   dispatcher asks before the call runs). Same limitation as grovy:tree's.
+6. **Cancel and revoke were late (HC.6, found in testing).** A download blocked in `read()` on a silent server only
+   noticed `cancel` (or a revoked grant, or grovyd going) after its read timeout, 30 s by default. Shortening the
+   socket timeout and retrying is unsafe with a buffered reader (http.client's makefile can lose bytes on a
+   timeout). *Fixed:* a `Guard` thread per body checks every 0.25 s and shuts the socket down, which ends the read
+   at once. Regression: `test_cancel_removes_the_partial_file` asserts the cancel lands within 5 s while the server
+   is silent (it took 30 s before).
+7. **Rendering an HTTP answer (HC.7).** A record with a header map fell back to the JSON-like `pretty()`, and a
+   body's text was a quoted one-liner. *Added* to render.py, for every command: a nested record of short values is
+   shown as `  name: value` lines under its key (a multi-line value one line each), and a string field whose schema
+   says `format: "text"` (a new display hint, schema.FORMATS) is printed last as lines.
+8. **`user_only_args` and false (HC.8).** `insecure: false` from a session is accepted (the dispatcher refuses only
+   values other than null/false), which is the right outcome here; P6.6's "presence-based" description is slightly
+   off: it is "truthy-based".
+9. **Composition holes noted, not fixed**: a download into a served folder publishes it (as transfer, Integration 6);
+   the client reaches public addresses from grovyd's machine even for a contained session (DESIGN "Known
+   limitations"): deny `http.*` for such sessions.
+10. **Deferred:** `net.*` helpers (DNS lookup, TCP port reachability) as read commands; cookies; Range/resume;
+    HTTP/2; a CA bundle argument; streaming a request body that doesn't fit in memory; moving http.server's
+    hand-over table to `context=`.

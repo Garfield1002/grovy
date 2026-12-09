@@ -2109,6 +2109,9 @@ for them open where those values are shown.
 JSON lines (its log), a **promise** of its result, and two **Callables**, `watch` (`NOUN.get {NOUN: ID}`) and
 `cancel` (`NOUN.cancel {NOUN: ID}`). The cell, stream and promise are made with `caller=` the starting call, so they
 are the caller's (revoking the caller's grant for that command on those resources revokes them).
+* A plugin's first kind of job keeps `data_dir()/jobs.json`; another kind (the http plugin's downloads beside its
+  servers) gets `data_dir()/jobs-NOUN/`. `jobs.new(call, args, progress, context=obj)`: `ctx.context` is `obj`, in
+  memory only (the call, to re-check its authority as the job goes).
 * `run(ctx)` runs on a thread of the helper's own: not the caller's connection, not a plugin slot, no 30 s deadline.
   A frontend that disconnects (a CLI killed, a phone that closes the tab) leaves it running. At most `RUNNING` (2)
   of one kind run at once; the rest are `queued`. ctx: `args`, `id`, `progress(**fields)` (merged into the record;
@@ -2303,12 +2306,100 @@ of this machine `invalid`, another bind error `failed` with `data.errno`, a `bin
   `running`; the next start marks it `interrupted`. A socket no job took (stopped while queued) is closed after 11 s.
 * On another machine: `--machine pc` serves on pc (its folder, its port); handles come back proxied; `bind` from
   the phone through the hub is still yours (`user` is attested as such).
-* **No HTTP client.** An `http.request.send` would fit the abstractions (a command whose response body is a
-  stream, the status and headers a record; a long download a job like a transfer), but it is the daemon reaching
-  the network on a caller's behalf: a session (or a peer's forwarded caller, or a rule) could reach hosts the
-  session itself can't (a container's, a sandbox's network policy), the LAN, or cloud metadata endpoints, with the
-  daemon's address. It needs a grant resource for URLs/hosts (none exists: `grovy:path` has no network sibling)
-  and a decision on defaults; deferred (docs/shell-findings.md).
+* The HTTP client is the same plugin's (next section).
+
+### The HTTP client (shell round 2, branch httpclient)
+
+**`plugins/_http_client.py`**, loaded by `plugins/http.py`'s `setup()` (one plugin, so the noun is `http` for
+servers and requests alike; a file starting with `_` is never loaded as a plugin of its own), through the plugin
+Api only. It is grovyd reaching the network **on a caller's behalf**: from this machine, with its address, past
+whatever a session's own sandbox or container allows. So every hop is a grants decision, and the one that reaches
+this machine or its networks is closed by default.
+
+* **Commands.** `http.get {url, headers?, redirects = 5, timeout = 30, max_bytes = 16 MB, insecure?}` and
+  `http.request.send {url, method = GET, headers?, text? | json? | from?, ...}` answer once the response head is in
+  (within the call's 30 s): `{status, reason, url (the last hop), method, address, redirects [{url, status,
+  address}], headers {lower-cased name: value; repeats joined with ", ", Set-Cookie one a line}, type, length
+  (Known: Content-Length), content ($stream: the body), done ($promise: {bytes} once whole; rejected when cut,
+  too big, too slow or revoked), complete}` and, when the whole body came within the call (5 s at most) and is text
+  of at most 64 KB, `text` (and `json` for a JSON type). The rest of a bigger body is pumped into `content` by a
+  thread of its own (`done` settles then); `content` and `done` live an hour (`TTL`). A request body is read whole
+  first (text, `json` with `Content-Type: application/json` unless given, or a stream read on the caller's
+  authority, ending within the call), at most 16 MB. `http.download.new {url, to: grovy:path, if_absent = true,
+  headers?, redirects, timeout, max_bytes = 4 GB, insecure?}` is a job (noun `download`, prefix `http.download`):
+  `{download, state, log, result, cancel, watch}`; record `phase` (queued, connecting, receiving, placing),
+  `status`, `final_url`, `address`, `type`, `bytes`, `total` (Known: unknown until the head says, or for good
+  without a Content-Length); `.get` (watchable on `http.download:ID`), `.list`, `.cancel`, `.remove`, owner-only
+  like every job. Sync vs job: a request is a call (its head within the deadline; its body a stream that outlives
+  it); a download is a job (no deadline; the file is placed only when whole).
+* **URLs** are a domain type, `http:url`, resolved to one canonical form: scheme and host lower-cased, an IDN host
+  in ASCII (IDNA), an IPv6 literal compressed, the default port dropped, the path percent-encoded and its `.`/`..`
+  segments resolved (`%2e` too, as servers decode it), no fragment. Grants name it: `http.get(https://api.github.com/**)`.
+  Refused (`invalid`): a scheme other than http/https, `user:password@`, a control character, over 8 KB, an IPv6
+  zone.
+* **Addresses.** Each hop's host is resolved **once** (getaddrinfo, on a thread bounded by `timeout`) and the
+  connection goes to one of the addresses it gave (`Pinned`: `socket.create_connection((ip, port))`, then TLS with
+  the host as SNI and as the name the certificate must carry; `Host:` the host): a DNS answer that changes between
+  the check and the connection (rebinding) can't move it. Before connecting, that address is authorized as a
+  **`grovy:address`** resource `CLASS/IP:PORT` (`grovy.authorize`), CLASS one of `public` (`ipaddress.is_global`,
+  not multicast), `loopback` (incl. `0.0.0.0`, `::`), `linklocal` (incl. the cloud metadata `169.254.169.254`),
+  `private` (the rest: RFC 1918, ULA, CGNAT, reserved); an IPv6 form of an IPv4 address (mapped, 6to4, NAT64,
+  Teredo) is classed by the IPv4 one. An address the grants refuse is skipped, never connected to (a name resolving
+  to both a refused and an allowed address uses the allowed one); none left: `denied`, `data {address, decision}`.
+  A hop after the first is also authorized as its `http:url` (the first was, by the dispatcher). Redirects: at most
+  `redirects` (0: the 3xx is the answer; past it `failed`); 303 (and 301/302 after a POST) become a GET without a
+  body; `Authorization`, `Cookie`, `Proxy-Authorization` are dropped when a hop leaves the origin.
+* **The default for non-public addresses.** `grants.restricted()`: for a `grovy:address` that isn't `public/...`,
+  the built-in defaults' allow-all doesn't apply for any caller but the user and `local` (your terminal's programs:
+  `grants.ADDRESS_OPEN`). A session, a rule of a session, a plugin acting as itself, another machine's caller
+  (`peer:...`, local on its own machine or not) gets `denied` ("a non-public address: the built-in defaults don't
+  allow it; a rule in grants.json can"). It is opened by an ordinary allow rule in grants.json (any section:
+  every session, one session, one peer), with a resource or a condition:
+  `{"allow": ["http.*(loopback/127.0.0.1:8080)", "http.get(private/192.168.1.**)"]}`,
+  `{"sessions": {"web": {"allow": [{"rule": "http.*", "when": "c => c.resources.all(r => r.type != \"grovy:address\" || r.value.starts_with(\"loopback/\"))"}]}}}`.
+  A session's own grants only narrow, so they can't open it. A rule made by you acts as you (allowed); one made by
+  `local` as `local`. Chosen over a default `deny` rule, which an allow can never override (deny > allow), and over
+  an `ask`, which can't be answered in the middle of a request (a hop's `ask` is refused, saying so).
+* **What is never sent**: grovy's cookie or token (the client has no cookie jar and never reads them), proxies
+  (`*_proxy` in grovyd's environment are ignored: http.client, not urllib), a user agent naming the machine or user
+  (`User-Agent: grovy` unless the caller gives one). The caller can't set `Host`, `Content-Length`,
+  `Transfer-Encoding`, `Connection` and the other hop-by-hop headers (a `Host` would reach another virtual host on
+  an authorized address under a URL the grants never saw); header values are one line of Latin-1, at most 64
+  headers. `Accept-Encoding: identity`: bodies are never decompressed.
+* **TLS**: `ssl.create_default_context()` (system CAs, hostname check), TLS 1.2 at least. A certificate failure is
+  `failed` with `data.tls`, and another address of the same name isn't tried. `insecure` (no verification) is a
+  `user_only_args` argument: anyone else giving it true is `denied`.
+* **Limits.** `timeout` (0.1-300 s) bounds the lookup, the connection and each read; the head must also come
+  within the call's deadline (`unavailable`). `max_bytes`: a Content-Length over it is refused before reading
+  (`invalid`); a body without one is cut there (the stream gets that much and fails; `done` rejected `invalid`;
+  a download fails and keeps nothing). A body shorter than its Content-Length is `failed` ("cut short"). Bodies
+  being pumped at once: 8 per caller other than you, 32 in all (`unavailable`); downloads: the job helper's caps
+  (8 active per owner, 4 running at once, the others queued). Response headers: http.client's (100, 64 KB a
+  line), each kept to 8 KB in the answer.
+* **Authority while receiving.** The starting call is kept in memory (the job's `context`, the pump's argument);
+  a `Guard` thread checks every 0.25 s whether the job was cancelled and every 2 s `grovy.authorized(call)`; when
+  either says stop, it shuts the socket down, so a read blocked on a silent server returns at once (cancel takes
+  effect within a quarter second, not after `timeout`). Revoked: `denied` ("no longer allowed"). A stream write
+  fails once the caller's authority over `content` goes too (its origin), which also stops the pump.
+* **Downloads on disk.** `to` is the file's own path; an existing folder gets the URL's last path segment inside
+  it (decoded; refused when empty, a dotfile, or not a plain name), which is authorized as a `grovy:path` too. The
+  folder is opened from `/` without following links; the body goes to `ctx.partial_name(name)`
+  (`.NAME~N.grovy-ID.part`, `O_EXCL|O_NOFOLLOW`), fsynced, then placed: `if_absent` (default) by `link()` (fails if
+  anything appeared meanwhile: `conflict`, nothing overwritten) then unlinking the partial name; `if_absent=false`
+  by `rename()` over a file (a folder there: `conflict`); then the folder is fsynced. `if_absent` is checked in the
+  call too (`conflict` at once) and after the head. A non-2xx answer saves nothing (404/410 `not_found`, 401/403
+  `denied`, else `failed`, `data.status`). Cancel, a failure, a revoked grant: the partial file is removed; a
+  restart: the job is `interrupted` (bytes unknown) and the journal removes the partial file (jobs.py).
+* **Jobs of two kinds in one plugin** (`http.server` and `http.download`): `grovy.jobs` gives a plugin's first kind
+  `data_dir()/jobs.json` as before and every other kind a folder of its own (`data_dir()/jobs-NOUN/`), since two
+  helpers sharing one jobs.json overwrote each other's records and swept each other's journals. `jobs.new(...,
+  context=obj)` hands a live object to `run` as `ctx.context` (in memory only; dropped when the job ends).
+* **REPL/CLI.** `http get URL` shows the answer as a record: the short fields aligned, `headers` as `  name: value`
+  lines, the body's `text` last (`format: "text"`, a new display hint: render.py shows such a string as a block of
+  lines after the record's other fields). `follow $1` prints a big body as it comes; `http get URL | _.json.items`
+  pipes a JSON one into twig; `http download new URL ~/Downloads/` saves one.
+* Not done: cookies across requests, `Range`/resume, compression, proxies, HTTP/2, client certificates, a CA bundle
+  argument, streaming a request body that doesn't fit in memory, net helpers (DNS lookup, TCP reachability).
 
 ### Task manager (`plugins/taskmgr.py`)
 
@@ -3598,6 +3689,11 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 * **A copy between two machines is composed by the caller** (the REPL's `copy`, `grovylib/xcopy.py`): it stops with
   the caller, copies content only (no links, mode or mtime), at most 100 MB a file within 30 s. A daemon-side copy
   needs a routing change (`docs/routing-proposal.md`).
+* **The HTTP client reaches out from grovyd's machine** with its address: what a session couldn't reach itself (its
+  sandbox's or container's network policy) it can through `http.*` wherever grants allow, public addresses
+  included by default. Only non-public addresses are closed by default; to fence sessions off the network, deny
+  `http.*` in grants.json. Downloads don't resume, requests carry no cookies across calls, and a request body must
+  fit in memory (16 MB).
 * **The task manager sees pane trees only**: a process that left its session's tree (double fork, `setsid`) is out
   of reach, and process ids are Linux's (`/proc`; elsewhere `unavailable`).
 

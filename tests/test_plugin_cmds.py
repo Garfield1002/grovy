@@ -693,7 +693,9 @@ class TestBuiltinCommandSet(BuiltinCase):
             "doc.comment.new", "doc.reply.new", "doc.comment.remove", "overleaf.get", "overleaf.pull",
             "overleaf.push", "share.new", "files.list", "files.find", "files.get", "transfer.new", "transfer.get", "transfer.list",
             "transfer.cancel", "transfer.remove", "files.new", "files.rename", "files.remove", "http.server.new",
-            "http.server.get", "http.server.list", "http.server.stop", "http.server.remove"})
+            "http.server.get", "http.server.list", "http.server.stop", "http.server.remove", "http.get",
+            "http.request.send", "http.download.new", "http.download.get", "http.download.list",
+            "http.download.cancel", "http.download.remove"})
         self.assertEqual({k: v for k, v in self.host.warnings.items() if v}, {})   # built-ins load without warnings
         for n in mine:
             c = self.store.registry.get(n)
