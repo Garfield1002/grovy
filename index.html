@@ -2972,6 +2972,25 @@ async function submitCmd(desc, args, again = null, machine = null) {   // again:
   if (desc.page && r === undefined) return;   // a page command shows what it does itself
   showResult(desc, r);
 }
+// A Callable {cmd, args, label?, machine?} (a search hit's action: data from grovyd, a plugin or another machine) run
+// as a tap: asked first, naming the real command, its machine and its arguments (never only its label), when
+// mustConfirm says so, or when grovy can't tell what it is (its machine's commands can't be listed, or have no such
+// command). -> {ran: true, result, desc} or {ran: false} (you said no).
+async function runCallable(c) {
+  if (!c || typeof c !== "object" || typeof c.cmd !== "string" || !CMD_NAME.test(c.cmd))
+    throw new Error("grovy.runCallable: a Callable {cmd, args}");
+  const args = c.args && typeof c.args === "object" && !Array.isArray(c.args) ? structuredClone(c.args) : {};
+  const machine = typeof c.machine === "string" && c.machine ? c.machine : null;
+  let desc = null;
+  try { await loadCmdList(machine); if (cmdOn === machine) desc = daemonCmd(c.cmd); } catch (e) { desc = null; }
+  const known = !!desc;
+  if (!known) desc = {name: c.cmd, args: {properties: {}}, destructive: true,
+                      doc: "grovy can't tell what this command does" + (machine ? ` (${machine}'s commands can't be listed now)` : "")};
+  if ((!known || mustConfirm(desc)) && !await ask(await confirmText(desc, args, machine), "Run", {danger: true})) return {ran: false};
+  const result = await callCmd(c.cmd, args, machine);
+  refresh(); refreshSide(true);
+  return {ran: true, result, desc: {name: desc.name, columns: desc.columns || []}};
+}
 function showResult(desc, r) {   // a scalar is a toast; anything else opens a sheet
   if (r === null || typeof r !== "object") {
     if (sheetOpen() && $("sheetbody").querySelector(".cmdform")) closeSheet();
@@ -3910,6 +3929,9 @@ window.grovy = Object.freeze({
   // search everything: grovyd's search.find (as you; opts: kinds, limit, after, machines, path) plus every page
   // searcher, as one answer {query, hits, next, providers, kinds}. A provider that fails is in providers, never dropped.
   search: (query, opts) => pageSearch(query, opts || {}),
+  // run a Callable {cmd, args, label?, machine?} (a search hit's action) as a tap does: a destructive one (or one
+  // grovy can't describe) asks you first, showing the real command and arguments. -> {ran, result}
+  runCallable: c => runCallable(c),
 });
 
 const SEARCHER_MS = 2000;

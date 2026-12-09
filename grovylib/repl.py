@@ -672,14 +672,21 @@ class Repl:
     @staticmethod
     def search_line(text):
         """`? WORDS [--opts] [| twig]` and `search WORDS ...` as `search find "WORDS" ...`: the words before the
-        first option are one query (search.find). `search find ...` and `search` alone stay as they are."""
-        stages = split_pipes(text)
-        head = stages[0].strip()
+        first option are one query (search.find). `search find ...` and `search` alone stay as they are (`search
+        find` alone looks for the word find). An unpaired quote is a letter of the query (`? don't`)."""
         try:
-            ws = shell_words(head[1:] if head.startswith("?") else head[len("search"):])
-        except ValueError as e:
-            raise ReplError("invalid", f"can't read the line: {e}")
-        if not ws or ws[0].startswith("-") or (not head.startswith("?") and ws[0] == "find"):
+            stages = split_pipes(text)
+        except ValueError:
+            stages = [text]
+        head = stages[0].strip()
+        body = head[1:] if head.startswith("?") else head[len("search"):]
+        try:
+            ws = shell_words(body)
+        except ValueError:   # a quote left open: the words as they are (no option can follow an open quote)
+            ws = body.split()
+            ws = [" ".join(ws)] if ws else []
+        alone = not head.startswith("?") and ws == ["find"]
+        if not ws or ws[0].startswith("-") or (not head.startswith("?") and ws[0] == "find" and not alone):
             if head.startswith("?"):
                 raise ReplError("invalid", "? WORDS: what to search for (search WORDS does the same)")
             return text
@@ -786,7 +793,7 @@ class Repl:
             flag = " (destructive)" if c["cmd"] in risky else ""
             shown = (tui.safe(json.dumps(c.get("args", {}), ensure_ascii=False)) if c["cmd"] in risky
                      else compact(c.get("args", {}), 200))   # what you confirm is shown whole
-            self.say(f"  {i}. {c['cmd']} {shown}{flag}" + (f" @{m}" if m else ""))
+            self.say(f"  {i}. {tui.safe(c['cmd'])} {shown}{flag}" + (f" @{tui.safe(m)}" if m else ""))
         if risky and not yes and not self.confirm(f"run {len(calls)} call{'s' if len(calls) > 1 else ''}, "
                                                   f"{len(risky)} destructive?"):
             raise ReplError("denied", "not confirmed: nothing ran" + ("" if self.interactive else

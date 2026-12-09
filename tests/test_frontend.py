@@ -226,6 +226,123 @@ window.EventSource = function () { this.close = () => {}; };
 
 
 
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestSearchExtension(unittest.TestCase):
+    """extensions/search.js, run in node on a minimal DOM with a fake grovy and fake timers."""
+    HARNESS = r"""
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.value = "";
+    this.isConnected = true; for (const k of Object.keys(attrs)) if (k.startsWith("on")) this[k] = attrs[k]; }
+  append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
+  replaceChildren(...ks) { this.kids = []; this.append(...ks); }
+  addEventListener(t, f) { this["on" + t] = f; } focus() {}
+  querySelectorAll(sel) { const c = sel.slice(1), out = [], walk = n => { if (!(n instanceof El)) return;
+    if (String(n.attrs.class || "").split(" ").includes(c)) out.push(n); n.kids.forEach(walk); };
+    this.kids.forEach(walk); return out; } }
+const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
+const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "string" ? n : "");
+const timers = []; globalThis.setTimeout = f => { timers.push(f); return timers.length; }; globalThis.clearTimeout = () => {};
+const flush = () => { while (timers.length) timers.shift()(); };
+const tick = () => new Promise(r => setImmediate(r));
+globalThis.location = {hash: ""};
+let menuRun = null, sheet = null, open = 0, most = 0;
+const searches = [], ran = [], called = [];
+const grovy = {h, css() {}, extensions: [], searcher() {}, say() {}, closeSheet() {},
+  menu(label, run) { menuRun = run; },
+  sheet(...kids) { if (kids[0] && !(kids[0] instanceof El)) kids.shift(); sheet = kids; },
+  search(q, opts) { open++; most = Math.max(most, open);
+    return new Promise(res => searches.push({q, done: v => { open--; res(v); }})); },
+  runCallable(a) { ran.push(a); return Promise.resolve({ran: false}); },
+  call(...a) { called.push(a); return Promise.resolve({}); },
+  extension(name, setup) { setup(grovy); }};
+"""
+
+    def run_js(self, body):
+        with open(os.path.join(ROOT, "extensions", "search.js"), encoding="utf-8") as f:
+            src = f.read()
+        out = subprocess.run(["node", "-e", self.HARNESS + src + "\n(async () => {" + body + "})().catch(e => {"
+                              "console.error(e); process.exit(1); });"], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_one_search_at_a_time_and_hits_act_through_the_confirming_path(self):
+        """Regressions: a search ran 250 ms after each keystroke, never waiting for the one before (each held plugin
+        slots in grovyd); a hit's actions ran with grovy.call, past the confirm a destructive command gets on a tap;
+        another machine's session opened as #/s/pc:pc:a (grovyd already names it pc:a)."""
+        r = self.run_js(r"""
+menuRun();
+const [, q, , list] = sheet;
+for (const v of ["a", "ab", "abc"]) { q.value = v; q.oninput(); flush(); await tick(); }
+const during = searches.length;
+searches[0].done({query: "a", hits: [], next: null, providers: [], kinds: []});
+await tick(); await tick();
+const proc = {kind: "process", title: "sleep", snippet: "", data: {}, actions: [
+  {cmd: "taskmgr.process.get", args: {pid: 7}, label: "details"},
+  {cmd: "taskmgr.process.stop", args: {pid: 7}, label: "stop"}]};
+const sess = {kind: "session", title: "a", snippet: "", data: {session: "pc:a"},
+  actions: [{cmd: "session.get", args: {session: "pc:a"}, label: "open", machine: "pc"}]};
+searches[1].done({query: "abc", hits: [sess, proc], next: null, providers: [], kinds: []});
+await tick(); await tick();
+const rows = list.querySelectorAll(".srch-hit");
+rows[0].onclick();
+const hash = location.hash;
+rows[1].onclick();
+const btn = rows[1].querySelectorAll("srch-act".replace(/^/, "."))[0];
+btn.onclick({stopPropagation() {}});
+await tick();
+console.log(JSON.stringify({during, queries: searches.map(s => s.q), most, hash, ran: ran.map(a => a.cmd),
+  called: called.length, btn: text(btn)}));
+""")
+        self.assertEqual(r["during"], 1)                      # typing while it ran started nothing
+        self.assertEqual(r["queries"], ["a", "abc"])          # then once, for the latest words
+        self.assertEqual(r["most"], 1)
+        self.assertEqual(r["hash"], "#/s/pc:a")
+        self.assertEqual(r["ran"], ["taskmgr.process.get", "taskmgr.process.stop"])
+        self.assertEqual(r["called"], 0)                      # never grovy.call directly
+        self.assertIn("taskmgr.process.stop", r["btn"])       # the button names the real command, not just "stop"
+
+    def test_run_callable_asks_before_what_must_be_confirmed(self):
+        """grovy.runCallable (index.html): a destructive command, or one grovy can't describe (its machine's list
+        can't be had), is asked about first, naming the command; a read runs at once."""
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        fn = re.search(r"\nasync function runCallable\(c\) \{.*?\n\}\n", page, re.S).group(0)
+        must = re.search(r"\nconst mustConfirm = .*?\n", page).group(0)
+        js = r"""
+const CMD_NAME = /^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31}){1,3}$/;
+let cmdOn = null, listFails = false;
+const cmds = {"taskmgr.process.get": {name: "taskmgr.process.get", read: true, args: {}},
+              "taskmgr.process.stop": {name: "taskmgr.process.stop", destructive: true, args: {}}};
+const loadCmdList = async m => { if (listFails) throw new Error("offline"); cmdOn = m; };
+const daemonCmd = n => cmds[n] || null;
+const asked = [], calls = []; let answer = false;
+const ask = async (q) => { asked.push(q); return answer; };
+const confirmText = async (d, args, m) => `Run ${d.name}${m ? " on " + m : ""}? ${JSON.stringify(args)}`;
+const callCmd = async (n, a, m) => { calls.push([n, m]); return {ok: n}; };
+const refresh = () => {}, refreshSide = () => {};
+""" + must + fn + r"""
+(async () => {
+  const out = {};
+  out.read = await runCallable({cmd: "taskmgr.process.get", args: {pid: 1}, label: "open"});
+  out.no = await runCallable({cmd: "taskmgr.process.stop", args: {pid: 1}, label: "details"});
+  listFails = true;
+  out.far = await runCallable({cmd: "taskmgr.process.get", args: {}, machine: "pc", label: "open"});
+  let bad = null; try { await runCallable({cmd: "not a command"}); } catch (e) { bad = e.message; }
+  console.log(JSON.stringify({out, asked, calls, bad}));
+})();
+"""
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        r = json.loads(out.stdout)
+        self.assertEqual(r["out"]["read"]["ran"], True)
+        self.assertEqual(r["out"]["no"], {"ran": False})
+        self.assertEqual(r["out"]["far"], {"ran": False})
+        self.assertEqual(r["calls"], [["taskmgr.process.get", None]])
+        self.assertEqual(len(r["asked"]), 2)
+        self.assertIn("taskmgr.process.stop", r["asked"][0])
+        self.assertIn("taskmgr.process.get on pc", r["asked"][1])
+        self.assertTrue(r["bad"])
+
+
 @slow
 @unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
 class TestPaletteBrowser(unittest.TestCase):

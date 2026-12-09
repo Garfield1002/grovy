@@ -207,7 +207,8 @@ where you are; your home folder from the phone), processes, copies, web servers,
 whatever your plugins and extensions add. On the phone: ⋯ → **Search everything** (or Ctrl+/); tap a hit to open it.
 In a terminal: `grovy search zebra crossing`, or `? zebra` in `grovy twig`. Add `--kind file` (or session, message,
 command, process, page, ...) for one kind. If something couldn't be searched (it failed, took too long, or isn't
-allowed), it says so under the hits. Sessions only find what their grants let them open.
+allowed), it says so under the hits. Sessions only find what their grants let them open, on this machine and on
+your others. A hit's buttons name the command they run, and one that changes or removes something asks you first.
 
 Files can be made, renamed and removed too. Nothing is ever overwritten unless you say so (`--no-if-absent`),
 `files remove` asks first, and a link is renamed or removed itself, never what it points to:

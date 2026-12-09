@@ -781,7 +781,10 @@ def _no_such_verb(words, machine=None):
 
 def search_words(words):
     """`search WORDS... [--opts]` as `search find "WORDS..." [--opts]` (the words before the first option are the
-    query), or None when it isn't that (`search` alone: its help; `search find ...`: as written)."""
+    query), or None when it isn't that (`search` alone: its help; `search find ...`: as written). `search find`
+    alone looks for the word find."""
+    if words[:2] == ["search", "find"] and len(words) == 2:
+        return ["search", "find", "find"]
     if len(words) < 2 or words[0] != "search" or words[1] == "find" or words[1].startswith("-"):
         return None
     n = next((i for i, w in enumerate(words) if i and w.startswith("--")), len(words))

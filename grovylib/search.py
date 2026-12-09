@@ -35,7 +35,10 @@ LIMIT = 20                # hits a page holds by default
 LIMIT_MAX = 200
 WANT_MAX = 500            # hits asked of one provider at most (its pages so far and this one)
 DEADLINE = 25.0           # seconds the whole search may take (the call's deadline is 30)
-OTHERS_AT_ONCE = 2        # plugin providers running at once for a caller other than you (plugins.OTHER_PER_CALLER)
+PEER_BUDGET = 8.0         # seconds another machine's search may take: a slow one can't hold up every search
+USER_AT_ONCE = 3          # plugin providers running at once for you, all your searches together (of ROUTES_RUNNING)
+OTHERS_AT_ONCE = 2        # ... for another caller (a session, a rule's: of plugins.OTHER_PER_CALLER)
+BUSY_RETRY = 0.1          # seconds between tries when every plugin slot is taken (plugins.BUSY)
 SNIPPET = 240
 TITLE = 200
 ACTIONS_MAX = 8
@@ -167,7 +170,10 @@ def _hit(raw, source, kinds, machine, q, want_kinds):
         if isinstance(a.get("label"), str):
             c["label"] = a["label"][:40]
         m = a.get("machine")   # (a peer's hits get theirs in _remote)
-        if isinstance(m, str) and m:
+        if m is not None and m != "":
+            from . import peers
+            if not peers.valid_peer(m):
+                continue   # not a machine's name: an action nobody could run
             c["machine"] = m
         actions.append(c)
     data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
@@ -183,6 +189,57 @@ def _hit(raw, source, kinds, machine, q, want_kinds):
 
 def _key(h):
     return (-h["score"], h["kind"], h["title"], h["location"] or "", h["source"], h["id"])
+
+
+class Slots:
+    """Plugin providers running at once, per caller, across all of that caller's searches (yours too: one search, or
+    a search typed letter by letter, must never take every plugin slot, plugins.ROUTES_RUNNING, from the phone and the
+    sessions). A provider waits for one within its budget; a free one goes to the waiter whose time ends first, so a
+    long walk (files.find) can't make a short provider time out."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.held, self.waiting, self.seq = {}, {}, 0
+
+    def acquire(self, key, cap, end):
+        with self.cond:
+            self.seq += 1
+            me = (end, self.seq)
+            w = self.waiting.setdefault(key, [])
+            w.append(me)
+            try:
+                while not (self.held.get(key, 0) < cap and min(w) == me):
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        return False
+                    self.cond.wait(left)
+                self.held[key] = self.held.get(key, 0) + 1
+                return True
+            finally:
+                w.remove(me)
+                if not w and self.waiting.get(key) is w:
+                    del self.waiting[key]
+                self.cond.notify_all()
+
+    def release(self, key):
+        with self.cond:
+            n = self.held.get(key, 1) - 1
+            if n > 0:
+                self.held[key] = n
+            else:
+                self.held.pop(key, None)
+            self.cond.notify_all()
+
+
+SLOTS = Slots()
+
+
+def _slot_of(caller):
+    """(whose share, how many at once) of SLOTS a caller's plugin providers take."""
+    if caller.is_user:
+        return "user", USER_AT_ONCE
+    from . import plugins
+    return plugins._slot_key(caller), OTHERS_AT_ONCE
 
 
 class Run:
@@ -207,8 +264,8 @@ def find(call):
     kinds = list(dict.fromkeys((a.get("kinds") or []) + ([a["kind"]] if a.get("kind") else [])))
     limit = a["limit"]
     machines = a.get("machines")
-    fp = _fingerprint(text, kinds, a.get("path"), machines)
-    used = _cursor(a.get("after"), fp)
+    fp = _fingerprint(text, kinds, a.get("path"), machines, caller.cwd)
+    used, ordered = _cursor(a.get("after"), fp)
     from . import peercmds
     here = peercmds.hub_name()
     t0 = time.monotonic()
@@ -216,8 +273,7 @@ def find(call):
     total = DEADLINE if not isinstance(wait, (int, float)) or isinstance(wait, bool) or wait <= 0 else \
         max(1.0, min(DEADLINE, wait - 1.5))
     end_all = t0 + total
-    others = threading.BoundedSemaphore(OTHERS_AT_ONCE) if not caller.is_user else None
-    runs = []
+    runs, status = [], []
 
     def want_of(pid):
         return min(WANT_MAX, used.get(pid, 0) + limit + 1)
@@ -227,17 +283,25 @@ def find(call):
             pid = name
             q = Query(text, want_of(pid), a.get("path"), caller.cwd, caller.is_user, kinds)
             runs.append(Run(pid, name, cmd.search["kinds"], here, cmd.search["budget"], bool(cmd.depends),
-                            _local(st, reg, name, cmd, q, caller, kinds, here, others)))
+                            _local(st, reg, name, cmd, q, caller, kinds, here)))
     ps = peercmds._peers(st)
-    if ps is not None and not peercmds.forwarded(caller):   # (a forwarded call isn't forwarded on: one hop)
+    reach = ps is not None and not peercmds.forwarded(caller)   # (a forwarded call isn't forwarded on: one hop)
+    if reach:
         for p in sorted(ps.peers.values(), key=lambda p: p.name):
             if machines is not None and p.name not in machines:
                 continue
             pid = "@" + p.name
-            runs.append(Run(pid, "search.find", ["*"], p.name, total, False,
+            runs.append(Run(pid, "search.find", ["*"], p.name, PEER_BUDGET, False,
                             _remote(st, reg, p, text, kinds, a.get("path"), want_of(pid), caller)))
+    for m in sorted(set(machines or ()) - {here} - (set(ps.peers) if reach else set())):   # said, never just empty
+        known_there = ps is not None and ps.get(m) is not None
+        status.append({"source": "search.find", "machine": m, "kinds": ["*"], "state": "unavailable", "hits": 0,
+                       "more": False, "live": False, "ms": 0,
+                       "error": "a call from another machine isn't forwarded to a third" if known_there
+                       else f"no machine named {m!r} (see machine.list)"})
     for r in runs:
         r.end = min(end_all, t0 + r.budget)
+    for r in sorted(runs, key=lambda r: (r.end, r.pid)):   # the short ones first: they wait least for a slot
         r.thread = threading.Thread(target=_go, args=(r,), daemon=True, name=f"grovy-search-{r.pid}"[:60])
         r.thread.start()
     for r in runs:
@@ -247,8 +311,7 @@ def find(call):
             r.state, r.error, r.ms = "timeout", f"no answer in {r.end - t0:.1f}s (its budget)", int((r.end - t0) * 1000)
         else:
             r.hits, r.more, r.bad, r.state, r.error, r.ms = out
-    hits, nxt = _merge(reg, st, caller, runs, used, limit, fp)
-    status = []
+    hits, nxt = _merge(reg, st, caller, runs, used, ordered, limit, fp)
     for r in sorted(runs, key=lambda r: (r.machine != here, r.machine, r.source)):
         s = {"source": r.source, "machine": r.machine, "kinds": r.kinds, "state": r.state, "hits": len(r.hits),
              "more": r.more, "live": r.live, "ms": r.ms}
@@ -257,6 +320,7 @@ def find(call):
         if r.bad:
             s["bad_hits"] = r.bad
         status.append(s)
+    status.sort(key=lambda s: (s["machine"] != here, s["machine"] or "", s["source"]))
     known = sorted({k for name, c in providers(reg) for k in c.search["kinds"]})
     return {"query": text, "hits": hits, "next": nxt, "providers": status, "kinds": known, "here": here}
 
@@ -277,23 +341,37 @@ def _go(r):
 NO_ASK = "and a search can't wait for your OK: the provider needs a grant that allows it"
 
 
-def _local(st, reg, name, cmd, q, caller, kinds, here, others):
+def _call_waiting(st, reg, name, args, c, end, **kw):
+    """reg.call, tried again while every plugin slot is taken (plugins.BUSY) and its time isn't up."""
+    from . import plugins
+    while True:
+        try:
+            return reg.call(st, name, args, c, **kw)
+        except CmdError as e:
+            if e.code != "unavailable" or not str(e.message).startswith(plugins.BUSY) \
+                    or time.monotonic() + BUSY_RETRY >= end:
+                raise
+        time.sleep(BUSY_RETRY)
+
+
+def _local(st, reg, name, cmd, q, caller, kinds, here):
     def fn(r):
         args = _call_args(cmd, q)
         if args is None:
             return [], False, 0, "skipped", "nothing to ask it for this query"
         c = copy.copy(caller)
         c.deadline = r.end   # a plugin's call.deadline: its walk ends in time
-        held = False
-        if others is not None and cmd.owner.startswith("plugin:"):
-            held = others.acquire(timeout=max(0.0, r.end - time.monotonic()))
-            if not held:
-                raise CmdError("unavailable", "the other providers of this search took every slot it may use")
+        key = None
+        if cmd.owner.startswith("plugin:"):
+            key, cap = _slot_of(caller)
+            if not SLOTS.acquire(key, cap, r.end):
+                raise CmdError("unavailable", f"no plugin slot was free in its budget (at most {cap} of your "
+                                              "providers run at once, all your searches together)")
         try:
-            result = reg.call(st, name, args, c, ask=False, no_ask=NO_ASK)
+            result = _call_waiting(st, reg, name, args, c, r.end, ask=False, no_ask=NO_ASK)
         finally:
-            if held:
-                others.release()
+            if key is not None:
+                SLOTS.release(key)
         raw, more = _hits_of(cmd, result, q)
         return _checked(raw, name, cmd.search["kinds"], here, q, kinds, more)
     return fn
@@ -316,19 +394,30 @@ def _remote(st, reg, p, text, kinds, path, want, caller):
         if status.get("state") != "online":
             raise CmdError("unavailable", f"{p.name} is {status.get('state')}"
                            + (f": {status['error']}" if status.get("error") else ""))
-        c = copy.copy(caller)
-        c.wait = max(1.0, r.end - time.monotonic())   # the forwarded call's own deadline (peercmds.deadline)
-        args = {"query": text, "limit": min(LIMIT_MAX, want)}
+        args = {"query": text}
         if kinds:
             args["kinds"] = kinds
         if path:
             args["path"] = path
-        got = reg.call(st, "search.find", args, c, ask=False, no_ask=NO_ASK, machine=p.name)
-        if not isinstance(got, dict) or not isinstance(got.get("hits"), list):
-            raise CmdError("failed", f"{p.name}: its search answered something else")
+        raw, nxt, bad_providers = [], None, []
+        while True:   # its pages, LIMIT_MAX hits each, until `want` (more than one page: WANT_MAX is more)
+            c = copy.copy(caller)
+            c.wait = max(1.0, r.end - time.monotonic())   # the forwarded call's own deadline (peercmds.deadline)
+            page = dict(args, limit=min(LIMIT_MAX, want - len(raw)))
+            if nxt is not None:
+                page["after"] = nxt
+            got = reg.call(st, "search.find", page, c, ask=False, no_ask=NO_ASK, machine=p.name)
+            if not isinstance(got, dict) or not isinstance(got.get("hits"), list):
+                raise CmdError("failed", f"{p.name}: its search answered something else")
+            raw += got["hits"][:LIMIT_MAX]
+            if nxt is None:   # (what it couldn't search: its first page says)
+                bad_providers = [s for s in got.get("providers") or [] if isinstance(s, dict) and s.get("state") != "ok"]
+            nxt = got.get("next") if isinstance(got.get("next"), str) and got.get("next") else None
+            if nxt is None or len(raw) >= want or not got["hits"] or time.monotonic() >= r.end:
+                break
         q = Query(text, want)
         hits, bad = [], 0
-        for x in got["hits"][:WANT_MAX]:
+        for x in raw[:WANT_MAX]:
             h = _hit(x, "search.find", ["*"], p.name, q, kinds)
             if h is None:
                 bad += 1
@@ -340,8 +429,7 @@ def _remote(st, reg, p, text, kinds, path, want, caller):
             for act in h["actions"]:
                 act["machine"] = p.name   # it runs there (the peer's own hits name no machine: its own)
             hits.append(h)
-        more = got.get("next") is not None
-        bad_providers = [s for s in got.get("providers") or [] if isinstance(s, dict) and s.get("state") != "ok"]
+        more = nxt is not None
         error = None
         if bad_providers:   # (said, not hidden: what the other machine couldn't search)
             error = "there: " + "; ".join(f"{s.get('source')} {s.get('state')}" for s in bad_providers[:10])
@@ -350,14 +438,16 @@ def _remote(st, reg, p, text, kinds, path, want, caller):
 
 
 # ------------------------------------------------------------------ paging
-def _fingerprint(text, kinds, path, machines):
-    raw = json.dumps([text.lower(), sorted(kinds), path, sorted(machines) if machines is not None else None])
+def _fingerprint(text, kinds, path, machines, cwd=None):
+    # (cwd: where files are looked for without a path; another folder is another search)
+    raw = json.dumps([text.lower(), sorted(kinds), path, sorted(machines) if machines is not None else None, cwd])
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def _cursor(after, fp):
+    """(how many hits of each stream the pages so far used, the streams those pages took in our order)."""
     if after is None:
-        return {}
+        return {}, set()
     try:
         c = json.loads(base64.urlsafe_b64decode(after.encode() + b"=" * (-len(after) % 4)))
         if not isinstance(c, dict) or not isinstance(c.get("n"), dict):
@@ -365,19 +455,26 @@ def _cursor(after, fp):
     except (ValueError, TypeError):
         raise CmdError("invalid", "search.find: after isn't a next this search gave")
     if c.get("q") != fp:
-        raise CmdError("invalid", "search.find: after is the next of another search (query, kinds, path or machines "
-                                  "changed): start again without it")
-    return {k: v for k, v in c["n"].items() if isinstance(k, str) and isinstance(v, int) and 0 <= v <= WANT_MAX}
+        raise CmdError("invalid", "search.find: after is the next of another search (query, kinds, path, machines "
+                                  "or folder changed): start again without it")
+    used = {k: v for k, v in c["n"].items() if isinstance(k, str) and isinstance(v, int) and 0 <= v <= WANT_MAX}
+    ordered = {k for k in c.get("s") or [] if isinstance(k, str)} if isinstance(c.get("s"), list) else set()
+    return used, ordered
 
 
-def _merge(reg, st, caller, runs, used, limit, fp):
-    """The page: the providers' hits merged (each stream from where the pages before stopped), the next cursor."""
-    streams = {}
+def _merge(reg, st, caller, runs, used, ordered, limit, fp):
+    """The page: the providers' hits merged (each stream from where the pages before stopped), the next cursor.
+    A stream keeps the order its first page had: ours (sorted by score) if it was complete then, else the provider's
+    (its ranking), recorded in the cursor; one that becomes complete (or partial) between pages isn't reordered, so
+    no hit is shown twice or skipped."""
+    streams, mine = {}, set()
     for r in runs:
         hs = r.hits if r.state == "ok" else []
-        if not r.more:
-            hs = sorted(hs, key=_key)   # complete: ours to order; partial: the provider's order is its ranking
-        streams[r.pid] = (hs, used.get(r.pid, 0), r.more)
+        start = used.get(r.pid, 0)
+        if (r.pid in ordered) if start else not r.more:
+            hs = sorted(hs, key=_key)
+            mine.add(r.pid)
+        streams[r.pid] = (hs, start, r.more)
     pos = {pid: start for pid, (hs, start, _) in streams.items()}
     out, seen, checker = [], set(), Checker(reg, st, caller)
     while len(out) < limit:
@@ -402,22 +499,30 @@ def _merge(reg, st, caller, runs, used, limit, fp):
                for pid, (hs, start, m) in streams.items())
     nxt = None
     if more:
-        nxt = base64.urlsafe_b64encode(json.dumps({"q": fp, "n": n}, separators=(",", ":")).encode()).decode()
+        c = {"q": fp, "n": n, "s": sorted(pid for pid in mine if pid in n)}
+        nxt = base64.urlsafe_b64encode(json.dumps(c, separators=(",", ":")).encode()).decode()
         nxt = nxt.rstrip("=")
     return out, nxt
 
 
 class Checker:
     """Whether a hit may be shown to the caller: its first action (how to open it) is one the grants allow it to
-    run; its other actions the grants refuse are taken off. You (and another machine's hits: checked there) pass."""
+    run; its other actions the grants refuse are taken off. You pass. An action on another machine (every action of
+    that machine's hits) is decided here too, as peercmds.forward would decide that call before sending it (the
+    machine's resources: pc:a, pc), besides there: this machine's grants for the caller bind what it sees of others."""
 
     def __init__(self, reg, st, caller):
         self.reg, self.st, self.caller = reg, st, caller
         self.memo = {}
 
     def decision(self, act):
-        k = json.dumps([act["cmd"], act["args"]], sort_keys=True)
-        if k not in self.memo:
+        k = json.dumps([act["cmd"], act["args"], act.get("machine")], sort_keys=True)
+        if k in self.memo:
+            return self.memo[k]
+        from . import peercmds
+        if act.get("machine") and act["machine"] != peercmds.hub_name():
+            self.memo[k] = self._there(act)
+        else:
             cmd = self.reg.get(act["cmd"])
             if cmd is None:
                 self.memo[k] = "deny"
@@ -432,11 +537,23 @@ class Checker:
                     self.memo[k] = "deny"
         return self.memo[k]
 
+    def _there(self, act):
+        from . import grants, peercmds
+        name, args = act["cmd"], dict(act["args"])
+        cmd = self.reg.get(name)
+        if (cmd is not None and cmd.user_only) or name in grants.NEVER or name in grants.NOT_FORWARDED \
+                or peercmds.forwarded(self.caller):
+            return "deny"
+        try:
+            r = peercmds.route(self.st, name, args, act["machine"])
+            if r is None:
+                return "deny"
+            return self.reg.decide(self.st, self.caller, name, r[2], registry.Call(self.st, name, args, self.caller))[0]
+        except CmdError:
+            return "deny"
+
     def keep(self, h):
         if self.caller.is_user:
-            return True
-        from . import peercmds
-        if h["location"] != peercmds.hub_name():
             return True
         acts = h["actions"]
         if acts and self.decision(acts[0]) != "allow":
@@ -446,13 +563,15 @@ class Checker:
 
 
 # ------------------------------------------------------------------ watch
-def depends(reg, args):
+def depends(reg, args, caller=None):
     """What a watch over search.find is recomputed on: every provider's own keys (formatted with the arguments it
-    would get), and `command` (providers come and go). A provider without any can't make it change: its `live` is
-    false in the answer."""
+    would get, for this caller: files below its cwd), and `command` (providers come and go: the watch computes these
+    again each time it is recomputed, objects._redepend). A provider without any can't make it change: its `live`
+    is false in the answer."""
     keys = {"command", "peers"}
     kinds = (args.get("kinds") or []) + ([args["kind"]] if args.get("kind") else [])
-    q = Query(" ".join(str(args.get("query") or "").split()), LIMIT, args.get("path"))
+    q = Query(" ".join(str(args.get("query") or "").split()), LIMIT, args.get("path"),
+              getattr(caller, "cwd", None), bool(getattr(caller, "is_user", False)), kinds)
     for name, cmd in providers(reg, kinds):
         dep = cmd.depends
         try:
@@ -611,7 +730,7 @@ def define(reg):
                    "machines": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 64},
                                 "description": "only these machines (this one's name included for its own hits); "
                                                "default: this one and every other machine it reaches"}}},
-               read=True, positional=["query"], depends=lambda args: depends(reg, args), every=2,
+               read=True, positional=["query"], depends=lambda args, caller=None: depends(reg, args, caller), every=2,
                columns=["kind", "title", "snippet", "location"],
                doc="Search everything grovy knows at once: sessions, their recent messages, commands, files by name, "
                    "processes, transfers, HTTP servers, pages, machines, and whatever plugins add. Ranked, typed hits "
@@ -619,3 +738,4 @@ def define(reg):
                    "time (next: pass it as after), and each provider's state (ok, failed, denied, unavailable, "
                    "timeout, skipped): one that fails is said, never left out silently. Every provider runs as you, "
                    "under your grants.")
+    reg.get("search.find").cwd_dependent = True   # a watch is per folder too (objects.watch_command)

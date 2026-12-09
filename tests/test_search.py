@@ -158,6 +158,52 @@ class TestIsolation(SearchCase):
         self.assertIn("slow plan", [h["title"] for h in res["hits"]])
 
 
+# Nine slow plugin providers (one search could hold every plugin slot, plugins.ROUTES_RUNNING) and a plain command.
+SLOW = r"""
+import time
+def setup(grovy):
+    for i in range(9):
+        grovy.define("p%d.list" % i, lambda call: (time.sleep(0.4), [])[1], read=True,
+                     search={"kinds": ["thing"], "args": lambda q: {}, "hits": lambda r, q: [], "budget": 4})
+    grovy.define("other.get", lambda call: {"ok": 1}, read=True)
+"""
+
+# Two long walks and three quick providers: a session's two slots must not go to the walks first.
+WALKS = r"""
+import time
+def setup(grovy):
+    for n, d, b in (("a1", 2.0, 8), ("a2", 2.0, 8), ("f1", 0, 1.5), ("f2", 0, 1.5), ("f3", 0, 1.5)):
+        grovy.define(n + ".list", (lambda d: lambda call: (time.sleep(d), [{"t": 1}])[1])(d), read=True,
+                     search={"kinds": ["thing"], "args": lambda q: {}, "hits": lambda r, q: [{"title": "x thing"}],
+                             "budget": b})
+"""
+
+
+class TestSlots(SearchCase):
+    def test_a_search_leaves_plugin_slots_for_the_phone_and_sessions(self):
+        """Regression: one search of yours took every plugin slot (no cap for you): the phone's and the sessions' own
+        plugin calls got 503 while it ran. Now at most USER_AT_ONCE run for all your searches together, and the
+        others wait for a slot within their budget instead of failing."""
+        self.load({"slow.py": SLOW})
+        got = {}
+        th = threading.Thread(target=lambda: got.update(res=self.find("x")))
+        th.start()
+        time.sleep(0.2)
+        for c in (S("a"), U):   # meanwhile, a session's and your own plugin calls run
+            self.assertEqual(self.store.registry.call(self.store, "slow.other.get", {}, c), {"ok": 1})
+        th.join()
+        states = {s["source"]: s["state"] for s in got["res"]["providers"] if s["source"].startswith("slow.")}
+        self.assertEqual(set(states.values()), {"ok"}, states)   # each waited for a slot: none failed
+
+    def test_quick_providers_get_a_slot_before_the_long_walks(self):
+        """Regression: a session's two slots went to the long walks (started first, in name order) and the quick
+        providers timed out waiting. Now a slot goes to the provider whose time ends first."""
+        self.load({"walks.py": WALKS})
+        res = self.find("x", caller=S("a"), kinds=["thing"])
+        states = {s["source"]: s["state"] for s in res["providers"]}
+        self.assertEqual([states["walks.%s.list" % n] for n in ("f1", "f2", "f3")], ["ok"] * 3, states)
+
+
 class TestGrants(SearchCase):
     def test_a_provider_the_grants_refuse_is_said_denied(self):
         self.load({"notes.py": NOTES})
@@ -190,6 +236,29 @@ class TestGrants(SearchCase):
         self.assertEqual({h["data"]["session"] for h in self.find("zebra", kinds=["message"])["hits"]}, {"a", "b"})
 
 
+    def test_an_action_naming_a_machine_is_decided_for_that_machine(self):
+        """Regression: a local provider's action kept any `machine` it gave, unchecked, and the grants decided it as
+        a call here. Now a machine that isn't a name drops the action, and one that is decides it as a call there
+        (no such machine: refused, so the hit isn't shown to a session)."""
+        self.load({"far.py": r"""
+def setup(grovy):
+    grovy.define("item.list", lambda call: [], read=True, search={"kinds": ["far"], "args": lambda q: {}, "hits":
+        lambda r, q: [{"title": "far thing", "actions": [{"cmd": "session.list", "args": {}, "machine": "nowhere"}]},
+                      {"title": "far odd", "actions": [{"cmd": "session.list", "args": {}, "machine": "no such/x"},
+                                                       {"cmd": "session.list", "args": {}}]}]})
+"""})
+        mine = {h["title"]: h for h in self.find("far", caller=S("a"), kinds=["far"])["hits"]}
+        self.assertNotIn("far thing", mine)
+        self.assertEqual(mine["far odd"]["actions"], [{"cmd": "session.list", "args": {}}])
+
+    def test_a_machine_that_isnt_there_is_said(self):
+        """Regression: machines=["typo"] answered nothing, silently."""
+        res = self.find("session", machines=["typo"])
+        bad = [s for s in res["providers"] if s["machine"] == "typo"]
+        self.assertEqual([s["state"] for s in bad], ["unavailable"])
+        self.assertIn("no machine named", bad[0]["error"])
+
+
 class TestPaging(SearchCase):
     def test_pages_cover_every_hit_once_in_a_stable_order(self):
         self.load({"notes.py": NOTES})
@@ -218,6 +287,37 @@ class TestPaging(SearchCase):
         self.assertEqual(scores, sorted(scores, reverse=True))
 
 
+    def test_a_stream_keeps_its_order_when_it_becomes_complete(self):
+        """Regression: a provider's stream was sorted here only when complete: partial on page one (its own order),
+        complete on page two (re-sorted), so the counts of what was shown meant other hits: some twice, some never."""
+        self.load({"pn.py": r"""
+ITEMS = ["item %02d" % i for i in range(30)]
+def setup(grovy):
+    @grovy.define("find", args={"query": {"type": "string"}, "limit": {"type": "integer", "default": 50}},
+                  read=True, search={"kinds": ["note"]})
+    def find(call):
+        got = ITEMS[:call.args["limit"]]
+        return {"hits": [{"title": i, "id": i, "score": (int(i[-2:]) % 7) / 10} for i in got],
+                "more": len(ITEMS) > call.args["limit"]}
+"""})
+        seen, after = [], None
+        for _ in range(5):
+            r = self.find("item", kinds=["note"], limit=20, **({"after": after} if after else {}))
+            seen += [h["title"] for h in r["hits"]]
+            after = r["next"]
+            if not after:
+                break
+        self.assertEqual(sorted(seen), ["item %02d" % i for i in range(30)])
+
+    def test_a_cursor_is_for_the_folder_it_was_made_in(self):
+        """Regression: the cursor ignored the caller's folder, which says where files are looked for."""
+        self.load({"notes.py": NOTES})
+        first = self.find("bulk", caller=registry.Caller("session", "a", cwd="/x"), kinds=["note"], limit=10)
+        with self.assertRaisesRegex(registry.CmdError, "another search"):
+            self.find("bulk", caller=registry.Caller("session", "a", cwd="/y"), kinds=["note"], limit=10,
+                      after=first["next"])
+
+
 class TestWatch(SearchCase):
     def test_a_watch_follows_its_providers_keys(self):
         mod = self.load({"notes.py": NOTES})
@@ -231,6 +331,41 @@ class TestWatch(SearchCase):
         live = {s["source"]: s["live"] for s in m["result"]["providers"]}
         self.assertTrue(live["notes.find"])
         self.assertFalse(live["notes.slow.list"])   # it declared no depends: it can't make the watch change
+
+
+    def test_a_watch_follows_a_provider_loaded_after_it(self):
+        """Regression: a watch's keys were computed once, when it was made: a provider loaded later answered (and
+        said live) but its changes never reached the watch."""
+        sub = self.store.objects.watch_command(U, "search.find", {"query": "gamma", "kinds": ["note"]})
+        self.addCleanup(sub.close)
+        sub.next(2)
+        mod = self.load({"notes.py": NOTES})
+        self.store.objects.invalidate("command")
+        m = sub.next(3)
+        self.assertTrue({s["source"]: s["live"] for s in m["result"]["providers"]}["notes.find"])
+        mod.STATE["extra"].append("gamma ray")
+        self.host.apis["notes"].invalidate("notes")
+        m = sub.next(5)
+        self.assertIsNotNone(m)
+        self.assertIn("gamma ray", [h["title"] for h in m["result"]["hits"]])
+
+    def test_a_watch_is_per_folder(self):
+        """Regression: two watches of one session from different folders shared one computation (the key ignored
+        cwd), so one saw the other's files."""
+        self.load({"where.py": r"""
+def setup(grovy):
+    grovy.define("here.list", lambda call: [call.args.get("cwd")], args={"cwd": {"type": "string"}}, read=True,
+                 search={"kinds": ["where"], "args": lambda q: {"cwd": q.cwd or "-"},
+                         "hits": lambda r, q: [{"title": "in " + r[0]}]})
+"""})
+        x = self.store.objects.watch_command(registry.Caller("session", "a", cwd="/x"), "search.find",
+                                             {"query": "in", "kinds": ["where"]})
+        self.addCleanup(x.close)
+        y = self.store.objects.watch_command(registry.Caller("session", "a", cwd="/y"), "search.find",
+                                             {"query": "in", "kinds": ["where"]})
+        self.addCleanup(y.close)
+        self.assertEqual([h["title"] for h in x.next(2)["result"]["hits"]], ["in /x"])
+        self.assertEqual([h["title"] for h in y.next(2)["result"]["hits"]], ["in /y"])
 
 
 class TestFrontends(unittest.TestCase):
@@ -260,6 +395,33 @@ class TestFrontends(unittest.TestCase):
         r.line('run {cmd: "session.get", args: {session: "a"}, label: "open", machine: "pc"}')
         self.assertEqual(seen, [("session.get", {"session": "a"}, "pc")])
         self.assertEqual(err.getvalue(), "")
+
+
+    def test_cli_and_repl_can_search_for_find_and_quotes(self):
+        """Regression: `grovy search find` couldn't look for the word find; `? don't` was "no closing quotation"."""
+        from grovylib import cmdcli
+        self.assertEqual(cmdcli.search_words(["search", "find"]), ["search", "find", "find"])
+        out, err = io.StringIO(), io.StringIO()
+        r = repl.Repl(out=out, err=err)
+        calls = []
+        r.call = lambda name, args, machine, timeout=30.0: calls.append(args["query"]) or {
+            "query": args["query"], "hits": [], "next": None, "providers": [], "kinds": []}
+        r.commands = lambda machine, fresh=False: ["search.find"]
+        r.describe = lambda name, machine: {"name": "search.find", "positional": ["query"], "read": True,
+                                            "args": {"type": "object", "properties": {"query": {"type": "string"}}}}
+        for line in ("? don't", "search find", "search don't stop"):
+            r.line(line)
+        self.assertEqual(calls, ["don't", "find", "don't stop"])
+        self.assertEqual(err.getvalue(), "")
+
+    def test_repl_run_shows_a_callables_command_safely(self):
+        """Regression: `run` printed a Callable's cmd and machine raw: terminal escapes in a hit's action ran."""
+        out, err = io.StringIO(), io.StringIO()
+        r = repl.Repl(out=out, err=err)
+        r.call = lambda name, args, machine, timeout=30.0: {"ok": 1}
+        r.describe = lambda name, machine: {"name": name, "read": True, "args": {}}
+        r.line('run {cmd: "a.b\u001b[2J", args: {}, machine: "pc\u001b]0;x\u0007"}')
+        self.assertNotIn("\x1b", out.getvalue() + err.getvalue())
 
 
 if __name__ == "__main__":

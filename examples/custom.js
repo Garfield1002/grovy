@@ -99,6 +99,8 @@
      grovy.searcher(name, fn, {kinds})  add a page-side search provider: fn(query, {kinds}) returns (or resolves to)
                                         [{kind, title, snippet, score 0..1, data, run() or actions: [{cmd, args}]}]
                                         within 2 s; a hit's run() is what tapping it does. First page only
+     grovy.runCallable({cmd, args, machine?})   run a hit's action as a tap does: a destructive command (or one grovy
+                                        can't describe) asks you first, naming it. -> {ran: true, result} | {ran: false}
      grovy.newSessionStep(fn)           ＋ → New session, after a folder is picked: fn(folder, {machine, done, back})
                                         returns the nodes of a step to show instead (or nothing to carry on); done(path)
                                         carries on with that folder, back() returns to New session. May be async.
