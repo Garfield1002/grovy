@@ -323,6 +323,8 @@ let over = threshold.bind(50); tasks.filter(over)
 * `?.` and `??` treat **every** "no usable value" alike: `None`, `Unknown{…}`, `Err{…}`. `?.` **propagates the
   reason** (an Unknown stays Unknown, an Err keeps its error); `??` is where you deliberately collapse to a default;
   `match` / `is err|unknown|none` when you care which.
+* A `match` has one arm per kind at most, `_` last; an `is` lists each kind once (an arm that can never be taken
+  is a parse error).
 * **Partial application is explicit**, not automatic currying (a forgotten argument must not travel on as a function
   value): `_` for the common case, `f.bind(a)` (`Fn<A, B, C>` → `Fn<B, C>`), and for commands, binding record fields
   (`session.send.bind({session: "t1"})`). Pure functions and commands compose the same way.

@@ -177,7 +177,8 @@ class _Gen:
             return ["let", v, self.e(d - 1, scope), self.e(d - 1, scope + [v])]
         if k == 11:
             arms = []
-            for kind in r.sample(["ok", "err", "unknown", "none", "_"], r.randrange(1, 4)):
+            kinds = r.sample(["ok", "err", "unknown", "none", "_"], r.randrange(1, 4))
+            for kind in sorted(kinds, key=lambda k: k == "_"):   # each kind once, `_` last (else bad core)
                 self.n += 1
                 v = f"v{self.n}"
                 pat = v if kind in ("ok", "err", "unknown") and r.random() < 0.7 else None
@@ -379,6 +380,34 @@ class TwigUnit(unittest.TestCase):
             twig.validate(dup)
         with self.assertRaises(fns.FnError):
             fns.compile_fn(dup)
+
+    def test_dead_match_arms_and_repeated_kinds_are_refused(self):
+        """A match scans its arms and an `is` its kinds for 1 fuel: 6500 dead `err` arms ran 4.1 s on FUEL_RULE (a
+        28000-arm core 17 s), 12900 repeated kinds 1.07 s. A second arm of a kind, an arm after `_` and a kind listed
+        twice are refused (parser and core), so a match has at most five arms and an `is` four kinds."""
+        from grovylib import fns
+        n = 6500
+        srcs = ("range(100000).map(i => match i { " + "err => 1, " * n + "ok => 2 })",
+                "range(100000).map(i => match i { _ => 1, " + "ok => 1, " * n + "err => 2 })",
+                "range(100000).map(i => i is " + "none|" * n + "ok)")
+        for src in srcs:
+            with self.subTest(src=src[:40]), self.assertRaises(twig.TwigError):
+                twig.compile(src)
+        body = lambda inner: ["twig", 1, ["call", "map", ["call", "range", 100000], ["fn", ["i"], inner]]]
+        cores = [body(["match", "i", *[["err", None, 1]] * 28000, ["ok", None, 2]]),
+                 body(["match", "i", ["_", None, 1], *[["ok", None, 2]] * 28000]),
+                 body(["is", "i", ["none"] * 12900 + ["ok"]])]
+        t = time.monotonic()
+        py = [twig.run(c, fuel=fns.FUEL_RULE) for c in cores]
+        self.assertLess(time.monotonic() - t, 1)
+        for got in py:
+            self.assertEqual(got["$err"]["code"], "bad_core", got)
+        if shutil.which("node"):
+            t = time.monotonic()
+            js = _node_run([{"core": c, "fuel": fns.FUEL_RULE} for c in cores])
+            self.assertLess(time.monotonic() - t, 5)
+            for got, j in zip(py, js):
+                self.assertEqual(twig.dumps(got), j["text"])
 
     def test_deep_source_is_a_parse_error(self):
         """Nesting the parser didn't count (?. chains, patterns) raised a bare RecursionError."""

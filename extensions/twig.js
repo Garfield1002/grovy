@@ -244,9 +244,12 @@
     } else if (h === "match") {
       if (n < 3) throw BadCore("match needs arms");
       val(e[1], d + 1);
-      for (const a of e.slice(2)) {
+      for (let i = 2; i < n; i++) {
+        const a = e[i];
         if (!(Array.isArray(a) && a.length === 3 && (KINDS.includes(a[0]) || a[0] === "_")))
           throw BadCore("a match arm is [kind, pattern, expr]");
+        if (i > 2 && e[i - 1][0] === "_") throw BadCore("an arm after _ can never match");
+        if (e.slice(2, i).some(b => b[0] === a[0])) throw BadCore("a second " + a[0] + " arm can never match");
         if (a[1] !== null) {
           if (a[0] === "none" || a[0] === "_") throw BadCore(a[0] + " binds nothing");
           valpat(a[1], d + 1, new Set());
@@ -256,6 +259,7 @@
     } else if (h === "is") {
       if (!(Array.isArray(e[2]) && e[2].length && e[2].every(k => KINDS.includes(k))))
         throw BadCore("is takes a list of ok, err, unknown, none");
+      if (new Set(e[2]).size !== e[2].length) throw BadCore("is lists a kind twice");
       val(e[1], d + 1);
     } else if (own(FIXED, h)) {
       for (const x of e.slice(1)) val(x, d + 1);

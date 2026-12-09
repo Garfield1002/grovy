@@ -555,5 +555,16 @@
   {"src": "_.context.used is none", "schema": {"type": "object", "properties": {"name": {"type": "string"}, "state": {"type": "string", "enum": ["idle", "busy"]}, "cpu": {"type": "number"}, "tasks": {"type": "array", "items": {"type": "object", "properties": {"cpu": {"type": "number"}, "name": {"type": "string"}}}}, "context": {"type": "object", "properties": {"used": {"type": ["number", "null"]}}}, "pair": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "number"}]}}}, "check": [{"message": "\"used\" may be missing, and a missing field is an Err, not none: use has(x, \"used\") or ?? to test it", "line": 1, "col": 11, "severity": "warning"}]},
   {"src": "x => x.a", "schema": {"properties": [1]}, "check": [{"message": "bad input schema: input.properties: an object of name: schema", "line": null, "col": null}]},
   {"src": "x => x.a", "schema": {"enum": 5}, "check": [{"message": "bad input schema: input.enum: a non-empty list", "line": null, "col": null}]},
-  {"src": "x => x.a", "schema": {"type": ["object", {}]}, "check": [{"message": "bad input schema: input.type: unknown type {}", "line": null, "col": null}]}
+  {"src": "x => x.a", "schema": {"type": ["object", {}]}, "check": [{"message": "bad input schema: input.type: unknown type {}", "line": null, "col": null}]},
+  {"src": "match 1 { err => 1, err => 2, ok => 3 }", "error": {"line": 1, "col": 21, "message": "a second err arm can never match"}},
+  {"src": "match 1 { _ => 1, ok => 2 }", "error": {"line": 1, "col": 19, "message": "an arm after _ can never match"}},
+  {"src": "match 1 { _ => 1, _ => 2 }", "error": {"line": 1, "col": 19, "message": "an arm after _ can never match"}},
+  {"src": "1 is none|ok|none", "error": {"line": 1, "col": 14, "message": "none is listed twice"}},
+  {"src": "match null { ok(v) => v, err => 1, unknown => 2, none => 3, _ => 4 }", "expect": 3},
+  {"core": ["twig", 1, ["match", 1, ["err", null, 1], ["err", null, 1], ["ok", null, 2]]], "expect": {"$err": {"code": "bad_core", "message": "bad core: a second err arm can never match"}}},
+  {"core": ["twig", 1, ["match", 1, ["ok", "v", "v"], ["ok", null, 2]]], "expect": {"$err": {"code": "bad_core", "message": "bad core: a second ok arm can never match"}}},
+  {"core": ["twig", 1, ["match", 1, ["_", null, 1], ["ok", null, 2]]], "expect": {"$err": {"code": "bad_core", "message": "bad core: an arm after _ can never match"}}},
+  {"core": ["twig", 1, ["match", 1, ["_", null, 1], ["_", null, 2]]], "expect": {"$err": {"code": "bad_core", "message": "bad core: an arm after _ can never match"}}},
+  {"core": ["twig", 1, ["is", 1, ["none", "none", "ok"]]], "expect": {"$err": {"code": "bad_core", "message": "bad core: is lists a kind twice"}}},
+  {"core": ["twig", 1, ["is", 1, ["none", "err", "unknown", "ok"]]], "expect": true}
 ]}
