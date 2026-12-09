@@ -805,9 +805,11 @@ class TestObjectTransports(unittest.TestCase):
         self.assertEqual(r.stdout.split(), ['"starting"', "invalid"], r.stderr)
 
     def test_cli_watch(self):
-        r = self.cli("watch", "session", "get", "self", "--count", "1")
+        r = self.cli("watch", "session", "get", "self", "--count", "1", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["result"]["session"]["name"], "a")
+        r = self.cli("watch", "session", "get", "self", "--count", "1", "--map", "_.session.name")
+        self.assertRegex(r.stdout.decode(), r"^\d\d:\d\d:\d\d  a\n$")   # as grovy NOUN VERB prints it
         r = self.cli("watch", "session", "stop", "a")
         self.assertEqual(r.returncode, 2, r.stderr)
 

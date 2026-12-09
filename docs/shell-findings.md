@@ -20,7 +20,7 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P1.7 | a read command can't make a handle (`files.get` not watchable) | open | `files.get` |
 | P1.8 | every `files.get` leaves a stream (no writer) | open (bit P7.3) | `files.get`, `objects.py` |
 | P1.9 | no "who am I" | open | — |
-| P1.10 | schemas carry no display hints (time, bytes) | open | `cmdcli`/`repl` renderers |
+| P1.10 | schemas carry no display hints (time, bytes) | fixed (UA.4) | schema `format`, `render.py` |
 | P1.11 | lists have no paging convention | open | `files.list` |
 | P1.12 | no error code for "the OS refused"; `stream.new {path}` says not_found for EACCES | decide | `objects.py` |
 | P1.13 | twig has no bitwise ops / time formatting | noted | twig |
@@ -54,7 +54,7 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P3.2 | an ask's OK named the path, not the file | fixed for entry; decide for `grovy:path` | `corecmds` |
 | P3.3 | a destructive REPL line ran without asking | fixed | `repl` |
 | P3.4 | a plugin command goes on after its caller gave up | fixed for files; open in general | `plugins` |
-| P3.5 | a handle isn't accepted where its id is | worked around | `repl.parse_command` |
+| P3.5 | a handle isn't accepted where its id is | fixed in the frontends (UA.2) | `cmdcli.handle_id` |
 | P3.6 | a plugin reads a stream only through the dispatcher | worked around | `files._pump` |
 | P3.7 | no one convention for "only if absent" | decide | files, transfer, `if_version` |
 | P3.8 | errors can't be acted on in the REPL | open | `repl` |
@@ -90,7 +90,7 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P5.3 | a plugin type can't route by machine | decide | DESIGN "Known limitations" |
 | P5.4–5 | watched; pane pids for plugins | fixed | `grovy.watched`, `grovy.panes` |
 | P5.6 | sampler bugs aren't shared | open | machine, taskmgr |
-| P5.7 | the CLI prints an Unknown raw in tables | open | `cmdcli` |
+| P5.7 | the CLI prints an Unknown raw in tables | fixed (UA.4) | `render.py` |
 | P5.8 | `where` on a Known field needs `??` | noted | error message |
 | P5.9–10 | consent identity for plugin types; no process start | noted | |
 | P5.11 | forwarded callers skipped `ask_sessions` | fixed | `peercmds.forward` |
@@ -115,6 +115,15 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P7.6 | the cross-machine copy isn't a job | decide (= P3.12) | routing-proposal.md |
 | P7.7 | a transfer's conflict rejects as `failed` | worked around | `xcopy.same_machine` |
 | P7.8 | no name for "this machine" in `pc:/path` | open (= P2.9) | `xcopy.place` |
+| UA.1 | CLI/REPL rough edges from the hands-on review (pipes, quoting, help, errors) | fixed | `cmdcli`, `repl`, `cli` |
+| UA.2 | a handle is data, its id is what commands take | fixed in the frontends; open in the registry | `cmdcli.handle_id` |
+| UA.3 | `grovy help NOUN` only knows commands | fixed (topics `twig`, `watch`; older subcommands) | `helptopics` |
+| UA.4 | three renderers, raw epochs/bytes, alphabetical columns, `watch` printing JSON | fixed (order: partly) | `render.py`, schema `format` |
+| UA.5 | twig has no clock; `now` is the frontend's | fixed (a frontend name) | `repl.env_for`, `cmdcli.with_now` |
+| UA.6 | a new built-in on an older daemon or peer is "unknown function" | open | twig `VERSION` |
+| UA.7 | `_ => _` refused for no reason | fixed | twig parser, `to_text` |
+| UA.8 | a twig in a long-lived watch/rule keeps the `now` it was sent with | noted | DESIGN |
+| UA.9 | bash completion knew no options, enum values or ids | fixed (asks grovyd, bounded) | `completion.command_candidates` |
 
 ## Decisions for the user
 
@@ -693,3 +702,63 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 6. **Composition serves dotfiles** (low, by design, a decision for you). http.server refuses names starting with `.`
    in URLs, but `transfer.new ~/.aws ~/site/aws` then serving `~/site` publishes them under a plain name: each step
    is allowed on its own. Only growing the protected list (finding 2) or deny rules close it; noted, not changed.
+
+## UX pass A: the frontends and twig (branch `shell-ux-a`)
+
+From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used for real work).
+
+1. **Rough edges, fixed** (UA.1). `grovy stream get ID | head` and `grovy watch … | head` died with a
+   BrokenPipeError traceback (now exit 141, quiet; the REPL stops instead of printing "internal error" per line).
+   REPL completion inserted `with space.txt` unescaped, which then read as two words (now quoted as the word was
+   begun). `grovy stream get` refused the `--max`, `--wait` and `--stream ID` that `grovy help stream.get` lists,
+   ignored `--json` and said "grovy: grovy stream get …" (now bytes with `--from/--max/--follow/--stream`, the
+   command's JSON with `--json`/`--wait`). Usage lines upper-cased enum values (`"FAIL" | "SKIP"`, which don't
+   type). `grovy files lst .` was argparse's "invalid choice: 'files'" (now "no command 'files.lst': did you mean
+   files.list"); `grovy help twig` / `help watch` said "no commands on 'twig'"; the REPL's `help files.list` was a
+   twig error and a bare `files` an unbound variable. The REPL's local-time columns missed `ended`, `last_seen`,
+   `last_run`, `last_request` (superseded by format hints, UA.4).
+2. **Handles vs ids** (UA.2). Results carry handles (`{"$promise": id}`), commands take ids (`grovy:promise`, a
+   string of at most 32): `promise get $1.result` failed ("at most 32 characters"), and the REPL showed 8 hex digits,
+   so the id could only be found with `--json`. *Done (frontends):* `cmdcli.handle_id` takes a handle's id wherever
+   a domain type other than a path is taken (CLI and REPL, which shares `parse_args`); the REPL shows whole ids.
+   *Open (registry):* the dispatcher could accept a handle for its own kind of domain type (`grovy:promise` ←
+   `$promise`), so `grovy call`, the page and agents get it too; that is a schema/registry change, not made here.
+3. **Help that isn't about commands** (UA.3). twig, `watch` and the older subcommands had no `grovy help` entry;
+   topics now cover twig (syntax, every built-in: a test checks `twig.ARITY` against the list) and watch.
+4. **No shell escape** (noted). `!ls` parsed as twig's `not(ls)` ("unbound"). It is now refused with a reason: a
+   line means the same in every frontend (script, web REPL, `@pc`), and an OS command would run outside the
+   dispatcher, grants and the phone's view; it belongs to your own shell. `!x` on a binding stays twig.
+5. **One renderer, from schema hints** (UA.4). The CLI printed records as JSON and tables with raw epochs and byte
+   counts, cut piped tables to 80 columns, `grovy watch` printed `{"version", "result"}` lines, and the REPL had its
+   own renderer with a hard-coded list of time columns. *Done:* `grovylib/render.py`, shared by all three (`--json`
+   stays raw), driven by a new schema keyword, `format` (`bytes`, `time`, `duration`: display only, an unknown value
+   refused at definition, like any schema typo), with a by-name fallback for commands that declare no `returns`
+   (files.list has none). Annotated here: http.server.*; **machine.\*, transfer.\*, taskmgr.\* are left for the
+   branch that owns those files** (a ready patch: machine memory/disks/uptime/last_seen, transfer times and
+   bytes/total, taskmgr rss/started; until then the by-name fallback covers all but machine's memory and disk totals,
+   whose names, `total`/`free`, are too generic to guess). *Limit:* twig records have no key order (by its spec), so
+   the frontend recovers column order from the source only where it is visible (a record literal or `pick` list at
+   the end of the line's last twig); `group_by`, `merge` and records from commands keep code-point order. A real fix
+   would be an order-preserving record in twig's value model, a spec change, not made.
+6. **`now`** (UA.5, UA.8). twig is deterministic and has no clock, and nothing gave it the time: `--where '_.mtime
+   > now - 3600'` was "unbound". *Done:* `now` is a name the frontend provides (the REPL in every line, `grovy twig`,
+   and the CLI binds it into a `--where`/`--map` core as `let now = …;` before sending), documented as such, not a
+   built-in. *Noted:* a watch's map or a rule's twig keeps the `now` it was sent with; for "older than an hour" in a
+   long-lived watch, zip `{"every": "1m"}` (whose value is the time) instead. A watch-side `now` would be a
+   watches.py feature (a volatile input), not made.
+7. **New built-ins and older daemons** (UA.6). `glob` and `bytes` are new built-ins under the same twig `VERSION`
+   (1, "only ever added to"): a REPL or hub sending `glob(...)` to an older grovyd or peer gets "unknown function
+   glob", correctly refused but only at the far end. *Open:* a built-ins level in the peer hello (P2.7) would let the
+   hub say "pc's grovy is older" up front.
+8. **`_ => _`** (UA.7) was a parse error ("unexpected '=>'") and `(_) => 1` "name it", though the core it would make,
+   `["fn", ["_"], e]`, is exactly what `_` already desugars to. *Done:* `_ => e` writes the placeholder's function
+   out (its body a boundary of its own), `to_text` prints it back, round-tripping cores that used to print as
+   `it => …`. `_` stays refused as one of several parameters or in a pattern.
+9. **Shell basics in the REPL**: `cd`/`pwd` (the REPL's folder, carried as each call's `cwd` through a new
+   `cmdclient.CWD`, never the process's), a read command's missing path is `.` (CLI too), `${x}` inside words,
+   `glob(s, pattern)` and `bytes("1.5M")` built-ins (both evaluators, conformance cases, 0 divergences in the
+   differential fuzzers), field hints (`size > 10` → "did you mean _.size?", from the checker, which knows the input
+   schema; and in the REPL for an unbound name that is a field of a value at hand). bash completion (UA.9) now asks
+   grovyd for a command's options, enum values and domain ids (transfers, servers, rules, processes), bounded at
+   0.5 s, falling back to what it did before.
+

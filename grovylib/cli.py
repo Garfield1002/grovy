@@ -596,6 +596,8 @@ def cmd_twig(a):
         kw["input"] = arg(a.input, "input")
     if a.env is not None:
         kw["env"] = arg(a.env, "env")
+    if isinstance(kw.get("env", {}), dict) and "now" not in kw.get("env", {}) and twig._free_in(code[2], "now"):
+        kw["env"] = dict(kw.get("env") or {}, now=time.time())   # the frontend's clock: twig has none
     out = twig.run(code, **kw)
     print(json.dumps(out, ensure_ascii=False))
     return 1 if isinstance(out, dict) and "$err" in out and len(out) == 1 else 0
@@ -747,6 +749,21 @@ def build_parser():
 
 
 def main(argv=None):
+    """grovy's command line. Output into a pipe closed early (`grovy stream get ID | head`) ends it quietly, with the
+    exit code a shell gives a program killed by SIGPIPE (141), never a traceback."""
+    try:
+        return _main(argv)
+    except BrokenPipeError:
+        try:   # what is still buffered would fail again at exit: stdout goes nowhere from now on
+            fd = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(fd, sys.stdout.fileno())
+            os.close(fd)
+        except (OSError, ValueError, AttributeError):
+            pass
+        return 141
+
+
+def _main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["__complete"]:   # bash's tab (grovy completion bash)
         return completion.complete(argv[1:])

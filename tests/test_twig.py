@@ -283,13 +283,16 @@ class TwigUnit(unittest.TestCase):
         self.assertEqual(twig.run(["twig", 1, e])["$err"]["code"], "bad_core")
 
     def test_hand_written_underscore_cores_print_to_something_that_parses(self):
-        """A `_` parameter the parser would never produce prints as a named one: the text compiles and means the
-        same, but isn't the same core, which round_trips() and to_text(exact=True) say."""
-        for core, inp in ((["twig", 1, ["fn", ["_"], ["fn", ["_"], "_"]]], 1),
-                          (["twig", 1, ["fn", ["_"], 5]], 1),
-                          (["twig", 1, ["fn", ["x"], ["fn", ["_"], ["+", "x", "_"]]]], 1),
-                          (["twig", 1, ["fn", ["_"], ["call", "map", "_", ["fn", ["x"], ["+", "x", "_"]]]]], [1, 2]),
-                          (["twig", 1, ["call", "map", "xs", ["fn", ["_"], ["call", "str", ["fn", ["_"], "_"]]]]], None),
+        """A `_` parameter the parser would never produce (one of several, or whose body's `_` would be read
+        otherwise) prints as a named one: the text compiles and means the same, but isn't the same core, which
+        round_trips() and to_text(exact=True) say. A lone `_` parameter prints as `_ => …`, which reads back."""
+        for core, text in ((["twig", 1, ["fn", ["_"], ["fn", ["_"], "_"]]], "_ => _ => _"),   # `_ => …` reads back
+                           (["twig", 1, ["fn", ["_"], 5]], "_ => 5"),
+                           (["twig", 1, ["fn", ["x"], ["fn", ["_"], ["+", "x", "_"]]]], "x => _ => x + _"),
+                           (["twig", 1, ["call", "map", "xs", ["fn", ["_"], ["call", "str", ["fn", ["_"], "_"]]]]],
+                            "xs.map(_ => str(_ => _))")):
+            self.assertEqual(twig.to_text(core, exact=True), text)
+        for core, inp in ((["twig", 1, ["fn", ["_"], ["call", "map", "_", ["fn", ["x"], ["+", "x", "_"]]]]], [1, 2]),
                           (["twig", 1, ["fn", ["_", "y"], "_"]], None)):
             with self.subTest(core=core):
                 text = twig.to_text(core)

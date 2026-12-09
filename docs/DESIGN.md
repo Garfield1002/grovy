@@ -1823,11 +1823,38 @@ apart while both exist.
   `true`/`false`; `--flag=no` etc. for the other spellings), `--field @FILE` (`@-` stdin, `@@` a literal @) for JSON-typed fields and for the
   text fields a command lists in `files` (`page.new --html`; a `--title @notes` stays text), `--timeout` (finite,
   0 < t ≤ a week, checked by `cmdclient.check_timeout` for every caller), `--json`
-  (raw result on one line; an error as JSON on stdout too). `grovy call NAME '{json}'` and `grovy help [NOUN |
+  (raw result on one line; an error as JSON on stdout too; without it, `grovylib/render.py`, below). `grovy call NAME '{json}'` and `grovy help [NOUN |
   NAME]`. `cli.main` asks the daemon (`command.get`, one round trip) only when the first word isn't one of the older
   subcommands, or for `page` with an operation other than `publish`/`rm`/`ls`; the older subcommands always win. With
   grovyd down, only grovy's own nouns (`cmdcli.CORE_NOUNS`) say grovyd isn't reachable; any other word (a typo, an
-  older subcommand's operation, a plugin's noun) gets argparse's usage error.
+  older subcommand's operation, a plugin's noun) gets argparse's usage error. With grovyd up, a noun that has
+  commands followed by a verb that isn't one (`grovy files lst .`) is `not_found` with `command.get`'s did-you-mean,
+  never argparse's "invalid choice: 'files'". `grovy help twig` / `help watch` are topics (`helptopics.py`; twig's
+  lists every built-in, a test checks against `twig.ARITY`); `grovy help ls` (an older subcommand) is its argparse
+  help. Usage lines show an enum's values as they are typed (`--on_conflict fail|skip|replace`). Wherever a domain
+  type other than a path is taken, a handle given as JSON (`{"$promise": "…"}`, as `--json` and the REPL show one) is
+  its id (`cmdcli.handle_id`). Output into a pipe closed early (`… | head`) ends with exit 141 (SIGPIPE's), no
+  traceback (`cli.main`). A read command's required `grovy:path` argument left out is `.` (`grovy files list`, as
+  `ls`; `cmdcli.parse_args`, so the REPL and `grovy watch` too). **`now`**: a twig argument (`--where`, a watch's
+  `--map`/`--filter`) that names `now` freely is sent as its core with `let now = SECONDS;` around it
+  (`cmdcli.with_now`: this machine's clock when the call is made, a number with a fraction), and `grovy twig EXPR`
+  gets it in its env unless `--env` gives one. twig has no clock (it is deterministic); `now` is the frontend's, not
+  a built-in. A watch's map keeps the `now` it was sent with: compare against a time in the value instead, or zip
+  `{"every": …}` in a `--spec`.
+* **One renderer** (`grovylib/render.py`) for `grovy NOUN VERB`, `grovy watch` and the REPL: a list of records with
+  the same fields is a table (the command's `columns`, else the order a twig record literal or `pick` wrote them,
+  `render.key_order`, else as they come; cut to the terminal's width only on a terminal, never in a pipe), a record
+  `key  value` lines (nested values on one line when short), a list of scalars one a line, anything else indented
+  JSON-like text; handles with their whole id, an Err `error CODE: message`, an Unknown `unknown: reason`, every
+  string through `tui.safe` (a top-level string result is printed as it is by the CLI, as before). Numbers follow
+  the `format` hint of the command's `returns` schema (`bytes` 4.0K in powers of 1024, `time` local time, a
+  record's to the second, `duration` 1h02m); a field with no hint by its name when that is unambiguous
+  (`render.FALLBACK`: `mtime created started ended last_seen …` time, `size rss bytes` bytes, `uptime elapsed`
+  duration), so commands with no `returns` (files.list) read well too. `grovy watch` prints each change as the
+  command prints it (a one-line value after `HH:MM:SS`, else a `── HH:MM:SS` line, then the value; an error on
+  stderr); `--json` keeps the JSON lines. *Limits:* twig records have no key order (its spec: code-point order),
+  so the order is recovered from the source only where it is visible (a record literal or `pick` list at the end
+  of the last stage, through map/filter/let/if); a record built any other way shows its fields in code-point order.
 
 ### The page layer (phase 4)
 
@@ -2676,7 +2703,8 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   `grovy.stream_open(name)` → `Writer` (`write`, `close`, `fail`, a context manager). CLI: `grovy watch NOUN VERB
   [args] [--min S] [--count N]` / `grovy watch --handle ID` (JSON lines), `grovy stream new [FILE | --path FILE]`
   (from stdin: `make | grovy stream new --name build.log`, the id printed at once, open until the pipe ends),
-  `grovy stream get ID [--from N] [--follow] > out`.
+  `grovy stream get ID [--from N] [--max BYTES] [--follow] > out` (the bytes; `--stream ID` too; with `--json` or
+  `--wait` it is the `stream.get` command itself, its result as JSON).
 
 **Limitations (phase 3).** Not yet on these objects (kept working on their older paths, for phases 4–5): live cards
 (`grovy.show`/`Live`/`liveNode`; a widget whose data is a watch), `grovy.download`'s `/xfile/` offers, uploads,
@@ -2726,7 +2754,10 @@ mean something else: a `_` inside an explicit lambda's body (`_.o.keys().map(k =
 the outer value instead of `_`"; a boundary inside the body may use its own `_`: `x => x.items.map(_.a)`), a `_` in a
 `let`'s value (`let f = _ + 1; …`), and a bare `_` where a function is expected (`xs.sort_by(_)`, `xs.all(_)`,
 `xs |> _`). A bare `_` as an applied function's argument belongs to the boundary outside (`f(_)` = `x => f(x)`).
-Every `_` in one boundary is the same argument (`_ * _` squares). `_` can't be a parameter name.
+Every `_` in one boundary is the same argument (`_ * _` squares). `_ => e` writes that function out: its
+body is a boundary of its own, so `_ => _` is the identity (where a bare `_` is refused) and `_ => _.a` is `_.a`;
+the core is the same `["fn", ["_"], e]`, which `to_text` prints back as `_ => …` wherever the placeholder form
+wouldn't read the same. `_` is no other parameter (`(_, x) =>`, `(_) =>`, inside a pattern: name it).
 
 **Core** (`["twig", 1, expr]`; the semantics are defined here). A JSON string is a **variable**; a number, bool or
 null is itself; everything else is `[head, ...]`: `["lit", json]` (string literals and constant data), `["list",
@@ -2742,7 +2773,7 @@ surrogate in a name: variable, field, record key or pattern key; values get U+FF
 one runs to `Err bad_core`. A field index may be written `1.0` (JS can't tell it from `1`); it is `1`. `to_text(core)` prints source that
 compiles back to the same core for everything the parser produces (a test round-trips every conformance case). A
 hand-written core may not have a text form that parses back identically (a `_` parameter that isn't used as the
-placeholder, a `_` function where no boundary is): it prints with a named parameter (`it`) instead, equivalent but
+placeholder in a way `_ => …` can't say either, e.g. one of several parameters): it prints with a named parameter (`it`) instead, equivalent but
 not identical; `round_trips(core)` tells, and `to_text(core, exact=True)` raises then. A field that is a string but
 not a name (`[".", e, "0"]`, `[".", e, "a b"]`) has no text form at all: it prints as `e["0"]` (an `index`, the
 same value, a different error message on a list), which `round_trips` reports. A piped `-_ |> f` prints back as a
@@ -2780,14 +2811,24 @@ them), for hashing or comparing results.
 **Built-ins** (`twig.ARITY`, only ever added to): lists `map filter reduce(xs, init, (acc, x) => …) sort_by sort
 reverse take drop zip flat_map any all count(xs, f?) sum min max group_by unique range(n | a, b) len`; records
 `keys values entries merge pick omit has`, field access and `[k]`; strings `+ len lower upper trim split join
-contains starts_with ends_with replace matches str`; numbers `round floor ceil abs clamp`; time `duration("1h30m")`
-(seconds; `now` is passed in as data); functions `bind(f, args…)` (`f.bind(a)`: explicit partial application, never
+contains starts_with ends_with replace matches glob str`; numbers `round floor ceil abs clamp`, sizes
+`bytes("1.5M")`; time `duration("1h30m")` (seconds; `now` is passed in as data: the REPL and `grovy twig` give it,
+below); functions `bind(f, args…)` (`f.bind(a)`: explicit partial application, never
 automatic currying) and `|>`. `sort_by`/`sort`/`min`/`max` take all numbers or all strings; `group_by` keys are
 strings; `min`/`max` of `[]` is None; `contains` works on strings and (deep equality) lists; `trim` strips ASCII
 whitespace only. `matches` is a linear-time regex subset (literals, `.`, classes `[a-z]`/`[^…]`, `\d \w \s` and
 `\D \W \S`, `\n \t \r`, escaped punctuation, groups, `|`, `* + ?`, `^ $`; no `{n,m}`, backreferences or lookaround),
 compiled to a Thompson NFA and simulated without backtracking (`^(a+)+$` is fast), search semantics; the same code
-in both evaluators. Watches are composed outside the language, by a watch spec (`map`/`filter`/`zip`/`every`: "twig in
+in both evaluators. `glob(s, pattern)` matches the whole of `s` against a shell glob: `*` any run, `?` one character,
+`[abc]` `[a-z]` `[!a]`/`[^a]` one of a set (`]` first is in it, `-` first or last is itself, an unclosed `[` is
+itself), `\x` x itself; none of them matches `/` (so `glob(_.path, "/home/*/x")` stays in one folder); code points,
+case-sensitive, a leading dot matched like any character. It is the classic star-backtracking matcher (O(n·m) at
+worst): one fuel per step and per range of a set tried, charged every 64 steps as it goes, so `*a*a*a*b` on a long
+text stops at the budget; a pattern over 1000 characters is `Err arg`. `bytes(s)`: digits with an optional
+fraction, then nothing, `B`, or K M G T P (either case: powers of 1024, as grovy shows sizes) optionally followed by
+`B` or `iB` (`"1KB"` = `"1KiB"` = `"1K"` = 1024: no SI units, write `1000000`); rounded half up to an integer;
+no sign, exponent or space (`Err arg`); over 2⁵³−1 `Err overflow`. A size literal (`10M`) was not added: it would be
+new syntax in both parsers' consumers for what a call says as plainly. Watches are composed outside the language, by a watch spec (`map`/`filter`/`zip`/`every`: "twig in
 grovy"), not by built-ins. `lower`/`upper` use each runtime's Unicode tables: a character newer than one side's tables could case
 differently.
 
@@ -3123,12 +3164,31 @@ has no per-call destructive), asks the same way when interactive: its arguments 
 machine will resolve it (canonical; an entry's folder canonical), `--yes` in its words doesn't ask; from stdin it runs
 as typed, like the CLI. `watch`
 uses the server's watch with the stages as one `map`. `follow` reads a stream (`cmdclient.read`, following) from a
-handle, its id, or a record with `content`. Output: a list of records with the same fields is a table (the command's
-`columns` first; `mtime`-like numbered columns as local time), a record of short fields `key  value` lines, anything
-else indented JSON-like text; handles as `‹stream 1a2b3c4d›`; every string through `tui.safe`. A held call prints
-"waiting on your phone" (the socket's `progress` lines). History in `$STATE/twig_history` (0600); tab completion of
+handle, its id, or a record with `content`. Output is `grovylib/render.py`'s (the CLI's renderer, above: tables,
+records, format hints, the field order of the line's last twig); handles with their whole id (`‹promise 1a2b…›`: what you type to use one; a handle
+or `$N.result` given where a domain id is taken is its id, `cmdcli.handle_id`); every string through `tui.safe`. A
+held call prints "waiting on your phone" (the socket's `progress` lines). `help` lists the line forms; `help NOUN`,
+`help NOUN.VERB` (or `NOUN VERB`), `help twig` are `grovy help`'s; a bare noun (`files`, not a binding) shows its
+verbs. **Folder**: `cd [DIR | -]` and `pwd` (unless bound by `let`) move the REPL's own folder (`Repl.cwd`, checked to
+be a folder you can enter; the process's never changes), which every call of a line carries as its `cwd`
+(`cmdclient.CWD`, set only while a line runs) and from which relative paths are completed and confirmed; the prompt
+shows it. It is this machine's: `@pc cd` is refused (a forwarded call carries no folder). **Values inside words**:
+`${N}`, `${name}`, `${N.field}` (a name or number, then fields, up to the first `}`) inside an unquoted or
+double-quoted word are that value's text (`files get ${dir}/a.txt`); single quotes and `\$` keep it as typed; the
+word stays one word whatever spaces the value has, and a word whose first character comes from a value can't start
+with `-` (never an option). An unquoted `$x/a.txt` fails as twig, saying to use `${x}`. `now` (seconds since 1970,
+this machine's clock as the line runs) is in every line's twig unless `let` binds it, and is sent as a literal with
+a `--where` or watch map like the other REPL names. A twig error for an unbound name that is a field of a value at
+hand says `(a field: _.size, …)`. **No shell escape**: a line starting `!name` where `name` isn't a binding, keyword or built-in (`!ls`) is
+refused, saying so (`!x` is still twig's not). A line means the same in every frontend (a script, a future web REPL,
+`@pc`): an OS command would run outside the dispatcher, grants and the phone's view, on whichever machine the
+terminal happens to be, so it belongs to your own shell. A closed output (`grovy twig - | head`) ends the REPL
+(BrokenPipeError is never an "internal error" line). History in `$STATE/twig_history` (0600); tab completion of
 command words, options, enum values, domain values (`cmdclient.complete`) and, on this machine, paths (the daemon
-completes `grovy:path` for nobody: it is the terminal's own file system).
+completes `grovy:path` for nobody: it is the terminal's own file system). Completion reads the word under the cursor
+as the line will (`repl.word_at`: an escaped space or an open quote is inside it, whatever readline's delimiters
+cut) and inserts each candidate quoted the same way (`repl.quoted`: backslashes, or the open quote's escapes), so a
+name with a space or a quote reads back as that name.
 
 **Copying between machines** (`grovylib/xcopy.py`, the REPL's `copy [--on-conflict fail|skip|replace] SRC DST`,
 `xcopy.copy(src, dst, on_conflict, on_progress)` for scripts). A place is a path on the line's machine or
@@ -3201,7 +3261,12 @@ alone too when they're unambiguous, from `$STATE/completion-names.json`, written
 fresh before the refresh starts, so a burst of tabs starts one). grovy's commands complete too (`grovy session
 <TAB>`, `grovy session stop <TAB>` its sessions, `grovy call ses<TAB>`, `grovy help <TAB>`), from the names grovyd
 writes to `$STATE/hint.json` beside the hint's nouns once its plugins load (`completion.command_names`): never asked
-of the daemon, and nothing before grovyd has run once. `logs` reads `GET /api/sessions/NAME/screen?lines=N` (X-Grovy).
+of the daemon, and nothing before grovyd has run once. A command's arguments are grovyd's (`completion.
+command_candidates`, also after `grovy watch`, whose own options complete too): its `--field` options, an enum's
+values, `true`/`false`, a domain type's values (`cmdclient.complete`: transfers, HTTP servers, rules, processes,
+sessions) for the positional or option at the cursor, `--machine`'s machines; nothing for a path (bash completes
+file names). Those two asks (`command.get`, `complete`) are bounded by 0.5 s each (`DAEMON_TIMEOUT`): grovyd down,
+a tab gives what it gave before (a session command's sessions, else nothing). `logs` reads `GET /api/sessions/NAME/screen?lines=N` (X-Grovy).
 **attach** (`grovylib/terminal.py`): `POST /api/sessions/NAME/terminal` with the token, `X-Grovy: 1` and `Upgrade:
 grovy-terminal` (a browser can't send Upgrade) gets `101`, then the graft's grovyd runs `tmux attach-session -t
 =grovy-NAME` in a pseudo-terminal (TERM and size from `X-Term`/`X-Rows`/`X-Cols`) and relays it: its output as

@@ -26,6 +26,13 @@ class CommandError(Exception):
 
 
 TIMEOUT_MAX = 7 * 24 * 3600
+CWD = None   # the folder calls say they run in (a relative path's base): None is this process's; the REPL's `cd` sets it
+
+
+def _cwd():
+    if CWD is not None:
+        return CWD
+    return os.getcwd()
 
 
 def check_timeout(t):
@@ -46,7 +53,7 @@ def request(msg, timeout=30.0, on_ask=None):
     {id, command, why, note}, while it keeps waiting."""
     msg = dict(msg, type="cmd", session=_session(), timeout=timeout)
     try:
-        msg["cwd"] = os.getcwd()
+        msg["cwd"] = _cwd()
     except OSError:
         pass
     interim = None
@@ -119,7 +126,7 @@ def watch(name=None, args=None, /, *, handle=None, min_interval=0, timeout=None,
     from . import core
     msg = {"type": "watch", "session": _session(), "min": min_interval}
     try:
-        msg["cwd"] = os.getcwd()
+        msg["cwd"] = _cwd()
     except OSError:
         pass
     if machine is not None:

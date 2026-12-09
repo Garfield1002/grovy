@@ -1,7 +1,8 @@
 """Tab completion for bash: `grovy completion bash` prints a small function that asks `grovy __complete LINE` what
 fits at the cursor, so it follows the CLI as it changes. Commands and options come from cli.build_parser() itself;
-grovy's commands (`grovy session <TAB>`, `grovy call ses<TAB>`, `grovy help <TAB>`) from the list grovyd writes to
-$STATE/hint.json (never asked of the daemon); session names from this computer (registry and daemon), other machines' ones as last seen (a cache that
+grovy's commands (`grovy session <TAB>`, `grovy call ses<TAB>`, `grovy help <TAB>`, `grovy watch <TAB>`) from the
+list grovyd writes to $STATE/hint.json (never asked of the daemon); a command's options, enum values and domain
+values (transfers, servers, rules, processes...) from grovyd itself, within DAEMON_TIMEOUT (nothing when it's down); session names from this computer (registry and daemon), other machines' ones as last seen (a cache that
 `grovy ls` and a background refresh keep up to date: a tab never waits for the network) and, after `pc:` or
 `trunk:`, from that machine itself (bounded);
 a path argument gets nothing back, and bash then completes file names."""
@@ -176,18 +177,109 @@ def next_words(path):
                    if len(parts) > n and parts[:n] == path})
 
 
+DAEMON_TIMEOUT = 0.5   # a tab asks grovyd for a command's arguments and a domain type's values: never longer
+WATCH_OPTS = {"--count": True, "--min": True, "--timeout": True, "--handle": True, "--map": True, "--filter": True,
+              "--every": True, "--spec": True, "--machine": True, "--json": False}   # (True: takes a value)
+CLI_OPTS = {"--json": False, "--timeout": True, "--machine": True}
+
+
+def _describe(name, machine):
+    """command.get from grovyd, or None (it isn't up, or doesn't answer in DAEMON_TIMEOUT)."""
+    from . import cmdclient
+    try:
+        got = cmdclient.request({"name": "command.get", "args": {"name": name},
+                                 **({"machine": machine} if machine else {})}, timeout=DAEMON_TIMEOUT).get("result")
+    except Exception:
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def _values(desc, field, cur, machine):
+    """What can be typed for one of a command's arguments: an enum's values, a domain type's (grovyd's completion:
+    sessions, transfers, HTTP servers, rules, processes...), nothing for a path (bash completes file names)."""
+    from . import cmdclient
+    props = (desc.get("args") or {}).get("properties") or {}
+    sch = props.get(field) if isinstance(props.get(field), dict) else {}
+    ref = sch.get("$ref")
+    if ref in ("grovy:path", "grovy:entry", "grovy:tree"):
+        return []
+    if ref == "grovy:session":
+        return session_names(cur)
+    if ref:
+        return [c for c in cmdclient.complete(ref, cur, timeout=DAEMON_TIMEOUT, machine=machine) if isinstance(c, str)]
+    if isinstance(sch.get("enum"), list):
+        return [e for e in sch["enum"] if isinstance(e, str)]
+    if sch.get("type") == "boolean":
+        return ["true", "false"]
+    return []
+
+
+def command_candidates(words, cur, extra=None):
+    """`grovy NOUN VERB [args]` (or `grovy watch …`): its next word, then its options (`--field`), an option's or a
+    positional's values. Its arguments come from grovyd (`command.get`); with grovyd down, a session command's
+    session as before. `extra`: the frontend's own options ({--opt: takes a value})."""
+    extra = dict(CLI_OPTS, **(extra or {}))
+    if words and words[-1] == "--machine":
+        return sorted(machines())
+    machine, path, rest, i = None, [], [], 0
+    while i < len(words):   # the command's words first (no option between them), then its arguments
+        w = words[i]
+        if w.startswith("--") and "=" not in w and extra.get(w):
+            if w == "--machine" and i + 1 < len(words):
+                machine = words[i + 1]
+            i += 2
+            continue
+        if not rest and not w.startswith("-") and next_words(path + [w]) + ([w] if ".".join(path + [w]) in
+                                                                          command_names() else []):
+            path.append(w)
+        else:
+            rest.append(w)
+        i += 1
+    after = next_words(path)
+    name = ".".join(path)
+    if not rest and (after or not path) and not cur.startswith("-"):
+        return after
+    if name not in command_names():
+        return []
+    desc = _describe(name, machine)
+    if desc is None:
+        if path[0] == "session" and name not in ("session.new", "session.list"):
+            return session_names(cur) if not rest else []   # grovy session stop <TAB>: its session comes first
+        return []
+    props = (desc.get("args") or {}).get("properties") or {}
+    if cur.startswith("-"):
+        return ["--" + k for k in props] + list(extra)
+    if rest and rest[-1].startswith("--") and "=" not in rest[-1]:
+        field = rest[-1][2:].replace("-", "_")
+        sch = props.get(field) if isinstance(props.get(field), dict) else {}
+        if field in props and sch.get("type") != "boolean":
+            return _values(desc, field, cur, machine)
+    taken, n, j = set(), 0, 0
+    while j < len(rest):   # which positional is next: the words that aren't options or an option's value
+        w = rest[j]
+        if w.startswith("--"):
+            f = w[2:].split("=", 1)[0].replace("-", "_")
+            taken.add(f)
+            sch = props.get(f) if isinstance(props.get(f), dict) else {}
+            if "=" not in w and f in props and sch.get("type") != "boolean":
+                j += 1
+        else:
+            n += 1
+        j += 1
+    pos = [p for p in desc.get("positional") or [] if p not in taken]
+    return _values(desc, pos[n], cur, machine) if n < len(pos) else []
+
+
 def candidates(parser, words):
     cur, done = words[-1], words[:-1]
     top_choices = next(a.choices for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    if done[:1] == ["watch"] and "watch" not in top_choices:   # `grovy watch NOUN VERB ...`: a read command's
+        if cur.startswith("-") and len(done) == 1:
+            return list(WATCH_OPTS)
+        got = command_candidates(done[1:], cur, WATCH_OPTS)
+        return got
     if done and done[0] not in top_choices and not done[0].startswith("-"):   # `grovy NOUN VERB ...`: a command
-        path = [w for w in done if not w.startswith("-")]
-        after = next_words(path)
-        if after:
-            return after
-        name = ".".join(path)
-        if path[0] == "session" and name not in ("session.new", "session.list") and name in command_names():
-            return session_names(cur)   # grovy session stop <TAB>: its session comes first
-        return []
+        return command_candidates(done, cur)
     p, cmds, pos, i = parser, [], 0, 0
     while i < len(done):
         w = done[i]

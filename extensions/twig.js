@@ -20,9 +20,9 @@
     range: [1, 2], len: [1, 1],
     keys: [1, 1], values: [1, 1], entries: [1, 1], merge: [2, 2], pick: [2, 2], omit: [2, 2], has: [2, 2],
     lower: [1, 1], upper: [1, 1], trim: [1, 1], split: [2, 2], join: [2, 2], contains: [2, 2],
-    starts_with: [2, 2], ends_with: [2, 2], replace: [3, 3], matches: [2, 2], str: [1, 1],
+    starts_with: [2, 2], ends_with: [2, 2], replace: [3, 3], matches: [2, 2], glob: [2, 2], str: [1, 1],
     round: [1, 1], floor: [1, 1], ceil: [1, 1], abs: [1, 1], clamp: [3, 3], duration: [1, 1],
-    bind: [2, null],
+    bytes: [1, 1], bind: [2, null],
   };
   const BINOPS = ["+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="];
   const KINDS = ["ok", "err", "unknown", "none"];
@@ -945,6 +945,71 @@
     cx.step((cplen(s) + 1) * (cplen(p) + 1));
     return reSearch(prog, s);
   };
+  // glob tokens beside a code point (a number) and a set {neg, items: [[lo, hi]...]}: STAR, ANY
+  const G_STAR = {star: true}, G_ANY = {any: true}, SLASH = 47;
+  function globCompile(p) {
+    const out = [], n = p.length;
+    let i = 0;
+    while (i < n) {
+      const c = p[i];
+      if (c === 42) { if (!out.length || out[out.length - 1] !== G_STAR) out.push(G_STAR); i++; }
+      else if (c === 63) { out.push(G_ANY); i++; }
+      else if (c === 92 && i + 1 < n) { out.push(p[i + 1]); i += 2; }
+      else if (c === 91) {
+        let j = i + 1, neg = false;
+        if (j < n && (p[j] === 33 || p[j] === 94)) { neg = true; j++; }
+        const items = [];
+        let first = true;
+        while (j < n && (p[j] !== 93 || first)) {
+          first = false;
+          if (p[j] === 92 && j + 1 < n) j++;
+          let lo = p[j], hi = lo;
+          j++;
+          if (j + 1 < n && p[j] === 45 && p[j + 1] !== 93) {
+            j++;
+            if (p[j] === 92 && j + 1 < n) j++;
+            hi = p[j];
+            j++;
+          }
+          items.push([lo, hi]);
+        }
+        if (j >= n) { out.push(91); i++; }
+        else { out.push({neg, items}); i = j + 1; }
+      } else { out.push(c); i++; }
+    }
+    return out;
+  }
+  const codePoints = s => Array.from(s, ch => ch.codePointAt(0));
+  B.glob = (cx, s0, p0) => {
+    str("glob", s0); str("glob", p0);
+    if (cplen(p0) > MAX_PATTERN) return new Err("arg", "glob: the pattern is over " + MAX_PATTERN + " characters");
+    const s = codePoints(s0), toks = globCompile(codePoints(p0));
+    const n = s.length, m = toks.length;
+    let i = 0, j = 0, steps = 0, star = -1, mark = 0;
+    while (i < n) {
+      steps++;
+      if (steps >= STR_CHUNK) { cx.step(steps); steps = 0; }
+      const t = j < m ? toks[j] : null;
+      if (t === G_STAR) { star = j; mark = i; j++; continue; }
+      if (t !== null) {
+        const c = s[i];
+        let hit;
+        if (typeof t === "number") hit = c === t;
+        else if (t === G_ANY) hit = c !== SLASH;
+        else {
+          steps += t.items.length;
+          hit = c !== SLASH && t.items.some(([lo, hi]) => lo <= c && c <= hi) !== t.neg;
+        }
+        if (hit) { i++; j++; continue; }
+      }
+      if (star >= 0 && s[mark] !== SLASH) { mark++; i = mark; j = star + 1; continue; }
+      cx.step(steps);
+      return false;
+    }
+    while (j < m && toks[j] === G_STAR) j++;
+    cx.step(steps);
+    return j === m;
+  };
   B.str = (cx, v) => {
     if (isStr(v)) return v;
     let out;
@@ -991,6 +1056,27 @@
     }
     if (!ok) return bad();
     return norm(total);
+  };
+  const BYTE_UNITS = "KMGTP";
+  B.bytes = (cx, s) => {
+    str("bytes", s);
+    cx.strwork(s);
+    const bad = new Err("arg", 'bytes: can\'t read "' + quote(s) + '" (e.g. "512", "1.5M", "10G")');
+    const digit = c => c >= "0" && c <= "9";
+    const n = s.length;
+    let i = 0;
+    while (i < n && digit(s[i])) i++;
+    if (i === 0) return bad;
+    if (i < n && s[i] === "." && i + 1 < n && digit(s[i + 1])) { i++; while (i < n && digit(s[i])) i++; }
+    let num = Number(s.slice(0, i));
+    const unit = s.slice(i);
+    if (unit !== "" && unit !== "B" && unit !== "b") {
+      const k = BYTE_UNITS.indexOf(unit[0].toUpperCase());
+      if (k < 0 || !["", "B", "b", "iB", "ib"].includes(unit.slice(1))) return bad;
+      num = num * Math.pow(1024, k + 1);
+    }
+    if (!(num <= SAFE)) return new Err("overflow", 'bytes: "' + quote(s) + '" is too large');
+    return norm(Math.floor(num + 0.5));
   };
   B.bind = (cx, f, ...args) => {
     fn("bind", f);

@@ -74,11 +74,67 @@ without the Markdown punctuation. `grovy help doc.comment.new` for the rest.
 """
 
 
-TOPICS = {"widget": widget_intro, "live": live, "page": page, "doc": doc}
+# twig's built-ins as a person calls them (`grovy help twig`); every name in twig.ARITY has a line (a test checks)
+TWIG_BUILTINS = (
+    ("lists", ["map(xs, f)", "filter(xs, f)", "reduce(xs, init, (acc, x) => ..)", "sort_by(xs, f)", "sort(xs)",
+               "reverse(xs)", "take(xs, n)", "drop(xs, n)", "zip(a, b)", "flat_map(xs, f)", "any(xs, f)",
+               "all(xs, f)", "count(xs, f?)", "sum(xs)", "min(xs)", "max(xs)", "group_by(xs, f)", "unique(xs)",
+               "range(n | a, b)", "len(x)"]),
+    ("records", ["keys(r)", "values(r)", "entries(r)", "merge(a, b)", "pick(r, [k..])", "omit(r, [k..])",
+                 "has(r, k)"]),
+    ("text", ["lower(s)", "upper(s)", "trim(s)", "split(s, sep)", "join(xs, sep)", "contains(s|xs, x)",
+              "starts_with(s, p)", "ends_with(s, p)", "replace(s, old, new)", "matches(s, regex)", 'glob(s, "*.py")', "str(x)"]),
+    ("numbers", ["round(x)", "floor(x)", "ceil(x)", "abs(x)", "clamp(x, lo, hi)", 'bytes("1.5M")', 'duration("1h30m")']),
+    ("functions", ["bind(f, args..)", "x |> f"]),
+)
+
+
+def _packed(label, entries, width=116):
+    lines, cur = [], f"  {label:<10}"
+    for e in entries:
+        if len(cur) + len(e) + 2 > width and cur.strip() != label:
+            lines.append(cur.rstrip())
+            cur = " " * 12
+        cur += e + "  "
+    return "\n".join(lines + [cur.rstrip()])
+
+
+def twig():
+    return """\
+twig: grovy's small pure language, for --where, --sort_by, watch maps and filters, rules, and the REPL (`grovy twig`
+with no expression). Try one: grovy twig '[1, 2, 3].map(_ * 2)', or grovy twig '_.size > 10' --input '{"size": 20}'.
+  values    1  2.5  "text"  'text'  true false null  [1, 2]  {name: "a", size: 3}
+  fields    r.name  r["a b"]  xs.0  xs[i]  r?.maybe.missing  r.f ?? default
+  functions x => x + 1   (a, b) => a + b   _.size > 10  (_ is the value a filter, map or watch is given)
+  more      let x = 1; x + 1   c ? a : b   x |> f   match v { ok(x) => x, err(e) => e.message, _ => 0 }   v is err
+  calls     len(xs) or xs.len(): a built-in's first argument can go before it
+Built-ins:
+""" + "\n".join(_packed(k, v) for k, v in TWIG_BUILTINS) + """
+Names the frontend provides (the REPL, grovy twig EXPR): now (seconds since 1970; twig itself has no clock),
+$1, $2.. (earlier results) and let bindings. Errors are values (match, is, ??): 1/0 is an err, never a crash.
+"""
+
+
+def watch():
+    return """\
+grovy watch NOUN VERB [args]: a read command's result, printed again each time it changes (the first at once), as
+grovy NOUN VERB prints it; --json: one JSON line per change ({"version", "result"}). grovy watch --handle ID follows
+a handle ({"$watch": ..} from a result, a stream or a promise).
+  --count N        stop after N        --min S    at most one every S seconds     --timeout S   stop after S seconds
+  --map TWIG       what to show of it, computed in grovyd (--filter TWIG: only changes passing it)
+  --every 5m       the time, every 5 minutes     --spec JSON   a watch spec ({"zip": [..]}, ...)
+  --machine pc     another machine's command
+In the REPL (grovy twig): watch [--count N] [--min S] COMMAND [| twig].
+"""
+
+
+TOPICS = {"widget": widget_intro, "live": live, "page": page, "doc": doc, "twig": twig, "watch": watch}
 ABOUT = {"widget": "replies on the phone: Markdown, LaTeX, ```widget blocks (grovy help widget TYPE)",
          "live": "cards a running script shows and updates (Python `import grovy`, shell)",
          "page": "publishing an HTML page for the phone",
-         "doc": "notes on the user's Markdown and LaTeX documents"}
+         "doc": "notes on the user's Markdown and LaTeX documents",
+         "twig": "the small language of --where, watch maps and rules, and its built-ins",
+         "watch": "following a read command's result as it changes"}
 
 
 COMMAND = re.compile(r"(?<![\w.])grovy (?=[a-z])")   # `grovy page ls`, not `grovy.track` or `import grovy`

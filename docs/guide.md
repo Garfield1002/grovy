@@ -166,7 +166,7 @@ Everything else grovy can do is a command too, listed by `grovy help`:
 grovy help                     # what grovy can do, by topic
 grovy session list --json      # any command; --json for scripts
 grovy call session.get '{"session": "api"}'
-grovy watch session get api    # a line each time it changes
+grovy watch session get api    # shown again each time it changes (--json: a JSON line each)
 make | grovy stream new --name build.log   # prints an id: grovy stream get ID shows the output so far
 grovy stream list                          # every stream kept, who made it; grovy stream remove --stream ID
 grovy session list --where '_.state == "idle"'          # filters and watches take small twig functions
@@ -191,6 +191,11 @@ twig› follow $5                                     # print it (or a log as it
 twig› watch files list ~/Downloads                  # redraws when something changes; Ctrl-C to stop
 twig› @pc files list ~                              # the same on another machine
 twig› run [{cmd: "session.stop", args: {session: "t1"}}]   # run commands given as data (asks first if destructive)
+twig› cd ~/dev                                      # relative paths are from here; pwd; files list alone lists it
+twig› files list --where 'glob(_.name, "*.py") && _.size > bytes("1M")'
+twig› files list --where '_.mtime > now - 3600'     # changed in the last hour (now: seconds, this computer's clock)
+twig› files get ${dir}/notes.md                     # a value inside a word
+twig› help files.list                               # any command's arguments; help twig: the language
 ```
 
 Files can be made, renamed and removed too. Nothing is ever overwritten unless you say so (`--no-if-absent`),

@@ -46,9 +46,9 @@ ARITY = {
     "keys": (1, 1), "values": (1, 1), "entries": (1, 1), "merge": (2, 2), "pick": (2, 2), "omit": (2, 2),
     "has": (2, 2),
     "lower": (1, 1), "upper": (1, 1), "trim": (1, 1), "split": (2, 2), "join": (2, 2), "contains": (2, 2),
-    "starts_with": (2, 2), "ends_with": (2, 2), "replace": (3, 3), "matches": (2, 2), "str": (1, 1),
+    "starts_with": (2, 2), "ends_with": (2, 2), "replace": (3, 3), "matches": (2, 2), "glob": (2, 2), "str": (1, 1),
     "round": (1, 1), "floor": (1, 1), "ceil": (1, 1), "abs": (1, 1), "clamp": (3, 3), "duration": (1, 1),
-    "bind": (2, None),
+    "bytes": (1, 1), "bind": (2, None),
 }
 # The parameters of built-ins that take a function: `_` boundaries (by position, the receiver or piped value is 0).
 FN_PARAMS = {"map": (1,), "filter": (1,), "sort_by": (1,), "flat_map": (1,), "any": (1,), "all": (1,),
@@ -578,7 +578,7 @@ class _Parser:
 
     def lambda_ahead(self):
         t = self.peek()
-        if t.kind == "name" and t.value not in KEYWORDS:
+        if (t.kind == "name" and t.value not in KEYWORDS) or t.kind == "under":
             return self.at("=>", 1)
         if not self.at("("):
             return False
@@ -598,6 +598,15 @@ class _Parser:
     def lambda_(self):
         start = self.peek()
         names = []
+        if start.kind == "under":   # `_ => e`: the placeholder's function written out (`_ => _` is the identity);
+            self.next()             # its body is a boundary of its own, as `e` alone would be
+            self.expect("=>")
+            self.frames.append(["boundary", None])
+            try:
+                body = self.expr()
+            finally:
+                self.frames.pop()
+            return self.node(start, "fn", ["_"], body)
         if start.kind == "name":
             params = [self.pattern(names)]
         else:
@@ -657,7 +666,7 @@ class _Parser:
             self.next()
             return ["fields", *fields]
         if t.kind == "under":
-            self.fail("_ can't be a parameter: name it", t)
+            self.fail("_ can't be a parameter here: name it (or write `_ => …` for a one-parameter function)", t)
         self.fail("expected a name, [a, b] or {a, b}", t)
 
     def let(self):
@@ -2042,6 +2051,100 @@ def b_matches(cx, s, p):
     return _re_search(prog, s)
 
 
+_STAR, _ANY = 0, 1   # glob tokens beside a code point (a str) and a set ("[", negated, [(lo, hi)...])
+
+
+def _glob_compile(p):
+    """A shell glob as tokens. A `[` with no `]` is itself; `\\x` is x (a lone `\\` at the end, itself);
+    consecutive `*` are one; `]` first in a set is in it; `a-z` a range (`-` first or last, itself)."""
+    out, i, n = [], 0, len(p)
+    while i < n:
+        c = p[i]
+        if c == "*":
+            if not out or out[-1] != _STAR:
+                out.append(_STAR)
+            i += 1
+        elif c == "?":
+            out.append(_ANY)
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            out.append(p[i + 1])
+            i += 2
+        elif c == "[":
+            j, neg = i + 1, False
+            if j < n and p[j] in "!^":
+                neg, j = True, j + 1
+            items, first = [], True
+            while j < n and (p[j] != "]" or first):
+                first = False
+                if p[j] == "\\" and j + 1 < n:
+                    j += 1
+                lo = hi = p[j]
+                j += 1
+                if j + 1 < n and p[j] == "-" and p[j + 1] != "]":
+                    j += 1
+                    if p[j] == "\\" and j + 1 < n:
+                        j += 1
+                    hi = p[j]
+                    j += 1
+                items.append((lo, hi))
+            if j >= n:   # no closing ]: the [ is itself
+                out.append("[")
+                i += 1
+            else:
+                out.append(("[", neg, items))
+                i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return out
+
+
+def b_glob(cx, s, p):
+    """A shell glob matched against the whole of s: * any run of characters, ? one, [abc] [a-z] [!a] (or [^a]) one
+    of a set, \\x x itself. None of them matches a / (a path's parts are matched apart). Fuel: one per step (and
+    one per range of a set tried)."""
+    _str("glob", s)
+    _str("glob", p)
+    if len(p) > MAX_PATTERN:
+        return Err("arg", f"glob: the pattern is over {MAX_PATTERN} characters")
+    toks = _glob_compile(p)
+    n, m = len(s), len(toks)
+    i = j = steps = 0
+    star, mark = -1, 0
+    while i < n:
+        steps += 1
+        if steps >= STR_CHUNK:   # charged as it goes: a long text and many stars stop at the budget, not after
+            cx.step(steps)
+            steps = 0
+        t = toks[j] if j < m else None
+        if t == _STAR and not isinstance(t, str):
+            star, mark, j = j, i, j + 1
+            continue
+        if t is not None:
+            c = s[i]
+            if isinstance(t, tuple):
+                steps += len(t[2])
+                hit = c != "/" and any(lo <= c <= hi for lo, hi in t[2]) != t[1]
+            elif isinstance(t, str):
+                hit = c == t
+            else:
+                hit = c != "/"
+            if hit:
+                i, j = i + 1, j + 1
+                continue
+        if star >= 0 and s[mark] != "/":
+            mark += 1
+            i, j = mark, star + 1
+            continue
+        cx.step(steps)
+        return False
+    while j < m and toks[j] == _STAR and not isinstance(toks[j], str):
+        j += 1
+    cx.step(steps)
+    return j == m
+
+
 def b_str(cx, v):
     if isinstance(v, str):
         return v
@@ -2119,6 +2222,35 @@ def b_duration(cx, s):
     if not ok:
         return Err("arg", f'duration: can\'t read "{_quote(s)}"')
     return _norm(total)
+
+
+_BYTE_UNITS = "KMGTP"
+
+
+def b_bytes(cx, s):
+    """"1.5M", "512K", "10G", "2048" -> bytes, an integer (rounded): K M G T P are powers of 1024 (as grovy shows
+    sizes); a trailing B or iB changes nothing ("1KB" = "1KiB" = "1K"); either case."""
+    _str("bytes", s)
+    cx.strwork(s)
+    bad = Err("arg", f'bytes: can\'t read "{_quote(s)}" (e.g. "512", "1.5M", "10G")')
+    i, n = 0, len(s)
+    while i < n and "0" <= s[i] <= "9":
+        i += 1
+    if i == 0:
+        return bad
+    if i < n and s[i] == "." and i + 1 < n and "0" <= s[i + 1] <= "9":
+        i += 1
+        while i < n and "0" <= s[i] <= "9":
+            i += 1
+    num, unit = float(s[:i]), s[i:]
+    if unit not in ("", "B", "b"):
+        k = _BYTE_UNITS.find(unit[0].upper())
+        if k < 0 or unit[1:] not in ("", "B", "b", "iB", "ib"):
+            return bad
+        num = num * 1024 ** (k + 1)
+    if not num <= SAFE:   # (inf too)
+        return Err("overflow", f'bytes: "{_quote(s)}" is too large')
+    return _norm(math.floor(num + 0.5))
 
 
 def b_bind(cx, f, *args):
@@ -2619,6 +2751,8 @@ class _Printer:
             params, body = e[1], e[2]
             if params == ["_"] and boundary and body != "_" and _free_in(body, "_") and not _bad_under(body):
                 return self.fmt(body)
+            if params == ["_"] and not _bad_under(body):   # `_ => …` reads back as this very function
+                return "_ => " + self.scoped(["_"], lambda: self.pr(body, 0)), 0
             if "_" in _pat_names(params):
                 taken = _all_names(body)
                 fresh = next(n for n in (f"it{i}" if i else "it" for i in range(10000))
@@ -2801,9 +2935,9 @@ _SIG = {
     "entries": ("rec",), "merge": ("rec", "rec"), "pick": ("rec", "list"), "omit": ("rec", "list"),
     "has": ("rec", "str"), "lower": ("str",), "upper": ("str",), "trim": ("str",), "split": ("str", "str"),
     "join": ("list", "str"), "contains": ("strlist", "any"), "starts_with": ("str", "str"),
-    "ends_with": ("str", "str"), "replace": ("str", "str", "str"), "matches": ("str", "str"),
+    "ends_with": ("str", "str"), "replace": ("str", "str", "str"), "matches": ("str", "str"), "glob": ("str", "str"),
     "str": ("scalar",), "round": ("num",), "floor": ("num",), "ceil": ("num",), "abs": ("num",),
-    "clamp": ("num", "num", "num"), "duration": ("str",), "bind": ("fn",),
+    "clamp": ("num", "num", "num"), "duration": ("str",), "bytes": ("str",), "bind": ("fn",),
 }
 _ELEM_FNS = {"map", "filter", "sort_by", "flat_map", "any", "all", "count", "group_by"}
 
@@ -3140,12 +3274,14 @@ class _Checker:
             return t0 if _kinds(t0) == {"array"} else {"type": "array"}
         if name == "flat_map":
             return fres if _kinds(fres) == {"array"} else {"type": "array"}
-        if name in ("any", "all", "has", "contains", "starts_with", "ends_with", "matches"):
+        if name in ("any", "all", "has", "contains", "starts_with", "ends_with", "matches", "glob"):
             return BOOL
         if name in ("count", "len"):
             return INT
         if name in ("sum", "abs", "clamp", "duration"):
             return NUM
+        if name == "bytes":
+            return INT
         if name in ("round", "floor", "ceil"):
             return INT
         if name in ("min", "max"):
@@ -3201,7 +3337,12 @@ def check(core, input=None, env=None, positions=None):   # noqa: A002
             if isinstance(t, tuple):
                 c.apply(t, [input], c.where(e, (1, 1) if positions is not None else None))
             elif _kinds(t) is not None:
-                c.error(c.where(e, None), f"expected a function to apply to the input, got {_label(t)}")
+                props = input.get("properties") if isinstance(input, dict) else None
+                env_props = (env or {}).get("properties") or {} if isinstance(env, dict) else {}
+                fields = [k for k in (props or {}) if _is_ident(k) and k not in env_props and _free_in(e, k)]
+                hint = (" (did you mean " + ", ".join("_." + f for f in fields[:3]) + "? the input's fields are read "
+                        "from _)") if fields else ""
+                c.error(c.where(e, None), f"expected a function to apply to the input, got {_label(t)}{hint}")
     except RecursionError:
         c.error(None, "too deeply nested to check")
     return c.errors
