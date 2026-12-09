@@ -210,11 +210,13 @@ class SessionLifecycle:
                 return 409, f"{name} belongs to the {self.issues[name]['tag']} plugin: close it from there"
             return 409, f"{name} is an issue: open it and use ⋯ → Finish issue (or Discard) instead"
         with sessions.registry_locked() as reg:
-            if reg.pop(name, None) is None and name not in self.sessions:
+            entry = reg.pop(name, None)
+            if entry is None and name not in self.sessions:
                 return 404, "unknown session"
         with self.lock:
             self.sessions.pop(name, None)
             self.live.pop(name, None)
+            self._tombstone(name, (entry or {}).get("aliases") or ())
             self._save_state()
             for pid in [k for k, p in self.pages.items() if p["session"] == name]:
                 self._drop_page(pid)
@@ -230,6 +232,15 @@ class SessionLifecycle:
         return 200, "stopped"
 
     # ------------------------------------------------------------ reconciliation
+    def _tombstone(self, name, aliases=()):
+        """Under the lock, as a session is dropped: a later session of this name, or of a name it was renamed from,
+        must not inherit its history. `Forgot` lists the names the session's records were logged under; `_load` and
+        `history()` drop the records before it that were logged under one of them, and only those (a session renamed
+        *to* one of these names later keeps its own, logged under its own name)."""
+        names = {name, *aliases, *(a for a, n in self.aliases.items() if n == name)}
+        self._record(name, "Forgot", {"names": sorted(names)})
+        self.events.pop(name, None)
+
     def reconcile(self):
         changed, gone = set(), []
         try:   # outside the lock: reads the user's settings files
@@ -246,7 +257,8 @@ class SessionLifecycle:
                 print(f"grovyd: reconcile skipped: {e}", file=sys.stderr)
                 return
             reg = sessions.registry()
-            self.aliases = {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
+            readable = sessions.registry_readable()   # else {} means "can't tell", not "all forgotten"
+            was, self.aliases = self.aliases, {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
                 if name in reg:
@@ -269,8 +281,11 @@ class SessionLifecycle:
                 elif name in live and s["state"] == "exited":
                     self._set(name, "starting", "process started")
                     changed.add(name)
-                if name not in reg and name not in live:
-                    del self.sessions[name]  # forgotten
+                if name not in reg and name not in live and readable:
+                    del self.sessions[name]  # forgotten (also by `grovy forget`, which only edits the registry)
+                    self.live.pop(name, None)
+                    if name not in self.aliases:   # (else it was renamed behind our back, and lives on under its new name)
+                        self._tombstone(name, [a for a, n in was.items() if n == name])
                     changed.add(name)
             for pid in [k for k, p in self.perms.items()
                         if p["status"] not in ("pending", "deciding") and core.now() - p["created"] > 3600]:
