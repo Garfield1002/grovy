@@ -1704,7 +1704,7 @@ apart while both exist.
   sockets: dropping those would blind the phone, and a same-UID process spoofing one is the honest limit below.
 * **Grants** (`grovylib/grants.py`, decided by `Registry.decide`): the user may run every command. Anyone else never
   a `user_only` command or one in `grants.NEVER` (reserved: `permission.answer`, `prompt.force`, `plugin.enable`,
-  `grant.*`, `login.get`), whatever the files say; nor a path in or under grovy's own folders (settings, state, the sockets' folder: `grovylib/protect.py`, checked in `Registry.decide` next to `NEVER`; canonical paths plus device and inode, so a symlink or bind mount doesn't get past it; a hard link to the token elsewhere can't be seen), so `stream.new {path}` or `share.new` can't read the token or rewrite grants.json for anyone but you; the rest as rules in Claude Code's permission syntax decide:
+  `grant.*`, `login.get`), whatever the files say; nor a path in or under grovy's own folders (settings, state, the sockets' folder: `grovylib/protect.py`, checked in `Registry.decide` next to `NEVER`; canonical paths plus device and inode, so a symlink or bind mount doesn't get past it; their paths as configured and every symlink on the way to them count too, so with `~/.config/grovy` a dotfiles link a `grovy:entry` naming the link (or a folder holding it) can't be renamed or removed by anyone else, which would drop grants.json for the built-in defaults; a hard link to the token elsewhere can't be seen). Plugins reading or writing files themselves inside a session's folder (`git.file.get`, `doc.*`, a worktree's `.worktreeinclude` copies) ask `grovy.protected(path)` and refuse those files to everyone but you, so GROVY_HOME kept in a repository a session works in doesn't hand it peers.json's tokens; a shared watch over such a file is computed as grovy and so refused to its watchers, yours included, so `stream.new {path}` or `share.new` can't read the token or rewrite grants.json for anyone but you; the rest as rules in Claude Code's permission syntax decide:
   `command` or `command(resource)`, command globs (`session.*`, `*`), resources from the call's domain-type arguments
   (`grovy:session` by its canonical name; `grovy:page` by id and `SESSION/NAME`), `*` not crossing `/`, `**`
   crossing it, `?`, and a leading `self` = the caller's own session (made for paths, when a path type comes).
@@ -2136,7 +2136,9 @@ multiplexer.
   hub first asks the peer (`POST /api/peer/resolve/NAME`, `Registry.resolve`: nothing runs) for each argument's
   canonical value and the names a grant may match it by, so `page.remove(pc:a/*)` also covers `pc:<page id>` and
   `session.get(pc:a)` an old name `pc:old` a renamed session still answers to (`Call.grant_names`). A `machine` call
-  names `("grovy:machine", "pc")`, so `*(pc)` matches. An ask goes to this phone (a command that makes a handle needs
+  names `("grovy:machine", "pc")`, so `*(pc)` matches; so does one routed there by a hub handle (`stream.get(pc)`
+binds it). It is added only when no other argument names that machine already (`pc:a`): else an allow-list
+`session.get(pc:*)` with the defaults off would see a bare `pc` beside it and deny the very sessions it allows. An ask goes to this phone (a command that makes a handle needs
   allow). (Between the resolve and the call the name could move: the peer resolves again when it runs.) Then it sends
   `X-Grovy-Principal`: `user`, or `HUB/PRINCIPAL` (`peercmds.header_for`: HUB is the hub's short host name;
   `session:abc`, `local`, `plugin:git`, and a rule as `rule:ID@CREATOR`, its creator's id, so it can't hide who made

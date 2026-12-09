@@ -142,6 +142,15 @@ class Api:
                 self._host.downloads.pop(next(iter(self._host.downloads)))
         return f"/xfile/{token}"
 
+    def protected(self, path):
+        """grovy.protected(path): None, or why `path` (absolute; made canonical here) is in grovy's own folders (its
+        settings, state, sockets: grants.json, peers.json, the login token...). A plugin that reads or writes a file
+        itself, not through a grovy:path argument the grants see, refuses such a path to every caller but the user
+        (call.caller.is_user). Usable from any thread."""
+        self._alive("protected")
+        from . import protect
+        return protect.protected(path)
+
     # ---- commands (docs/commands.md): named, typed actions every surface calls the same way
     Error = CmdError   # raise grovy.Error(code, message, data=None) in a command: invalid, not_found, conflict, ...
 

@@ -20,6 +20,9 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.download(path, name=None, session=None)   offer a file on disk to the phone; returns a "/xfile/.." URL to put
                              in a widget or a page. The file is NOT copied: grovy serves it from `path` (absolute),
                              behind its login, always as a download. (grovy's built-in share plugin uses both of these.)
+    grovy.protected(path)    None, or why `path` is in grovy's own folders (settings, state: grants.json, peers.json,
+                             the login token). A plugin reading or writing a file itself (not via a grovy:path argument
+                             the grants see) refuses such a path to every caller but the user (call.caller.is_user).
 
   Commands (docs/commands.md): named, typed actions every surface calls the same way: the CLI (`grovy worktime
   total get`), the page (grovy.call in custom.js), scripts (grovy.call in Python), Claude, other plugins.

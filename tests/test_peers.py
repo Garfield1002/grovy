@@ -1381,6 +1381,17 @@ class TestPeerCommands(PeerLink):
         drop_grants()
         self.assertEqual(self.call("stream.get", {"stream": h}, caller=S("a"))["size"], 1)
 
+    def test_an_allow_list_naming_a_peers_sessions_still_allows_them(self):
+        """Review of 8e20705: every routed call carried a bare (grovy:machine, pc) besides pc:a, so an allow-list
+        `session.get(pc:*)` with the defaults off denied the very sessions it names. The machine resource is added
+        only when no other resource names it."""
+        write_grants({"defaults": False, "allow": ["session.get(pc:*)"],   # (one file for both: the peer's own part)
+                      "peers": {"hub": {"allow": ["session.get"]}}})
+        self.assertEqual(self.call("session.get", {"session": "pc:a"}, caller=S("b"))["session"]["name"], "pc:a")
+        self.assertEqual(self.call("session.get", {"session": "a"}, caller=S("b"), machine="pc")["session"]["name"],
+                         "pc:a")
+        self.assertEqual(self.err("session.list", caller=S("b")).code, "denied")   # still an allow-list
+
     def test_completion_across_machines(self):
         names = self.hub.registry.complete(self.hub, "grovy:session", "", USER)
         self.assertIn("pc:a", names)   # from the list the hub already holds

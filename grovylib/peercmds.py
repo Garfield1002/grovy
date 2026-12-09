@@ -233,8 +233,12 @@ def route(store, name, args, machine=None):
     p = ps.get(m) if ps else None
     if p is None:
         raise CmdError("not_found", f"no machine named {m!r} (see `grovy peer ls`)")
-    if ("grovy:machine", m) not in resources:   # always: a rule on the machine (`files.*(pc)`) binds a call routed
-        resources.append(("grovy:machine", m))  # there by a handle or with --machine as well as one naming pc:x
+    # A rule on the machine (`stream.get(pc)`) binds a call routed there by a handle as well as one naming pc:x: when no
+    # resource names the machine already (pc:x), it is added. Only then: an allow-list (`session.get(pc:*)`, defaults
+    # off) would otherwise see a bare `pc` it doesn't allow beside the pc:x it does.
+    if not any(r == "grovy:machine" and v == m or isinstance(v, str) and (peers.split(v) or ("",))[0] == m
+               for r, v in resources):
+        resources.append(("grovy:machine", m))
     return p, new, resources, used
 
 
