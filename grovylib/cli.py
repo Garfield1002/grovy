@@ -565,6 +565,11 @@ def cmd_twig(a):
         except ValueError as e:
             core.die(f"--{what}: not JSON ({e})")
 
+    if a.expr is None or a.expr == "-":   # the REPL (grovylib/repl.py): interactive, or lines from stdin
+        from . import repl
+        if a.expr is None and sys.stdin.isatty():
+            return repl.interactive(machine=a.machine, as_json=a.json)
+        return repl.from_stdin(machine=a.machine, as_json=a.json)
     src = a.expr
     try:
         maybe = json.loads(src)
@@ -711,8 +716,11 @@ def build_parser():
     s = sub.add_parser("tail", help="copy stdin to stdout, showing its last lines live on the phone")
     s.add_argument("--title"), s.add_argument("--lines", type=int, default=40), s.add_argument("--key")
     s.set_defaults(fn=cmd_tail)
-    s = sub.add_parser("twig", help="try a twig expression locally: grovy twig '_.cpu > 50' --input '{\"cpu\": 60}'")
-    s.add_argument("expr", help="twig source, or a core as JSON")
+    s = sub.add_parser("twig", help="a shell over grovy's commands and twig (no EXPR; `-`: lines from stdin), or try "
+                       "one expression locally: grovy twig '_.cpu > 50' --input '{\"cpu\": 60}'")
+    s.add_argument("expr", nargs="?", help="twig source, or a core as JSON; none (or -) for the REPL")
+    s.add_argument("--json", action="store_true", help="REPL: print each result as one JSON line")
+    s.add_argument("--machine", help="REPL: run commands on this machine (a peer) unless a line says @OTHER")
     s.add_argument("--input", help="JSON the expression (a function) is applied to")
     s.add_argument("--env", help="a JSON object: the free variables")
     s.add_argument("--schema", help="check against this input schema (JSON) first")

@@ -1808,7 +1808,10 @@ apart while both exist.
   enforces them.
 * **Transports.** HTTP: `GET /api/cmd` (every command and domain type, with schemas), `GET /api/cmd/NAME`,
   `POST /api/cmd/NAME` (body = the arguments; `{"result": ...}`), `GET /api/cmd-complete?type=&prefix=`. Socket:
-  `{"type": "cmd", "name", "args", "session", "cwd"}` → `{"result"}` or `{"error"}`. Page: `grovy.call(name, args)`
+  `{"type": "cmd", "name", "args", "session", "cwd"}` → `{"result"}` or `{"error"}`; with `"progress": true` the
+  client also reads interim lines before the answer: `{"asking": {id, command, why, note}}` when a grant holds the call
+  for your OK on the phone (`Caller.on_ask`, called by `registry._clear` once the ask is open; nothing is written
+  after the answer). `cmdclient.call(..., on_ask=fn)` sets it; older clients never see such a line. Page: `grovy.call(name, args)`
   (via `api()`, so it has the same request id and retry; a rejected call's Error has `.code` and `.data`). Python:
   `grovy.call(name, args, /, *, timeout=30, **args)` (`grovylib/cmdclient.py`, re-exported by `grovy.py`; raises
   `grovy.CommandError`; its own parameters are positional-only so a command's `name` argument still works). A
@@ -1958,6 +1961,10 @@ it), and grovy's built-in plugins offer their actions this way.
   path-backed one, its original bytes or nothing; `.handle`, `.url` = `/api/stream/ID`) made by `plugin:NAME`
   (`stream.new`/`cell.new` origins, re-checked on access as every handle's), lost on a restart (an open one fails).
   `invalidate` recomputes the watches over read commands that depend on those keys.
+* **`grovy.watched(key)`**: whether a watch someone follows depends on `key` now (`Objects.watched`): a poller works only for what is watched.
+* **`grovy.fn(input=, doc=)`, `grovy.where(call, items, label=)`**: a twig function argument's schema, and a list
+  through the call's own `where`/`sort_by` as grovy's list commands do it (`fns.apply_list`, the caller's budget;
+  `invalid` / `unavailable` as there). Without them a plugin would have to import grovylib to filter.
 * **Unloading** (`Plugins.unload(name)`, and a plugin whose `setup()` fails) removes everything it registered: handlers,
   routes, its `grovy x` command, its commands and types (`Registry.remove_owner`), its file offers, and its `Api`
   stops working. There is no live reload: a daemon restart loads plugins again.
@@ -1980,6 +1987,7 @@ the built-in). Reads are `read` and
 | doc | `doc.list`, `doc.get` (on `doc`, `session:S`) | `doc.comment.new`, `doc.reply.new` | `doc.set`, `doc.comment.remove` (destructive) |
 | overleaf | `overleaf.get` (on `session:S`, `git:S`) | | `overleaf.pull`, `overleaf.push` |
 | share | | `share.new` (the `file` widget for a path) | |
+| files | `files.list` (on `files:PATH`) | `files.get` (makes the content's stream: not a read) | |
 
 **What runs for whom.** The plugins learn who calls (a route is always the phone; a command's `call.caller`):
 * Only the user viewing a PR (`github.pr.get`, `github.inbox.get` from the phone) ends the review sessions of merged
@@ -2314,7 +2322,7 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   live watches per caller other than the user (a session's per session; a session-less socket caller, all "local",
   per connection, with 128 for all of them together; the phone's are capped per client address); past them,
   `unavailable`. A result whose keys can't be sorted together (`1` and `"a"`) is refused by the registry as not JSON
-  (`failed`); the change hash never raises, and a recomputation that fails in any way still gives back its slot. A watcher hears only when the value's hash changed, the first message at once, changes it didn't read
+  (`failed`); the change hash never raises, and a recomputation that fails in any way still gives back its slot. A recompute resolves the arguments again; if they now name other resources than when the watch was made (a folder of a canonical path swapped for a symlink), the value is `conflict` instead of the result, since every watcher was authorized on the first resources only (a caller-independent recompute runs as `grovy`, whom grants don't restrict); it reads normally again once they name the same. A watcher hears only when the value's hash changed, the first message at once, changes it didn't read
   coalesced into one, at most one per its chosen `min` interval. Every message re-checks the watcher's authorization;
   `objects.grants_changed()` (for phase 2) wakes every watcher to do so: one no longer allowed gets a last message
   whose reading is `denied`, then the end. A read command without `depends` only recomputes on `invalidate("*")`
@@ -2692,6 +2700,54 @@ to a session covers its lifecycle (stopped, started, renamed, forgotten), not it
 else about it; session.stop/resume check it just before acting, not atomically. Budgets are in memory (a restart
 refills them). Every watcher of a mapped watch runs its function
 itself (no sharing). Derived watches with twig are local only, like the rest.
+
+## Files and the twig shell
+
+**`plugins/files.py`** (a built-in plugin, through the plugin Api only). `files.list {path, where?, sort_by?}` (read,
+caller-independent, depends `files:PATH`): a folder's entries sorted by name, each `{name, path, type: file|dir|link|
+other, size, mtime, mode: "0644", target}` (`lstat`: a link is a link, `target` as written, null otherwise; `size` is
+what lstat says, a folder's included). `where`/`sort_by` are twig over that entry schema (`grovy.fn`), applied with
+`grovy.where` (`fns.apply_list`, on the caller's budget). `files.get {path}` (`handles`, so not a read): the entry,
+plus `content` for a regular file: a path-backed stream made by `grovy.call("stream.new", {path, ttl: 3600},
+caller=call.caller)`, so its origin is the caller's own `stream.new(PATH)` (grants and revocation apply to every
+copy; the file changing makes reads `conflict`). Paths are `grovy:path`, canonical before grants: a symlink given
+as the path is followed, so `files.get LINK` describes the target. Errors: ENOENT → `not_found`; a file given to
+`files.list` → `invalid`; any other OSError (EACCES, ELOOP, EIO) → `failed` with `data.errno`. At most 10,000
+entries after `where` (more: `failed`, never a cut list). The folder is opened once (`O_DIRECTORY | O_NOFOLLOW`)
+and listed from that descriptor (`scandir(fd)`, `lstat`/`readlink` with `dir_fd`), after checking it is the
+canonical path itself (`/proc/self/fd`, macOS `F_GETPATH`, else device and inode): a folder swapped for a symlink
+after the path was resolved is `conflict`, never its contents. **Watching**: a poller thread (started by a listing,
+ended when it follows nothing or the plugin is unloaded; stdlib, no inotify) follows the folders someone watches
+(`grovy.watched("files:PATH")`): every second it compares a fingerprint (the folder's stat, plus every entry's
+lstat when it has at most 2,000 entries, counted from the names first, and at most 20,000 lstats a round in all)
+and invalidates `files:PATH` on a change; the watch machinery then tells watchers only if the listing changed. A
+listing nobody watches is followed 10 s (its watch subscribes just after the first call), at most 64 such; a
+watched folder is never dropped, and a missing or refused one is followed too, so its coming back is noticed.
+Limits: in a folder over 2,000 entries only additions, removals and renames are noticed; a change is seen up to a
+second late; another machine's files are its grovyd's (`--machine pc`; a relative path is refused there: the
+forwarded call has no cwd).
+
+**The REPL** (`grovylib/repl.py`): `grovy twig` with no expression (a terminal), or `grovy twig -` (lines from stdin;
+`--json`: one JSON line per result or error; the exit code is the last failing line's, 130 on Ctrl-C, which ends the script). `--machine pc` is the default machine for commands; twig still runs here (only an explicit `@pc` before twig is an error). Error values of any shape are printed through `tui.safe`, and an unexpected exception is an error line, never the end of the shell; `follow` writes the bytes as they are when piped, and on a terminal shows control characters as `?`; a destructive `run` shows its arguments whole. A frontend only: commands go
+through `cmdclient.call` (the socket: `local` or the pane's session, never the user), twig runs in the REPL with the
+default fuel, on values already fetched. A line is a command in the CLI's grammar (`cmdcli.parse_args`; a command is
+recognised from the daemon's `command.list`, cached per machine), `@pc` before it for another machine, a twig
+expression, stages after `|` (a top-level `|` that isn't `||` or `|>`; each stage a function of the value before it,
+or a bare built-in's name: `| len`), `let NAME = LINE`, `run [--yes] EXPR`, `watch [--count N] [--min S] CMD [|
+twig]`, `follow EXPR`. Every value a line gives is `$N`; in twig `$N` is rewritten to the variable `__N` (`$name` to
+`name`), and only the names a core uses freely are passed as its env; a function at the top is applied to the last
+result (`_` = the last). In a command's words an unquoted `$...` word (or the value of `--field=$...`) is that value (text as is, else JSON), never an option (one starting with `-` is refused: give it as `--field=$x`); a quoted word is its text; a twig argument
+(`--where`) or a watch's map that uses REPL names is sent as its core with each name bound by a `let` to a literal
+(the daemon has none of them). `run`: the value must be a Callable `{cmd, args}` or a list; each is shown, a
+`user_only` one refuses the whole run before anything is called, a `destructive` one needs a yes (interactive) or
+`--yes`; they run in order, the first failure stops the rest, saying how many ran (their results are kept). `watch`
+uses the server's watch with the stages as one `map`. `follow` reads a stream (`cmdclient.read`, following) from a
+handle, its id, or a record with `content`. Output: a list of records with the same fields is a table (the command's
+`columns` first; `mtime`-like numbered columns as local time), a record of short fields `key  value` lines, anything
+else indented JSON-like text; handles as `‹stream 1a2b3c4d›`; every string through `tui.safe`. A held call prints
+"waiting on your phone" (the socket's `progress` lines). History in `$STATE/twig_history` (0600); tab completion of
+command words, options, enum values, domain values (`cmdclient.complete`) and, on this machine, paths (the daemon
+completes `grovy:path` for nobody: it is the terminal's own file system).
 
 ## Other machines (peers)
 
