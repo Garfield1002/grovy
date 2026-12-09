@@ -25,8 +25,9 @@ from .registry import CmdError
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROUTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,3}")
-EVENTS = ("event", "state", "notify")
+EVENTS = ("event", "state", "notify", "stop")   # (stop: run by stop(), never queued)
 QUEUE_MAX = 1000
+STOP_TIMEOUT = 3          # seconds every plugin's "stop" handlers get, together, as grovyd stops
 SETUP_TIMEOUT = 10        # seconds for one plugin's setup(); past that it is skipped (and its thread left behind)
 ROUTE_TIMEOUT = 30        # seconds a route (or a `grovy x` command) may take before it gets 504
 ROUTES_RUNNING = 8        # routes/commands running at once (hung ones included); more get 503, so they can't use up the server
@@ -89,6 +90,10 @@ class Api:
         Stop, PermissionRequest, PermissionResult, Notification, ...; record is a copy).
         grovy.on("state", fn): fn(session, old, new) when a session's state changes (idle, working, needs_input, ...).
         grovy.on("notify", fn): fn(session, kind, text) at the moments GROVY_NOTIFY_CMD runs (input, done, error).
+        grovy.on("stop", fn): fn() once as grovyd stops on purpose (SIGTERM, Ctrl-C), on the stopping thread, with
+        STOP_TIMEOUT seconds for every plugin's together; this Api is already closed then (nothing of grovy's can be
+        used): only let go of what you hold outside grovy (processes you started). Never on a crash, a kill, SIGHUP
+        (`tmux respawn-pane -k`) or an in-place restart: deal with those at the next start too.
         Also usable as a decorator: @grovy.on("state")."""
         if event not in EVENTS:
             raise ValueError(f"grovy.on: unknown event {event!r} (one of {', '.join(EVENTS)})")
@@ -369,6 +374,72 @@ class Api:
         if caller.principal == "grovy":
             return None
         return str(caller.principal)
+
+    def contained(self, caller):
+        """Why `caller` (a call.caller, or a call) may run inside a container or sandbox of its own, or None when it
+        surely doesn't: for what would escape one (starting a process on this machine, on grovyd's side of it).
+        None for you, `local` (a program here, outside every session), a plugin, and a session of this machine
+        whose sessions.json entry names no launcher while sessions start without a GROVY_CLAUDE wrapper. A reason
+        for a session that runs in a launcher (its entry's "launcher"), one grovy can't look up, one started through
+        GROVY_CLAUDE (a wrapper grovy can't see into), another machine's session (its hub doesn't say), and anyone
+        else it can't tell: never a guess. A rule is its creator. Cheap (it reads sessions.json); never raises."""
+        self._alive("contained")
+        if isinstance(caller, PluginCall):
+            caller = caller.caller
+        seen = 0
+        while isinstance(caller, registry.Caller) and getattr(caller, "rule", None) is not None and seen < 8:
+            caller, seen = caller.creator, seen + 1
+        if not isinstance(caller, registry.Caller) or getattr(caller, "rule", None) is not None:
+            return "who this acts for can't be told (a rule whose creator is gone)"
+        p = str(caller.principal)
+        if caller.is_user or p == "local" or p.startswith("plugin:"):
+            return None
+        if p.startswith("peer:"):   # HUB/PRINCIPAL, a rule's ending @ITS-CREATOR's
+            who = p.partition("/")[2]
+            who = who.rpartition("@")[2] if who.startswith("rule:") else who
+            if who in ("local", "unknown") or who.startswith("plugin:"):
+                return None if who != "unknown" else "who this acts for on the other machine can't be told"
+            return (f"{p[len('peer:'):]} is a session on another machine: whether it runs in a container there "
+                    "isn't something its machine tells this one")
+        if p != "session" or not caller.session:
+            return f"whether {caller.describe()} runs in a container can't be told"
+        from . import sessions
+        try:
+            reg = sessions.registry()
+            e = reg.get(sessions.canonical_name(reg, caller.session))
+        except (OSError, ValueError) as ex:
+            return f"sessions.json can't be read ({ex}): whether session {caller.session} runs in a container can't be told"
+        if not isinstance(e, dict):
+            return f"session {caller.session} isn't in sessions.json: whether it runs in a container can't be told"
+        lch = e.get("launcher")
+        if lch:
+            name = lch.get("name") if isinstance(lch, dict) else None
+            return (f"session {caller.session} runs in a container (launcher {name or '?'}): what it starts here "
+                    "would run outside it")
+        if core.env("CLAUDE") is not None:
+            return (f"sessions start through GROVY_CLAUDE ({core.env('CLAUDE')[:80]}), a wrapper grovy can't see into: "
+                    f"whether session {caller.session} runs in a container can't be told")
+        return None
+
+    def environ(self, caller):
+        """The environment for a program started on behalf of `caller` (a call.caller, or a call): grovyd's own,
+        without what names the pane or session grovyd itself runs in (GROVY_SESSION, GROVY_SOCK, TMUX_PANE), and for a
+        session of this machine (a rule: its creator) that session's GROVY_SESSION and GROVY_SOCK, so what the program
+        asks grovy is asked as that session, under its grants, never as `local`. A new dict."""
+        self._alive("environ")
+        if isinstance(caller, PluginCall):
+            caller = caller.caller
+        seen = 0
+        while isinstance(caller, registry.Caller) and getattr(caller, "rule", None) is not None and seen < 8:
+            caller, seen = caller.creator, seen + 1
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GROVY_SESSION", "CCS_SESSION", "GROVY_SOCK", "CCS_SOCK", "TMUX_PANE")}
+        if isinstance(caller, registry.Caller) and caller.principal == "session" and caller.session:
+            env["GROVY_SESSION"] = caller.session
+            sock = core.session_sock_path(caller.session)
+            if sock:
+                env["GROVY_SOCK"] = sock
+        return env
 
     def jobs(self, noun, run, **options):
         """The shared job helper (grovylib/jobs.py; not a primitive: a record, a cell, a stream and a promise of
@@ -739,7 +810,7 @@ class Plugins:
         if self.loaded:
             log(f"plugins loaded: {', '.join(self.loaded)}")
         self._changed()
-        if any(self.handlers.values()):
+        if any(h for e, h in self.handlers.items() if e != "stop"):
             self.thread = threading.Thread(target=self._run, name="grovy-plugins", daemon=True)
             self.thread.start()
         return self
@@ -802,6 +873,28 @@ class Plugins:
         log(f"plugin {name} unloaded")
         self._changed()
         return True
+
+    def stop(self, timeout=STOP_TIMEOUT):
+        """grovyd is stopping on purpose: close every plugin's Api (a job of theirs that ends now is left as it was,
+        and the next start says interrupted), then run their "stop" handlers, all at once, for at most `timeout`
+        seconds in all. Never raises."""
+        with self.reg_lock:
+            for api in self.apis.values():
+                api._dead = True
+            todo = list(self.handlers.get("stop") or [])
+        threads = []
+        for name, fn in todo:
+            def run(name=name, fn=fn):
+                try:
+                    fn()
+                except BaseException as e:   # SystemExit included
+                    log(f"plugin {name} (stop): {type(e).__name__}: {e}")
+            t = threading.Thread(target=run, name=f"grovy-stop-{name}", daemon=True)
+            t.start()
+            threads.append(t)
+        end = time.monotonic() + timeout
+        for t in threads:
+            t.join(max(0.0, end - time.monotonic()))
 
     def warn(self, plugin, msg):
         self.warnings.setdefault(plugin, []).append(msg)

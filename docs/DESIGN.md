@@ -2124,7 +2124,11 @@ are the caller's (revoking the caller's grant for that command on those resource
   whole), `check()`/`cancelled()` (cancel asked, or the plugin unloaded), `partial_name(name)`/`partial(path)`/
   `settled(path)`, `Failed(message, data)`. Options: `running` (how many at once), `prefix` (the commands' and
   invalidation keys' prefix when it isn't the noun: `http.server`), `cancel_verb` (`stop`), `present(view, record)`
-  (the view as the plugin shows it, for every reader: commands, cell, promise). A job that ends after its plugin
+  (the view as the plugin shows it, for every reader: commands, cell, promise), `on_interrupted(record)` (called once
+  per job that was queued or running when grovyd stopped, as the next start marks it `interrupted`, before that is
+  saved: `record["was"]` is the state it had; exec kills the process group it left). `ctx.progress_now(**f)` is
+  `progress` written to disk before it returns (a process id a restart needs), and `jobs.new(..., private=)` gives
+  `ctx.private`: memory only, never saved or shown (the caller, secrets), dropped when the job ends. A job that ends after its plugin
   was unloaded leaves its record untouched (grovyd is going: the next start says `interrupted`).
 * The promise is settled and the log ended **on the Resolver's and Writer's authority alone**
   (`promise_settle`/`stream_finish` with `check=False`, from `PluginPromise`/`PluginStream`): a grant revoked while
@@ -2471,11 +2475,71 @@ the operating system's; a background shell shows in both, each saying what it kn
   its grants.json `"peers"` section still decides). A hub without the command can't make that ask: for a caller
   other than you it refuses a command the peer says asks across sessions (`/api/peer/resolve` answers
   `other_session`).
-* **No process start**, decided: a contained session could escape its container through one. So there is no output
-  either: a process's output belongs to whoever started it (grovy starts none here).
+* **It starts no process**; `exec.*` does (below), and the programs it starts are not listed here: a process here
+  is a member of a session's pane tree, named SESSION/PID@START with that session's grants (in_session), while an
+  exec job is owned by a principal (you, `local`, a session, another machine's caller), outlives its process (its
+  record, output and exit status stay) and is stopped with `exec.stop`. Listing both in one place needs taskmgr to
+  learn of processes another plugin started (no Api for that today: docs/shell-findings.md, branch exec).
 * **System-specific code** is the plugin's HOST section only: `read(pids)` (Linux `/proc`: stat and the boot time),
   `cmdline(pid)` (read for pane-tree members only) and `signal(pid, start, sig)`. Without `/proc` every command answers
   `unavailable`, saying why; tmux not answering is `unavailable` too (never "no sessions").
+
+### Running programs (`plugins/exec.py`)
+
+`exec.new {argv, cwd?, env?, input? | stdin?, merge?, time_limit?}` runs a program on the machine grovyd runs on, as
+a job (`grovy.jobs("job", prefix="exec", cancel_verb="stop")`): it answers at once with `{job, state, stdout,
+stderr, log, result, cancel, watch}`; `exec.get/list/stop/remove` follow. `argv` is the program and its arguments as
+they are, never a shell string (`["sh", "-c", ...]` for one); `argv[0]` is looked up on grovyd's `PATH` (with `env`'s
+`PATH`), or is a path (relative: from `cwd`), and is run by its canonical path (`program` in the record).
+
+* **Who.** Allowed by the default grants (`allow *`, no ask, not user-only), except a caller that may run inside a
+  container: `Api.contained(caller)` answers why for a session whose sessions.json entry names a `launcher` (branch
+  `tup`), a session not in sessions.json, every session while `GROVY_CLAUDE` is set (a wrapper grovy can't see
+  into), another machine's session (`peer:HUB/session:x`, a rule it made: its hub doesn't say whether it is
+  contained), and a rule whose creator is any of these. Those get `denied` (data `contained: true`), saying why: the
+  program would run here, outside the container. You, `local` (a program outside every session), a plugin and a
+  hub's own `local` are never contained.
+* **What the grants see.** `cwd` is a `grovy:path` (canonical; grovy's own folders refused for anyone but you,
+  protect.py); without one, the caller's folder (else home) is checked the same way (`Api.authorize`), and so is
+  the program's canonical path: a deny of `exec.new(/usr/bin/rm)` refuses that program, of `exec.new(DIR)` that folder.
+  A `stdin` stream is read on the caller's authority (probed at the start: one it can't read is refused then).
+* **The process.** Its own session and process group (`setsid`: no terminal, never grovyd's Ctrl-C), descriptors
+  closed, stdin `/dev/null`, `input` (text, 1 MB) or a stream read as it grows. Environment: `Api.environ(caller)`:
+  grovyd's, without `GROVY_SESSION`/`GROVY_SOCK`/`TMUX_PANE`, and for a session its own `GROVY_SESSION` and
+  `GROVY_SOCK`, so what the program asks grovy it asks as that session, never as `local` (which that session's own
+  deny rules don't bind); `env` adds to it (64 variables; `GROVY_*`/`CCS_*` only by you). The record shows `env`'s
+  names, never its values.
+* **End.** `done` once the program exited, whatever its status: `exit_code`, or `signal` (TERM, KILL, SEGV...) when
+  a signal ended it. `exec.stop` sends SIGTERM to the group and SIGKILL `STOP_GRACE` (5 s) later if the program is
+  still there (`force`: SIGKILL at once): `cancelled`. `time_limit` does the same and fails it (`timed_out`). When
+  the program exits, what it left in its group gets SIGTERM, then SIGKILL 2 s later (`left` counts them): a job's
+  processes end with it. What left the group (its own setsid, a daemon) isn't followed.
+* **Output.** stdout and stderr are open streams (merge: one), read by one thread without blocking the program:
+  past what a stream keeps (`objects.STREAM_MAX`, 100 MB in all, the last 16 MB readable while it is open; a
+  caller other than you: 256 MB of streams in all) the output is still read and counted (`stdout_bytes`) but
+  dropped (`dropped`, `output_error`), and the stream ends failed saying how much went. `exec.remove` removes them.
+* **grovyd going.** Stopping on purpose (SIGTERM, Ctrl-C): serve()'s cleanup runs `Plugins.stop()`: every Api is
+  closed (so no job records an ending: the next start says `interrupted`), then the plugins' `stop` handlers run
+  (exec's: TERM to every group, KILL 1.5 s later; `STOP_TIMEOUT` 3 s for all). A crash, a kill, SIGHUP (`tmux
+  respawn-pane -k`) or an in-place restart (exec: children survive it) can't: the job recorded its group (pid,
+  start time, boot id) on disk right after starting it (`progress_now`), and the next start's `on_interrupted`
+  kills that group (TERM, then KILL 1 s later) if it is still the one: same boot, and the process at that pid
+  started at the recorded time or is gone while the group lives (a pid can't be reused while its group exists).
+  `stopped_at_start` says how many. Left: a crash between the start and that write (milliseconds) orphans it.
+* **Another machine.** `--machine pc` / `@pc` runs it on pc like any command: pc's grants decide (its `"peers"`
+  section for the hub's callers), handles come back proxied. A hub's session is refused there (contained-or-not
+  isn't attested by the peer protocol); you and the hub's `local` may.
+* **Frontends.** The CLI takes the rest of the line as `argv` (`grovy exec new --cwd /tmp ls -l --color`: the last
+  positional argument, a list of text, takes every word from where it starts; one word that is a JSON list is
+  that list, as before; `git link get` gained the same). `--wait` on a result with output streams follows them live
+  and exits with the program's status (`cmdclient.foreground`, `exit_status`: the code, 128+N for signal N, 124 for
+  a time limit); Ctrl-C runs its `cancel` Callable once, a second stops following. On a terminal, control
+  characters (escape sequences included) are shown as `?`, never obeyed. The REPL's `!PROG ARGS` (when `PROG` isn't
+  one of its names, a keyword or a twig function called with `(`; `!./x`, `!/bin/x` too) is exec.new in its folder,
+  in the foreground, with `< EXPR` (stdin: a stream handle, id or a record with content/stdout; anything else as
+  text), `2>&1` and a last `&` (background: the job is `$N`).
+* **Host-specific code**: Linux `/proc` (start times, group members, boot id), `killpg`, `setsid`. Elsewhere exec
+  still runs programs; the restart cleanup only acts where `/proc` and a boot id can be read.
 
 ### The rest (phase 7c)
 

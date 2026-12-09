@@ -8,6 +8,9 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.on("event", fn)    fn(session, record): each event the conversation records (a copy)
     grovy.on("state", fn)    fn(session, old, new): a session's state changed (idle, working, needs_input, ...)
     grovy.on("notify", fn)   fn(session, kind, text): the moments GROVY_NOTIFY_CMD runs (kind: input, done, error)
+    grovy.on("stop", fn)     fn(): grovyd is stopping on purpose (SIGTERM, Ctrl-C); the Api is closed by then: let go
+                             of what you hold outside grovy (processes you started). 3s for all plugins. Never on a
+                             crash or kill: check at the next start too
     grovy.route(method, path, fn)   GET or POST /api/x/PLUGIN/PATH, behind grovy's login; fn(request) returns
                              something JSON-able, or (status, value). request.query (GET), request.body (POST).
                              Call it with grovy.api() from custom.js (a GET needs its X-Grovy header, so a link
@@ -98,10 +101,16 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              record kept in data_dir(), a watchable state, a log stream, a result promise, a cancel
                              Callable; owner-only; `interrupted` (never re-run) if grovyd restarts. run(ctx) gets
                              ctx.args, ctx.progress(**f), ctx.log(record), ctx.check() (cancel), ctx.partial_name(n),
-                             ctx.partial(path) (just created: removed if grovyd restarts first), ctx.settled(path).
+                             ctx.partial(path) (just created: removed if grovyd restarts first), ctx.settled(path),
+                             ctx.progress_now(**f) (saved at once), ctx.private (jobs.new(..., private=): memory
+                             only). Option on_interrupted(record): once per job grovyd stopped under (exec.py).
                              jobs.new(call, args, progress, context=obj): ctx.context is obj (in memory only: the
                              call, say, to re-check its authority as it goes). Several kinds per plugin: one
                              grovy.jobs per noun (the first keeps data_dir()/jobs.json, others data_dir()/jobs-NOUN/).
+    grovy.contained(caller)  None, or why the caller may run inside a container of its own (a launcher's session,
+                             one grovy can't tell about, another machine's session): refuse what would escape it
+    grovy.environ(caller)    the environment for a program started for a caller (a session's: its GROVY_SESSION and
+                             GROVY_SOCK, so the program is that session to grovy)
     (Defined commands and types live while the plugin is loaded: a plugin that fails to load leaves none behind.)
     grovy.sessions(), grovy.session(name)   the session list / one session's detail (copies)
     grovy.send(session, text)               send a message, with the phone's rules (never forced)

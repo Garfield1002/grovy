@@ -523,7 +523,7 @@ class TestCommandCli(unittest.TestCase):
         self.assertEqual(self.parse("--text", "@@x")[0], {"text": "@x"})
         self.assertEqual(self.parse("--text", "007")[0], {"text": "007"})   # text stays text
         a, o = self.parse("t1", "--json", "--timeout", "5")
-        self.assertEqual((a, o), ({"session": "t1"}, {"json": True, "timeout": 5.0}))
+        self.assertEqual((a, o), ({"session": "t1"}, {"json": True, "timeout": 5.0, "wait": None}))
         for bad in (("t1", "2", "extra"), ("--nope", "1"), ("--n", "x"), ("--n",), ("--timeout", "0")):
             with self.assertRaises(cmdclient.CommandError, msg=bad):
                 self.parse(*bad)

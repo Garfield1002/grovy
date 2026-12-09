@@ -1933,6 +1933,8 @@ def serve(bind, port):
         pass
     finally:
         httpd.stopping = True
+        if st.plugins is not None:   # what plugins started outside grovy (exec's processes) stops with it
+            st.plugins.stop()
         st.refuse_asks()   # consent never survives a restart: whoever waits is told no
         if st.rules is not None:
             st.rules.stop()

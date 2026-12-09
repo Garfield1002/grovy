@@ -230,6 +230,25 @@ Tab completes commands, options, session names and paths. It runs as your termin
 decide stays on the phone (it says "waiting on your phone" when a call needs your OK there). `grovy twig -` reads
 the lines from a file or a pipe instead (`--json`: one JSON line per result).
 
+### Running programs
+
+`grovy exec new PROGRAM ARGS...` runs a program as a job: it goes on if you close the terminal, and you can follow,
+stop or check it from anywhere (`--machine pc`: on that computer). It's never a shell: for pipes and `*`, run
+`sh -c '...'` yourself. With `--wait` it behaves like a normal command: output as it comes, Ctrl-C stops it, and its
+exit status is grovy's.
+
+```sh
+grovy exec new --wait make test                       # output live; exit status = make's
+grovy exec new --time_limit 600 ./long-job.sh         # answers at once; stopped after 10 minutes
+grovy exec list                                       # yours: state, exit code
+grovy exec stop ID                                    # TERM, then KILL if it's still there (--force: at once)
+```
+
+In `grovy twig`, `!` runs one in the shell's folder: `!ls -l`, `!sort < $3` (a file's or a program's output as its
+input), `!make 2>&1`, `!./server.sh &` (in the background). Its result (`$N`) has `exit_code` and its output.
+Sessions may run programs too, unless they run in a container (that would escape it). If grovy stops or restarts,
+programs it started are stopped and show `interrupted`.
+
 ### Copying files
 
 `grovy transfer new FROM TO` copies a file or a folder (on another machine: `--machine pc`, both paths there). It

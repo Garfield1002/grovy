@@ -112,13 +112,15 @@ class TestHelpAndErrors(ShellCase):
         self.assertEqual(code, 0)
         self.assertIn("usage: grovy ls", out)
 
-    def test_repl_help_bare_noun_and_no_shell_escape(self):
-        code, out, err = self.repl("help files.list\nhelp files list\nfiles\n!ls -l\n!true\n")
+    def test_repl_help_bare_noun_and_bang_runs_a_program(self):
+        # (round 2: `!PROG` runs a program, exec.new, where it used to say there is no shell escape)
+        code, out, err = self.repl("help files.list\nhelp files list\nfiles\n!echo hi there\n!true\n")
         self.assertEqual(out.count("grovy files list PATH"), 2, out)
         self.assertIn("rename", out)   # `files`: its verbs
-        self.assertIn("no shell escape", err)
+        self.assertIn("hi there", out)
         self.assertEqual(out.splitlines()[-1], "false")   # `!x` is still twig's not
         self.assertNotIn("unbound", err)
+        self.assertEqual(err, "")
 
     def test_time_columns(self):
         lines = repl.render([{"name": "a", "ended": 1.8e9, "last_seen": 1.8e9}])

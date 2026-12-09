@@ -39,6 +39,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **Files:** list, read, make, rename and remove files on any of your machines, never overwriting by surprise. [guide →](docs/guide.md#the-shell)
 - **Rules:** run commands when something changes, e.g. when a session goes idle. [guide →](docs/guide.md#rules)
 - **Machines:** each computer's CPU, memory and disks, and which ones are online; a rule can warn you when a disk fills up. [guide →](docs/guide.md#machines)
+- **Run programs as jobs:** start one, close the terminal, follow its output, stop it, or wait for it like a normal command (`!make` in the shell). [guide →](docs/guide.md#running-programs)
 - **Copy files as jobs:** start a copy, close the terminal, follow or cancel it from anywhere. [guide →](docs/guide.md#copying-files)
 - **Archives:** make, list and safely extract tar, zip and gz archives as jobs. [guide →](docs/guide.md#archives)
 - **Programs:** which program a name runs, the host, OS, PATH and clock of any of your machines. [guide →](docs/guide.md#programs-and-the-environment)
