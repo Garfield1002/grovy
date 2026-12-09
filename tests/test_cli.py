@@ -923,7 +923,9 @@ class TestGraft(unittest.TestCase):
         with open(graft.UNIT, "w") as f:
             f.write(graft.tunnel_unit("me@hub", "pc", 7334, path="/bin"))
         self.assertEqual(graft.from_unit(), {"trunk": "me@hub", "name": "pc"})
-        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": os.path.join(self.home, "st-grovy")}), \
+        # HOME too: leave() unlinks ~/.config/systemd/user/default.target.wants/grovy-tunnel.service, which was the
+        # real one (the suite disabled the user's tunnel at every run)
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": os.path.join(self.home, "st-grovy"), "HOME": self.home}), \
                 mock.patch.object(shutil, "which", lambda x: None), mock.patch.object(graft, "remove_on_trunk") as rm, \
                 redirect_stdout(io.StringIO()):
             graft.leave({"trunk": "me@hub", "name": "pc"}, "now a trunk")
