@@ -2100,9 +2100,9 @@ are the caller's (revoking the caller's grant for that command on those resource
   the final view; the rest reject it (`failed`, with the reason). A `Failed`'s data is merged into the record.
 * **At most once.** A job queued or running when grovyd stopped is `interrupted` at the next start: never resumed, never
   re-run. Its partial outputs are removed: the journal `ID.partial` holds the ones in flight (one descriptor per
-  job, rewritten in place with pwrite then truncate, one JSON string per line, so no byte of a name, a newline
-  included, can split one), each written right after the job created it (O_EXCL) and dropped once it is placed or
-  removed. At start, every journal left is cleaned (whether or not jobs.json still has its record), and only a path
+  job, one JSON string per line, so no byte of a name, a newline included, can split one), each appended right after
+  the job created it (O_EXCL) and dropped once it is placed or removed (several at once: `ctx.settled(*paths)`, one
+  rewrite in place with pwrite then truncate). At start, every journal left is cleaned (whether or not jobs.json still has its record), and only a path
   whose name is `.NAME.grovy-ID.part` for that very job and is a file or a link is ever unlinked. Its pending promise
   and open log are rejected/failed by the objects' own restart rules; its cell is gone, so the record loses its
   `state` handle (`NOUN.get` still answers). The journal isn't fsynced, and a create is journalled just after it: a
@@ -2140,11 +2140,18 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
 * First the source tree is counted, walked with the same descriptors as the copy (no link followed), and, for
   `fail`, every conflict found: a file or link where a file goes, anything but a real folder where a folder goes
   (nothing under such a folder is looked at). If any, it fails with nothing written.
-  Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), fsynced, its mode and mtime set,
-  and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
+  Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), its mode and mtime set,
+  fsynced, and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
   appeared since the count is never clobbered (it stops a `fail` transfer, is skipped by `skip`); where hard links
-  aren't supported, a check then a rename (a narrow race). Each destination folder is fsynced when done: `done` is
-  said only after every rename and fsync. A source file whose size or mtime changed while it was read fails (never a
+  aren't supported, a check then a rename (a narrow race). **Batches**: small files (under 1 MB) are written to
+  their temporary names up to 128 files, 32 MB or 2 s at a time, then fsynced together (32 threads: the file
+  system commits concurrent fsyncs together), then placed, then every folder written to fsynced, and only then
+  logged and counted `done`; a bigger file (or a link) is its own batch, after what is pending. So a file never has
+  its final name before its bytes are on disk, and `done` (of a file, and of the transfer) is said only after every
+  rename and fsync. 20,000 files of 500 bytes (200 folders, ext4, one NVMe disk): 25.2 s before (fsync then place,
+  one file at a time), 5.2 s now; `cp -r` (no fsync) 0.8 s. `syncfs` per batch was faster still (about 1.8 s vs 2.6 s
+  in a bare loop) but flushes everyone's writes on that file system and reports errors per file system, not per
+  file: not used. A source file whose size or mtime changed while it was read fails (never a
   mix of two versions). A file is opened `O_NONBLOCK | O_NOFOLLOW` and must be the same regular file (device,
   inode) its lstat saw, then read blocking: a fifo swapped in can't hang the job. Links are copied as links; other
   kinds (fifos, devices) fail. A new folder gets its mode last.
@@ -2153,8 +2160,8 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
   (or one swapped in after grants saw the canonical path) fails that entry (`not a folder at the destination`, the
   entries under it counted as failed) instead of writing through it.
 * Partial failure: each failed entry is a log record and counted; the transfer goes on, then ends `failed`
-  ("N of M failed"). Cancel: checked between chunks (1 MB) and entries; the file being written is removed, what was
-  placed stays (the log lists it). Log records: `{path, status: done|skipped|failed|conflict, bytes?, error?,
+  ("N of M failed"). Cancel: checked between chunks (1 MB) and entries; the file being written and the small files
+  written but not yet placed (the batch, at most 128) are removed, what was placed stays (the log lists it). Log records: `{path, status: done|skipped|failed|conflict, bytes?, error?,
   replaced?}`, one per line; a log that can't take more says so in the record's `log_full`. A name that isn't
   UTF-8 is copied as it is, and shown in the log and the record with its odd bytes as `\xNN` (a backslash, x, two hex
   digits). A file written but not placed (a conflict at the last moment, a failed rename) gives its bytes back.

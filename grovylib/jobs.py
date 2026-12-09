@@ -13,7 +13,7 @@ disconnects leaves it running), at most `running` jobs at once, the rest `queued
 (merged into the record; watchers hear at most every PUBLISH s, the last of a burst at the end of that interval,
 and at once at the end); ctx.log(record) (one JSON line on the log stream); ctx.cancelled() / ctx.check() (raises
 Cancelled once cancel was asked, or the plugin was unloaded); ctx.partial_name(name) / ctx.partial(path) /
-ctx.settled(path) (a path, named by partial_name, the job has just created and that is a partial output until it is
+ctx.settled(*paths) (a path, named by partial_name, the job has just created and that is a partial output until it is
 settled: removed if grovyd restarts before; nothing else is ever removed). It returns the result (the job is `done`, the promise resolved with its final view), or raises
 JobFailed(message, data) (`failed`, data merged into the record), Cancelled (`cancelled`); anything else is `failed`.
 
@@ -101,11 +101,13 @@ class Ctx:
     def partial(self, path):
         """`path` (named partial_name(...)) exists now and is a partial output until settled(path): call it right
         after creating it. Removed if grovyd restarts first."""
-        self._jobs._partial(self._job, path, True)
+        self._jobs._partial(self._job, [path], True)
 
-    def settled(self, path):
-        """`path` is no partial output any more (placed under its own name, or removed)."""
-        self._jobs._partial(self._job, path, False)
+    def settled(self, *paths):
+        """These paths are no partial outputs any more (placed under their own names, or removed): several at once
+        cost one journal write."""
+        if paths:
+            self._jobs._partial(self._job, paths, False)
 
 
 class Jobs:
@@ -518,26 +520,35 @@ class Jobs:
                 live["log_ok"] = False
                 j["progress"] = dict(j.get("progress") or {}, log_full=str(getattr(e, "message", e))[:200])
 
-    def _partial(self, j, path, adding):
-        """Journal the job's partial outputs now: one descriptor per job, rewritten in place (pwrite, then truncate:
-        never empty in between), one JSON string per line. Only names partial_name() gives are taken."""
+    def _partial(self, j, paths, adding):
+        """Journal the job's partial outputs now: one descriptor per job, one JSON string per line. A new one is
+        appended (a batch of small files costs a line each, not the whole list again); removing rewrites it in
+        place (pwrite, then truncate: never empty in between). Only names partial_name() gives are taken."""
         jid = j["id"]
-        if adding and not (os.path.isabs(path) and os.path.basename(path).startswith(".")
-                           and os.path.basename(path).endswith(self.suffix(jid))):
-            raise ValueError(f"partial: {path!r} isn't named by ctx.partial_name()")
+        if adding:
+            for path in paths:
+                if not (os.path.isabs(path) and os.path.basename(path).startswith(".")
+                        and os.path.basename(path).endswith(self.suffix(jid))):
+                    raise ValueError(f"partial: {path!r} isn't named by ctx.partial_name()")
         with self.lock:
             inf = self.inflight.get(jid)
             if inf is None:
                 if not adding:
                     return
                 fd = os.open(self._journal(jid), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
-                inf = self.inflight[jid] = {"fd": fd, "paths": []}
+                inf = self.inflight[jid] = {"fd": fd, "paths": [], "size": 0}
             if adding:
-                inf["paths"].append(path)
-            elif path in inf["paths"]:
-                inf["paths"].remove(path)
-            else:
+                data = b"".join(json.dumps(p).encode() + b"\n" for p in paths)
+                inf["paths"].extend(paths)
+                os.pwrite(inf["fd"], data, inf["size"])
+                inf["size"] += len(data)
                 return
-            data = b"".join(json.dumps(p).encode() + b"\n" for p in inf["paths"])
+            gone = set(paths)
+            left = [p for p in inf["paths"] if p not in gone]
+            if len(left) == len(inf["paths"]):
+                return
+            inf["paths"] = left
+            data = b"".join(json.dumps(p).encode() + b"\n" for p in left)
             os.pwrite(inf["fd"], data, 0)
             os.ftruncate(inf["fd"], len(data))
+            inf["size"] = len(data)

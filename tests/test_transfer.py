@@ -643,6 +643,40 @@ class TestReviewFixes(TransferCase):
         self.assertTrue(os.path.exists(os.path.join(os.fsencode(self.dst), b"bad\xff")))
         self.assertIn("bad\\xff", [x["path"] for x in self.log(t)])
 
+    def test_small_files_are_synced_in_batches_and_never_placed_before(self):
+        """UX review: 20k small files took 25 s (an fsync, then a placement, one file after another). Now the files of
+        a batch are fsynced together, but still each one before it gets its final name, and every folder before
+        the transfer says done."""
+        many = os.path.join(self.src, "many")
+        os.makedirs(many)
+        for i in range(300):
+            with open(os.path.join(many, f"f{i:03d}"), "w") as f:
+                f.write(str(i))
+        synced, placed_early, real_fsync, real_link, threads = set(), [], os.fsync, os.link, set()
+
+        def fsync(fd):
+            st = os.fstat(fd)
+            synced.add((st.st_dev, st.st_ino))
+            threads.add(threading.current_thread().name)
+            return real_fsync(fd)
+
+        def link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+            st = os.stat(src, dir_fd=src_dir_fd, follow_symlinks=False)
+            if __import__("stat").S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) not in synced:   # (a link's is its entry)
+                placed_early.append(dst)
+            return real_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+        with mock.patch.object(os, "fsync", fsync), mock.patch.object(os, "link", link):
+            p = self.settle(self.start())
+        self.assertEqual(p["state"], "resolved")
+        self.assertEqual(placed_early, [])
+        self.assertTrue(any(n.startswith("grovy-transfer-sync") for n in threads), threads)   # (together)
+        for dp, _, _ in os.walk(self.dst):
+            st = os.stat(dp)
+            self.assertIn((st.st_dev, st.st_ino), synced, dp)
+        self.assertEqual(self.tree(self.dst), self.tree(self.src))
+        data = os.path.join(self.dir, "plugins", "transfer")
+        self.assertFalse([n for n in os.listdir(data) if n.endswith(".partial")])
+
     def test_bytes_of_a_file_not_placed_are_given_back(self):
         b, calls = os.path.join(self.dst, "sub", "b.bin"), []
 
