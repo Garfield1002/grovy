@@ -253,6 +253,16 @@ class SockHandler(socketserver.StreamRequestHandler):
             caller.wait = max(1.0, min(float(t), 7 * 24 * 3600.0) - 1.0)   # answer before the caller gives up
         caller.conn = self.connection
         machine = msg.get("machine") if isinstance(msg.get("machine"), str) else None   # another machine's (peercmds)
+        done, lock = [False], threading.Lock()
+        if msg.get("progress") is True:   # the client reads interim lines: tell it when the call waits for your OK
+            def on_ask(info):
+                with lock:
+                    if not done[0]:
+                        try:
+                            self._reply({"asking": info})
+                        except OSError:
+                            pass
+            caller.on_ask = on_ask
         if msg.get("complete") is not None:   # tab completion / pickers for a domain type
             res = {"result": complete(store, str(msg["complete"]), str(msg.get("prefix") or ""), caller, machine)}
         else:
@@ -260,6 +270,8 @@ class SockHandler(socketserver.StreamRequestHandler):
                 res = {"result": store.registry.call(store, msg.get("name"), msg.get("args"), caller, machine=machine)}
             except registry.CmdError as e:
                 res = e.to_json()
+        with lock:
+            done[0] = True   # (a plugin thread still holding this caller can't write after the answer)
         try:
             self._reply(res)
         except OSError:

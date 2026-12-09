@@ -34,7 +34,9 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **Stays current:** a daily check tells you under ⚙ when there's a newer grovy release (opt out, or track your own fork).
 - **Task manager:** what runs in each session, with CPU and memory, live; stop a stuck process from your phone. [guide →](docs/guide.md#processes)
 - **Scriptable:** every action is a command, for you, your scripts and Claude alike: `grovy help`. [guide →](docs/guide.md#commands)
+- **A shell:** `grovy twig` runs commands, keeps their results and lets you filter, watch and act on them, here or on another machine. [guide →](docs/guide.md#the-shell)
 - **Rules:** run commands when something changes, e.g. when a session goes idle. [guide →](docs/guide.md#rules)
+- **Machines:** each computer's CPU, memory and disks, and which ones are online; a rule can warn you when a disk fills up. [guide →](docs/guide.md#machines)
 - **Desktop too:** a sidebar, right-click menus, a command palette (`Ctrl`/`⌘`+`K`) and keyboard shortcuts on a wide screen.
 - **Yours to change:** plain Python and one HTML file, no dependencies, nothing to build. Pick a theme or restyle it, add buttons
   and widgets, or ask Claude to change grovy from inside grovy — paint over anything you dislike (Alt+R) to fire off a

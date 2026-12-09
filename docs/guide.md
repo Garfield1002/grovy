@@ -176,6 +176,27 @@ grovy notification list                                 # needs you / finished /
 
 Scripts can do the same in Python with `grovy.call("session.list")`, `grovy.watch(...)` and `grovy.read(...)`.
 
+### The shell
+
+`grovy twig` with nothing after it is a small shell over these commands. Each result is kept as `$1`, `$2`, ...,
+and you can work on it with twig:
+
+```
+twig› files list ~ --where '_.size > 1000000'      # big files in your home folder
+twig› $1.map(_.name)                                # just their names
+twig› files list ~/dev | _.filter(_.type == "dir") | len
+twig› let big = $1                                  # a name for a value
+twig› files get ~/notes.md                          # details, and its content as a stream
+twig› follow $5                                     # print it (or a log as it grows)
+twig› watch files list ~/Downloads                  # redraws when something changes; Ctrl-C to stop
+twig› @pc files list ~                              # the same on another machine
+twig› run [{cmd: "session.stop", args: {session: "t1"}}]   # run commands given as data (asks first if destructive)
+```
+
+Tab completes commands, options, session names and paths. It runs as your terminal, not as you: what only you may
+decide stays on the phone (it says "waiting on your phone" when a call needs your OK there). `grovy twig -` reads
+the lines from a file or a pipe instead (`--json`: one JSON line per result).
+
 An app that only speaks MCP can use the same commands as tools: `claude mcp add grovy -- grovy mcp` (off unless you
 add it; grovy's own sessions don't need it).
 
@@ -195,6 +216,24 @@ grovy rule new --name tidy --watch '{"cmd": "session.get", "args": {"session": "
 is paused (a loop, too many runs, or grovy couldn't record a run: resumed, it picks up the change it stopped at) and
 when grovy stopped in the middle of one (it is never run again on its own).
 A rule follows changes, not every step: a state that comes and goes between two looks can be missed.
+
+### Machines
+
+```sh
+grovy machine list                 # this computer and the others it reaches: online, offline, last seen
+grovy machine get                  # cpu, load, memory, disks, uptime ("unknown" where the system can't say)
+grovy machine get --machine pc     # another machine's
+grovy watch machine get            # a line when something moves by a step (cpu 5 points, disks 256 MB, ...)
+grovy notification new "backup done"   # a notification of your own
+```
+
+A rule can warn you when a disk fills up, here or on another machine (`"machine": "pc"`), and when it can't tell:
+
+```sh
+grovy rule new --name disk --watch '{"cmd": "machine.get", "machine": "pc",
+  "map": "match _.disks.any(d => d.free < 5000000000) { ok(v) => v ? \"low\" : \"fine\", err(e) => \"unreachable\", unknown => \"unknown\", none => \"unknown\" }"}' \
+  --fn 's => s == "low" ? [{cmd: "notification.new", args: {text: "pc: disk almost full", kind: "error"}}] : []'
+```
 
 ### Processes
 

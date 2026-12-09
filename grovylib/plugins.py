@@ -285,6 +285,12 @@ class Api:
         if keys:
             self._host.store.objects.invalidate(*[str(k) for k in keys])
 
+    def watched(self, key):
+        """Whether someone follows a watch that depends on invalidation key `key` now (a watch over one of your read
+        commands with depends=[...]): a poller or sampler can work only for what is watched. Cheap."""
+        self._alive("watched")
+        return self._host.store.objects.watched(str(key))
+
     # ---- twig at the boundary (grovylib/fns.py): what grovy's own list commands do with where/sort_by
     @staticmethod
     def fn(input=None, doc=""):   # noqa: A002
@@ -311,12 +317,6 @@ class Api:
             raise CmdError("unavailable", f"{call.name}: {e}")
         except ValueError as e:
             raise CmdError("invalid", f"{call.name}: {e}")
-
-    def watched(self, key):
-        """Whether someone follows a watch that depends on invalidation key `key` now: a plugin that has to look for
-        changes itself (a sampler) looks only then. Cheap; usable from any thread."""
-        self._alive("watched")
-        return self._host.store.objects.watched(str(key))
 
     def panes(self, fresh=False):
         """{pid of each pane's process: session name} for this grovyd's sessions (every pane, every window): where
