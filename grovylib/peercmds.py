@@ -259,10 +259,17 @@ def _not_again(caller):
         raise CmdError("denied", "a call from another machine isn't forwarded to a third")
 
 
+BODY_MAX = 256 * 1024   # what a peer's grovyd reads of a request body (grovyd.MAX_BODY)
+
+
 def _send(p, path, body, caller, timeout):
     """POST to a peer as `caller`: (status, dict). Raises CmdError: `unavailable` when it couldn't be reached (nothing
     ran there), `failed` when it was sent but no answer came in time (it may have run: never a reason to retry
     blindly)."""
+    data = json.dumps(body).encode()
+    if len(data) > BODY_MAX:   # the peer refuses it unread: say so here, never "sent, no answer: it may have run"
+        raise CmdError("invalid", f"{p.name}: this call's arguments are {len(data) >> 10} KB, more than another machine "
+                                  f"takes in one call ({BODY_MAX >> 10} KB): send it in smaller parts")
     try:
         c = p.connection(timeout)
         c.connect()
@@ -270,7 +277,7 @@ def _send(p, path, body, caller, timeout):
         raise CmdError("unavailable", p.unreachable(e)) from None
     try:
         try:
-            c.request("POST", path, body=json.dumps(body).encode(),
+            c.request("POST", path, body=data,
                       headers=p.headers({HEADER: header_for(caller), "Content-Type": "application/json"}))
             r = c.getresponse()
             raw = r.read(peers.ANSWER_MAX + 1)
