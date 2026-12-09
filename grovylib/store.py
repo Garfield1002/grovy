@@ -262,8 +262,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             q.wake.set()
 
     def _notify(self, name, kind, text):
-        self.notifications.append({"session": name or None, "kind": kind, "text": str(text)[:300]},
-                                  objects.current_cause())
+        n = self.notifications.append({"session": name or None, "kind": kind, "text": str(text)[:300]},
+                                      objects.current_cause())
         # A hub following this daemon (grovylib/peers.py) asked for these on its event stream (?notify=1).
         msg = None
         for q in list(self.subscribers):
@@ -275,6 +275,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             self.notifier.send(name, kind, text)
         if self.plugins:
             self.plugins.emit("notify", name, kind, text)
+        return n   # (its record's number)
 
     # ------------------------------------------------------------ hook ingestion
     def ingest(self, name, payload):

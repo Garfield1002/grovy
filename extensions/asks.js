@@ -29,9 +29,12 @@ grovy.extension("asks", grovy => {
 
   const next = () => pending.find(a => !shown.has(a.id));
   // What the caller sent is untrusted: invisible and bidi characters (which can make text read as something else) are
-  // shown as markers, ⟨U+202E⟩, as on grovy's approval cards (index.html INVIS: keep the two sets the same).
+  // shown as markers, ⟨U+202E⟩, and so are runs of blank lines or of spaces (which could push the part that matters out
+  // of view below Allow), as on grovy's approval cards (index.html INVIS and vis: keep the two the same).
   const INVIS = /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
-  const safe = t => String(t).replace(INVIS, c => "⟨U+" + c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "⟩");
+  const safe = t => String(t).replace(INVIS, c => "⟨U+" + c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "⟩")
+    .replace(/\n(?:[ \t]*\n){3,}/g, m => `\n⟨${m.split("\n").length - 2} blank lines⟩\n`)
+    .replace(/(?<=\S)[ \t]{40,}/g, m => `⟨${m.length} spaces⟩`);
   // One argument a line (a function as its twig text, grovylib/asks.py): those naming the target first, then the
   // short ones, then the long or many-line ones, so what it acts on and its name stay in view above a long function.
   function argText(a) {

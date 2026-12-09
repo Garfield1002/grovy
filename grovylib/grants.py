@@ -38,14 +38,22 @@ import re
 from . import core
 
 KINDS = ("allow", "ask", "deny")
-# What acts on another session's conversation (types into it, asks it, interrupts or restarts it, takes back a message
-# queued for it) asks you first by default: allowed only on the caller's own session (`self`). A caller outside any
-# session (`local`) is "another" too. grants.json can't loosen this but by dropping the defaults ("defaults": false).
-OTHER_SESSION = ("c => c.caller.session == null || "
-                 "c.resources.any(r => r.type == \"grovy:session\" && r.value != c.caller.session)")
+# What acts on another session asks you first by default: allowed only on the caller's own session (`self`) and on a
+# session it started itself (a resource's `by`, the starter's current name while that is still the same session:
+# Registry.decide). Typing into it, asking it, interrupting or restarting it, taking back a message queued for it
+# (CROSS_SESSION) ask for a caller outside any session (`local`, a terminal) too. Stopping, renaming or forgetting it
+# (SESSION_ONLY) ask only when a session acts on another one: your terminal stays the way to stop a session when the
+# phone can't (a forwarded caller's own hub checks its sessions). grants.json can't loosen this but by dropping the
+# defaults ("defaults": false).
+_OTHER = ("c.resources.any(r => r.type == \"grovy:session\" && r.value != c.caller.session "
+          "&& r.by != c.caller.session)")
+OTHER_SESSION = "c => c.caller.session == null || " + _OTHER
+SESSION_OTHER_SESSION = "c => c.caller.session != null && " + _OTHER
 CROSS_SESSION = ("prompt.send", "prompt.side.send", "prompt.cancel", "session.cancel", "session.restart")
+SESSION_ONLY = ("session.stop", "session.rename", "session.remove")
 DEFAULTS = {"allow": ["*"],   # defaults are permissive: grovy protects the user's decisions, not a fence around Claude
-            "ask": [{"rule": n, "when": OTHER_SESSION} for n in CROSS_SESSION]}
+            "ask": [{"rule": n, "when": OTHER_SESSION} for n in CROSS_SESSION]
+                   + [{"rule": n, "when": SESSION_OTHER_SESSION} for n in SESSION_ONLY]}
 # Never granted to a caller other than the user, whatever a grants file says (besides commands marked user_only).
 # Reserved for what later phases add: answering permissions, forcing a prompt, enabling plugins, editing grants and
 # the login link. Answering an ask is ask.answer, which is user_only.
@@ -78,7 +86,9 @@ def _glob(pattern):
 
 
 # What a rule's `when` gets: the call being decided. `args` is Unknown where the arguments aren't known (a handle's
-# origin, checked again on every use), so a condition on them fails closed there.
+# origin, checked again on every use), so a condition on them fails closed there. A resource's `by`: for a session of
+# this machine started by another session (session.new), that starter's current name while it is still the same
+# session (its sessions.json `created`); else null (another machine's session: null).
 CONDITION_INPUT = {"type": "object", "additionalProperties": False, "required": ["caller", "command", "now"],
                    "properties": {
                        "caller": {"type": "object", "additionalProperties": False, "properties": {
@@ -89,7 +99,8 @@ CONDITION_INPUT = {"type": "object", "additionalProperties": False, "required": 
                        "resource": {"type": ["string", "null"]},
                        "resources": {"type": "array", "items": {"type": "object", "additionalProperties": False,
                                                                  "properties": {"type": {"type": "string"},
-                                                                                "value": {"type": "string"}}}},
+                                                                                "value": {"type": "string"},
+                                                                                "by": {"type": ["string", "null"]}}}},
                        "now": {"type": "number"}}}
 
 
@@ -351,15 +362,19 @@ def layers(*gs):
     return None if not out else out[0] if len(out) == 1 else out
 
 
-def condition_input(caller, name, resources, args=None, value_names=None, now=None):
-    """What a rule's `when` sees (CONDITION_INPUT). args None: not known here (an Unknown)."""
+def condition_input(caller, name, resources, args=None, value_names=None, now=None, by=None):
+    """What a rule's `when` sees (CONDITION_INPUT). args None: not known here (an Unknown). `by`: each resource's
+    starter (a list parallel to `resources`, or a callable giving it; None: all null)."""
     import time
+    by = by() if callable(by) else by
+    by = by if isinstance(by, list) and len(by) == len(resources) else [None] * len(resources)
     return {"caller": {"principal": caller.principal, "session": caller.session,
                        "rule": getattr(caller, "via_rule", None)},   # a rule acting on its creator's authority: which
             "command": name,
             "args": args if isinstance(args, dict) else {"$unknown": {"reason": "the arguments aren't known here"}},
             "resource": value_names[0] if value_names else None,
-            "resources": [{"type": t, "value": names[0] if names else ""} for t, names in resources],
+            "resources": [{"type": t, "value": names[0] if names else "", "by": b if isinstance(b, str) else None}
+                          for (t, names), b in zip(resources, by)],
             "now": time.time() if now is None else now}
 
 
@@ -384,10 +399,10 @@ def decide_one(sets, name, value_names, caller, ctx=None):
     return got
 
 
-def decide(sets, name, resources, caller, args=None):
+def decide(sets, name, resources, caller, args=None, by=None):
     """resources: [(type, [names it may be matched by])]. Returns (decision, why). `args`: the call's arguments, for
-    conditions (None: not known)."""
-    ctx = condition_input(caller, name, resources, args) if any(
+    conditions (None: not known); `by`: each resource's starter, for conditions (condition_input)."""
+    ctx = condition_input(caller, name, resources, args, by=by) if any(
         r.when is not None for x in sets for rules in [x.rules if isinstance(x, Narrow) else x]
         for k in KINDS for r in rules[k]) else None
     if not resources:

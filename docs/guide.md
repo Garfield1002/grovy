@@ -217,6 +217,24 @@ is paused (a loop, too many runs, or grovy couldn't record a run: resumed, it pi
 when grovy stopped in the middle of one (it is never run again on its own).
 A rule follows changes, not every step: a state that comes and goes between two looks can be missed.
 
+### Machines
+
+```sh
+grovy machine list                 # this computer and the others it reaches: online, offline, last seen
+grovy machine get                  # cpu, load, memory, disks, uptime ("unknown" where the system can't say)
+grovy machine get --machine pc     # another machine's
+grovy watch machine get            # a line when something moves by a step (cpu 5 points, disks 256 MB, ...)
+grovy notification new "backup done"   # a notification of your own
+```
+
+A rule can warn you when a disk fills up, here or on another machine (`"machine": "pc"`), and when it can't tell:
+
+```sh
+grovy rule new --name disk --watch '{"cmd": "machine.get", "machine": "pc",
+  "map": "match _.disks.any(d => d.free < 5000000000) { ok(v) => v ? \"low\" : \"fine\", err(e) => \"unreachable\", unknown => \"unknown\", none => \"unknown\" }"}' \
+  --fn 's => s == "low" ? [{cmd: "notification.new", args: {text: "pc: disk almost full", kind: "error"}}] : []'
+```
+
 ### Grants
 
 Sessions may run any of these commands except the ones only you may do: answering permissions, "type anyway", the
@@ -234,7 +252,7 @@ permission rules:
 apply to `grovy` commands typed in your own terminal too; requests waiting for your OK are answered on the phone.
 They cover `grovy new/kill/resume/rename/forget` too (they run `session.new`, `session.stop`, ...), except while
 grovyd isn't running: then those act on tmux directly. By default a session asks you before typing into, asking,
-interrupting or updating another session (allowed on itself); messages a session sends show "from session …". A
+interrupting, updating, stopping, renaming or forgetting another session (allowed on itself and on sessions it started); messages a session sends show "from session …". A
 session's own rules only ever narrow, and a session it starts gets no more than it has (claude's `--model` and
 `--effort` only; other claude flags from the phone, or with grovyd stopped). Your terminal counts as "not you" here
 too: `grovy new` there starts Claude only in a folder Claude trusts or the one you run it in (`cd` there first), and

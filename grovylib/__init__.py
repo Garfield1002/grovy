@@ -24,6 +24,8 @@ Commands (docs/commands.md: every action named, typed, documented, called the sa
   schema.py      the JSON Schema subset arguments are checked against
   corecmds.py    grovy's own commands (session.*, page.*, stream.*, ask.*, command.*, notification.*; rule.* are in
                  rules.py) and domain types
+  machinecmds.py machine.list / machine.get: availability, cpu, load, memory, disks (Known, quantised), the sampler
+  hostinfo.py    the only host-specific reads (Linux /proc, statvfs) behind machine.get
   routecmds.py   phase 7's commands for what the older HTTP routes do (prompt.*, permission.*, session.new/restart/
                  cancel, model/theme/extension, project.*, issue.*, grovy.*, login.get)
   objects.py     watches (cells, and read commands recomputed on invalidation), streams, promises: handles, versions
