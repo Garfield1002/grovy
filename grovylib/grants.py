@@ -54,6 +54,10 @@ SESSION_ONLY = ("session.stop", "session.rename", "session.remove")
 DEFAULTS = {"allow": ["*"],   # defaults are permissive: grovy protects the user's decisions, not a fence around Claude
             "ask": [{"rule": n, "when": OTHER_SESSION} for n in CROSS_SESSION]
                    + [{"rule": n, "when": SESSION_OTHER_SESSION} for n in SESSION_ONLY]}
+# A command defined with other_session= (registry.define; a plugin's grovy.define) gets the same default ask on what
+# it names of another session (a domain type that names its session: grovy.type(..., in_session=True)): "ask" like
+# CROSS_SESSION, "ask_sessions" like SESSION_ONLY. Part of the defaults: dropped with them, never loosened otherwise.
+OTHER_SESSION_ASKS = {"ask": OTHER_SESSION, "ask_sessions": SESSION_OTHER_SESSION}
 # Never granted to a caller other than the user, whatever a grants file says (besides commands marked user_only).
 # Reserved for what later phases add: answering permissions, forcing a prompt, enabling plugins, editing grants and
 # the login link. Answering an ask is ask.answer, which is user_only.
@@ -301,10 +305,22 @@ def load_file():
     return val
 
 
-def sources(caller, own=None, names=()):
+_declared = {}
+
+
+def declared(name, mode):
+    """The built-in default ask of a command defined with other_session=MODE (OTHER_SESSION_ASKS), parsed once."""
+    key = (name, mode)
+    if key not in _declared:
+        _declared[key] = parse({"ask": [{"rule": name, "when": OTHER_SESSION_ASKS[mode]}]}, "defaults")[0]
+    return _declared[key]
+
+
+def sources(caller, own=None, names=(), also=None):
     """The rule sets that apply to `caller` (not the user), most general first; the built-in defaults first unless a
     source drops them. `own`: the session's own grants from sessions.json (dict) or None; `names`: the session's
-    name and its old ones (a section under an old name follows the rename). Raises GrantsError."""
+    name and its old ones (a section under an old name follows the rename); `also`: more built-in defaults, for this
+    command (declared), kept and dropped with them. Raises GrantsError."""
     sets, keep = [], True
     f = load_file()
     if f is not None:
@@ -327,6 +343,8 @@ def sources(caller, own=None, names=()):
                     keep = keep and d
     if keep:
         sets.insert(0, defaults())
+        if also is not None:
+            sets.insert(1, also)
     # last, and only narrowing: never re-allows what the sources above deny or ask about. A list is several layers,
     # each narrowing (a session started by another carries its starter's own grants too: never more than it had)
     for i, layer in enumerate(own if isinstance(own, list) else [] if own is None else [own]):

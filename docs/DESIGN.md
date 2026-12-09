@@ -1718,7 +1718,8 @@ apart while both exist.
   where stricter than grants.json and the defaults, so a session's own `allow` never re-allows what a strict
   grants.json leaves out. They may be a list of such layers (a session started by another carries its starter's
   own too: `grants.layers`). The built-in defaults also **ask** before `prompt.send`, `prompt.side.send`,
-  `prompt.cancel`, `session.cancel`, `session.restart`, `session.stop`, `session.rename` and `session.remove` aimed
+  `prompt.cancel`, `session.cancel`, `session.restart`, `session.stop`, `session.rename` and `session.remove` (and any
+  command defined with `other_session=`, such as `taskmgr.process.stop`: see "Plugin commands") aimed
   at another session than the caller's (a condition, `grants.OTHER_SESSION`; `local` callers are outside every
   session, so they ask too, except for stopping, renaming or forgetting one, `grants.SESSION_ONLY` with
   `SESSION_OTHER_SESSION`: your terminal stays the way to stop a session when the phone can't, and a forwarded
@@ -1951,8 +1952,24 @@ it), and grovy's built-in plugins offer their actions this way.
   becomes the matching error code, `value["error"]` the message, the other keys its data). Any other exception, a
   result that isn't JSON, over 4 MB, or not matching `returns` is `failed` for that call: plugin results are checked at
   the boundary, always.
-* **`grovy.type(name, schema, resolve, complete, doc)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
-  `complete(prefix, call)` run like a command (a failing `complete` lists nothing).
+* **`grovy.type(name, schema, resolve, complete, doc, in_session=)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
+  `complete(prefix, call)` run like a command (a failing `complete` lists nothing). `in_session=True`: its canonical
+  values are `SESSION/...`, and a call naming one names that `grovy:session` too (`DomainType.also`), so grants on the
+  session, the defaults' asks about another session (below) and an ask's consent (the session's version and stable id)
+  see it. Declarative on purpose: no plugin code runs inside the dispatcher's decision.
+* **`other_session="ask" | "ask_sessions"`** (an option of `define`, core commands too: `registry.Command`): the
+  built-in defaults ask before the command acts on what belongs to another session than the caller's, exactly as for
+  grovy's own (`grants.OTHER_SESSION_ASKS`: `"ask"` like typing into one, `CROSS_SESSION`, `local` callers asked too;
+  `"ask_sessions"` like stopping one, `SESSION_ONLY`, only a session acting on another's), except a session the caller
+  started. Part of the defaults (`grants.declared`, inserted right after them by `grants.sources`): `"defaults": false`
+  drops it, an `allow` can't loosen it. Shown in `command.get` as `other_session`.
+* **`grovy.fn(input=, doc=)`, `grovy.where(call, items, label=)`**: a twig function argument's schema, and a list
+  through the call's own `where`/`sort_by`, as grovy's list commands do (`fns.apply_list`, on the caller's budget).
+* **`grovy.watched(key)`** says whether a live watch depends on an invalidation key now (`Objects.watched`), so a
+  plugin that must look for changes itself samples only while someone looks; **`grovy.panes(fresh=False)`** is
+  `{pane pid: session}` for this grovyd's sessions (`Store.panes`, the identity cache; raises when tmux can't answer).
+  **`grovy.mine(caller, session)`**: whether that session is the caller's own (the user; the session itself; one it
+  started, `registry._started_by`; a rule as its creator), for what a read shows only them (taskmgr's command lines).
 * **`grovy.call(name, args, caller=None)`**: any command, as the principal `plugin:NAME` (grants decide as for any
   caller that isn't the user; `user_only` commands are refused), or on behalf of a `caller` the plugin was given
   (`call.caller`): what that caller may do, never more. Never as the user on its own.
@@ -2000,6 +2017,7 @@ the built-in). Reads are `read` and
 | share | | `share.new` (the `file` widget for a path) | |
 | files | `files.list` (on `files:PATH`) | `files.get` (makes the content's stream: not a read) | |
 | transfer | `transfer.get` (on `transfer:ID`), `transfer.list` (on `transfer`): caller-dependent (owner or you) | `transfer.new`, `transfer.cancel`, `transfer.remove` (destructive) | |
+| taskmgr | `taskmgr.process.list`, `taskmgr.process.get` (on `taskmgr`; not caller-independent) | `taskmgr.process.stop` (destructive; asks across sessions) | |
 
 **What runs for whom.** The plugins learn who calls (a route is always the phone; a command's `call.caller`):
 * Only the user viewing a PR (`github.pr.get`, `github.inbox.get` from the phone) ends the review sessions of merged
@@ -2137,6 +2155,78 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
 error}` after its origin is checked; with `wait` (seconds, at most 3600) once it settles or the wait is over (still
 `pending` then: never a guess). A watch may not pass `wait`. The domain type `grovy:promise` takes a hub handle
 standing for a peer's promise and routes the call there, as `grovy:stream` does.
+
+### Task manager (`plugins/taskmgr.py`)
+
+The processes running in grovy's sessions, as commands, through the plugin Api only. Claude Code's own background
+work (its background shells and subagents) stays in `session.get` (`tasks.py`): that list is Claude Code's, this one
+the operating system's; a background shell shows in both, each saying what it knows.
+
+* **What it reaches.** A process is a **member of a session's pane tree**: the process of one of this grovyd's session
+  panes (every window; `grovy.panes`) or a descendant of it, now. Nothing else on the machine is listed or resolved:
+  not grovyd, not its ancestors (the tmux server, when grovyd runs inside it), not a pane's parent (the tmux server),
+  and nothing below grovyd should a pane's tree hold it. A process that left the tree (a double fork, `setsid`, a
+  daemon reparented to init or a subreaper) is out of reach: honest, since grovy can't tell it from anything else the
+  user runs.
+* **Identity.** `taskmgr:process` is `SESSION/PID@START`: START is the process's start time as the system gives it
+  (an opaque token), so a pid reused by another process never matches an old id (`not_found`, "pid N is another
+  process now"). Accepted: the full id, `SESSION/PID`, `PID@START`, a bare `PID` and `self/PID`; resolved to the full
+  id of the process there now. A session part naming another session than the one the process is in now is
+  `not_found`, start time or not (an id from before a rename too: list again). `in_session`: a call naming a
+  process names its session too.
+* **`taskmgr.process.list {session?, where?, sort_by?}`** (read, watchable): `[{process, pid, session, parent, name,
+  argv, state, cpu, rss, started}]`, by session then pid. `state` is `running | sleeping | waiting | stopped | zombie
+  | idle | other`; `cpu` the percent of **one core** used over the time since the previous measurement (over 100 for
+  several busy threads); `rss` resident bytes; `started` epoch seconds. `name`, `argv`, `state`, `cpu`, `rss` and
+  `started` are Known: `{"$unknown": {reason}}` where the system doesn't say (a zombie's command line, a boot time
+  that can't be read), never a guess. `cpu` is over the time since that process's own previous reading (kept per
+  process, so a known process is measured over the whole interval between samples); a process not seen before (or
+  not for 10 s) gets a second reading of its own, of that process alone, 0.25 s later. `cpu` is unknown
+  ("measuring") only where no interval could be measured; a `where` on it needs `??` (otherwise `invalid`, as for
+  every list). A command line longer than 256 arguments or 8 KB is cut, ending with `…(cut)`.
+* **Command lines are private** (they may hold a token or a password): `argv` is shown only to the user, to the
+  process's own session and to a session that started it (a rule: as its creator; `grovy.mine`, the same exemption
+  as the defaults' asks), decided per caller after the shared measurement. Anyone else (another session, your
+  terminal's `local`, a caller another machine forwards) gets `{"$unknown": {"reason": "another session's command
+  line"}}`; `name` (the program's name) stays visible.
+* **Values move in steps**: `cpu` in a dead band of 5 points (then whole points), `rss` of 4 MB (then whole MB), so
+  a watch says "changed" on a real change (a process appearing or exiting, a value moving a step), not each
+  flicker. Watching: the reads depend on `taskmgr`; a sampler measures every 2 s **only while a watch depends on
+  it** (`grovy.watched`) and invalidates the key when the list changed; it stops 10 s after the last watch went
+  (a call in that time keeps it, so a watch being set up isn't missed). A call reuses a measurement younger than 1 s;
+  one that measures anew invalidates the key too when the list changed, so a call between two samples can't take a
+  change away from the watchers.
+* **`taskmgr.process.get {process}`** (read): one, `not_found` once it has exited.
+* **`taskmgr.process.stop {process, force?}`** (destructive): checks again that the id is a pane-tree member with that
+  start time, sends SIGTERM, and watches 2 s for it to go; with `force`, SIGKILL if it is still there after 5 s.
+  Answers `{process, signals: ["TERM"] | ["TERM", "KILL"], gone}`, `gone` as observed (a zombie counts as gone: it
+  has exited), never assumed. Each signal re-checks the start time through a **pidfd** where the system has one, so
+  the check and the signal name the same process (without pidfds: one check right before `kill`, the only race left).
+  Every pane's own process (the process tmux started in it, each window and split pane) is refused (`invalid`,
+  "stop the session instead"). That is the session's Claude when Claude is the pane's process, as grovy starts it;
+  with a `GROVY_CLAUDE` wrapper that doesn't exec Claude, the wrapper is the pane's process and Claude, its child,
+  can be stopped here like any process. A signal the system refuses (a process of another user, after a `sudo -u`
+  say) is `denied`, saying so.
+* **Authority.** `other_session="ask_sessions"`: a session stopping another session's process is asked about on the
+  phone (the ask lists the process and its session), unless it started that session; its own it stops at once;
+  your terminal (`local`) isn't asked, as for `session.stop`. A rule never asks, so a rule of session b can't stop a's
+  processes. Grants name either the session (`taskmgr.process.stop(b)`) or the process (`taskmgr.process.stop(self/*)`,
+  `taskmgr.*(t1/*)`). Reading is never asked about.
+* **Other machines**: `--machine pc` (`machine=`), forwarded like any command; the result's `session` comes back
+  `pc:a`, the `process` id stays the peer's own (`a/123@456`), used with `--machine pc` again (a plugin type can't
+  say its machine: see "Known limitations"). A command with `other_session` (and any command the hub doesn't have)
+  is resolved on the peer first (`peercmds.forward`, `resolve(need=True)`), so the session a process belongs to is a
+  hub resource (`pc:a`): the hub's grants on it apply (`taskmgr.process.stop(pc:a)`) and the defaults' ask fires on
+  the hub as for `session.stop pc:a` (a hub session is never "the same session" as one on another machine). The
+  peer then runs it for `peer:HUB/session:x`, outside every session there (no second ask, as for `session.stop`;
+  its grants.json `"peers"` section still decides). A hub without the command can't make that ask: for a caller
+  other than you it refuses a command the peer says asks across sessions (`/api/peer/resolve` answers
+  `other_session`).
+* **No process start**, decided: a contained session could escape its container through one. So there is no output
+  either: a process's output belongs to whoever started it (grovy starts none here).
+* **System-specific code** is the plugin's HOST section only: `read(pids)` (Linux `/proc`: stat and the boot time),
+  `cmdline(pid)` (read for pane-tree members only) and `signal(pid, start, sig)`. Without `/proc` every command answers
+  `unavailable`, saying why; tmux not answering is `unavailable` too (never "no sessions").
 
 ### The rest (phase 7c)
 
@@ -3134,6 +3224,13 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 | peers.json readable by others | refused whole (logged, and shown by `grovy peer ls`) |
 
 ## Known limitations
+
+* **A plugin's domain type can't say its machine.** Only `grovy:session`, `grovy:page` and `grovy:prompt` route by a
+  `MACHINE:` prefix (`peercmds.ROUTED`); a plugin type (`taskmgr:process`) is reached on another machine with
+  `--machine` beside the arguments, and its ids in a forwarded result stay the peer's own (only `session` and the
+  other known fields get the prefix back). So a process listed from `pc` is stopped with `--machine pc` again.
+* **The task manager sees pane trees only**: a process that left its session's tree (double fork, `setsid`) is out
+  of reach, and process ids are Linux's (`/proc`; elsewhere `unavailable`).
 
 * **Issues merge into the default branch only**, by fast-forward: a branch whose base moved on is rebased onto it
   first, by grovy when that's automatic and by Claude (or you) when the rebase conflicts. An issue's conversation stays
