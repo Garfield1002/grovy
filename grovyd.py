@@ -860,15 +860,21 @@ class Http(http.server.BaseHTTPRequestHandler):
         token = self.server.token
         if not token or not self.server.enforce:
             return True
-        got = ""
+        # Every credential offered is tried, not only the first: cookies ignore the port, so any page on this host
+        # (another local server, a served folder) can set a junk grovy_token with a longer Path, which browsers send
+        # first; taking only the first locked you out (cookie tossing). A junk value still never authenticates.
+        offered = []
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
-            got = auth[7:]
-        for part in self.headers.get("Cookie", "").split(";"):
+            offered.append(auth[7:])
+        for part in self.headers.get("Cookie", "").split(";")[:64]:
             k, _, v = part.strip().partition("=")
             if k in ("__Secure-grovy_token", "grovy_token", "ccs_token"):  # ccs_token: cookie set before the rename
-                got = got or v
-        return hmac.compare_digest(got.encode(), token.encode())
+                offered.append(v)
+        ok = False
+        for got in offered[:16]:
+            ok = hmac.compare_digest(got.encode(), token.encode()) or ok   # (no early exit: constant work per value)
+        return ok
 
     timeout = 30  # seconds of client silence before a connection is dropped
     HEADER_DEADLINE = 15  # whole request line + headers must arrive within this (per-recv timeouts can be trickled)
