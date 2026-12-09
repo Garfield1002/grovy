@@ -691,7 +691,7 @@ class TestBuiltinCommandSet(BuiltinCase):
             "github.draft.set", "github.draft.send", "github.review.start", "github.review.get", "github.review.stop",
             "github.link.get", "worktrees.list", "worktrees.new", "worktrees.remove", "doc.list", "doc.get", "doc.set",
             "doc.comment.new", "doc.reply.new", "doc.comment.remove", "overleaf.get", "overleaf.pull",
-            "overleaf.push", "share.new", "files.list", "files.find", "files.get", "transfer.new", "transfer.get", "transfer.list",
+            "overleaf.push", "share.new", "files.list", "files.find", "files.get", "exec.new", "exec.get", "exec.list", "exec.stop", "exec.remove", "transfer.new", "transfer.get", "transfer.list",
             "transfer.cancel", "transfer.remove", "files.new", "files.rename", "files.remove", "http.server.new",
             "http.server.get", "http.server.list", "http.server.stop", "http.server.remove"})
         self.assertEqual({k: v for k, v in self.host.warnings.items() if v}, {})   # built-ins load without warnings

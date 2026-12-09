@@ -16,6 +16,9 @@ A line is one of:
     follow EXPR                              prints a stream (a handle, an id, or a record with `content`) as it grows
     copy [--on-conflict skip] SRC DST        a file or folder; pc:/path is on another machine (relayed through here:
                                              it stops with the REPL; one machine on both ends: a transfer job)
+    !PROG ARGS... [< EXPR] [2>&1] [&]        run a program (exec.new, never a shell) in this REPL's folder, its
+                                             output as it comes; Ctrl-C stops it; its record ($N) has exit_code.
+                                             < $3: stdin from a stream (or text); &: in the background
     cd [DIR | -], pwd                        this REPL's folder: relative paths in commands are from it
     help [NOUN[.VERB] | twig], exit
 In a command's words, `$N`, `$name` and `$N.field...` are replaced by those values (text as is, anything else JSON),
@@ -530,6 +533,13 @@ class Repl:
                 if not self.confirm(f"{name} {shown}" + (f" @{machine}" if machine else "") + " (destructive)?"):
                     raise ReplError("denied", f"not confirmed: {name} didn't run")
             value = self.call(name, args, machine, opts["timeout"])
+            if opts.get("wait") is True and cmdclient.follows_output(value):   # a program, in the foreground
+                value = self.foreground(value, machine)
+            elif opts.get("wait") is not None:
+                pid = cmdclient.promise_of(value)
+                if pid is None:
+                    raise ReplError("invalid", f"{name} ran, but its result has no promise to wait for")
+                value = cmdclient.settle(pid, timeout=None if opts["wait"] is True else opts["wait"])
         else:
             if self._explicit is not None:   # (a default --machine applies to commands only)
                 raise ReplError("invalid", f"@{self._explicit} goes before a command (twig runs here)")
@@ -596,10 +606,8 @@ class Repl:
         if word == "pwd" and not rest and "pwd" not in self.bindings:
             self.say(self.cwd)
             return True
-        if text.startswith("!") and self._shell_escape(text):
-            raise ReplError("invalid", "there is no shell escape here: a line runs grovy's commands (as "
-                                       f"{self.who()}, under its grants) or twig, where ! is `not`. Run "
-                                       f"{text[1:].split(None, 1)[0][:40]!r} in your shell")
+        if text.startswith("!") and (self._shell_escape(text) or re.match(r"!(\.{0,2}/|~/)", text)):
+            return self.bang(text[1:], machine)
         if WORD.fullmatch(text) and text not in self.bindings and self._is_noun(text, machine):
             return self.help(text, machine)   # `files`: what can be done to one (as `grovy files` does)
         if word == "let":
@@ -676,10 +684,12 @@ class Repl:
             return False
 
     def _shell_escape(self, text):
-        """`!ls`: a shell's escape, not twig's `!x` (a name of ours, a keyword, or not a name at all)."""
+        """`!ls`: a program to run, not twig's `!x` (a name of ours, a keyword, a call of a twig function such as
+        `!any(...)`, or not a name at all). `!sort` alone is a program: twig's functions are only ever called."""
         m = WORD.match(text[1:])
-        return bool(m) and m.group(0) not in self.bindings and m.group(0) not in twig.KEYWORDS \
-            and m.group(0) not in twig.ARITY and m.group(0) != "_"
+        if not m or m.group(0) in self.bindings or m.group(0) in twig.KEYWORDS or m.group(0) == "_":
+            return False
+        return m.group(0) not in twig.ARITY or not text[1 + m.end():].lstrip().startswith(("(", "."))
 
     @staticmethod
     def who():
@@ -865,6 +875,88 @@ class Repl:
         self.results.append(report)
         self.show(report)
         return True
+
+    # ---- !PROG: a program (exec.new), in the foreground
+    def bang(self, rest, machine):
+        """`!PROG ARGS...`: exec.new on this REPL's authority, in its folder (another machine's: in your home there),
+        its output shown as it comes; Ctrl-C stops it (a second one stops following). Its final record is the next
+        $N, and a status other than 0 is the line's exit code. Shell-like words, never a shell: `< EXPR` gives its
+        stdin (a stream: a handle, an id, a record with content or stdout; anything else as text), `2>&1` merges
+        stderr into stdout, a last `&` runs it in the background (its job is $N: exec get, exec stop)."""
+        try:
+            raw = shell_words(rest)
+        except ValueError as e:
+            raise ReplError("invalid", f"can't read the line: {e}")
+        background = bool(raw) and raw[-1] == "&"
+        if background:
+            raw.pop()
+        words, merge, stdin, i = [], False, None, 0
+        while i < len(raw):
+            w = raw[i]
+            if w == "2>&1":
+                merge = True
+            elif w == "<" or (w.startswith("<") and len(w) > 1 and w[1] not in "<'\""):
+                src = w[1:] if w != "<" else (raw[i + 1] if i + 1 < len(raw) else "")
+                i += 1 if w == "<" else 0
+                if not src or stdin is not None:
+                    raise ReplError("invalid", "< EXPR: one stdin (a stream, or text)")
+                stdin = self._stdin(src)
+            else:
+                words.append(self.expand(w))
+            i += 1
+        if not words:
+            raise ReplError("invalid", "!PROGRAM ARGS...: the program to run")
+        args = {"argv": words, **({"merge": True} if merge else {}), **(stdin or {})}
+        if machine is None:
+            args["cwd"] = self.cwd
+        res = self.call("exec.new", args, machine)
+        if background or self.as_json:
+            self.results.append(res if background else self.foreground(res, machine, quiet=True))
+            self.show(self.results[-1])
+            return True
+        self.results.append(self.foreground(res, machine))
+        return True
+
+    def _stdin(self, src):
+        v = src if re.fullmatch(r"[0-9a-f]{32}", src) else self._value(src)
+        if isinstance(v, dict):
+            for k in ("content", "stdout"):   # a file's record (files get), a program's (exec get)
+                if isinstance(v.get(k), dict) and "$stream" in v[k]:
+                    v = v[k]
+                    break
+        if isinstance(v, dict) and isinstance(v.get("$stream"), str):
+            return {"stdin": v["$stream"]}
+        if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{32}", v):
+            return {"stdin": v}
+        return {"input": v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}
+
+    def foreground(self, res, machine, quiet=False):
+        """A program's output as it comes (cmdclient.foreground), then its status. Returns its final record."""
+        if quiet:
+            sink = lambda b: None   # noqa: E731
+            out = err = sink
+        else:
+            out, err = cmdcli.output_sink(self.out), cmdcli.output_sink(self.err)
+        try:
+            rec = cmdclient.foreground(
+                res, out, err, machine=machine,
+                on_cancel=lambda: self.say("(stopping it: Ctrl-C again to stop following)", "dim"),
+                note=lambda t: self.say(t, "dim"))
+        except KeyboardInterrupt:
+            at = f" @{machine}" if machine else ""
+            self.results.append(res)
+            self.say(f"(stopped following: ${len(self.results)}; exec get {res.get('job')}{at}, "
+                     f"exec stop {res.get('job')}{at})", "dim")
+            raise ReplError("failed", "not followed to its end") from None
+        status = cmdclient.exit_status(rec)
+        if status:
+            self.failed = status
+        if self.interactive and not quiet:
+            why = (f"signal {rec.get('signal')}" if rec.get("signal") else
+                   f"exit {rec.get('exit_code')}" if isinstance(rec.get("exit_code"), int) else rec.get("state"))
+            self.say(f"(${len(self.results) + 1}: {why}" + (", time limit" if rec.get("timed_out") else "") + ")",
+                     "dim" if not status else "yellow")
+        return rec
 
     # ---- follow: a stream, as it grows
     def follow(self, rest):

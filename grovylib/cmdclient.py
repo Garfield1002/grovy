@@ -334,3 +334,100 @@ def read(h, start=0, *, follow=False, timeout=30.0):
             raise CommandError(e.get("code") or "failed", e.get("message") or "the stream failed")
         if got["eof"] or (not follow and off >= got["size"]):
             return
+
+
+def follows_output(result):
+    """Whether a command's result is a job with output streams to follow (exec.new's: stdout, a promise)."""
+    return (isinstance(result, dict) and isinstance(result.get("stdout"), dict)
+            and isinstance(result["stdout"].get("$stream"), str) and promise_of(result) is not None)
+
+
+def foreground(result, stdout, stderr, *, machine=None, on_cancel=None, note=None):
+    """Follow a job that hands out output streams (`follows_output`), as a shell runs a program in the foreground:
+    its stdout and stderr bytes go to stdout(bytes) and stderr(bytes) as they come, until its promise settles.
+    Ctrl-C (KeyboardInterrupt) runs its cancel Callable once (on_cancel() is told) and keeps following to the end; a
+    second one stops following and is raised again (the job may go on). note(text): what is said beside the output
+    (bytes that went before they could be read). Returns its final record: the promise's value, or for a job that
+    didn't end `done` (failed, cancelled), the record read again with its watch Callable."""
+    import threading
+    streams = [(result["stdout"], stdout)]
+    if isinstance(result.get("stderr"), dict) and isinstance(result["stderr"].get("$stream"), str):
+        streams.append((result["stderr"], stderr))
+    errors = []
+
+    def pump(h, sink):
+        off = 0
+        while True:
+            try:
+                for chunk in read(h, off, follow=True):
+                    off += len(chunk)
+                    sink(chunk)
+                return
+            except CommandError as e:
+                if e.code == "gone" and isinstance(e.data, dict) and isinstance(e.data.get("earliest"), int):
+                    if note:   # (read too slowly: what the stream no longer keeps is skipped, and said)
+                        note(f"({e.data['earliest'] - off} bytes of output went before they could be shown)")
+                    off = e.data["earliest"]
+                    continue
+                errors.append(e)
+                return
+            except Exception as e:   # the frontend's sink (a closed pipe): stop showing, never the job
+                errors.append(e)
+                return
+    threads = [threading.Thread(target=pump, args=s, daemon=True) for s in streams]
+    for t in threads:
+        t.start()
+    cancelled = False
+    while True:
+        try:
+            try:
+                value = settle(result["result"])
+                rejected = None
+            except CommandError as e:
+                value, rejected = None, e
+            break
+        except KeyboardInterrupt:
+            if cancelled or not isinstance(result.get("cancel"), dict):
+                raise
+            cancelled = True
+            if on_cancel:
+                on_cancel()
+            c = result["cancel"]
+            try:
+                call(c["cmd"], c.get("args") or {}, machine=machine)
+            except CommandError as e:
+                if e.code != "conflict":   # (already ended: nothing to stop)
+                    raise
+    for t in threads:
+        t.join(5)
+    for e in errors:
+        if note and not isinstance(e, BrokenPipeError):
+            note(f"(output: {getattr(e, 'message', e)})")
+    if rejected is None and isinstance(value, dict):
+        return value
+    w = result.get("watch")
+    if isinstance(w, dict):
+        try:
+            return call(w["cmd"], w.get("args") or {}, machine=machine)
+        except CommandError:
+            pass
+    raise rejected
+
+
+def exit_status(record):
+    """A shell's exit status for a program's final record: its exit code; 128 + N for signal N; 124 when its time
+    limit stopped it (as timeout(1)); 130 once cancelled (as Ctrl-C); 1 when it couldn't run or was interrupted."""
+    import signal
+    if not isinstance(record, dict):
+        return 1
+    if record.get("state") == "done" and isinstance(record.get("exit_code"), int):
+        return record["exit_code"]
+    if record.get("timed_out"):
+        return 124
+    sig = record.get("signal")
+    if record.get("state") in ("done", "cancelled") and isinstance(sig, str):
+        try:
+            return 128 + int(signal.Signals["SIG" + sig])
+        except KeyError:
+            pass
+    return 130 if record.get("state") == "cancelled" else 1

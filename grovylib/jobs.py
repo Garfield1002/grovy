@@ -4,14 +4,18 @@ A helper for plugins, built only from the plugin Api's objects (`grovy.jobs(noun
 primitive: a job is a **record** (persisted in the plugin's data_dir), a **cell** with its state, a **stream** of log
 records, a **promise** of its result and a **Callable** that cancels it:
 
-    jobs = grovy.jobs("transfer", run, cleanup=None, running=2, prefix=None, cancel_verb="cancel", present=None)
-    jobs.new(call, args, progress={...})   -> {transfer: ID, state: its cell, log, result: its promise, cancel, watch}
+    jobs = grovy.jobs("transfer", run, cleanup=None, running=2, prefix=None, cancel_verb="cancel", present=None,
+                      on_interrupted=None)
+    jobs.new(call, args, progress={...}, private=None, owned=())
+        -> {transfer: ID, state: its cell, log, result: its promise, cancel, watch}
     jobs.get(call, ID) / jobs.list(call) / jobs.cancel(call, ID) / jobs.remove(call, ID)
 
 `run(ctx)` runs on a thread of the helper's own (never the caller's connection, never a plugin slot: a caller that
 disconnects leaves it running), at most `running` jobs at once, the rest `queued`. ctx.args, ctx.id; ctx.progress(**f)
 (merged into the record; watchers hear at most every PUBLISH s, the last of a burst at the end of that interval,
-and at once at the end); ctx.log(record) (one JSON line on the log stream); ctx.cancelled() / ctx.check() (raises
+and at once at the end); ctx.progress_now(**f) (the same, written to disk before it returns: what a restart must
+know, such as the id of a process the job started); ctx.private (what new() was given as `private`: in memory only,
+never saved or shown, so gone after a restart: secrets, the caller's call); ctx.log(record) (one JSON line on the log stream); ctx.cancelled() / ctx.check() (raises
 Cancelled once cancel was asked, or the plugin was unloaded); ctx.partial_name(name) / ctx.partial(path) /
 ctx.settled(*paths) (a path, named by partial_name, the job has just created and that is a partial output until it is
 settled: removed if grovyd restarts before; nothing else is ever removed). It returns the result (the job is `done`, the promise resolved with its final view), or raises
@@ -25,7 +29,11 @@ failed by grovy's own restart rules (objects.py); its cell is gone (the record h
 
 Options: prefix, the commands' prefix when it isn't the noun (http's servers: noun "server", commands
 http.server.get / .stop; also the invalidation keys PREFIX and PREFIX:ID); cancel_verb (its Callable's verb);
-present(view, record), the view as the plugin shows it (its own state names, say), for every reader alike.
+present(view, record), the view as the plugin shows it (its own state names, say), for every reader alike;
+on_interrupted(record), called once for each job that was queued or running when grovyd stopped, as the next start
+marks it interrupted (`was`: the state it had), before that is saved: to undo what the job left running (a process);
+kept, the most records one owner keeps (a history: at new(), the oldest finished ones go first, rather than a refusal).
+new()'s `owned`: more objects of the job's (streams...: anything with .remove()) removed with its record.
 A job that ends after its plugin was unloaded (grovyd going) leaves its record as it was: the next start says
 interrupted, as if it had stopped with grovyd.
 
@@ -94,6 +102,15 @@ class Ctx:
     def progress(self, **fields):
         self._jobs._progress(self._job, fields)
 
+    def progress_now(self, **fields):
+        """progress(), with the record written to disk before it returns (not only every SAVE_EVERY seconds)."""
+        self._jobs._progress(self._job, fields, save=True)
+
+    @property
+    def private(self):
+        with self._jobs.lock:
+            return (self._jobs.live.get(self.id) or {}).get("private")
+
     def log(self, record):
         self._jobs._log(self._job, record)
 
@@ -120,8 +137,9 @@ class Ctx:
 
 class Jobs:
     def __init__(self, api, noun, run, cleanup=None, running=RUNNING, keep=KEEP, prefix=None, cancel_verb="cancel",
-                 present=None):
+                 present=None, on_interrupted=None, kept=None):
         self.api, self.noun, self.run, self.cleanup_fn = api, noun, run, cleanup
+        self.on_interrupted, self.kept = on_interrupted, kept
         self.running_max, self.keep = running, keep
         # prefix: the commands' (and invalidation keys') prefix, PREFIX.get / PREFIX.CANCEL_VERB (default: noun);
         # present(view, record): the view as the plugin shows it (every reader: commands, the cell, the promise)
@@ -180,8 +198,17 @@ class Jobs:
             if not isinstance(j, dict) or not isinstance(j.get("id"), str) or j.get("state") not in STATES:
                 continue
             if j["state"] not in ENDED:   # it was queued or running when grovyd stopped: at most once
+                was = j["state"]
                 j["state"], j["ended"] = "interrupted", now
                 j["error"] = {"code": "failed", "message": "interrupted: grovyd restarted before it finished"}
+                if self.on_interrupted is not None:
+                    try:
+                        j["was"] = was
+                        self.on_interrupted(j)
+                    except Exception as e:   # never the start's end: said, and the record is interrupted all the same
+                        self.api.log(f"{self.noun} {j['id']}: on_interrupted: {type(e).__name__}: {e}")
+                    finally:
+                        j.pop("was", None)
             (j.get("handles") or {}).pop("state", None)   # its cell lived in memory only
             if j.get("ended") and now - j["ended"] > self.keep:
                 continue
@@ -334,15 +361,21 @@ class Jobs:
         self._tell(j, final=True)
 
     # ------------------------------------------------------------ commands
-    def new(self, call, args, progress=None):
+    def new(self, call, args, progress=None, private=None, owned=()):
         owner = self.api.principal(call.caller)
         if owner is None:
             raise CmdError("unavailable", f"{self.prefix}.new: who you are can't be told for sure now (a session needs "
                                           "its stable id): try again in a moment")
         now = time.time()
+        evicted = []
         with self.lock:
             self._expire(now)
             mine = [j for j in self.jobs.values() if j.get("owner") == owner]
+            if self.kept is not None and len(mine) >= self.kept:   # a history: the oldest finished ones make room
+                done = sorted((j for j in mine if j["state"] in ENDED), key=lambda j: j.get("created") or 0)
+                for j in done[:len(mine) - self.kept + 1]:
+                    evicted.append((j["id"], self._drop(j["id"])))
+                mine = [j for j in self.jobs.values() if j.get("owner") == owner]
             held = self.reserved.get(owner, 0)   # (other new() calls of this owner, between this check and their record)
             if owner != "user":
                 if len(mine) + held >= OWNED_MAX:
@@ -352,6 +385,8 @@ class Jobs:
                     raise CmdError("unavailable", f"you have {ACTIVE_MAX} {self.noun}s queued or running already")
             self.reserved[owner] = held + 1
             jid = secrets.token_hex(6)
+        for old, live in evicted:
+            self._let_go(old, live)
         made = []
         try:
             cell = self.api.cell(None, caller=call)
@@ -368,7 +403,8 @@ class Jobs:
                  "handles": {"state": cell.handle, "log": stream.handle, "result": promise.handle}}
             with self.lock:
                 self.jobs[jid] = j
-                self.live[jid] = {"cell": cell, "stream": stream, "promise": promise, "log_ok": True, "logged": 0}
+                self.live[jid] = {"cell": cell, "stream": stream, "promise": promise, "log_ok": True, "logged": 0,
+                                  "private": private, "owned": list(owned)}
         except BaseException:
             for o in made:   # nothing half-made stays behind
                 try:
@@ -421,19 +457,30 @@ class Jobs:
         with self.lock:
             if j["state"] not in ENDED:
                 raise CmdError("conflict", f"{self.noun} {jid} is {j['state']}: {self.cancel_verb} it first", {"state": j["state"]})
-            self.jobs.pop(jid, None)
-            live = self.live.pop(jid, None) or {}
-            self.published.pop(jid, None)
-        for k in ("cell", "stream", "promise"):   # its handles go with it (made since grovyd started: else their TTL)
-            if live.get(k) is not None:
+            live = self._drop(jid)
+        self._let_go(jid, live)
+        return {self.noun: jid, "status": "removed"}
+
+    def _drop(self, jid):
+        """Under lock: forget a finished record. Returns what it held in memory (for _let_go, after the lock)."""
+        self.jobs.pop(jid, None)
+        self.published.pop(jid, None)
+        return self.live.pop(jid, None) or {}
+
+    def _let_go(self, jid, live):
+        # its handles go with it (made since grovyd started: else their TTL), and what new() was given to own
+        for o in [live.get(k) for k in ("cell", "stream", "promise")] + list(live.get("owned") or ()):
+            if o is not None:
                 try:
-                    live[k].remove()
+                    o.remove()
                 except Exception:
                     pass
         self._forget_files(jid)
         self._save()
-        self.api.invalidate(self.prefix, f"{self.prefix}:{jid}")
-        return {self.noun: jid, "status": "removed"}
+        try:
+            self.api.invalidate(self.prefix, f"{self.prefix}:{jid}")
+        except RuntimeError:
+            pass
 
     def _expire(self, now):
         """Under lock: drop finished records older than keep."""
@@ -484,6 +531,7 @@ class Jobs:
             j["state"], j["ended"], j["error"] = state, time.time(), error
             self.cancelling.discard(j["id"])
             live = self.live.get(j["id"]) or {}
+            live.pop("private", None)   # (the run is over: nothing of it is kept)
             view = self.view(j)
         self._forget_files(j["id"])   # (its partial outputs: dealt with by the job itself)
         self._save()
@@ -503,10 +551,10 @@ class Jobs:
         except Exception:
             pass
 
-    def _progress(self, j, fields):
+    def _progress(self, j, fields, save=False):
         with self.lock:
             j["progress"] = dict(j.get("progress") or {}, **fields)
-            save = time.monotonic() - self.saved >= SAVE_EVERY
+            save = save or time.monotonic() - self.saved >= SAVE_EVERY
         if save:
             self._save()
         self._tell(j)

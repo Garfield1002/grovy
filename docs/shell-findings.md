@@ -808,3 +808,55 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
     `peercmds._send`, encode the body first and, past `peers.BODY_MAX` (= `grovyd.MAX_BODY`, 256 KB), raise
     `CmdError("invalid", f"{p.name}: the call is {n} bytes, more than a machine takes ({BODY_MAX}): send less at
     once")` before connecting: nothing ran.
+
+## Round 2: exec (branch `exec`)
+
+`exec.new/get/list/stop/remove` (plugins/exec.py): a program as a job; the REPL's `!PROG`, the CLI's `--wait`.
+
+**Why a plugin `exec` (noun `job`), not `taskmgr.process.new`.** taskmgr's `process` is a member of a session's
+pane tree, named SESSION/PID@START and `in_session` (grants on that session, the cross-session ask); it vanishes when
+the process exits. A program grovy runs is owned by a principal (you, `local`, a session, a hub's caller), has no
+pane and no session for the user's or `local`'s, and outlives its process (record, output streams, exit status,
+the result promise). Putting it in `taskmgr:process` would break that type's identity and grants; `exec.stop` is its
+stop. Joining the two views is deferred (below).
+
+### Fixed in grovy
+- **A process id lost in a crash.** Jobs saved progress at most every 2 s, so a pid recorded right after starting
+  could be lost with grovyd and the process orphaned. `ctx.progress_now(**f)` saves before returning.
+- **No way to undo what an interrupted job left running.** Restart cleanup only knew partial files.
+  `grovy.jobs(..., on_interrupted=)` runs once per job grovyd stopped under (exec kills its recorded process group,
+  checked by boot id and start time, so a reused pid is never hit).
+- **Nothing for a job's in-memory data** (the caller's call to read a stdin stream on its authority, env values that
+  must not be saved or shown). `jobs.new(..., private=)` → `ctx.private`, never persisted, dropped at the end.
+- **grovyd stopping on purpose told plugins nothing**, so a process a plugin started outlived it. `grovy.on("stop")`
+  + `Plugins.stop()` in serve()'s cleanup (Apis closed first, so a job ending then isn't recorded as done).
+- **Containment couldn't be asked.** `grovy.contained(caller)`: reads the sessions.json `launcher` field the `tup`
+  branch writes (not on this base: until it merges no session has one); denies a session it can't look up, every
+  session while `GROVY_CLAUDE` is set (a wrapper grovy can't see into), and another machine's session.
+- **A session's program would be `local`** (bound by none of the session's own deny rules). `grovy.environ(caller)`
+  gives it the session's GROVY_SESSION/GROVY_SOCK; grovyd's own pane variables are never inherited.
+- **Job histories hit hard caps.** A REPL running `!ls` 200 times (or ~166: 3 streams each against 500 per caller)
+  would get "you have 200 jobs kept". `grovy.jobs(kept=)` evicts the oldest finished records (and, via
+  `jobs.new(owned=)`, their extra streams) instead; exec keeps 100 per owner.
+- **The CLI had no variadic argument.** The last positional, when a list of text, takes the rest of the line
+  (`grovy exec new ls -l --color`); one JSON-list word still means that list (git.link.get's `names` too).
+  `--wait` moved into parse_args, so it can't be taken from a program's own arguments.
+- **`!ls` in the REPL** said "no shell escape" (the earlier decision); it now runs exec.new. Twig's `!x` is
+  unchanged: a binding, a keyword, `_`, or a twig function followed by `(` stays twig.
+
+### Open / worked around (cost named)
+- **Peers don't attest containment.** A hub session's `exec.new --machine pc` is refused on pc (never a guess).
+  Proposal: the hub refuses a contained caller itself and attests "not contained" in the principal header.
+- **taskmgr doesn't list exec's processes.** Needs an Api for processes grovy started (or a principal-owned process
+  type); deferred.
+- **An open stream's 100 MB cap counts every byte ever written**, though only the last 16 MB are kept: a chatty
+  long-running program's output past 100 MB is read and dropped (counted, said, stream ends failed). A window-only
+  cap for open streams would make output a true ring buffer.
+- **Schema subset has no exclusiveMinimum** (time_limit uses minimum 0.01).
+- **Terminal output is sanitized**: colours and `\r` progress bars show as `?` (untrusted output policy). An SGR
+  allow-list is deferred.
+- **Not followed:** a program that leaves its process group (setsid, daemonizing) escapes the job; a crash in the
+  milliseconds between spawn and `progress_now` orphans it. Output streams expire with their TTL (a day) while the
+  record stays 7 days. Closing the REPL's terminal doesn't stop a foreground program (no SIGHUP analog): it goes on
+  as a job (`exec list`).
+- **exit status mapping** (CLI `--wait`, REPL `failed`): the code; 128+N for signal N (exec.stop → 143); 124 for a time limit.

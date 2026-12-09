@@ -116,11 +116,29 @@ def coerce(sch, raw, field, files=()):
 
 
 def parse_args(desc, words):
-    """(args dict, options) from the words after `grovy NOUN VERB`. Options: json, timeout."""
+    """(args dict, options) from the words after `grovy NOUN VERB`. Options: json, timeout, wait (`--wait` or
+    `--wait=SECONDS`: wait for the promise the result hands out; not for a command with an argument named wait).
+    The last positional argument, when it is a list of text (exec.new's argv), takes every word from where it starts
+    as one item each, options included: `grovy exec new ls -l --color` (the command's own options go before it)."""
     props = (desc.get("args") or {}).get("properties") or {}
     positional = list(desc.get("positional") or [])
     files = list(desc.get("files") or [])
-    args, opts, i = {}, {"json": False, "timeout": 30.0}, 0
+    args, opts, i = {}, {"json": False, "timeout": 30.0, "wait": None}, 0
+
+    def rest(f):   # the last positional, a list of text: the rest of the line
+        s = _prop(props, f)
+        items = s.get("items")
+        return positional == [f] and s.get("type") == "array" and isinstance(items, dict) and items.get("type") == "string"
+
+    def rest_of(ws):   # (one word that is a JSON list of text is that list, as it always was)
+        if len(ws) == 1 and ws[0].lstrip().startswith("["):
+            try:
+                v = json.loads(ws[0])
+                if isinstance(v, list) and all(isinstance(x, str) for x in v):
+                    return v
+            except ValueError:
+                pass
+        return list(ws)
     while i < len(words):
         w = words[i]
         if w == "--json":
@@ -130,10 +148,17 @@ def parse_args(desc, words):
             if i >= len(words):
                 raise CommandError("invalid", "--timeout: a number of seconds")
             opts["timeout"] = timeout_arg(words[i])
+        elif (w == "--wait" or w.startswith("--wait=")) and "wait" not in props:
+            opts["wait"] = cmdclient.wait_flag(desc, [w])[1]
         elif w == "--":
-            for x in words[i + 1:]:
+            for j, x in enumerate(words[i + 1:]):
+                while positional and positional[0] in args:
+                    positional.pop(0)
                 if not positional:
                     raise CommandError("invalid", f"unexpected {x!r}")
+                if rest(positional[0]):
+                    args[positional.pop(0)] = rest_of(words[i + 1 + j:])
+                    break
                 f = positional.pop(0)
                 args[f] = coerce(_prop(props, f), x, f, files)
             break
@@ -162,6 +187,9 @@ def parse_args(desc, words):
                 positional.pop(0)
             if not positional:
                 raise CommandError("invalid", f"unexpected {w!r}", {"name": desc["name"]})
+            if rest(positional[0]):
+                args[positional.pop(0)] = rest_of(words[i:])
+                break
             f = positional.pop(0)
             args[f] = coerce(_prop(props, f), w, f, files)
         i += 1
@@ -227,16 +255,55 @@ def run(name, words, desc=None, machine=None):
     as_json = "--json" in words
     try:
         desc = desc or describe(name, machine)
-        words, wait = cmdclient.wait_flag(desc, words)   # --wait: the promise its result hands out (a job's)
-        args, opts = parse_args(desc, words)
-        res = call(name, _fn_args(desc, args), timeout=opts["timeout"], machine=machine, wait=wait)
+        args, opts = parse_args(desc, words)   # --wait: the promise its result hands out (a job's)
+        as_json, wait = opts["json"], opts["wait"]
+        res = call(name, _fn_args(desc, args), timeout=opts["timeout"], machine=machine)
+        if wait is not None and cmdclient.follows_output(res) and wait is True:
+            # a program (exec.new): its output as it comes, Ctrl-C stops it, its exit status is ours
+            rec = cmdclient.foreground(res, output_sink(sys.stdout), output_sink(sys.stderr), machine=machine,
+                                       note=lambda t: print(tui.paint(t, "dim", stream=sys.stderr), file=sys.stderr))
+            if as_json:
+                print(json.dumps(rec, ensure_ascii=False))
+            return cmdclient.exit_status(rec)
+        if wait is not None:
+            res = cmdclient.settle(cmdclient.promise_of(res) or _no_promise(name, res),
+                                   timeout=None if wait is True else wait)
     except CommandError as e:
         return _fail(e, as_json)
+    except KeyboardInterrupt:
+        print("grovy: stopped following (it goes on)", file=sys.stderr)
+        return 130
     if as_json:
         print(json.dumps(res, ensure_ascii=False))
     else:
         render(desc, res)
     return 0
+
+
+def _no_promise(name, res):
+    raise CommandError("invalid", f"{name} ran, but its result has no promise to wait for (data.result is what it "
+                                  "answered)", {"result": res})
+
+
+def output_sink(stream):
+    """Where a program's output goes (`--wait`, the REPL's `!`): a pipe or a file gets its bytes as they are; a
+    terminal gets its text with control characters shown as ?, never obeyed (escape sequences included: it is
+    untrusted), newlines and tabs kept. UTF-8 split between two chunks is put back together."""
+    import codecs
+    import re
+    buf = getattr(stream, "buffer", None)
+    if buf is not None and not _tty(stream):
+        def raw(b):
+            buf.write(b)
+            buf.flush()
+        return raw
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    bad = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f­؜᠎​-‏‪-‮⁠-⁩﻿]")
+
+    def text(b):
+        stream.write(bad.sub("?", dec.decode(b)))
+        stream.flush()
+    return text
 
 
 def cmd_call(a):
