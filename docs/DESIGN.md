@@ -2981,7 +2981,8 @@ doesn't run it again. A
   can be unloaded, and another file take its name), and its code can follow grovy itself for as long as it is
   loaded; it can still make one on behalf of a caller it was given (that caller's rule). A rule stored with a plugin
   creator is disabled. A rule a session or a `local` program makes **notifies you** (a notice you can pause it
-  from, not a consent). Notices about a creator's rules (made, paused, uncertain) are non-urgent (kind `error`), say
+  from, not a consent). Notices about a creator's rules: one made is news (kind `done`, not urgent on the phone);
+  one paused, or a run that may or may not have happened, is kind `error` (a held batch with one is too). They say
   the rule's id (not a name a session chose), and come at most one a minute per creator (`NOTICE_GAP`); the ones in
   between are held and sent together by a timer when the gap ends, so you hear of every one (and every one is in
   the rule's log); a creator other than you makes at most
