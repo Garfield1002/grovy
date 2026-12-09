@@ -309,8 +309,9 @@ class Api:
     def principal(self, caller):
         """A stable id for who a call.caller is, to remember who owns something of yours across restarts and renames:
         "user", "local", "session:<its stable id>" (the same session whatever it is renamed to; a new session of the
-        same name is another), "peer:HUB/..." (another machine's caller), "plugin:NAME"; a rule's is its creator's (it
-        acts on their authority). None when it can't be told (a session without a stable id, sessions.json
+        same name is another), "peer:HUB/PRINCIPAL" (another machine's caller as its hub attests it: NOT stable for a
+        hub's session, which the peer protocol names by its name: a later hub session given the same name is the same
+        principal here), "plugin:NAME"; a rule's is its creator's (it acts on their authority). None when it can't be told (a session without a stable id, sessions.json
         unreadable): treat that caller as owning nothing, never as someone else."""
         if isinstance(caller, PluginCall):
             caller = caller.caller
@@ -509,11 +510,16 @@ class PluginPromise:
         self._objs, self.id, self._r = objs, pid, resolver
         self.handle = {"$promise": pid}
 
+    # Settled on the Resolver's authority alone: a grant of the caller revoked meanwhile must not leave it pending
+    # for ever (whoever reads it is checked against its origin then).
     def resolve(self, value=None):
-        return self._objs.promise_settle(self._r, value=value)
+        return self._objs.promise_settle(self._r, value=value, check=False)
 
     def reject(self, code="failed", message=""):
-        return self._objs.promise_settle(self._r, error={"code": code, "message": message})
+        return self._objs.promise_settle(self._r, error={"code": code, "message": message}, check=False)
+
+    def remove(self):
+        self._objs.revoke(self.id)
 
 
 class PluginStream:
@@ -526,8 +532,8 @@ class PluginStream:
             data = data.encode("utf-8", "surrogateescape")
         return self._objs.stream_send(self._w, data)
 
-    def close(self, error=None):
-        return self._objs.stream_finish(self._w, error)
+    def close(self, error=None):   # (on the Writer's authority alone, as a promise is settled)
+        return self._objs.stream_finish(self._w, error, check=False)
 
     def remove(self):
         self._objs.stream_remove(self._w)

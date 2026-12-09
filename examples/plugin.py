@@ -73,7 +73,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.jobs(noun, run)    work that outlives its call, as grovy's transfer plugin does it (grovylib/jobs.py): a
                              record kept in data_dir(), a watchable state, a log stream, a result promise, a cancel
                              Callable; owner-only; `interrupted` (never re-run) if grovyd restarts. run(ctx) gets
-                             ctx.args, ctx.progress(**f), ctx.log(record), ctx.check() (cancel), ctx.partial(path).
+                             ctx.args, ctx.progress(**f), ctx.log(record), ctx.check() (cancel), ctx.partial_name(n),
+                             ctx.partial(path) (just created: removed if grovyd restarts first), ctx.settled(path).
     (Defined commands and types live while the plugin is loaded: a plugin that fails to load leaves none behind.)
     grovy.sessions(), grovy.session(name)   the session list / one session's detail (copies)
     grovy.send(session, text)               send a message, with the phone's rules (never forced)

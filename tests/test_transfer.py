@@ -573,3 +573,163 @@ class TestTransferOnAPeer(unittest.TestCase):
         # the Callable it gave names no machine: run as given on the hub, it isn't found here
         self.assertEqual(c.err(t["cancel"]["cmd"], t["cancel"]["args"]).code, "not_found")
         self.assertEqual(c.err("transfer.cancel", t["cancel"]["args"], machine="pc").code, "conflict")
+
+
+class TestReviewFixes(TransferCase):
+    """Regressions from the adversarial review of phase 4."""
+
+    def restart(self):
+        self.host.unload("transfer")
+        st = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
+        st.reconcile()
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.host = load_builtins(st, self.dir)
+        self.store = st
+
+    def test_a_fifo_swapped_in_fails_that_entry_instead_of_hanging(self):
+        z = os.path.join(self.src, "zz")
+        open(z, "w").close()
+        real, seen = os.stat, []
+
+        def racy(name, *a, **k):   # between copy_entry's lstat of zz and its open: a fifo takes its place
+            r = real(name, *a, **k)
+            if name == "zz" and k.get("dir_fd") is not None:
+                seen.append(1)
+                if len(seen) == 2:
+                    os.unlink(z)
+                    os.mkfifo(z)
+            return r
+        with mock.patch.object(self.mod.os, "stat", racy):
+            t = self.start()
+            p = self.call("promise.get", {"promise": t["result"]["$promise"], "wait": 8})
+        self.assertEqual(p["state"], "rejected")
+        g = self.call("transfer.get", {"transfer": t["transfer"]})
+        self.assertEqual([f["path"] for f in g["failures"]], ["zz"])
+
+    def test_fail_mode_sees_a_file_where_a_folder_goes(self):
+        os.makedirs(self.dst)
+        open(os.path.join(self.dst, "sub"), "w").close()
+        t = self.start()
+        self.assertEqual(self.settle(t)["state"], "rejected")
+        self.assertEqual(os.listdir(self.dst), ["sub"])   # nothing written
+        g = self.call("transfer.get", {"transfer": t["transfer"]})
+        self.assertEqual(g["conflicted"], [os.path.join(self.dst, "sub")])
+
+    def test_a_newline_in_a_name_never_makes_a_restart_remove_another_file(self):
+        os.makedirs(self.dst)
+        victim = os.path.join(self.dst, ".victim")
+        with open(victim, "w") as f:
+            f.write("precious")
+        shutil.rmtree(self.src)
+        os.makedirs(self.src)
+        with open(os.path.join(self.src, "victim\nzz"), "wb") as f:
+            f.write(b"y" * (200 * 1024))
+        g = self.gate()
+        with mock.patch.object(self.mod, "CHUNK", 64 * 1024):
+            t = self.start(on_conflict="skip")
+            self.assertTrue(g.seen.wait(10))
+        part = [n for n in os.listdir(self.dst) if n.endswith(".part")]
+        self.assertEqual(len(part), 1)
+        self.restart()
+        self.assertEqual(self.call("transfer.get", {"transfer": t["transfer"]})["state"], "interrupted")
+        self.assertTrue(os.path.exists(victim))
+        self.assertEqual(os.listdir(self.dst), [".victim"])   # its own partial file did go
+
+    def test_a_name_that_isnt_utf8_is_copied_and_shown_escaped(self):
+        with open(os.path.join(os.fsencode(self.src), b"bad\xff"), "w") as f:
+            f.write("x")
+        t = self.start()
+        self.assertEqual(self.settle(t)["state"], "resolved")
+        self.assertTrue(os.path.exists(os.path.join(os.fsencode(self.dst), b"bad\xff")))
+        self.assertIn("bad\\xff", [x["path"] for x in self.log(t)])
+
+    def test_bytes_of_a_file_not_placed_are_given_back(self):
+        b, calls = os.path.join(self.dst, "sub", "b.bin"), []
+
+        def appear(ctx):
+            calls.append(1)
+            if len(calls) == 2:   # while sub/b.bin is copied, a file of that name appears there
+                os.makedirs(os.path.dirname(b), exist_ok=True)
+                with open(b, "w") as f:
+                    f.write("theirs")
+        with mock.patch.object(self.mod, "pace", appear):
+            t = self.start(on_conflict="skip")
+            self.settle(t)
+        g = self.call("transfer.get", {"transfer": t["transfer"]})
+        self.assertEqual((g["files"]["skipped"], g["bytes"]), (1, 10))   # a.txt and c.txt
+
+    def test_an_unreadable_jobs_file_is_kept_aside_and_partials_still_go(self):
+        g = self.gate(skip=1)
+        with mock.patch.object(self.mod, "CHUNK", 64 * 1024):
+            self.start()
+            self.assertTrue(g.seen.wait(10))
+            parts = until(lambda: [os.path.join(dp, n) for dp, _, fs in os.walk(self.dst) for n in fs
+                                   if n.endswith(".part")])
+        data = os.path.join(self.dir, "plugins", "transfer")   # (as loaded: GROVY_STATE_DIR was this test's)
+        with open(os.path.join(data, "jobs.json"), "a") as f:
+            f.write("garbage")
+        self.restart()
+        self.assertFalse(any(os.path.exists(x) for x in parts))
+        self.assertTrue([n for n in os.listdir(data) if n.startswith("jobs.json.unreadable-")])
+        self.assertFalse([n for n in os.listdir(data) if n.endswith(".partial")])
+
+    def test_a_grant_revoked_meanwhile_still_settles_the_promise_and_ends_the_log(self):
+        g = self.gate(skip=1)
+        with mock.patch.object(self.mod, "CHUNK", 64 * 1024):
+            t = self.start(S("a"))
+            self.assertTrue(g.seen.wait(10))
+            write_grants({"deny": [f"transfer.new({self.d}/dst)"]})
+            g.go.set()
+            until(lambda: self.call("transfer.get", {"transfer": t["transfer"]}, U)["state"] != "running")
+        drop_grants()
+        self.assertEqual(self.call("promise.get", {"promise": t["result"]["$promise"], "wait": 5}, U)["state"],
+                         "resolved")
+        self.assertEqual(self.call("stream.get", {"stream": t["log"]["$stream"]}, U)["state"], "closed")
+
+    def test_caps_hold_for_calls_at_once_and_a_failed_new_leaves_nothing(self):
+        jobs_mod = sys.modules["grovylib.jobs"]
+        api = self.host.apis["transfer"]
+        real_cell = api.cell
+
+        def slow_cell(*a, **k):
+            time.sleep(0.3)
+            return real_cell(*a, **k)
+        g = self.gate()
+        out = []
+        with mock.patch.object(jobs_mod, "ACTIVE_MAX", 1), mock.patch.object(api, "cell", slow_cell):
+            ts = [threading.Thread(target=lambda i=i: out.append(self._try(f"{self.dst}{i}"))) for i in range(2)]
+            for x in ts:
+                x.start()
+            for x in ts:
+                x.join(10)
+        self.assertEqual(sorted(out), ["ok", "unavailable"])
+        g.go.set()
+        cells = len(self.store.objects.cells)
+        with mock.patch.object(api, "promise", side_effect=RuntimeError("boom")):
+            self.assertEqual(self._try(self.dst + "x"), "failed")
+        self.assertEqual(len(self.store.objects.cells), cells)
+
+    def _try(self, to):
+        try:
+            self.call("transfer.new", {"from": self.src, "to": to})
+            return "ok"
+        except registry.CmdError as e:
+            return e.code
+
+    def test_remove_takes_its_handles_and_the_journal_stays_small(self):
+        t = self.start()
+        self.settle(t)
+        data = os.path.join(self.dir, "plugins", "transfer")   # (as loaded: GROVY_STATE_DIR was this test's)
+        self.assertFalse([n for n in os.listdir(data) if n.endswith(".partial")])
+        self.call("transfer.remove", {"transfer": t["transfer"]})
+        self.assertEqual(self.err("stream.get", {"stream": t["log"]["$stream"]}).code, "not_found")
+        self.assertEqual(self.err("promise.get", {"promise": t["result"]["$promise"]}).code, "not_found")
+
+    def test_list_reads_who_you_are_once(self):
+        for i in range(3):
+            self.settle(self.call("transfer.new", {"from": self.src, "to": f"{self.dst}{i}"}, S("a")), S("a"))
+        n = []
+        real = sessions.registry
+        with mock.patch.object(sessions, "registry", lambda: n.append(1) or real()):
+            self.assertEqual(len(self.call("transfer.list", {}, S("a"))), 3)
+        self.assertLessEqual(len(n), 2)

@@ -916,10 +916,13 @@ class Objects:
         self._flush()
         return p.id, r
 
-    def promise_settle(self, resolver, value=None, error=None):
-        """Resolve (value) or reject (error: {"code", "message"}) once. A second time is a conflict."""
+    def promise_settle(self, resolver, value=None, error=None, check=True):
+        """Resolve (value) or reject (error: {"code", "message"}) once. A second time is a conflict. check=False:
+        on the Resolver's authority alone (a plugin settling what it holds: its readers' access is re-checked anyway,
+        and a grant revoked meanwhile must not leave it pending for ever)."""
         p = self._by_secret(resolver, Promise, "resolver")
-        self._check_origin(p)
+        if check:
+            self._check_origin(p)
         size = 0
         if error is not None:
             if not isinstance(error, dict) or error.get("code") not in registry.ERRORS:
@@ -1178,10 +1181,11 @@ class Objects:
             raise CmdError(err.code, err.message, {"size": size})
         return {"size": size}
 
-    def stream_finish(self, writer, error=None):
+    def stream_finish(self, writer, error=None, check=True):
         """End the stream: closed, or failed with `error` (text) when the producer failed."""
         s = self._by_secret(writer, Stream, "writer")
-        self._check_origin(s)
+        if check:   # (check=False: on the Writer's authority alone, as promise_settle)
+            self._check_origin(s)
         with s.io:
             with self.cond:
                 if s.state != "open":

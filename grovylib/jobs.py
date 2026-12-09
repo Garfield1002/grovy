@@ -11,9 +11,9 @@ records, a **promise** of its result and a **Callable** that cancels it:
 `run(ctx)` runs on a thread of the helper's own (never the caller's connection, never a plugin slot: a caller that
 disconnects leaves it running), at most `running` jobs at once, the rest `queued`. ctx.args, ctx.id; ctx.progress(**f)
 (merged into the record; watchers hear at most every PUBLISH s, and at once at the end); ctx.log(record) (one JSON
-line on the log stream); ctx.cancelled() / ctx.check() (raises Cancelled once cancel was asked); ctx.partial(path)
-(a path the job is about to create that is only a partial output until it says otherwise: removed if grovyd restarts
-before the job ends). It returns the result (the job is `done`, the promise resolved with its final view), or raises
+line on the log stream); ctx.cancelled() / ctx.check() (raises Cancelled once cancel was asked); ctx.partial_name(name) / ctx.partial(path) /
+ctx.settled(path) (a path, named by partial_name, the job has just created and that is a partial output until it is
+settled: removed if grovyd restarts before; nothing else is ever removed). It returns the result (the job is `done`, the promise resolved with its final view), or raises
 JobFailed(message, data) (`failed`, data merged into the record), Cancelled (`cancelled`); anything else is `failed`.
 
 States: queued -> running -> done | failed | cancelled, or interrupted. **At most once**: a job queued or running when
@@ -21,14 +21,16 @@ grovyd stopped is `interrupted` at the next start, never resumed or re-run; the 
 exist are removed (cleanup(record, paths) instead, if given). Its pending promise is rejected and its open log stream
 failed by grovy's own restart rules (objects.py); its cell is gone (the record has no `state` handle after that).
 
-Who: a job is owned by its caller's stable principal (Api.principal: a session by its stable id, a rule by its
-creator). Only the owner and you see, cancel or remove it; for anyone else it doesn't exist (not_found), as with rules.
+Who: a job is owned by its caller's principal (Api.principal: a session of this machine by its stable id, a rule by
+its creator; a caller another machine forwards, as its hub attests it: a hub's session by its name). Only the owner and you see, cancel or remove it; for anyone else it doesn't exist (not_found), as with rules.
 Finished jobs are kept KEEP seconds, then dropped; an owner other than you may hold OWNED_MAX records (ACTIVE_MAX
 queued or running).
 """
 import json
 import os
+import re
 import secrets
+import stat
 import threading
 import time
 
@@ -43,6 +45,7 @@ KEEP = 7 * 24 * 3600    # seconds a finished job's record is kept
 OWNED_MAX = 200         # records one owner other than you may hold (finished included: remove them)
 ACTIVE_MAX = 8          # jobs one owner other than you may have queued or running
 RUNNING = 2             # jobs of one kind running at once (the others wait, queued)
+LOG_MAX = 8 << 20       # bytes of log records one job writes; past it, records are dropped (the record says so)
 
 
 class JobFailed(Exception):
@@ -81,8 +84,19 @@ class Ctx:
     def log(self, record):
         self._jobs._log(self._job, record)
 
+    def partial_name(self, name):
+        """The name a partial output of this job must have (beside `name`, in the same folder): what partial()
+        takes and what a restart's cleanup removes, never anything else."""
+        return f".{name[:120]}{self._jobs.suffix(self.id)}"
+
     def partial(self, path):
-        self._jobs._partial(self._job, path)
+        """`path` (named partial_name(...)) exists now and is a partial output until settled(path): call it right
+        after creating it. Removed if grovyd restarts first."""
+        self._jobs._partial(self._job, path, True)
+
+    def settled(self, path):
+        """`path` is no partial output any more (placed under its own name, or removed)."""
+        self._jobs._partial(self._job, path, False)
 
 
 class Jobs:
@@ -91,7 +105,7 @@ class Jobs:
         self.running_max, self.keep = running, keep
         self.dir = api.data_dir()
         self.path = os.path.join(self.dir, "jobs.json")
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()   # (re-entered: _expire forgets a job's files under it)
         self.save_lock = threading.Lock()
         self.jobs = {}          # id -> record (JSON)
         self.live = {}          # id -> {"cell", "stream", "promise"} for jobs of this run of grovyd
@@ -100,54 +114,111 @@ class Jobs:
         self.published = {}     # id -> monotonic of the last message to watchers
         self.saved = 0.0
         self.pending_save = False
+        self.reserved = {}      # owner -> new() calls between their cap check and their record (caps hold)
+        self.inflight = {}      # id -> {"fd": the journal's descriptor, "paths": [partial outputs now]}
         self._load()
 
     # ------------------------------------------------------------ persistence
     def _journal(self, jid):
         return os.path.join(self.dir, f"{jid}.partial")
 
+    @staticmethod
+    def suffix(jid):
+        return f".grovy-{jid}.part"
+
+    def _read_records(self):
+        """jobs.json's records. One that can't be read is kept aside (jobs.json.unreadable-TIME, never overwritten
+        silently), logged, and grovyd starts with none."""
+        try:
+            with open(self.path, "rb") as f:
+                data = json.loads(f.read())
+            if not isinstance(data, list):
+                raise ValueError("not a list")
+            return data
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as e:
+            aside = f"{self.path}.unreadable-{int(time.time())}"
+            try:
+                os.replace(self.path, aside)
+            except OSError:
+                aside = None
+            self.api.log(f"{self.noun}: {self.path} unreadable ({e}): its records are lost"
+                         + (f" (kept as {aside})" if aside else ""))
+            return []
+
     def _load(self):
-        data = core.read_json(self.path, [])
+        data = self._read_records()
         now = time.time()
-        later = []
-        for j in data if isinstance(data, list) else []:
+        for j in data:
             if not isinstance(j, dict) or not isinstance(j.get("id"), str) or j.get("state") not in STATES:
                 continue
             if j["state"] not in ENDED:   # it was queued or running when grovyd stopped: at most once
                 j["state"], j["ended"] = "interrupted", now
                 j["error"] = {"code": "failed", "message": "interrupted: grovyd restarted before it finished"}
-                later.append(j)
-            j.get("handles", {}).pop("state", None)   # its cell lived in memory only
+            (j.get("handles") or {}).pop("state", None)   # its cell lived in memory only
             if j.get("ended") and now - j["ended"] > self.keep:
-                self._forget_files(j["id"])
                 continue
             self.jobs[j["id"]] = j
-        for j in later:
-            self._clean_partial(j)
+        # Every journal left is a job that was running when grovyd stopped (one that ended removed its own), whether
+        # or not its record survived: its partial outputs go.
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            names = []
+        for n in names:
+            if n.endswith(".partial") and re.fullmatch(r"[0-9a-f]{1,32}", n[:-len(".partial")]):
+                self._clean_partial(n[:-len(".partial")], self.jobs.get(n[:-len(".partial")]))
         self._save()
 
-    def _clean_partial(self, j):
-        paths = []
+    def _journal_paths(self, jid):
+        """The partial outputs a job's journal names: one JSON string per line (any byte of a name survives: a
+        newline can't split one); a torn or stale line is skipped."""
         try:
-            with open(self._journal(j["id"])) as f:
-                paths = [p for p in (line.rstrip("\n") for line in f) if p.startswith("/")]
+            with open(self._journal(jid), "rb") as f:
+                lines = f.read().split(b"\n")
         except OSError:
-            pass
+            return []
+        out = []
+        for line in lines:
+            try:
+                p = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(p, str) and p.startswith("/"):
+                out.append(p)
+        return out
+
+    def _clean_partial(self, jid, j=None):
+        paths = self._journal_paths(jid)
         try:
-            if self.cleanup_fn is not None:
+            if self.cleanup_fn is not None and j is not None:
                 self.cleanup_fn(j, paths)
             else:
                 for p in paths:
+                    # only what this job could have made: a dot-name ending in its own suffix, a file or a link
+                    base = os.path.basename(p)
+                    if not (base.startswith(".") and base.endswith(self.suffix(jid))):
+                        continue
                     try:
-                        os.unlink(p)
+                        st = os.lstat(os.fsencode(p))
+                        if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                            os.unlink(os.fsencode(p))
                     except FileNotFoundError:
                         pass
                     except OSError as e:
-                        self.api.log(f"{self.noun} {j['id']}: couldn't remove partial {p}: {e}")
+                        self.api.log(f"{self.noun} {jid}: couldn't remove partial {p!r}: {e}")
         finally:
-            self._forget_files(j["id"])
+            self._forget_files(jid)
 
     def _forget_files(self, jid):
+        with self.lock:
+            inf = self.inflight.pop(jid, None)
+        if inf is not None:
+            try:
+                os.close(inf["fd"])
+            except OSError:
+                pass
         try:
             os.unlink(self._journal(jid))
         except OSError:
@@ -161,10 +232,11 @@ class Jobs:
             core.atomic_write_json(self.path, data)
 
     # ------------------------------------------------------------ who
-    def _visible(self, call, j):
+    def _visible(self, call, j, me=False):
         if call.caller.is_user:
             return True
-        me = self.api.principal(call.caller)
+        if me is False:
+            me = self.api.principal(call.caller)
         return me is not None and j.get("owner") == me
 
     def _find(self, call, jid):
@@ -181,7 +253,8 @@ class Jobs:
     def complete(self, prefix, call):
         with self.lock:
             js = list(self.jobs.values())
-        return sorted(j["id"] for j in js if j["id"].startswith(prefix or "") and self._visible(call, j))
+        me = None if call.caller.is_user else self.api.principal(call.caller)
+        return sorted(j["id"] for j in js if j["id"].startswith(prefix or "") and self._visible(call, j, me))
 
     # ------------------------------------------------------------ views
     def view(self, j):
@@ -224,25 +297,46 @@ class Jobs:
         with self.lock:
             self._expire(now)
             mine = [j for j in self.jobs.values() if j.get("owner") == owner]
+            held = self.reserved.get(owner, 0)   # (other new() calls of this owner, between this check and their record)
             if owner != "user":
-                if len(mine) >= OWNED_MAX:
+                if len(mine) + held >= OWNED_MAX:
                     raise CmdError("unavailable", f"you have {len(mine)} {self.noun}s kept: remove finished ones "
                                                   f"({self.noun}.remove)")
-                if sum(j["state"] not in ENDED for j in mine) >= ACTIVE_MAX:
+                if sum(j["state"] not in ENDED for j in mine) + held >= ACTIVE_MAX:
                     raise CmdError("unavailable", f"you have {ACTIVE_MAX} {self.noun}s queued or running already")
+            self.reserved[owner] = held + 1
             jid = secrets.token_hex(6)
-        cell = self.api.cell(None, caller=call)
-        stream = self.api.stream(name=f"{self.noun}-{jid}.log", type="application/x-ndjson", caller=call)
-        promise = self.api.promise(caller=call)
-        c = call.caller
-        who = ("you" if c.is_user else f"session {c.session}" if c.principal == "session"
-               else f"rule {c.rule}" if getattr(c, "rule", None) is not None else c.principal)
-        j = {"id": jid, "kind": self.noun, "owner": owner, "who": who, "state": "queued", "created": now,
-             "started": None, "ended": None, "args": dict(args), "progress": dict(progress or {}), "error": None,
-             "handles": {"state": cell.handle, "log": stream.handle, "result": promise.handle}}
-        with self.lock:
-            self.jobs[jid] = j
-            self.live[jid] = {"cell": cell, "stream": stream, "promise": promise, "log_ok": True}
+        made = []
+        try:
+            cell = self.api.cell(None, caller=call)
+            made.append(cell)
+            stream = self.api.stream(name=f"{self.noun}-{jid}.log", type="application/x-ndjson", caller=call)
+            made.append(stream)
+            promise = self.api.promise(caller=call)
+            made.append(promise)
+            c = call.caller
+            who = ("you" if c.is_user else f"session {c.session}" if c.principal == "session"
+                   else f"rule {c.rule}" if getattr(c, "rule", None) is not None else c.principal)
+            j = {"id": jid, "kind": self.noun, "owner": owner, "who": who, "state": "queued", "created": now,
+                 "started": None, "ended": None, "args": dict(args), "progress": dict(progress or {}), "error": None,
+                 "handles": {"state": cell.handle, "log": stream.handle, "result": promise.handle}}
+            with self.lock:
+                self.jobs[jid] = j
+                self.live[jid] = {"cell": cell, "stream": stream, "promise": promise, "log_ok": True, "logged": 0}
+        except BaseException:
+            for o in made:   # nothing half-made stays behind
+                try:
+                    o.remove()
+                except Exception:
+                    pass
+            raise
+        finally:
+            with self.lock:
+                n = self.reserved.get(owner, 1) - 1
+                if n:
+                    self.reserved[owner] = n
+                else:
+                    self.reserved.pop(owner, None)
         self._save()
         self._tell(j, final=True)
         self._pump()
@@ -258,7 +352,8 @@ class Jobs:
     def list(self, call):
         with self.lock:
             js = sorted(self.jobs.values(), key=lambda j: j.get("created") or 0)
-        return [self.view(j) for j in js if self._visible(call, j)]
+        me = None if call.caller.is_user else self.api.principal(call.caller)   # (once: it reads sessions.json)
+        return [self.view(j) for j in js if self._visible(call, j, me)]
 
     def cancel(self, call, jid):
         j = self._find(call, jid)
@@ -283,11 +378,12 @@ class Jobs:
             self.jobs.pop(jid, None)
             live = self.live.pop(jid, None) or {}
             self.published.pop(jid, None)
-        if live.get("cell") is not None:
-            try:
-                live["cell"].remove()
-            except Exception:
-                pass
+        for k in ("cell", "stream", "promise"):   # its handles go with it (made since grovyd started: else their TTL)
+            if live.get(k) is not None:
+                try:
+                    live[k].remove()
+                except Exception:
+                    pass
         self._forget_files(jid)
         self._save()
         self.api.invalidate(self.noun, f"{self.noun}:{jid}")
@@ -373,13 +469,38 @@ class Jobs:
             s, ok = live.get("stream"), live.get("log_ok")
         if s is None or not ok:
             return
+        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
         try:
-            s.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if live.get("logged", 0) + len(line) > LOG_MAX:
+                raise CmdError("unavailable", f"the log reached {LOG_MAX >> 20} MB: later records were dropped "
+                                              "(the counts are whole)")
+            s.write(line)
+            live["logged"] = live.get("logged", 0) + len(line)
         except Exception as e:   # full (or removed): the record says so, the job carries on
             with self.lock:
                 live["log_ok"] = False
                 j["progress"] = dict(j.get("progress") or {}, log_full=str(getattr(e, "message", e))[:200])
 
-    def _partial(self, j, path):
-        with open(self._journal(j["id"]), "a") as f:
-            f.write(path + "\n")
+    def _partial(self, j, path, adding):
+        """Journal the job's partial outputs now: one descriptor per job, rewritten in place (pwrite, then truncate:
+        never empty in between), one JSON string per line. Only names partial_name() gives are taken."""
+        jid = j["id"]
+        if adding and not (os.path.isabs(path) and os.path.basename(path).startswith(".")
+                           and os.path.basename(path).endswith(self.suffix(jid))):
+            raise ValueError(f"partial: {path!r} isn't named by ctx.partial_name()")
+        with self.lock:
+            inf = self.inflight.get(jid)
+            if inf is None:
+                if not adding:
+                    return
+                fd = os.open(self._journal(jid), os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+                inf = self.inflight[jid] = {"fd": fd, "paths": []}
+            if adding:
+                inf["paths"].append(path)
+            elif path in inf["paths"]:
+                inf["paths"].remove(path)
+            else:
+                return
+            data = b"".join(json.dumps(p).encode() + b"\n" for p in inf["paths"])
+            os.pwrite(inf["fd"], data, 0)
+            os.ftruncate(inf["fd"], len(data))

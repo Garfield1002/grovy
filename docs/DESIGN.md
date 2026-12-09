@@ -2062,20 +2062,38 @@ are the caller's (revoking the caller's grant for that command on those resource
   A frontend that disconnects (a CLI killed, a phone that closes the tab) leaves it running. At most `RUNNING` (2)
   of one kind run at once; the rest are `queued`. ctx: `args`, `id`, `progress(**fields)` (merged into the record;
   watchers hear at most every 0.25 s, and the end at once; jobs.json is rewritten on every state change and at most
-  every 2 s for progress), `log(record)`, `check()`/`cancelled()`, `partial(path)`, `Failed(message, data)`.
+  every 2 s for progress), `log(record)` (at most 8 MB of records per job: past it they are dropped and `log_full` says so; the counts stay
+  whole), `check()`/`cancelled()`, `partial_name(name)`/`partial(path)`/`settled(path)`, `Failed(message, data)`.
+* The promise is settled and the log ended **on the Resolver's and Writer's authority alone**
+  (`promise_settle`/`stream_finish` with `check=False`, from `PluginPromise`/`PluginStream`): a grant revoked while
+  the job ran (or its session gone) must not leave the promise pending and the log open for ever. Whoever reads them
+  is checked against their origin then, as always.
 * States `queued → running → done | failed | cancelled`, or `interrupted`. The record is final (saved, watchers told)
   before the promise settles: whoever waits on the promise reads a final record. `done` resolves the promise with
   the final view; the rest reject it (`failed`, with the reason). A `Failed`'s data is merged into the record.
 * **At most once.** A job queued or running when grovyd stopped is `interrupted` at the next start: never resumed, never
-  re-run. Paths it gave `ctx.partial()` (appended to `ID.partial`, before it creates them) that still exist are
-  removed. Its pending promise and open log are rejected/failed by the objects' own restart rules; its cell is gone,
-  so the record loses its `state` handle (`NOUN.get` still answers). The journal is flushed, not fsynced: a power
-  cut can lose a line (then that partial file stays, named `.NAME.grovy-ID.part`).
+  re-run. Its partial outputs are removed: the journal `ID.partial` holds the ones in flight (one descriptor per
+  job, rewritten in place with pwrite then truncate, one JSON string per line, so no byte of a name, a newline
+  included, can split one), each written right after the job created it (O_EXCL) and dropped once it is placed or
+  removed. At start, every journal left is cleaned (whether or not jobs.json still has its record), and only a path
+  whose name is `.NAME.grovy-ID.part` for that very job and is a file or a link is ever unlinked. Its pending promise
+  and open log are rejected/failed by the objects' own restart rules; its cell is gone, so the record loses its
+  `state` handle (`NOUN.get` still answers). The journal isn't fsynced, and a create is journalled just after it: a
+  crash or power cut in between can leave one `.NAME.grovy-ID.part` behind. A jobs.json that can't be read is
+  moved aside (`jobs.json.unreadable-TIME`, logged), never overwritten: its records are lost, its partials still
+  cleaned.
 * **Who.** Owned by `grovy.principal(caller)`. Only the owner and you see, cancel or remove one; for anyone else it
   doesn't exist (`not_found`, as rules). A rule acts as its creator: it can watch its creator's jobs. A caller with no
-  stable principal can't start one (`unavailable`). Per owner other than you: 200 records, 8 queued or running.
-  Finished records are kept 7 days (dropped at the next start or `new`); their handles live by their own TTLs
+  stable principal can't start one (`unavailable`). Per owner other than you: 200 records, 8 queued or running,
+  calls at once included (a slot is reserved under the lock before the handles are made; a `new` that fails
+  removes what it made). Finished records are kept 7 days (dropped at the next start or `new`). `NOUN.remove`
+  removes its cell, log and promise too when they were made since grovyd started; older ones live out their TTLs
   (a day after their last change), so an old record may name handles that are gone.
+* **Ownership of a forwarded caller is name-based.** A call another machine forwards arrives as
+  `peer:HUB/session:NAME` (the peer protocol names a hub's session by its name, attested by the hub): a job pc runs
+  for hub's session `a` is owned by that string, so a later hub session given the name `a` owns it too (sees,
+  cancels, removes it). The user (`user`) and rules (`peer:HUB/rule:ID@CREATOR`) are unaffected. Fixing it needs
+  the hub to send a stable id (a peer-protocol change, not made here; docs/shell-findings.md).
 
 **Transfers** (`plugins/transfer.py`, built-in): `transfer.new {from, to, on_conflict: fail|skip|replace}` (both
 `grovy:path`, so a grant on `transfer.new` is checked on each, canonical; it makes handles, so it needs a grant that
@@ -2090,13 +2108,17 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
   gives its bytes back), `total` and `files.total` (Known: `{"$unknown": {"reason": "counting"}}` until the source
   is counted, then exact), `files {done, failed, skipped}`, `conflicts`, and on failure `failures` and `conflicted`
   (the first 100 of each; every one is in the log). No rate or ETA is shown: nothing is made up.
-* First the source tree is counted (and, for `fail`, every conflict found: if any, it fails with nothing written).
+* First the source tree is counted, walked with the same descriptors as the copy (no link followed), and, for
+  `fail`, every conflict found: a file or link where a file goes, anything but a real folder where a folder goes
+  (nothing under such a folder is looked at). If any, it fails with nothing written.
   Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), fsynced, its mode and mtime set,
   and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
   appeared since the count is never clobbered (it stops a `fail` transfer, is skipped by `skip`); where hard links
   aren't supported, a check then a rename (a narrow race). Each destination folder is fsynced when done: `done` is
   said only after every rename and fsync. A source file whose size or mtime changed while it was read fails (never a
-  mix of two versions). Links are copied as links; other kinds (fifos, devices) fail. A new folder gets its mode last.
+  mix of two versions). A file is opened `O_NONBLOCK | O_NOFOLLOW` and must be the same regular file (device,
+  inode) its lstat saw, then read blocking: a fifo swapped in can't hang the job. Links are copied as links; other
+  kinds (fifos, devices) fail. A new folder gets its mode last.
 * **No escape through links.** Both roots are opened from `/` one component at a time with `O_NOFOLLOW`, and every
   file and folder below relative to its folder's descriptor, never following a link: a link in the destination tree
   (or one swapped in after grants saw the canonical path) fails that entry (`not a folder at the destination`, the
@@ -2104,7 +2126,9 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
 * Partial failure: each failed entry is a log record and counted; the transfer goes on, then ends `failed`
   ("N of M failed"). Cancel: checked between chunks (1 MB) and entries; the file being written is removed, what was
   placed stays (the log lists it). Log records: `{path, status: done|skipped|failed|conflict, bytes?, error?,
-  replaced?}`, one per line; a log that can't take more says so in the record's `log_full`.
+  replaced?}`, one per line; a log that can't take more says so in the record's `log_full`. A name that isn't
+  UTF-8 is copied as it is, and shown in the log and the record with its odd bytes as `\xNN` (a backslash, x, two hex
+  digits). A file written but not placed (a conflict at the last moment, a failed rename) gives its bytes back.
 * On another machine: `transfer.new --machine pc` runs on pc with both paths there; the handles come back as hub
   handles (watchable, `promise.get` and `stream.get` routed there). The Callables it returns (`cancel`, `watch`) name
   no machine: on the hub they must be called with `--machine pc` (docs/shell-findings.md).
@@ -3153,7 +3177,8 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   The hub's grants can name only the machine of a forwarded transfer (`transfer.new(pc)`), not its paths: pc's own
   grants see those. Grants are checked when a transfer starts, not again during it (its handles are, on every use).
   Ownership and the cross-principal default: anyone but the owner and you gets `not_found`, never an ask (plugins
-  can't declare a default ask; docs/shell-findings.md).
+  can't declare a default ask; docs/shell-findings.md). On a peer, a hub session's transfers are owned by its name
+  (see "Jobs and transfers").
 * Steps come from Claude Code's transcript file, whose format is undocumented. If it changes, steps silently
   stop appearing (unknown content is skipped, never guessed) and only the final answers show. They arrive per
   finished block (about 1s later), not as streamed text. A first block written before the daemon handled

@@ -228,3 +228,20 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
     `notification.new` (tested; the guide's example).
 14. **Copy and move have no verb.** `transfer.new` (noun `transfer`) avoided adding `copy` to `registry.VERBS`; a move
     across devices is a transfer then a `files.remove` (phase 3), composed by the caller.
+
+### After review (phase 4)
+
+15. **A forwarded session's identity is its name.** `peer:HUB/session:NAME` is all a peer learns of a hub session
+    (`peercmds.header_for`), so anything a peer keeps "owned" by it (transfers here; the same would hold for rules
+    or streams keyed by principal) passes to a later hub session given that name. Not changed (it's the peer
+    protocol): documented in DESIGN ("Jobs and transfers") and `Api.principal`'s doc. **Proposed:** the hub sends
+    the session's stable id too (`hub/session:NAME#CREATED`), and principals compare on it.
+16. **Settling re-checked the origin.** `promise_settle`/`stream_finish` re-check the creator's grant, which is right
+    for a command caller but wrong for a plugin finishing a job: a grant revoked mid-run left the result pending and
+    the log open for ever while the record said done. **Fixed:** `check=False` from the plugin objects (the Resolver
+    and Writer are the authority; reads still re-check the origin).
+17. **No byte-safe representation of a path in JSON.** Names that aren't UTF-8 reach a plugin as surrogate-escaped
+    str, which `json.dumps(ensure_ascii=False)` (the registry's encoding) can't write: one such name failed a whole
+    transfer. Transfers show them with `\xNN` escapes (documented); grovy has no common convention (files.list on
+    phase 1 has the same exposure). **Open:** one rule for every command returning paths.
+

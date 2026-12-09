@@ -116,46 +116,64 @@ class Copy:
 
     # ---- counting (and, for fail, every conflict before anything is written)
     def count_tree(self):
-        total = count = 0
+        """Count the source as the copy will walk it (folder descriptors, no link followed), and note what is in
+        the way at the destination: a file or link where a file goes, anything but a real folder where a folder
+        goes (nothing under that is looked at: a link there would lead elsewhere)."""
         st = os.lstat(self.src)
+        here = lstat_at_path(self.dst)
         if not stat.S_ISDIR(st.st_mode):
-            d = lstat_at_path(self.dst)
-            if d is not None:
+            if here is not None:
                 self.conflicted.append(self.dst)
             self.total, self.count = st.st_size if stat.S_ISREG(st.st_mode) else 0, 1
             return
-        stack = [""]
-        while stack:
-            self.ctx.check()
-            rel = stack.pop()
-            n_here = 0
+        self.total = self.count = 0
+        dst_dir = here is not None and stat.S_ISDIR(here.st_mode)
+        fd = open_dir(self.src)
+        try:
+            self.count_dir(fd, "", dst_dir)
+        finally:
+            os.close(fd)
+
+    def count_dir(self, sfd, rel, dst_dir):
+        """Files under source folder rel (sfd); dst_dir: rel's destination is a real folder (else it doesn't
+        exist yet, and nothing under it can be in the way)."""
+        self.ctx.check()
+        n = 0
+        try:
+            with os.scandir(sfd) as it:
+                names = [e.name for e in it]
+        except OSError:
+            return 1   # (copying it will fail, saying why)
+        for name in names:
+            r = os.path.join(rel, name) if rel else name
             try:
-                with os.scandir(os.path.join(self.src, rel) if rel else self.src) as it:
-                    entries = list(it)
+                s = os.stat(name, dir_fd=sfd, follow_symlinks=False)
             except OSError:
-                continue   # (copying it will fail, saying why)
-            for e in entries:
-                r = os.path.join(rel, e.name) if rel else e.name
+                n += 1
+                continue
+            there = lstat_at_path(os.path.join(self.dst, r)) if dst_dir else None
+            if stat.S_ISDIR(s.st_mode):
+                sub_dir = there is not None and stat.S_ISDIR(there.st_mode)
+                if there is not None and not sub_dir:
+                    self.conflicted.append(shown(os.path.join(self.dst, r)))
                 try:
-                    s = e.stat(follow_symlinks=False)
+                    cfd = os.open(name, DIR_FLAGS, dir_fd=sfd)
                 except OSError:
-                    count += 1
+                    n += 1
                     continue
-                if stat.S_ISDIR(s.st_mode):
-                    stack.append(r)
-                    continue
-                count += 1
-                n_here += 1
-                if stat.S_ISREG(s.st_mode):
-                    total += s.st_size
-                if lstat_at_path(os.path.join(self.dst, r)) is not None:
-                    self.conflicted.append(os.path.join(self.dst, r))
-            # every ancestor folder holds these too
-            parts = rel.split("/") if rel else []
-            for i in range(len(parts) + 1):
-                k = "/".join(parts[:i])
-                self.subtree[k] = self.subtree.get(k, 0) + n_here
-        self.total, self.count = total, count
+                try:
+                    n += self.count_dir(cfd, r, sub_dir)
+                finally:
+                    os.close(cfd)
+                continue
+            n += 1
+            self.count += 1
+            if stat.S_ISREG(s.st_mode):
+                self.total += s.st_size
+            if there is not None:
+                self.conflicted.append(shown(os.path.join(self.dst, r)))
+        self.subtree[rel] = n
+        return n
 
     # ---- copying
     def run(self):
@@ -200,8 +218,8 @@ class Copy:
     def entry_failed(self, rel, why, n=1):
         self.failed += n
         if len(self.failures) < FAILED_SHOWN:
-            self.failures.append({"path": rel, "error": why})
-        self.ctx.log({"path": rel, "status": "failed", "error": why, "entries": n})
+            self.failures.append({"path": shown(rel), "error": why})
+        self.ctx.log({"path": shown(rel), "status": "failed", "error": why, "entries": n})
         self.show()
 
     def conflict(self, rel):
@@ -209,12 +227,12 @@ class Copy:
         self.conflicts += 1
         if self.mode == "skip":
             self.skipped += 1
-            self.ctx.log({"path": rel, "status": "skipped", "error": "already at the destination"})
+            self.ctx.log({"path": shown(rel), "status": "skipped", "error": "already at the destination"})
             self.show()
             return
-        self.conflicted.append(os.path.join(self.dst, rel) if rel else self.dst)
-        self.ctx.log({"path": rel, "status": "conflict"})
-        raise self.fail(f"{rel or self.dst} appeared at the destination while copying (on_conflict fail)")
+        self.conflicted.append(shown(os.path.join(self.dst, rel) if rel else self.dst))
+        self.ctx.log({"path": shown(rel), "status": "conflict"})
+        raise self.fail(f"{shown(rel) if rel else self.dst} appeared at the destination while copying (on_conflict fail)")
 
     def copy_dir(self, sfd, dparent, dname, rel, st):
         self.ctx.check()
@@ -282,35 +300,54 @@ class Copy:
             if stat.S_ISDIR(here.st_mode):
                 self.conflicts += 1
                 return self.entry_failed(rel, "a folder is in the way (replace replaces files, not folders)")
-        tmp = f".{dname[:120]}.grovy-{self.ctx.id}.part"
-        self.ctx.partial(os.path.join(dpath, tmp))
+        tmp = self.ctx.partial_name(dname)
+        made = []   # tmp once this transfer created it (O_EXCL / symlink: never someone else's file of that name)
+
+        def created():
+            made.append(tmp)
+            self.ctx.partial(os.path.join(dpath, tmp))
+
+        def drop():
+            if made:
+                self._unlink(dfd, tmp)
+                self.ctx.settled(os.path.join(dpath, tmp))
+        n = 0
         try:
             if t == "link":
                 os.symlink(os.readlink(sname, dir_fd=sfd), tmp, dir_fd=dfd)
+                created()
             else:
-                self.copy_bytes(sfd, sname, dfd, tmp, rel, s)
+                n = self.copy_bytes(sfd, sname, dfd, tmp, s, created)
         except _Changed as e:
-            self._unlink(dfd, tmp)
+            drop()
             return self.entry_failed(rel, str(e))
         except OSError as e:
-            self._unlink(dfd, tmp)
+            drop()
             return self.entry_failed(rel, e.strerror or str(e))
         except BaseException:   # cancelled (or the job failing): the partial file goes
-            self._unlink(dfd, tmp)
+            drop()
             raise
         try:
             placed = self.place(dfd, tmp, dname)
         except OSError as e:
-            self._unlink(dfd, tmp)
+            drop()
+            self.unplaced(n)
             return self.entry_failed(rel, e.strerror or str(e))
         if not placed:
-            self._unlink(dfd, tmp)
+            drop()
+            self.unplaced(n)
             return self.conflict(rel)
+        self.ctx.settled(os.path.join(dpath, tmp))
         if here is not None:
             self.conflicts += 1
         self.done += 1
-        self.ctx.log({"path": rel, "status": "done", "bytes": s.st_size if t == "file" else 0,
+        self.ctx.log({"path": shown(rel), "status": "done", "bytes": n,
                       **({"replaced": True} if here is not None else {})})
+        self.show()
+
+    def unplaced(self, n):
+        """A file's bytes were written but it wasn't placed: they aren't counted."""
+        self.bytes -= n
         self.show()
 
     def place(self, dfd, tmp, name):
@@ -340,16 +377,21 @@ class Copy:
         except OSError:
             pass
 
-    def copy_bytes(self, sfd, sname, dfd, tmp, rel, s0):
-        fi = os.open(sname, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=sfd)
+    def copy_bytes(self, sfd, sname, dfd, tmp, s0, created):
+        """Copy a regular file's bytes into tmp (created here, O_EXCL); returns how many. Opened without blocking
+        (a fifo swapped in after the lstat would otherwise wait for a writer for ever) and checked to be the very
+        file the lstat saw (device and inode), then read normally."""
+        fi = os.open(sname, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0), dir_fd=sfd)
         try:
             s = os.fstat(fi)
-            if not stat.S_ISREG(s.st_mode):
-                raise _Changed("not a regular file any more")
+            if not stat.S_ISREG(s.st_mode) or (s.st_dev, s.st_ino) != (s0.st_dev, s0.st_ino):
+                raise _Changed("it changed before it was copied (not the same regular file)")
+            os.set_blocking(fi, True)
             fo = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
                          0o600, dir_fd=dfd)
             n = 0
             try:
+                created()
                 while True:
                     self.ctx.check()
                     b = os.read(fi, CHUNK)
@@ -376,12 +418,18 @@ class Copy:
                 raise
             finally:
                 os.close(fo)
+            return n
         finally:
             os.close(fi)
 
 
 class _Changed(Exception):
     pass
+
+
+def shown(p):
+    """A path for JSON (the log, the record): a name that isn't UTF-8 shows its odd bytes as \\xNN."""
+    return p.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
 def lstat_at_path(p):
