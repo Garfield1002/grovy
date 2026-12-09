@@ -1829,7 +1829,8 @@ questions, steering, subagents, background tasks, the steps view and Rewind work
 
 | difference | |
 |---|---|
-| No terminal: `grovy attach`, `grovy logs`, the screen and `POST .../terminal` say so (409); the page never points an SDK session at a terminal. No live token streaming | inherent |
+| No terminal: `grovy attach`, `grovy logs`, the screen and `POST .../terminal` say so (409); the page never points an SDK session at a terminal | inherent |
+| No live token streaming: the reply appears whole, when the message is complete. Claude can send partial chunks (`--include-partial-messages`, `stream_event` frames); the runner doesn't ask for them and the page has no unfinished-message view | grovy |
 | Fast mode can't be verified headless: the state is shown, the toggle is disabled, `POST fast` is 409 (see "Fast mode" above) | inherent |
 | `/model X` and the model picker apply from the next message | inherent |
 | The effort is unknown until set or the first hook payload (the TUI's status line reports it from the start) | inherent |
