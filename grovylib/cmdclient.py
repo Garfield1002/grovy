@@ -72,13 +72,70 @@ def request(msg, timeout=30.0, on_ask=None):
     return reply
 
 
-def call(name, args=None, /, *, timeout=30.0, machine=None, on_ask=None, **kwargs):
+def promise_of(result):
+    """The promise a command's result hands out: its `result` field ({"$promise": ID}, as transfer.new gives), or the
+    result itself when it is one. None if there is none."""
+    for h in ((result.get("result") if isinstance(result, dict) else None), result):
+        if isinstance(h, dict) and len(h) == 1 and isinstance(h.get("$promise"), str):
+            return h["$promise"]
+    return None
+
+
+def settle(promise, *, timeout=None):
+    """Wait for promise `promise` (its id, or a {"$promise": id} handle) to settle: its value once resolved; raises
+    CommandError with its error's code and message once rejected, and `unavailable` if `timeout` seconds (None: no
+    limit) pass first (it is still pending: the work goes on). Each wait is one promise.get of at most 25 s."""
+    import time
+    pid = promise.get("$promise") if isinstance(promise, dict) else promise
+    if not isinstance(pid, str):
+        raise TypeError("a promise: its id, or a {\"$promise\": id} handle")
+    end = None if timeout is None else time.monotonic() + check_timeout(timeout)
+    while True:
+        left = 25.0 if end is None else min(25.0, end - time.monotonic())
+        got = call("promise.get", {"promise": pid, "wait": max(0.0, left)}, timeout=max(0.0, left) + 30)
+        st = got.get("state") if isinstance(got, dict) else None
+        if st == "resolved":
+            return got.get("value")
+        if st == "rejected":
+            e = got.get("error") if isinstance(got.get("error"), dict) else {}
+            raise CommandError(e.get("code") or "failed", e.get("message") or "rejected", e.get("data"))
+        if st != "pending":
+            raise CommandError("failed", f"promise {pid}: an answer that isn't a promise's ({st!r})")
+        if end is not None and time.monotonic() >= end:
+            raise CommandError("unavailable", f"promise {pid} still pending after {timeout:g}s: the work goes on "
+                                              f"(grovy promise get {pid} --wait 60)", {"promise": pid})
+
+
+def wait_flag(desc, words):
+    """The CLI's `--wait` / `--wait=SECONDS` (wait for the promise the result hands out): (the other words, the wait:
+    None, True, or seconds). A command with an argument of its own named `wait` keeps it (promise.get, stream.get)."""
+    props = ((desc or {}).get("args") or {}).get("properties") or {}
+    if "wait" in props:
+        return list(words), None
+    rest, wait = [], None
+    for w in words:
+        if w == "--wait":
+            wait = True
+        elif w.startswith("--wait="):
+            try:
+                wait = check_timeout(float(w[len("--wait="):]))
+            except ValueError:
+                raise CommandError("invalid", f"--wait=SECONDS: a number, not {w[len('--wait='):]!r}")
+        else:
+            rest.append(w)
+    return rest, wait
+
+
+def call(name, args=None, /, *, timeout=30.0, machine=None, on_ask=None, wait=None, **kwargs):
     """Run one of grovy's commands and return its result: `grovy.call("session.list")`,
     `grovy.call("session.rename", session="t1", name="t2")` (the command's own `name`, not this one's: the first two
     parameters are positional only), or the arguments as a dict: `grovy.call("x.set", {"timeout": 5})` for an argument
     named like an option here. Raises CommandError. `timeout` (seconds) is yours to pick: how long to wait.
     `machine`: run it on another machine (a peer, `pc`); a session or page named `pc:...` goes there by itself.
-    `on_ask(info)`: called if a grant holds the call for your OK on the phone (it keeps waiting, up to `timeout`)."""
+    `on_ask(info)`: called if a grant holds the call for your OK on the phone (it keeps waiting, up to `timeout`).
+    `wait`: the result hands out a promise (`result: {"$promise": ...}`, a job's): wait for it and return its value,
+    or raise its rejection (True: as long as it takes; a number: at most that many seconds, then `unavailable`). A
+    result with no promise is `invalid` (it ran: data.result is what it answered)."""
     if args is not None and not isinstance(args, dict):
         raise TypeError("args: a dict of named arguments")
     args = dict(args or {}, **kwargs)
@@ -89,7 +146,13 @@ def call(name, args=None, /, *, timeout=30.0, machine=None, on_ask=None, **kwarg
         raise CommandError(err.get("code") or "failed", err.get("message") or "", err.get("data"))
     if "result" not in reply:
         raise CommandError("failed", "grovyd's answer had no result")
-    return reply["result"]
+    if wait is None or wait is False:
+        return reply["result"]
+    pid = promise_of(reply["result"])
+    if pid is None:
+        raise CommandError("invalid", f"{name} ran, but its result has no promise to wait for (data.result is what it "
+                                      "answered)", {"result": reply["result"]})
+    return settle(pid, timeout=None if wait is True else wait)
 
 
 def complete(type_name, prefix="", timeout=2.0, machine=None):

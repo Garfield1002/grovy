@@ -543,6 +543,33 @@ class TestOverTheSocket(unittest.TestCase):
         self.assertGreater(g.chunks, 4)
 
 
+    def test_a_client_waits_for_the_job(self):
+        """UX review: scripts couldn't wait on a job (transfer new exited 0 at once). cmdclient.call(wait=...) (the
+        CLI's --wait) follows the promise the result hands out: its value, or its rejection's code."""
+        from grovylib import cmdclient
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
+            env = {k: v for k, v in os.environ.items() if k not in ("GROVY_SESSION", "CCS_SESSION")}
+            with mock.patch.dict(os.environ, env, clear=True):
+                rec = cmdclient.call("transfer.new", {"from": self.d + "/big", "to": self.d + "/w1"}, wait=True)
+                self.assertEqual((rec["state"], rec["bytes"]), ("done", 2 << 20))
+                with self.assertRaises(cmdclient.CommandError) as c:   # again: in the way
+                    cmdclient.call("transfer.new", {"from": self.d + "/big", "to": self.d + "/w1"}, wait=30)
+                self.assertEqual((c.exception.code, c.exception.exit_code), ("conflict", 5))
+                with self.assertRaises(cmdclient.CommandError) as c:   # nothing to wait for
+                    cmdclient.call("transfer.list", wait=True)
+                self.assertEqual(c.exception.code, "invalid")
+                g = Gate()
+                self.addCleanup(g.go.set)
+                with mock.patch.object(self.mod, "pace", g), mock.patch.object(self.mod, "CHUNK", 256 * 1024):
+                    with self.assertRaises(cmdclient.CommandError) as c:
+                        cmdclient.call("transfer.new", {"from": self.d + "/big", "to": self.d + "/w2"}, wait=1)
+                    self.assertEqual(c.exception.code, "unavailable")   # still going: never a guess
+                    g.go.set()
+                words, w = cmdclient.wait_flag({"args": {"properties": {"from": {}}}}, ["a", "--wait=5", "b"])
+                self.assertEqual((words, w), (["a", "b"], 5.0))
+                self.assertEqual(cmdclient.wait_flag({"args": {"properties": {"wait": {}}}}, ["--wait"])[1], None)
+
+
 @slow
 class TestTransferOnAPeer(unittest.TestCase):
     """`--machine pc`: the copy runs on pc, both paths there; its handles come back proxied by the hub."""

@@ -2122,6 +2122,15 @@ are the caller's (revoking the caller's grant for that command on those resource
   cancels, removes it). The user (`user`) and rules (`peer:HUB/rule:ID@CREATOR`) are unaffected. Fixing it needs
   the hub to send a stable id (a peer-protocol change, not made here; docs/shell-findings.md).
 
+**Waiting for a job from a script or the CLI.** `cmdclient.call(name, args, wait=True | SECONDS)` (`grovy.call`;
+the CLI's `--wait` / `--wait=SECONDS` after any command, through `cmdclient.wait_flag`) runs the command, takes the
+promise its result hands out (`result: {"$promise": ID}`, `cmdclient.promise_of`), and follows it with `promise.get
+--wait 25` until it settles (`cmdclient.settle`): the value it resolved with is the answer (a transfer's final
+record), a rejection is raised with its own code (so the exit status is the settlement's: `conflict` 5, `failed` 1,
+...), and a wait that runs out is `unavailable` (still pending: the job goes on, never a guess). A result with no
+promise is `invalid` (the command ran: `data.result` is its answer). A command with an argument of its own named
+`wait` (promise.get, stream.get) keeps it. Nothing new on the daemon: only public commands.
+
 **Transfers** (`plugins/transfer.py`, built-in): `transfer.new {from, to, on_conflict: fail|skip|replace}` (both
 `grovy:path`, so a grant on `transfer.new` is checked on each, canonical; it makes handles, so it needs a grant that
 allows, never one that asks; a folder is also decided as `grovy:tree` on `from` (all it reads) and `to` (all it may

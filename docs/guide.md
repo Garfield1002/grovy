@@ -217,6 +217,7 @@ answers at once; the copy goes on even if you close the terminal or the phone:
 ```sh
 grovy transfer new ~/data ~/backup/data              # --on_conflict skip / replace (default: fail, writing nothing)
 grovy transfer list                                  # yours: state, bytes copied
+grovy transfer new ~/a ~/b --wait                    # wait for it: exit status 0, or its error's
 grovy watch transfer get ID                          # follow it: total stays "unknown" until the files are counted
 grovy promise get RESULT --wait 600                  # wait for the end (RESULT: the "result" it gave)
 grovy transfer cancel ID                             # what's copied stays; the file being written is removed
