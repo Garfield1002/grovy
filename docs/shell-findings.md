@@ -129,7 +129,7 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | UA.9 | bash completion knew no options, enum values or ids | fixed (asks grovyd, bounded) | `completion.command_candidates` |
 
 | UXB.1 | durability was one fsync per file, in turn (20k files 25 s) | fixed: batched, concurrent fsyncs before placing | `transfer` |
-| UXB.2 | a name that isn't UTF-8 failed a whole listing; such an entry can't be named back in any command | fixed (shown escaped + `raw_path`); naming it: open | `files`, every `grovy:path` |
+| UXB.2 | a name that isn't UTF-8 failed a whole listing; such an entry can't be named back in any command, and its shown `path` can be another file's real name | fixed (shown escaped + `raw_path`; files.find's cursor is the real path, `b64:` when not UTF-8); naming it: open (a `grovy:path` raw form would touch every path-taking command) | `files`, every `grovy:path` |
 | UXB.3 | result schemas are checked item by item: half of a 10,000-entry page's cost | open | `plugins._answer`, `schema.validate` |
 | UXB.4 | a job's failure had one code (`failed`) | fixed: `JobFailed(code=)` | `jobs.py` |
 | UXB.5 | scripts couldn't wait for a job | fixed: `call(wait=)`, `--wait` (client only) | `cmdclient`, `cmdcli` |
