@@ -2249,7 +2249,7 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
   live watches per caller other than the user (a session's per session; a session-less socket caller, all "local",
   per connection, with 128 for all of them together; the phone's are capped per client address); past them,
   `unavailable`. A result whose keys can't be sorted together (`1` and `"a"`) is refused by the registry as not JSON
-  (`failed`); the change hash never raises, and a recomputation that fails in any way still gives back its slot. A watcher hears only when the value's hash changed, the first message at once, changes it didn't read
+  (`failed`); the change hash never raises, and a recomputation that fails in any way still gives back its slot. A recompute resolves the arguments again; if they now name other resources than when the watch was made (a folder of a canonical path swapped for a symlink), the value is `conflict` instead of the result, since every watcher was authorized on the first resources only (a caller-independent recompute runs as `grovy`, whom grants don't restrict); it reads normally again once they name the same. A watcher hears only when the value's hash changed, the first message at once, changes it didn't read
   coalesced into one, at most one per its chosen `min` interval. Every message re-checks the watcher's authorization;
   `objects.grants_changed()` (for phase 2) wakes every watcher to do so: one no longer allowed gets a last message
   whose reading is `denied`, then the end. A read command without `depends` only recomputes on `invalidate("*")`
