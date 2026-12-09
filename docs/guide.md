@@ -185,6 +185,7 @@ and you can work on it with twig:
 twig› files list ~ --where '_.size > 1000000'      # big files in your home folder
 twig› $1.map(_.name)                                # just their names
 twig› files list ~/dev | _.filter(_.type == "dir") | len
+twig› files find ~/dev --where '_.name.ends_with(".py")'   # everything below, a page at a time (next: --after)
 twig› let big = $1                                  # a name for a value
 twig› files get ~/notes.md                          # details, and its content as a stream
 twig› follow $5                                     # print it (or a log as it grows)
@@ -221,6 +222,7 @@ answers at once; the copy goes on even if you close the terminal or the phone:
 ```sh
 grovy transfer new ~/data ~/backup/data              # --on_conflict skip / replace (default: fail, writing nothing)
 grovy transfer list                                  # yours: state, bytes copied
+grovy transfer new ~/a ~/b --wait                    # wait for it: exit status 0, or its error's
 grovy watch transfer get ID                          # follow it: total stays "unknown" until the files are counted
 grovy promise get RESULT --wait 600                  # wait for the end (RESULT: the "result" it gave)
 grovy transfer cancel ID                             # what's copied stays; the file being written is removed

@@ -15,7 +15,7 @@ import os
 import sys
 
 from grovylib.scriptlib import Live, Log, Progress, active, log, note, progress, show, track  # noqa: F401
-from grovylib.cmdclient import CommandError, Writer, call, read, stream_new, stream_open, watch  # noqa: F401
+from grovylib.cmdclient import CommandError, Writer, call, read, settle, stream_new, stream_open, watch  # noqa: F401
 
 __all__ = ["active", "track", "progress", "log", "note", "show", "Live", "Progress", "Log", "call", "CommandError",
            "watch", "read", "stream_new", "stream_open", "Writer", "main"]

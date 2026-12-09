@@ -120,6 +120,130 @@ class TestFilesList(FilesCase):
             self.assertTrue(PluginWait(lambda: other not in self.mod._tracked))
 
 
+class TestOddNames(FilesCase):
+    def test_a_name_that_isnt_utf8_is_shown_escaped_and_given_exactly(self):
+        """Review: one file whose name isn't UTF-8 made files.list fail for the whole folder ("returned something
+        that isn't JSON"): the phone's browser, the REPL and copies between machines with it. Now it is shown with
+        its odd bytes as \\xNN (as transfer's log does), its exact bytes in raw_path (base64)."""
+        odd = os.path.join(os.fsencode(self.d), b"caf\xe9.txt")
+        with open(odd, "w") as f:
+            f.write("x")
+        os.symlink(b"t\xff", os.path.join(os.fsencode(self.d), b"oddlink"))
+        got = {e["name"]: e for e in self.call("files.list", {"path": self.d})}
+        e = got["caf\\xe9.txt"]
+        self.assertEqual(e["path"], self.d + "/caf\\xe9.txt")
+        self.assertEqual(base64.b64decode(e["raw_path"]), odd)
+        self.assertNotIn("raw_path", got["a.txt"])   # (only when needed)
+        self.assertEqual((got["oddlink"]["target"], base64.b64decode(got["oddlink"]["raw_target"])),
+                         ("t\\xff", b"t\xff"))
+        json.dumps(got, ensure_ascii=False).encode()   # (what the socket and HTTP send)
+        os.mkdir(os.path.join(os.fsencode(self.d), b"d\xfe"))
+        with open(os.path.join(os.fsencode(self.d), b"d\xfe", b"in"), "w"):
+            pass
+        found = self.call("files.find", {"path": self.d})
+        json.dumps(found, ensure_ascii=False).encode()
+        self.assertIn(self.d + "/d\\xfe/in", [e["path"] for e in found["items"]])
+        page = self.call("files.find", {"path": self.d, "limit": 1, "after": self.d + "/d\\xfe"})["items"]
+        self.assertEqual(page[0]["path"], self.d + "/d\\xfe/in")   # (a cursor through such a folder)
+
+
+class TestFind(FilesCase):
+    """files.find: a tree, depth first in name order, a page at a time; and files.list's pages (UX review: no
+    recursive listing, and a folder over 10,000 entries refused even piped to head)."""
+
+    def setUp(self):
+        super().setUp()
+        for d in ("sub/x", "sub/y/z", "zz"):
+            os.makedirs(os.path.join(self.d, d), exist_ok=True)
+        for f in ("sub/x/1.py", "sub/x/2.txt", "sub/y/z/3.py", "zz/4.py"):
+            with open(os.path.join(self.d, f), "w") as fh:
+                fh.write("x")
+        os.symlink(self.d + "/sub", os.path.join(self.d, "zz", "loop"))   # a link to a folder: never followed
+
+    def rels(self, items):
+        return [os.path.relpath(e["path"], self.d) for e in items]
+
+    def all_pages(self, args, caller=L):
+        out, after, n = [], None, 0
+        while True:
+            got = self.call("files.find", dict(args, **({"after": after} if after else {})), caller)
+            out += got["items"]
+            n += 1
+            if got["next"] is None:
+                return out, n, got
+            after = got["next"]
+
+    def test_depth_first_in_name_order_never_following_a_link(self):
+        got = self.call("files.find", {"path": self.d})
+        self.assertIsNone(got["next"])
+        self.assertEqual(self.rels(got["items"]), [
+            "a.txt", "big.bin", "ln", "sub", "sub/x", "sub/x/1.py", "sub/x/2.txt", "sub/y", "sub/y/z",
+            "sub/y/z/3.py", "zz", "zz/4.py", "zz/loop"])
+        self.assertEqual(got["items"][-1]["type"], "link")
+
+    def test_pages_cover_it_all_once_whatever_the_page_size(self):
+        whole = self.rels(self.call("files.find", {"path": self.d})["items"])
+        for limit in (1, 2, 3, 5):
+            items, n, _ = self.all_pages({"path": self.d, "limit": limit})
+            self.assertEqual(self.rels(items), whole, limit)
+        items, _, _ = self.all_pages({"path": self.d, "limit": 1, "where": "_.name.ends_with(\".py\")"})
+        self.assertEqual(self.rels(items), ["sub/x/1.py", "sub/y/z/3.py", "zz/4.py"])
+
+    def test_max_depth_sort_by_and_bad_arguments(self):
+        got = self.call("files.find", {"path": self.d, "max_depth": 1})["items"]
+        self.assertEqual(self.rels(got), ["a.txt", "big.bin", "ln", "sub", "zz"])
+        got = self.call("files.find", {"path": self.d, "where": "_.type == \"file\"", "sort_by": "-_.size"})["items"]
+        self.assertEqual(self.rels(got)[0], "big.bin")
+        e = self.err("files.find", {"path": self.d, "limit": 2, "sort_by": "_.size"})
+        self.assertEqual(e.code, "invalid")   # more than a page: sorting it would be a guess
+        self.assertEqual(self.err("files.find", {"path": self.d, "after": "/elsewhere/x"}).code, "invalid")
+        self.assertEqual(self.err("files.find", {"path": self.d + "/a.txt"}).code, "invalid")
+
+    def test_a_page_ends_on_its_scan_budget(self):
+        with mock.patch.object(self.mod, "FIND_SCAN", 2):
+            items, n, _ = self.all_pages({"path": self.d, "where": "_.name == \"4.py\""})
+        self.assertEqual(self.rels(items), ["zz/4.py"])
+        self.assertGreater(n, 3)
+
+    def test_what_the_grants_refuse_inside_is_skipped_and_said(self):
+        write_grants({"deny": [f"files.find({self.d}/sub/y/**)", f"files.find({self.d}/sub/y)"]})
+        got = self.call("files.find", {"path": self.d}, L)
+        rels = self.rels(got["items"])
+        self.assertIn("sub/x/1.py", rels)
+        self.assertFalse([r for r in rels if r.startswith("sub/y")])
+        self.assertEqual([x["path"] for x in got["skipped"]], [self.d + "/sub/y"])
+        self.assertIn("refuse", got["skipped"][0]["why"])
+        self.assertIn("sub/y/z/3.py", self.rels(self.call("files.find", {"path": self.d}, U)["items"]))   # never you
+        write_grants({"deny": [f"files.find({self.d}/zz/4.py)"]})
+        rels = self.rels(self.call("files.find", {"path": self.d}, L)["items"])
+        self.assertNotIn("zz/4.py", rels)
+        self.assertIn("zz/loop", rels)
+
+    def test_grovys_own_folders_are_skipped_for_anyone_but_you(self):
+        own = os.path.realpath(core.state_dir())
+        os.makedirs(own, exist_ok=True)
+        top = os.path.dirname(own)
+        got = self.call("files.find", {"path": top, "max_depth": 2}, L)
+        self.assertFalse([e for e in got["items"] if e["path"].startswith(own + "/")])
+        self.assertTrue(any(x["path"] == own for x in got["skipped"]), got["skipped"])
+
+    def test_files_list_pages_by_name(self):
+        names = [e["name"] for e in self.call("files.list", {"path": self.d})]
+        got, after = [], None
+        while True:
+            page = self.call("files.list", {"path": self.d, "limit": 2, **({"after": after} if after else {})})
+            if not page:
+                break
+            got += [e["name"] for e in page]
+            after = page[-1]["name"]
+        self.assertEqual(got, names)
+        self.assertEqual(self.err("files.list", {"path": self.d, "after": "a", "sort_by": "_.size"}).code, "invalid")
+        with mock.patch.object(self.mod, "ENTRIES_MAX", 3):
+            e = self.err("files.list", {"path": self.d})
+            self.assertEqual(e.data["next"], {"limit": 3, "after": names[2]})
+            self.assertIn("--after", e.message)
+
+
 def PluginWait(cond, t=5):
     end = time.monotonic() + t
     while time.monotonic() < end:

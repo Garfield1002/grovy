@@ -26,9 +26,9 @@ from . import grants, schema
 
 NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31}){1,3}")
 # The approved verbs (docs/commands.md, "Naming"): a core command with another verb fails a test; a plugin's loads
-# with a warning. `open` is for page-only commands.
+# with a warning. `open` is for page-only commands. `find`: everything below something, a page at a time (files.find).
 VERBS = ("list", "get", "new", "remove", "set", "rename", "start", "stop", "restart", "resume", "send", "answer",
-         "cancel", "finish", "open")
+         "cancel", "finish", "open", "find")
 # Error codes, what HTTP status each is sent with, and the CLI's exit code for it.
 ERRORS = {"invalid": (400, 2), "not_found": (404, 3), "denied": (403, 4), "conflict": (409, 5),
           "unavailable": (503, 6), "failed": (500, 1),

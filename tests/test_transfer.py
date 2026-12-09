@@ -216,6 +216,8 @@ class TestConflicts(TransferCase):
         with open(os.path.join(self.dst, "a.txt")) as f:
             self.assertEqual(f.read(), "mine")
         self.assertEqual({x["status"] for x in self.log(t)}, {"conflict"})
+        # UX review: it said `failed`; something in the way is a conflict, as files.new / files.rename say it
+        self.assertEqual((p["error"]["code"], g["error"]["code"]), ("conflict", "conflict"))
 
     def test_skip_leaves_them_and_copies_the_rest(self):
         t = self.start(on_conflict="skip")
@@ -397,6 +399,10 @@ class TestRestart(TransferCase):
         self.assertIn("interrupted", rec["error"]["message"])
         self.assertFalse(any(os.path.exists(x) for x in parts))
         self.assertTrue(os.path.exists(os.path.join(self.dst, "a.txt")))   # placed before: kept, never re-run
+        # UX review: after 434 MB it said `bytes: 0` (the file being written gave its bytes back as grovyd went):
+        # what reached the disk isn't known from the record, so it isn't a number
+        self.assertIn("$unknown", rec["bytes"])
+        self.assertIn("removed", rec["bytes"]["$unknown"]["reason"])
         p = self.call("promise.get", {"promise": t["result"]["$promise"]})
         self.assertEqual((p["state"], p["error"]["message"]), ("rejected", objects_interrupted()))
         self.assertEqual(self.call("stream.get", {"stream": t["log"]["$stream"]})["state"], "failed")
@@ -537,6 +543,33 @@ class TestOverTheSocket(unittest.TestCase):
         self.assertGreater(g.chunks, 4)
 
 
+    def test_a_client_waits_for_the_job(self):
+        """UX review: scripts couldn't wait on a job (transfer new exited 0 at once). cmdclient.call(wait=...) (the
+        CLI's --wait) follows the promise the result hands out: its value, or its rejection's code."""
+        from grovylib import cmdclient
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir}):
+            env = {k: v for k, v in os.environ.items() if k not in ("GROVY_SESSION", "CCS_SESSION")}
+            with mock.patch.dict(os.environ, env, clear=True):
+                rec = cmdclient.call("transfer.new", {"from": self.d + "/big", "to": self.d + "/w1"}, wait=True)
+                self.assertEqual((rec["state"], rec["bytes"]), ("done", 2 << 20))
+                with self.assertRaises(cmdclient.CommandError) as c:   # again: in the way
+                    cmdclient.call("transfer.new", {"from": self.d + "/big", "to": self.d + "/w1"}, wait=30)
+                self.assertEqual((c.exception.code, c.exception.exit_code), ("conflict", 5))
+                with self.assertRaises(cmdclient.CommandError) as c:   # nothing to wait for
+                    cmdclient.call("transfer.list", wait=True)
+                self.assertEqual(c.exception.code, "invalid")
+                g = Gate()
+                self.addCleanup(g.go.set)
+                with mock.patch.object(self.mod, "pace", g), mock.patch.object(self.mod, "CHUNK", 256 * 1024):
+                    with self.assertRaises(cmdclient.CommandError) as c:
+                        cmdclient.call("transfer.new", {"from": self.d + "/big", "to": self.d + "/w2"}, wait=1)
+                    self.assertEqual(c.exception.code, "unavailable")   # still going: never a guess
+                    g.go.set()
+                words, w = cmdclient.wait_flag({"args": {"properties": {"from": {}}}}, ["a", "--wait=5", "b"])
+                self.assertEqual((words, w), (["a", "b"], 5.0))
+                self.assertEqual(cmdclient.wait_flag({"args": {"properties": {"wait": {}}}}, ["--wait"])[1], None)
+
+
 @slow
 class TestTransferOnAPeer(unittest.TestCase):
     """`--machine pc`: the copy runs on pc, both paths there; its handles come back proxied by the hub."""
@@ -642,6 +675,40 @@ class TestReviewFixes(TransferCase):
         self.assertEqual(self.settle(t)["state"], "resolved")
         self.assertTrue(os.path.exists(os.path.join(os.fsencode(self.dst), b"bad\xff")))
         self.assertIn("bad\\xff", [x["path"] for x in self.log(t)])
+
+    def test_small_files_are_synced_in_batches_and_never_placed_before(self):
+        """UX review: 20k small files took 25 s (an fsync, then a placement, one file after another). Now the files of
+        a batch are fsynced together, but still each one before it gets its final name, and every folder before
+        the transfer says done."""
+        many = os.path.join(self.src, "many")
+        os.makedirs(many)
+        for i in range(300):
+            with open(os.path.join(many, f"f{i:03d}"), "w") as f:
+                f.write(str(i))
+        synced, placed_early, real_fsync, real_link, threads = set(), [], os.fsync, os.link, set()
+
+        def fsync(fd):
+            st = os.fstat(fd)
+            synced.add((st.st_dev, st.st_ino))
+            threads.add(threading.current_thread().name)
+            return real_fsync(fd)
+
+        def link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+            st = os.stat(src, dir_fd=src_dir_fd, follow_symlinks=False)
+            if __import__("stat").S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) not in synced:   # (a link's is its entry)
+                placed_early.append(dst)
+            return real_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+        with mock.patch.object(os, "fsync", fsync), mock.patch.object(os, "link", link):
+            p = self.settle(self.start())
+        self.assertEqual(p["state"], "resolved")
+        self.assertEqual(placed_early, [])
+        self.assertTrue(any(n.startswith("grovy-transfer-sync") for n in threads), threads)   # (together)
+        for dp, _, _ in os.walk(self.dst):
+            st = os.stat(dp)
+            self.assertIn((st.st_dev, st.st_ino), synced, dp)
+        self.assertEqual(self.tree(self.dst), self.tree(self.src))
+        data = os.path.join(self.dir, "plugins", "transfer")
+        self.assertFalse([n for n in os.listdir(data) if n.endswith(".partial")])
 
     def test_bytes_of_a_file_not_placed_are_given_back(self):
         b, calls = os.path.join(self.dst, "sub", "b.bin"), []

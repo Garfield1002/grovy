@@ -22,6 +22,9 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P1.9 | no "who am I" | open | — |
 | P1.10 | schemas carry no display hints (time, bytes) | fixed (UA.4) | schema `format`, `render.py` |
 | P1.11 | lists have no paging convention | open | `files.list` |
+
+| P1.10 | schemas carry no display hints (time, bytes) | open | `cmdcli`/`repl` renderers |
+| P1.11 | lists have no paging convention | fixed for files (ux-b): `limit`/`after` (a name) on files.list, `{items, next}` with a path cursor on files.find; no general convention yet | `files.list`, `files.find` |
 | P1.12 | no error code for "the OS refused"; `stream.new {path}` says not_found for EACCES | decide | `objects.py` |
 | P1.13 | twig has no bitwise ops / time formatting | noted | twig |
 | P1.14 | `grovy:path` can't name a link | fixed (P3.1) | `grovy:entry` |
@@ -108,12 +111,12 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | P6.13 | no "ask before" for a command that leaves authority running | decide | grants |
 | P6.14–21 | review fixes (capability URL, rebinding, caps, ...) | fixed | `plugins/http.py` |
 | P7.1 | a rule on a machine didn't bind a call routed there by a handle | fixed | `peercmds.route` |
-| P7.2 | a forwarded call over 256 KB fails as "sent, no answer: it may have run" | open | `peercmds._send`, `grovyd.MAX_BODY` |
+| P7.2 | a forwarded call over 256 KB fails as "sent, no answer: it may have run" | open (patch handed to the twig agent: peercmds is theirs now) | `peercmds._send`, `grovyd.MAX_BODY` |
 | P7.3 | `files.get`'s content can't be removed: a tree copy would hit the 500-stream cap | worked around | `xcopy` uses `stream.new {path}` |
 | P7.4 | `files.new` makes no links, sets no mode/mtime | worked around (said) | `xcopy` |
 | P7.5 | a relayed file must land within `files.new`'s 30 s | open | `plugins.ROUTE_TIMEOUT` |
 | P7.6 | the cross-machine copy isn't a job | decide (= P3.12) | routing-proposal.md |
-| P7.7 | a transfer's conflict rejects as `failed` | worked around | `xcopy.same_machine` |
+| P7.7 | a transfer's conflict rejects as `failed` | fixed (ux-b): `JobFailed(code=)` | `jobs.py`, `transfer` |
 | P7.8 | no name for "this machine" in `pc:/path` | open (= P2.9) | `xcopy.place` |
 | UA.1 | CLI/REPL rough edges from the hands-on review (pipes, quoting, help, errors) | fixed | `cmdcli`, `repl`, `cli` |
 | UA.2 | a handle is data, its id is what commands take | fixed in the frontends; open in the registry | `cmdcli.handle_id` |
@@ -124,6 +127,15 @@ Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a 
 | UA.7 | `_ => _` refused for no reason | fixed | twig parser, `to_text` |
 | UA.8 | a twig in a long-lived watch/rule keeps the `now` it was sent with | noted | DESIGN |
 | UA.9 | bash completion knew no options, enum values or ids | fixed (asks grovyd, bounded) | `completion.command_candidates` |
+
+| UXB.1 | durability was one fsync per file, in turn (20k files 25 s) | fixed: batched, concurrent fsyncs before placing | `transfer` |
+| UXB.2 | a name that isn't UTF-8 failed a whole listing; such an entry can't be named back in any command | fixed (shown escaped + `raw_path`); naming it: open | `files`, every `grovy:path` |
+| UXB.3 | result schemas are checked item by item: half of a 10,000-entry page's cost | open | `plugins._answer`, `schema.validate` |
+| UXB.4 | a job's failure had one code (`failed`) | fixed: `JobFailed(code=)` | `jobs.py` |
+| UXB.5 | scripts couldn't wait for a job | fixed: `call(wait=)`, `--wait` (client only) | `cmdclient`, `cmdcli` |
+| UXB.6 | a grant names one command: `deny files.list(X/**)` doesn't cover `files.find` | noted (`files.*`) | grants |
+| UXB.8 | `find` added to `registry.VERBS` (files.find; a list paged with a cursor isn't `list`'s shape) | decide (or rename to `files.tree.list`) | `registry.VERBS` |
+| UXB.7 | fixed dead bands were noise on a big machine | fixed: steps scale with the total | `machine.get` |
 
 ## Decisions for the user
 
@@ -762,3 +774,37 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
    grovyd for a command's options, enum values and domain ids (transfers, servers, rules, processes), bounded at
    0.5 s, falling back to what it did before.
 
+
+## UX review fixes (branch shell-ux-b)
+
+1. **No recursive listing; over 10,000 entries refused.** `files.find {path, where?, max_depth?, limit?, after?,
+   sort_by?}` → `{items, next, skipped}`: depth first in name order, so the cursor is simply the path where a page
+   stopped (no server state, survives a restart). Pages end on `limit`, a scan budget or the call's deadline. What
+   the grants refuse inside is skipped and named, not a refusal of the whole call: a tree check first (nothing more
+   asked when the whole tree is allowed), then entry by entry only in folders that hold a rule. `files.list` pages
+   with `limit` and `after` (a name), and its >10,000 refusal says how. `sort_by` on find needs one page (else
+   `invalid`): sorting a page would read as sorting everything. /usr/share (465k entries): 11 s in 47 pages.
+2. **transfer 23x slower than cp.** Small files are fsynced in batches of 128 (32 at once), then placed, then their
+   folders fsynced, then counted done: 25.2 s → 5.2 s for 20,000 files (cp -r 0.8 s, no fsync). `syncfs` was ~30%
+   faster in a bare loop but syncs everyone's writes and reports errors per file system: not used. The job journal is
+   append-only for new partials (it was rewritten whole per file: quadratic in a batch).
+3. **A job couldn't fail with `conflict`; an interrupted transfer said `bytes: 0`.** `JobFailed(..., code=)`;
+   an interrupted transfer's `bytes` is Known-unknown with why (its record was up to 2 s stale and counted the file
+   being written, removed since).
+4. **taskmgr read 500% for one busy thread at first**: the window started after the /proc scan.
+5. **A rule made from the terminal notified as `error`** (urgent, "failed" on the phone): news is `done`.
+6. **machine.get watches fired every sample** on a 256 GB, 64-core machine: the dead bands were absolute (64 MiB,
+   0.1 load). Now the bigger of that and a share of the total (1% memory, 0.5% disk, 1% of cores for load).
+7. **Odd names** (review): one non-UTF-8 file name made files.list fail for the folder (and the phone browser, the
+   REPL, xcopy). Shown escaped like transfer's log, exact bytes in `raw_path`/`raw_target`. Such an entry still
+   can't be named in a command (JSON paths are text): xcopy fails it alone, saying so; transfer.new of its folder
+   copies it. A `grovy:path` form for raw bytes would be the fix (open).
+8. **xcopy cleanup** (review): a Ctrl-C while a stream (or a transfer) was being made left it unknown to anyone;
+   now such calls finish (`_shield`) and every exit removes both streams. A lost socket ended the report `running`:
+   now `failed`. The REPL's message for a same-machine copy now always finds `transfer` in the report.
+9. **`--wait`** for any command whose result hands out a promise: client-side only (`cmdclient.settle`), exit status
+   from the settlement, `unavailable` when its own limit runs out (the job goes on).
+10. **Forwarded calls over 256 KB** (P7.2): not done here (peercmds.py is another branch's now). Patch: in
+    `peercmds._send`, encode the body first and, past `peers.BODY_MAX` (= `grovyd.MAX_BODY`, 256 KB), raise
+    `CmdError("invalid", f"{p.name}: the call is {n} bytes, more than a machine takes ({BODY_MAX}): send less at
+    once")` before connecting: nothing ran.

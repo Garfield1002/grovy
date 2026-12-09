@@ -162,6 +162,67 @@ class TestCopyAcrossMachines(unittest.TestCase):
         self.assertFalse(os.path.exists(self.d + "/part/sub/b.bin"))
         self.assertEqual(leftovers(self.d), [])
 
+    def _interrupt_on(self, pred):
+        """xcopy's calls, with Ctrl-C arriving (in the main thread, as a terminal sends it) while the first call
+        `pred` picks is in flight, just before its answer."""
+        import _thread
+        import time
+        real, hit = xcopy._call, []
+
+        def call(name, args, machine, timeout=30.0):
+            if not hit and pred(name, args):
+                hit.append(name)
+                _thread.interrupt_main()
+                time.sleep(0.3)
+            return real(name, args, machine, timeout)
+        return mock.patch.object(xcopy, "_call", call)
+
+    def test_ctrl_c_while_a_stream_is_made_leaves_no_stream(self):
+        """Review: a Ctrl-C after the source's stream.new answered but before the try (or during the destination's
+        stream.new, where only CommandError was caught) left the source stream until its TTL (500 at most)."""
+        for pred in (lambda n, a: n == "stream.new" and a.get("open"), lambda n, a: n == "stream.new" and "path" in a):
+            c = xcopy.Copy(f"pc:{self.d}/src/a.txt", self.d + "/x.txt")
+            with self._interrupt_on(pred), self.assertRaises(KeyboardInterrupt):
+                c.run()
+            self.assertEqual(c.report["state"], "stopped")
+            self.assertEqual(self.case.peer.objects.streams, {})
+            self.assertEqual(self.case.hub.objects.streams, {})
+            self.assertFalse(os.path.exists(self.d + "/x.txt"))
+
+    def test_ctrl_c_while_a_transfer_starts_names_it(self):
+        """Review: the same machine's copy stopped while transfer.new was being answered said "the file being
+        written was not placed" while the transfer went on: the report now always names it."""
+        os.unlink(self.d + "/src/ln")
+        c = xcopy.Copy(f"pc:{self.d}/src", f"pc:{self.d}/job2")
+        with self._interrupt_on(lambda n, a: n == "transfer.new"), self.assertRaises(KeyboardInterrupt):
+            c.run()
+        self.assertTrue(c.report.get("transfer"))
+        self.assertEqual(c.report["state"], "running")   # (it goes on: its own state, not "stopped")
+
+    def test_a_lost_socket_ends_the_report_failed(self):
+        """Review: an OSError (the socket lost) left report.state "running"."""
+        real = xcopy._call
+
+        def call(name, args, machine, timeout=30.0):
+            if name == "stream.get":
+                raise ConnectionResetError(104, "Connection reset by peer")
+            return real(name, args, machine, timeout)
+        c = xcopy.Copy(f"pc:{self.d}/src/a.txt", self.d + "/y.txt")
+        with mock.patch.object(xcopy, "_call", call), self.assertRaises(cmdclient.CommandError) as e:
+            c.run()
+        self.assertEqual((e.exception.code, c.report["state"]), ("failed", "failed"))
+        self.assertEqual(self.case.peer.objects.streams, {})
+
+    def test_a_name_that_isnt_utf8_fails_alone_and_says_why(self):
+        os.unlink(self.d + "/src/ln")
+        os.makedirs(os.path.join(os.fsencode(self.d), b"src", b"d\xff"))
+        write(os.path.join(self.d, "src", "d\udcff", "in.txt"), b"x")
+        e = self.err(self.d + "/src", f"pc:{self.d}/odd")
+        r = e.data
+        self.assertEqual((r["state"], r["files"]["failed"]), ("failed", 1))
+        self.assertIn("isn't UTF-8", r["failures"][0]["error"])
+        self.assertEqual(read(self.d + "/odd/a.txt"), b"alpha")
+
     def test_the_same_machine_is_a_transfer(self):
         os.unlink(self.d + "/src/ln")
         r = self.copy(f"pc:{self.d}/src", f"pc:{self.d}/job")

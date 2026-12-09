@@ -2127,9 +2127,9 @@ are the caller's (revoking the caller's grant for that command on those resource
   the final view; the rest reject it (`failed`, with the reason). A `Failed`'s data is merged into the record.
 * **At most once.** A job queued or running when grovyd stopped is `interrupted` at the next start: never resumed, never
   re-run. Its partial outputs are removed: the journal `ID.partial` holds the ones in flight (one descriptor per
-  job, rewritten in place with pwrite then truncate, one JSON string per line, so no byte of a name, a newline
-  included, can split one), each written right after the job created it (O_EXCL) and dropped once it is placed or
-  removed. At start, every journal left is cleaned (whether or not jobs.json still has its record), and only a path
+  job, one JSON string per line, so no byte of a name, a newline included, can split one), each appended right after
+  the job created it (O_EXCL) and dropped once it is placed or removed (several at once: `ctx.settled(*paths)`, one
+  rewrite in place with pwrite then truncate). At start, every journal left is cleaned (whether or not jobs.json still has its record), and only a path
   whose name is `.NAME.grovy-ID.part` for that very job and is a file or a link is ever unlinked. Its pending promise
   and open log are rejected/failed by the objects' own restart rules; its cell is gone, so the record loses its
   `state` handle (`NOUN.get` still answers). The journal isn't fsynced, and a create is journalled just after it: a
@@ -2149,6 +2149,15 @@ are the caller's (revoking the caller's grant for that command on those resource
   cancels, removes it). The user (`user`) and rules (`peer:HUB/rule:ID@CREATOR`) are unaffected. Fixing it needs
   the hub to send a stable id (a peer-protocol change, not made here; docs/shell-findings.md).
 
+**Waiting for a job from a script or the CLI.** `cmdclient.call(name, args, wait=True | SECONDS)` (`grovy.call`;
+the CLI's `--wait` / `--wait=SECONDS` after any command, through `cmdclient.wait_flag`) runs the command, takes the
+promise its result hands out (`result: {"$promise": ID}`, `cmdclient.promise_of`), and follows it with `promise.get
+--wait 25` until it settles (`cmdclient.settle`): the value it resolved with is the answer (a transfer's final
+record), a rejection is raised with its own code (so the exit status is the settlement's: `conflict` 5, `failed` 1,
+...), and a wait that runs out is `unavailable` (still pending: the job goes on, never a guess). A result with no
+promise is `invalid` (the command ran: `data.result` is its answer). A command with an argument of its own named
+`wait` (promise.get, stream.get) keeps it. Nothing new on the daemon: only public commands.
+
 **Transfers** (`plugins/transfer.py`, built-in): `transfer.new {from, to, on_conflict: fail|skip|replace}` (both
 `grovy:path`, so a grant on `transfer.new` is checked on each, canonical; it makes handles, so it needs a grant that
 allows, never one that asks; a folder is also decided as `grovy:tree` on `from` (all it reads) and `to` (all it may
@@ -2161,17 +2170,28 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
   (`not_found`), not a file or folder, `from`/`to` overlapping (`invalid`), `to`'s folder missing (`not_found`), a
   file where a folder goes or the reverse (`conflict`, `data.to`).
 * Record: `state`, `bytes` (bytes of files placed and of the one being written; a file that fails or is cancelled
-  gives its bytes back), `total` and `files.total` (Known: `{"$unknown": {"reason": "counting"}}` until the source
+  gives its bytes back; Known: once `interrupted` it is unknown, saying why: it was saved up to 2 s before grovyd
+  stopped and counted the file being written, removed since, so it is no measure of what is on disk), `total` and `files.total` (Known: `{"$unknown": {"reason": "counting"}}` until the source
   is counted, then exact), `files {done, failed, skipped}`, `conflicts`, and on failure `failures` and `conflicted`
   (the first 100 of each; every one is in the log). No rate or ETA is shown: nothing is made up.
 * First the source tree is counted, walked with the same descriptors as the copy (no link followed), and, for
   `fail`, every conflict found: a file or link where a file goes, anything but a real folder where a folder goes
-  (nothing under such a folder is looked at). If any, it fails with nothing written.
-  Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), fsynced, its mode and mtime set,
-  and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
+  (nothing under such a folder is looked at). If any, it fails with nothing written. Something in the way (found
+  first, or appearing while copying with `fail`) fails it with the code `conflict` (its record's `error.code` and its
+  promise's rejection), as `files.new`/`files.rename` say it; any other failure is `failed` (`JobFailed(message, data,
+  code)` in the job helper).
+  Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), its mode and mtime set,
+  fsynced, and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
   appeared since the count is never clobbered (it stops a `fail` transfer, is skipped by `skip`); where hard links
-  aren't supported, a check then a rename (a narrow race). Each destination folder is fsynced when done: `done` is
-  said only after every rename and fsync. A source file whose size or mtime changed while it was read fails (never a
+  aren't supported, a check then a rename (a narrow race). **Batches**: small files (under 1 MB) are written to
+  their temporary names up to 128 files, 32 MB or 2 s at a time, then fsynced together (32 threads: the file
+  system commits concurrent fsyncs together), then placed, then every folder written to fsynced, and only then
+  logged and counted `done`; a bigger file (or a link) is its own batch, after what is pending. So a file never has
+  its final name before its bytes are on disk, and `done` (of a file, and of the transfer) is said only after every
+  rename and fsync. 20,000 files of 500 bytes (200 folders, ext4, one NVMe disk): 25.2 s before (fsync then place,
+  one file at a time), 5.2 s now; `cp -r` (no fsync) 0.8 s. `syncfs` per batch was faster still (about 1.8 s vs 2.6 s
+  in a bare loop) but flushes everyone's writes on that file system and reports errors per file system, not per
+  file: not used. A source file whose size or mtime changed while it was read fails (never a
   mix of two versions). A file is opened `O_NONBLOCK | O_NOFOLLOW` and must be the same regular file (device,
   inode) its lstat saw, then read blocking: a fifo swapped in can't hang the job. Links are copied as links; other
   kinds (fifos, devices) fail. A new folder gets its mode last.
@@ -2180,8 +2200,8 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
   (or one swapped in after grants saw the canonical path) fails that entry (`not a folder at the destination`, the
   entries under it counted as failed) instead of writing through it.
 * Partial failure: each failed entry is a log record and counted; the transfer goes on, then ends `failed`
-  ("N of M failed"). Cancel: checked between chunks (1 MB) and entries; the file being written is removed, what was
-  placed stays (the log lists it). Log records: `{path, status: done|skipped|failed|conflict, bytes?, error?,
+  ("N of M failed"). Cancel: checked between chunks (1 MB) and entries; the file being written and the small files
+  written but not yet placed (the batch, at most 128) are removed, what was placed stays (the log lists it). Log records: `{path, status: done|skipped|failed|conflict, bytes?, error?,
   replaced?}`, one per line; a log that can't take more says so in the record's `log_full`. A name that isn't
   UTF-8 is copied as it is, and shown in the log and the record with its odd bytes as `\xNN` (a backslash, x, two hex
   digits). A file written but not placed (a conflict at the last moment, a failed rename) gives its bytes back.
@@ -2311,7 +2331,9 @@ the operating system's; a background shell shows in both, each saying what it kn
   `started` are Known: `{"$unknown": {reason}}` where the system doesn't say (a zombie's command line, a boot time
   that can't be read), never a guess. `cpu` is over the time since that process's own previous reading (kept per
   process, so a known process is measured over the whole interval between samples); a process not seen before (or
-  not for 10 s) gets a second reading of its own, of that process alone, 0.25 s later. `cpu` is unknown
+  not for 10 s) gets a second reading of its own, of that process alone, 0.25 s later. The interval runs from
+  before the earlier reading's /proc scan to after the later one's, so a long scan never makes a short window over
+  it (a single busy thread read over 100% at first): it can only read a little low. `cpu` is unknown
   ("measuring") only where no interval could be measured; a `where` on it needs `??` (otherwise `invalid`, as for
   every list). A command line longer than 256 arguments or 8 KB is cut, ending with `…(cut)`.
 * **Command lines are private** (they may hold a token or a password): `argv` is shown only to the user, to the
@@ -2560,7 +2582,10 @@ forwarded like any command; neither takes a `machine` argument.
   `hostinfo.read()` only.
 * **Steps, not every flicker.** Each value is given with a dead band: it moves only when the measurement is at least
   its step from the value last given, and is then rounded (bytes and cpu down, to whole MiB and a whole percent;
-  load to the nearest 0.1): `STEP` cpu 5 points, load 0.1, memory 64 MiB, disks 256 MiB. So two reads (and a watch) see the same
+  load to the nearest 0.1): `STEP` cpu 5 points, load 0.1, memory 64 MiB, disks 256 MiB, or, when bigger, a `SHARE`
+  of the whole: 1% of the memory (available), 0.5% of the disk (free), 1% of the cores (load). On a 256 GB, 64-core
+  machine under load the fixed steps were noise (available memory moved by ~0.7 GB and the load by 0.2 between two
+  2 s samples: a watch fired every sample); there the steps are 2.6 GB and 0.64. So two reads (and a watch) see the same
   value while nothing moved by a step; a value is never more than one step from the measurement. `uptime` is
   `volatile` (not a change for a watch or a rule's fingerprint). The dead band's centre is one per daemon, shared by
   every caller.
@@ -3009,7 +3034,8 @@ doesn't run it again. A
   can be unloaded, and another file take its name), and its code can follow grovy itself for as long as it is
   loaded; it can still make one on behalf of a caller it was given (that caller's rule). A rule stored with a plugin
   creator is disabled. A rule a session or a `local` program makes **notifies you** (a notice you can pause it
-  from, not a consent). Notices about a creator's rules (made, paused, uncertain) are non-urgent (kind `error`), say
+  from, not a consent). Notices about a creator's rules: one made is news (kind `done`, not urgent on the phone);
+  one paused, or a run that may or may not have happened, is kind `error` (a held batch with one is too). They say
   the rule's id (not a name a session chose), and come at most one a minute per creator (`NOTICE_GAP`); the ones in
   between are held and sent together by a timer when the gap ends, so you hear of every one (and every one is in
   the rule's log); a creator other than you makes at most
@@ -3043,14 +3069,47 @@ itself (no sharing). Derived watches with twig are local only, like the rest.
 **`plugins/files.py`** (a built-in plugin, through the plugin Api only). `files.list {path, where?, sort_by?}` (read,
 caller-independent, depends `files:PATH`): a folder's entries sorted by name, each `{name, path, type: file|dir|link|
 other, size, mtime, mode: "0644", target}` (`lstat`: a link is a link, `target` as written, null otherwise; `size` is
-what lstat says, a folder's included). `where`/`sort_by` are twig over that entry schema (`grovy.fn`), applied with
+what lstat says, a folder's included). A name (or link target) that isn't UTF-8 is shown with its odd bytes as
+`\xNN`, as transfer's log does, and its exact bytes are in `raw_path` / `raw_target` (base64), present only then:
+one such file used to fail the whole listing ("isn't JSON"). Such an entry can't be named back in a command (paths
+are JSON text): a limitation (`docs/shell-findings.md`). `where`/`sort_by` are twig over that entry schema (`grovy.fn`), applied with
 `grovy.where` (`fns.apply_list`, on the caller's budget). `files.get {path}` (`handles`, so not a read): the entry,
 plus `content` for a regular file: a path-backed stream made by `grovy.call("stream.new", {path, ttl: 3600},
 caller=call.caller)`, so its origin is the caller's own `stream.new(PATH)` (grants and revocation apply to every
 copy; the file changing makes reads `conflict`). Paths are `grovy:path`, canonical before grants: a symlink given
 as the path is followed, so `files.get LINK` describes the target. Errors: ENOENT → `not_found`; a file given to
-`files.list` → `invalid`; any other OSError (EACCES, ELOOP, EIO) → `failed` with `data.errno`. At most 10,000
-entries after `where` (more: `failed`, never a cut list). The folder is opened once (`O_DIRECTORY | O_NOFOLLOW`)
+`files.list` → `invalid`; any other OSError (EACCES, ELOOP, EIO) → `failed` with `data.errno`. **Pages**: `limit`
+(1 to 10,000) gives at most that many, and `after` (a name) only the entries whose name sorts after it, so the next
+page is `after` = the last name of this one (name order only: `after` with `sort_by` is `invalid`); the result stays a
+list (backward compatible), and a page shorter than `limit` (or empty) is the end. Without `limit`, more than 10,000
+entries after `where` is still `failed` (never a cut list), now saying how to page it, `data.next` = `{limit, after}`
+for the first page's follow-up.
+
+**`files.find {path, where?, max_depth?, limit=1000?, after?, sort_by?}`** → `{items, next, skipped,
+skipped_more?}`: every entry below a folder (the folder itself excluded), depth first, each folder's entries in name
+order and a folder's own entries right after it (so a path's order is fixed). A page holds at most `limit` (≤ 10,000)
+and ends early on a scan budget (`FIND_SCAN`, 200,000 entries looked at: a narrow `where` over a huge tree) or 5 s
+before the call's deadline; `next` is then the path where the walk stopped (pass it as `after`: the walk goes back down
+to it, opening each folder on the way, and goes on strictly after it), null when the walk is over. The cursor is that
+path, not server state: nothing to expire, it survives a restart; an entry added before it meanwhile is missed, one
+removed is simply gone (like `ls` run twice). `where` filters entries (one evaluation per folder, on the caller's
+budget); a folder it drops is still walked. `sort_by` needs the whole result in one page (else `invalid`: a sort of
+one page would read as a sort of all). `max_depth` 1 is the folder's own entries. Not watchable (`read` is false: no
+key covers a tree; watch `files list` on a folder). The same walk as a recursive remove: descriptors only, each folder
+opened `O_NOFOLLOW` relative to its parent and checked (device, inode) to be what was lstat'ed, at most 32 open (an
+ancestor's is closed and opened again from the nearest open one, by name, checked); links are entries, never
+followed; another file system (a different device, or a mount point in `/proc/self/mountinfo`, a bind mount
+included) is listed but not entered, and said in `skipped`. **Grants**, chosen to match `files.list` (whose grant is
+on the folder it lists, and which shows the names in it): if the grants allow `files.find` on the whole tree
+(`grovy:tree`, as a recursive remove asks), nothing more is asked; otherwise each folder's entries are each checked
+(`grovy:path`), what isn't allowed (deny or ask: a walk can't wait for the phone) is left out and named in `skipped`
+with why, and a folder allowed but not as a whole is walked the same way. So a rule on something inside is never
+bypassed by finding from above it, and the rest of the tree is still found (a `find` that skips what it may not
+read, not one that fails). A rule names `files.find`, not `files.list`: deny `files.*(PATH/**)` to cover both.
+grovy's own folders: the dispatcher refuses them as the path; inside the tree, by path (the per-entry checks) and by
+device and inode (a bind mount), they are skipped for anyone but you. An unreadable folder is skipped and said; the
+root's errors are `files.list`'s. Cost: `/usr/share` (464,558 entries) in 47 pages of 10,000, 11 s through the
+registry in one process (about half of it checking the result against its schema); `os.walk` alone 0.9 s. The folder is opened once (`O_DIRECTORY | O_NOFOLLOW`)
 and listed from that descriptor (`scandir(fd)`, `lstat`/`readlink` with `dir_fd`), after checking it is the
 canonical path itself (`/proc/self/fd`, macOS `F_GETPATH`, else device and inode): a folder swapped for a symlink
 after the path was resolved is `conflict`, never its contents. **Watching**: a poller thread (started by a listing,
@@ -3205,7 +3264,11 @@ relay stream as it comes. Folders are `files.new {dir, if_absent: false}` (one a
   destination folder `not_found`.
 * Each file is all there or not there (`files.new` writes aside, then renames). A source read failing, or Ctrl-C,
   fails the relay stream, so `files.new` writes nothing; the files already placed stay (as a cancelled transfer).
-  Both streams are removed after each file (else they expire in an hour). Partial failure is `failed` with the
+  Both streams are removed after each file however it ends (a try/finally from the moment each exists; a call
+  that makes one, or transfer.new, is finished even if Ctrl-C comes meanwhile, `xcopy._shield`, so nothing is made
+  that nobody knows of). The report's `state` is always where it ended: `done`, `failed` (any error, a lost socket
+  included), `stopped` (Ctrl-C), or the transfer's own. A name that isn't UTF-8 (files.list shows it escaped, with
+  `raw_path`) can't be named in a command: it fails alone, saying so. Partial failure is `failed` with the
   report as `data` (`files {done, failed, skipped, total}`, `bytes`, `total`, `failures` [{path, error}]); the REPL
   keeps it as `$N`.
 * Content only: no links or special files (each reported as failed, never dropped), the mode is what the
@@ -3215,8 +3278,9 @@ relay stream as it comes. Folders are `files.new {dir, if_absent: false}` (one a
   through the caller's machine, pc→pc2 through the hub). The daemon-side form waits for the routing decision
   (`docs/routing-proposal.md`).
 * One machine on both ends is `transfer.new` there (a real job), followed with a watch of `transfer.get` until it
-  ends; Ctrl-C stops following, not the transfer (the REPL says how to cancel it). A fail-mode transfer that found
-  conflicts is reported as `conflict`.
+  ends; Ctrl-C stops following, not the transfer (the REPL says how to cancel it); Ctrl-C while transfer.new is
+  answered waits for its id, so the report always names the transfer that goes on. A fail-mode transfer that found
+  conflicts is reported as `conflict` (its own error code now says so).
 
 ## Other machines (peers)
 

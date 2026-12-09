@@ -48,6 +48,35 @@ def _call(name, args, machine, timeout=30.0):
     return cmdclient.call(name, args, machine=machine, timeout=timeout)
 
 
+def _shield(fn):
+    """fn() (a call that makes something: a stream, a transfer), finished even if Ctrl-C comes meanwhile: (its
+    value, whether Ctrl-C came). The caller keeps what it made (to remove it, or to say where it is), then stops.
+    Without this, a Ctrl-C between the request and its answer leaves something made that nobody knows of."""
+    out = {}
+
+    def run():
+        try:
+            out["v"] = fn()
+        except BaseException as e:   # (handed to the caller)
+            out["e"] = e
+    t = threading.Thread(target=run, name="grovy-copy-call", daemon=True)
+    stopped = False
+    while True:   # (a Ctrl-C can land on any line here: each one is taken)
+        try:
+            if t.ident is None:
+                t.start()
+            while t.is_alive():
+                t.join(0.2)
+            break
+        except KeyboardInterrupt:
+            stopped = True
+    if "e" in out:
+        if stopped and isinstance(out["e"], CommandError):
+            raise KeyboardInterrupt from out["e"]
+        raise out["e"]
+    return out["v"], stopped
+
+
 def _quiet(name, args, machine):
     """A cleanup call: its failure changes nothing for the caller (the stream expires on its own)."""
     try:
@@ -86,21 +115,33 @@ class Copy:
 
     # ---- the plan
     def run(self):
-        if (self.sm or "") == (self.dm or ""):
-            return self.same_machine()
+        """The report's state is always where it ended: done, failed (any error: a command's, the socket lost...),
+        stopped (Ctrl-C while relaying), or, same machine, the transfer's own (it goes on without us)."""
+        same = (self.sm or "") == (self.dm or "")
         try:
-            return self.relay()
+            return self.same_machine() if same else self.relay()
         except KeyboardInterrupt:
-            self.report["state"] = "stopped"
+            if not self.report.get("transfer"):   # (a transfer goes on: its record says where it is)
+                self.report["state"] = "stopped"
             raise
         except CommandError:
-            self.report["state"] = "failed"
+            if self.report.get("state") not in TERMINAL:
+                self.report["state"] = "failed"
             raise
+        except Exception as e:   # the socket lost, an answer that isn't what it should be: never left "running"
+            self.report["state"] = "failed"
+            raise CommandError("failed", f"{type(e).__name__}: {e} (the report says how far it got)",
+                               self.report) from e
 
     def same_machine(self):
-        """Both ends on one machine: transfer.new there (a job: it goes on if this stops), followed until it ends."""
-        got = _call("transfer.new", {"from": self.sp, "to": self.dp, "on_conflict": self.mode}, self.sm)
-        self.report = dict(self.report, transfer=got["transfer"])
+        """Both ends on one machine: transfer.new there (a job: it goes on if this stops), followed until it ends.
+        Ctrl-C while it is being started waits for its id: the report then names the transfer that goes on."""
+        got, stopped = _shield(lambda: _call("transfer.new", {"from": self.sp, "to": self.dp,
+                                                              "on_conflict": self.mode}, self.sm))
+        self.report = dict(self.report, transfer=got["transfer"], state="running",
+                           **({"machine": self.sm} if self.sm else {}))
+        if stopped:
+            raise KeyboardInterrupt
         it = cmdclient.watch("transfer.get", {"transfer": got["transfer"]}, machine=self.sm)
         try:
             for m in it:
@@ -142,7 +183,7 @@ class Copy:
             for e in sorted(entries, key=lambda x: x["name"]):
                 r = f"{rel}/{e['name']}" if rel else e["name"]
                 out.append((r, e))
-                if e["type"] == "dir":
+                if e["type"] == "dir" and not e.get("raw_path"):
                     todo.append((r, _call("files.list", {"path": e["path"]}, self.sm)))
         out.sort(key=lambda x: x[0].split("/"))
         return out
@@ -178,7 +219,13 @@ class Copy:
         for rel, e in items:
             if any(rel.startswith(s + "/") for s in skip):
                 continue
-            if e is None:
+            if e is not None and e.get("raw_path"):   # (files.list shows it escaped: no command can name it)
+                below = sum(1 for r, x in items if r.startswith(rel + "/") and x["type"] != "dir")
+                self.failed(rel, "its name isn't UTF-8, so no command can name it: not copied (transfer.new on its "
+                                 "own machine copies it)", max(1, below))
+                if e["type"] == "dir":
+                    skip.append(rel)
+            elif e is None:
                 self.file(self.sp, "")
             elif e["type"] == "dir":
                 if not self.folder(rel, items):
@@ -236,66 +283,68 @@ class Copy:
 
     def file(self, src, rel):
         """One file: its bytes from the source machine into a stream on the destination's, which files.new reads
-        there as they come."""
+        there as they come. Both streams are removed however it ends (Ctrl-C included, even while one is made)."""
         dst = self.dest(rel)
         try:
-            s = _call("stream.new", {"path": src, "ttl": TTL}, self.sm)
+            s, stopped = _shield(lambda: _call("stream.new", {"path": src, "ttl": TTL}, self.sm))
         except CommandError as e:
             if not rel:
                 raise   # the only file: its error is the copy's
             return self.failed(rel, f"{e.code}: {e.message}")
-        size = s.get("size", 0)
-        if self.report["total"] is None:
-            self.report["total"] = size
+        w, t, sent, ok, out = None, None, 0, False, {}
         try:
-            w = _call("stream.new", {"open": True, "ttl": TTL, "name": os.path.basename(dst) or "file"}, self.dm)
-        except CommandError:
-            _quiet("stream.remove", {"writer": s["writer"]}, self.sm)
-            raise
-        out = {}
+            if stopped:
+                raise KeyboardInterrupt
+            size = s.get("size", 0)
+            if self.report["total"] is None:
+                self.report["total"] = size
+            w, stopped = _shield(lambda: _call("stream.new", {"open": True, "ttl": TTL,
+                                                              "name": os.path.basename(dst) or "file"}, self.dm))
+            if stopped:
+                raise KeyboardInterrupt
 
-        def write():
+            def write():
+                try:
+                    out["entry"] = _call("files.new", {"path": dst, "from": w["stream"]["$stream"],
+                                                       "if_absent": self.mode != "replace"}, self.dm, NEW_TIMEOUT)
+                except CommandError as e:
+                    out["error"] = e
+                except Exception as e:   # (never a silent thread)
+                    out["error"] = CommandError("failed", f"{type(e).__name__}: {e}")
+            t = threading.Thread(target=write, name="grovy-copy", daemon=True)
+            t.start()
             try:
-                out["entry"] = _call("files.new", {"path": dst, "from": w["stream"]["$stream"],
-                                                   "if_absent": self.mode != "replace"}, self.dm, NEW_TIMEOUT)
-            except CommandError as e:
-                out["error"] = e
-            except Exception as e:   # (never a silent thread)
-                out["error"] = CommandError("failed", f"{type(e).__name__}: {e}")
-        t = threading.Thread(target=write, name="grovy-copy", daemon=True)
-        t.start()
-        sent, ok = 0, False
-        try:
-            while not out:   # files.new answering early (a conflict) stops the reading
-                got = _call("stream.get", {"stream": s["stream"]["$stream"], "from": sent, "max": CHUNK}, self.sm)
-                data = base64.b64decode(got["data"])
-                for i in range(0, len(data), SEND):
-                    part = data[i:i + SEND]
-                    _call("stream.send", {"writer": w["writer"], "at": sent,
-                                          "data": base64.b64encode(part).decode()}, self.dm)
-                    sent += len(part)
-                    self.report["bytes"] += len(part)
-                    self.progress()
-                if got.get("state") == "failed":
-                    err = got.get("error") if isinstance(got.get("error"), dict) else {}
-                    raise CommandError("failed", f"reading it: {err.get('message') or 'the stream failed'}")
-                if got.get("eof") or (not data and got["next"] >= got["size"]):
-                    break
-            _call("stream.finish", {"writer": w["writer"]}, self.dm)
-            ok = True
-        except BaseException as e:   # a read failing, Ctrl-C: files.new fails, so nothing is placed
-            why = "stopped" if isinstance(e, KeyboardInterrupt) else f"{getattr(e, 'code', 'failed')}: " \
-                                                                     f"{getattr(e, 'message', e)}"
-            _quiet("stream.finish", {"writer": w["writer"], "error": why[:2000]}, self.dm)
-            t.join(NEW_TIMEOUT)
-            self.report["bytes"] -= sent
-            if not isinstance(e, CommandError) or not rel:
-                raise
-            return self.failed(rel, why)
+                while not out:   # files.new answering early (a conflict) stops the reading
+                    got = _call("stream.get", {"stream": s["stream"]["$stream"], "from": sent, "max": CHUNK}, self.sm)
+                    data = base64.b64decode(got["data"])
+                    for i in range(0, len(data), SEND):
+                        part = data[i:i + SEND]
+                        _call("stream.send", {"writer": w["writer"], "at": sent,
+                                              "data": base64.b64encode(part).decode()}, self.dm)
+                        sent += len(part)
+                        self.report["bytes"] += len(part)
+                        self.progress()
+                    if got.get("state") == "failed":
+                        err = got.get("error") if isinstance(got.get("error"), dict) else {}
+                        raise CommandError("failed", f"reading it: {err.get('message') or 'the stream failed'}")
+                    if got.get("eof") or (not data and got["next"] >= got["size"]):
+                        break
+                _call("stream.finish", {"writer": w["writer"]}, self.dm)
+                ok = True
+            except BaseException as e:   # a read failing, Ctrl-C, the socket lost: files.new fails, nothing placed
+                why = "stopped" if isinstance(e, KeyboardInterrupt) else f"{getattr(e, 'code', 'failed')}: " \
+                                                                         f"{getattr(e, 'message', e)}"
+                _quiet("stream.finish", {"writer": w["writer"], "error": why[:2000]}, self.dm)
+                t.join(NEW_TIMEOUT)
+                self.report["bytes"] -= sent
+                if not isinstance(e, CommandError) or not rel:
+                    raise
+                return self.failed(rel, why)
         finally:
             if ok:
                 t.join(NEW_TIMEOUT + 5)
-            _quiet("stream.remove", {"writer": w["writer"]}, self.dm)
+            if w is not None:
+                _quiet("stream.remove", {"writer": w["writer"]}, self.dm)
             _quiet("stream.remove", {"writer": s["writer"]}, self.sm)
         if t.is_alive():
             self.report["bytes"] -= sent

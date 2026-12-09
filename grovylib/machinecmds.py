@@ -24,6 +24,9 @@ CPU_WINDOW = (0.25, 10.0)   # the CPU share is over the time since the previous 
 MIB = 1 << 20
 # The dead band of each kind of value: it moves only when the measurement is this far from what was last given.
 STEP = {"cpu": 5, "load": 0.1, "memory": 64 * MIB, "disk": 256 * MIB}
+# ... or more on a big machine, where those are noise (256 GB moving by 0.7 GB every 2 s, a load of 40 by 0.2): a
+# share of the total for bytes, of the cores for the load. The step is whichever is bigger.
+SHARE = {"memory": 0.01, "disk": 0.005, "load": 0.01}
 KNOWN_INT = {"type": ["integer", "object"], "description": "a number, or {\"$unknown\": {reason}}"}
 
 
@@ -115,8 +118,12 @@ class Machine:
             return self.shown.get("cpu")
         return max(0.0, min(100.0, 100.0 * busy / total))
 
-    def _q(self, key, raw, kind, q):
-        v = _band(self.shown.get(key), raw, STEP[kind], q)
+    def _q(self, key, raw, kind, q, of=None):
+        """raw, quantised: its kind's STEP, or SHARE of `of` (the total, the cores) when that is bigger."""
+        step = STEP[kind]
+        if isinstance(of, (int, float)) and kind in SHARE:
+            step = max(step, of * SHARE[kind])
+        v = _band(self.shown.get(key), raw, step, q)
         self.shown[key] = v
         return v
 
@@ -141,12 +148,13 @@ class Machine:
             out["cpu"] = unknown(why.get("cpu", "measuring: ask again in a moment")) if cpu is None \
                 else self._q("cpu", cpu, "cpu", 1)
             load = h.get("load")
-            out["load"] = [self._q(f"load{i}", float(x), "load", 0.1) for i, x in enumerate(load)] if load \
+            cores = h.get("cores") if isinstance(h.get("cores"), int) else None
+            out["load"] = [self._q(f"load{i}", float(x), "load", 0.1, cores) for i, x in enumerate(load)] if load \
                 else unknown(why.get("load", "unknown"))
             mem = h.get("memory")
             m_why = unknown(why.get("memory", "unknown"))
             out["memory"] = {"total": self._q("mem.total", mem[0], "memory", MIB) if mem else m_why,
-                             "available": self._q("mem.avail", mem[1], "memory", MIB) if mem else m_why}
+                             "available": self._q("mem.avail", mem[1], "memory", MIB, mem[0]) if mem else m_why}
             ds = h.get("disks")
             if ds is None:
                 out["disks"] = unknown(why.get("disks", "unknown"))
@@ -156,7 +164,7 @@ class Machine:
                     no = unknown((rest[0] if rest and rest[0] else None) or "couldn't read its size")
                     out["disks"].append({"mount": m,
                                          "total": self._q("disk.total:" + m, t, "disk", MIB) if t is not None else no,
-                                         "free": self._q("disk.free:" + m, f, "disk", MIB) if f is not None else no})
+                                         "free": self._q("disk.free:" + m, f, "disk", MIB, t) if f is not None else no})
         up = h.get("uptime")
         out["uptime"] = int(up) if up is not None else unknown(why.get("uptime", "unknown"))
         return out
@@ -255,6 +263,7 @@ def define(reg):
     reg.define("machine.get", machine_get, read=True, caller_independent=True, depends=["machine"],
                volatile=["uptime"], returns=GET_RETURNS,
                doc="This machine now: cpu (percent busy), load, memory, disks and uptime, each a number or "
-                   "unknown with why. Values move in steps (cpu 5 points, load 0.1, memory 64 MB, disks 256 MB), so "
+                   "unknown with why. Values move in steps (cpu 5 points; load 0.1 or 1% of the cores; memory 64 MB or "
+                   "1% of it; disks 256 MB or 0.5% of each), so "
                    "a watch says changed only on a real change. Another machine's: --machine NAME.")
 
