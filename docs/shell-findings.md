@@ -162,3 +162,65 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
 17. **Notification text was free-form**: a new line or bidi control could fake another line in the notifier or push.
     Now one line, stripped, always prefixed with the sender. A structured `from` field the UI renders would be
     better than a text prefix.
+
+## Phase 3: files.new / files.rename / files.remove
+
+### Fixed in grovy
+
+1. **No path type could name a link itself** (phase 1 finding 14). *Done (core):* a sibling domain type
+   `grovy:entry` (`corecmds._resolve_entry`): `~`, relative to the CLI's cwd, trailing slashes dropped, the folder
+   realpath'ed and the last part kept as given (`.`/`..` name folders: canonical whole). Grants match that value, so
+   a rule on a link's target never covers the link. `grovy:path` is unchanged. A new core domain type on an existing
+   mechanism, not a new primitive: *to confirm*.
+2. **An ask's OK on a path named the path, not the file.** `grovy:path` has no `version_key`/`ident`, so an OK to act
+   on `/x` carried over to whatever `/x` was by then. *Done for `grovy:entry`:* `version_key` `entry:PATH` and an
+   `ident` (device, inode, type, ctime): a file put in its place or changed before the OK is asked about again
+   (tested). `grovy:path` (session.new, stream.new, share.new, worktrees) still binds the name only: *open*, the same
+   two lines would fix it, but it changes existing commands' asks (a folder's ctime moves with every file in it).
+3. **A destructive command typed in the REPL ran without asking** (only `run` of Callables asked). *Done:* interactive
+   lines ask with the arguments shown whole, `--yes` in the words skips it; `grovy twig -` runs them as typed, like
+   the CLI (whose `grovy files remove` never asks: `destructive` is a hint frontends may or may not act on).
+4. **A plugin command could go on after its caller was told it failed.** A plugin command gets 30 s
+   (`plugins.ROUTE_TIMEOUT`); past it the caller gets `unavailable` while the thread keeps running. *Done for
+   files:* a recursive remove stops 3 s before `call.deadline` and fails saying what was not reached; reading a
+   stream for `files.new` stops at the deadline with nothing made. Generally: nothing stops a plugin thread, and a
+   command can't declare a longer maximum ("timeouts are the caller's" holds for core commands only).
+
+### Worked around (cost named)
+
+5. **A handle can't be passed where its id is expected.** `files.new --from` is `grovy:stream` (an id string), but
+   what a command returns is the handle `{"$stream": id}`: `files new x --from $2.content` failed (`invalid`). The
+   REPL now writes a stream handle in a command's words as its id. A Callable built in twig (`{cmd: "files.new",
+   args: {from: $2.content}}`) still fails. *Proposal:* domain types of handles (`grovy:stream`, later promise/cell)
+   accept the handle encoding as well as the id (one encoding everywhere, commands.md §3).
+6. **A plugin can't read a stream except through the dispatcher.** `files.new {from}` calls `stream.get` as the caller
+   in 1 MB base64 chunks (grants and the handle's origin re-checked each time: right, but a registry call and a base64
+   round trip per MB). *Proposal:* `grovy.read(handle, caller=)` in the Api (the `Chunks` iterator, on the caller's
+   authority).
+7. **No convention for "only if absent".** Core has `if_version` (optimistic concurrency on grovy's own objects);
+   files invent `if_absent` with `conflict` + `data.exists` (the entry in the way). Transfer (phase 4) uses
+   `on_conflict: fail|skip|replace`. Two shapes for the same idea; worth one convention before more utilities copy one.
+8. **Errors can't be acted on in the REPL.** A cross-device rename's `conflict` carries `data.steps`, the Callables that
+   do it instead (`transfer.new`, then `files.remove`): exactly "actions as data", but the REPL keeps only results as
+   `$N`, so `run` can't reach them (you retype them). Suggest keeping the last error as a value (`$err`), or a
+   `try`-like line form.
+9. **`destructive` is per command, not per argument.** `files.new --no-if-absent` and `files.rename --no-if-absent`
+   replace (destroy) what is there but aren't marked; there is `user_only_args`, no `destructive_args`. Left unmarked
+   (they replace only when you say so).
+10. **move/copy aren't verbs.** `files.rename` moves (any path on one file system), so no `files.move`; copying is
+    `transfer.new` (phase 4). No registry change.
+
+### Open (decisions)
+
+11. **Should `files.remove` by a caller other than you ask by default?** Defaults are permissive ("grovy protects the
+    user's decisions, not a fence around Claude"), and Claude Code's own permissions already gate `rm`, but a session
+    reaching `files.remove` through grovy is not gated by them. Not decided; today it is allowed like every command,
+    and a grant can say `{"ask": ["files.remove"]}` (which now binds the OK to the entry shown).
+12. **A peer stream as `from` writes on the peer.** A hub proxy of a peer's stream routes the whole call to that peer
+    (peercmds.route), so `files new ~/x --from $peer_handle` without `--machine` makes `~/x` *there*. Consistent with
+    today's rule and with the open proposal ("a stream argument from another machine is read here") it would change.
+13. **Recursive remove doesn't tell a bind mount apart** (same device): it crosses it. Telling would need
+    `/proc/self/mountinfo` (mount IDs); a mount point given as the path itself is refused (`conflict`).
+14. **Not reproduced:** once, a REPL `watch … | _.map(_.name)` said "a read command" for a known command; the same
+    line then worked every time. `Repl.find_command` turns a failing `command.list` into "no such command" for this
+    machine, so a transient error there would read like that: the real error should be shown.
