@@ -39,6 +39,8 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **Rules:** run commands when something changes, e.g. when a session goes idle. [guide →](docs/guide.md#rules)
 - **Machines:** each computer's CPU, memory and disks, and which ones are online; a rule can warn you when a disk fills up. [guide →](docs/guide.md#machines)
 - **Copy files as jobs:** start a copy, close the terminal, follow or cancel it from anywhere. [guide →](docs/guide.md#copying-files)
+- **Archives:** make, list and safely extract tar, zip and gz archives as jobs. [guide →](docs/guide.md#archives)
+- **Programs:** which program a name runs, the host, OS, PATH and clock of any of your machines. [guide →](docs/guide.md#programs-and-the-environment)
 - **Serve a folder:** a local web server for a folder at a secret address (no symlinks, no dotfiles), followed and stopped like any job; only you can open it to other devices. [guide →](docs/guide.md#serving-a-folder)
 - **Desktop too:** a sidebar, right-click menus, a command palette (`Ctrl`/`⌘`+`K`) and keyboard shortcuts on a wide screen.
 - **Yours to change:** plain Python and one HTML file, no dependencies, nothing to build. Pick a theme or restyle it, add buttons

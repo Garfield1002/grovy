@@ -684,6 +684,11 @@ class TestBuiltinCommandSet(BuiltinCase):
         mine = {n for n in names if self.store.registry.get(n).owner.startswith("plugin:")}
         taskmgr = {"taskmgr.process.list", "taskmgr.process.get", "taskmgr.process.stop"}
         self.assertLessEqual(taskmgr, mine)
+        archive_env = {"archive.new", "archive.list", "archive.open", "archive.job.get", "archive.job.list",
+                       "archive.job.cancel", "archive.job.remove", "env.get", "env.var.list", "env.var.get",
+                       "env.program.get", "env.program.list"}
+        self.assertLessEqual(archive_env, mine)
+        taskmgr = taskmgr | archive_env   # (each round's own set: merges stay easy)
 
         self.assertEqual(mine - taskmgr, {
             "git.link.get", "git.file.get", "git.graph.get", "git.ahead.get", "git.commit.get", "git.push", "git.fetch",

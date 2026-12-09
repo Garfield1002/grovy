@@ -808,3 +808,56 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
     `peercmds._send`, encode the body first and, past `peers.BODY_MAX` (= `grovyd.MAX_BODY`, 256 KB), raise
     `CmdError("invalid", f"{p.name}: the call is {n} bytes, more than a machine takes ({BODY_MAX}): send less at
     once")` before connecting: nothing ran.
+
+## Round 2: archives and the environment (branch `archive`)
+
+`archive.new/list/open` + `archive.job.*` (plugins/archive.py), `env.get`, `env.var.*`, `env.program.*`
+(plugins/env.py).
+
+### Fixed in grovy
+1. **No variadic positional.** `from` is a list of paths, and the CLI/REPL took a list only as JSON
+   (`--from '["a","b"]'`). `cmdcli.parse_args`: a last positional that is a list of words or paths takes every word
+   left (`grovy archive new out.tgz src docs`); as an option one word is a list of one. JSON still works.
+
+1b. **`--wait` was the CLI's only.** The REPL said `unknown option --wait`: it now takes it the same way
+   (`cmdclient.wait_flag`, the promise followed); in `watch` it is refused, saying why.
+1c. **A job list wasn't a table once one job had failed** (a failed record carries `failures`): the renderer now
+   makes a table when every record has the command's `columns` (transfer list had the same issue).
+
+### Open
+- **A page (`{items, next}`) renders as one long record** (`archive list`, `files find`): the REPL needs `| _.items`
+  to get a table. The renderer could show `items` as a table and `next` under it; a paging convention (P1.11) would
+  let it know the shape.
+
+### Worked around (cost named)
+2. **One job helper per plugin.** `grovy.jobs` keeps its records in `data_dir()/jobs.json`: two helpers in one
+   plugin (make and extract) would overwrite each other's file. One helper with an `op` field in the record; the
+   commands are `archive.job.*` rather than per kind. A `name=` option on the helper (jobs-NAME.json) would fix it.
+3. **The helper's partial outputs are files.** Its default restart cleanup unlinks files and links only; an
+   extraction's staging folder needs a `cleanup(record, paths)` of the plugin's own (rmtree, same name check). When the
+   record itself is lost (an unreadable jobs.json) the default runs and the folder stays. The default could remove a
+   folder named by `partial_name` (fd-based rmtree): small, but a jobs.py change shared by every job plugin.
+4. **No verb for extract.** `archive.open {path, to}` ("open it into a folder"): `extract` isn't in `registry.VERBS`
+   and adding it was avoidable. Users will type `extract`: a REPL alias table would help (none exists).
+5. **fd-safe file helpers are copied per plugin** (`open_dir`, `rename_noreplace`, `_umask`, `shown`: files, transfer,
+   http, archive each have their own). Plugins can't import each other; a small `grovy.fs` on the Api (or a shared
+   module plugins may import) would keep the O_NOFOLLOW discipline in one place.
+
+### Noted (decisions made here, documented)
+6. **Environment values are secrets by default.** Only the user sees every value; others see names, and values of a
+   fixed list of plain variables (PATH, HOME, LANG...). A `local` program could read /proc/PID/environ anyway; the
+   point is that grovy never hands a secret to a contained session or another machine. Grants can only deny; the plain
+   list is code, not a grant (a `when` on a variable name resource would need a domain type per variable: deferred).
+7. **Date/time.** twig gets `now` from the frontend and has `duration()`; the renderer shows `format: time` fields as
+   dates. What is missing is formatting/parsing dates *inside* twig (`date(now)`, `"2026-12-09"` → seconds), which
+   needs a built-in in both evaluators (Python and JS) plus conformance cases: deferred, not worked around.
+   `env.get` gives a machine's own clock and time zone (`--machine pc`), which no frontend can know.
+8. **Containment is unknown on this base** (no launchers here): env and archive don't depend on it (they never run
+   a program). Extraction into a session's folder by a contained session runs on the host as grovyd, like transfer.
+
+### Deferred
+- zstd archives (stdlib only from Python 3.14: `compression.zstd`), 7z/rar (no stdlib reader).
+- Restoring folder mtimes and owners; hard links kept as links (copies now).
+- `archive.list` paging that doesn't re-read a compressed tar from its start (would need server-side cursors).
+- `tee`/`sleep`/wait helpers: `files.new --from STREAM` already writes a stream to a file, `promise.get --wait` and
+  `--wait` on any job wait; a `sleep` command would only spend a connection. Not built.

@@ -1838,14 +1838,16 @@ apart while both exist.
   type other than a path is taken, a handle given as JSON (`{"$promise": "…"}`, as `--json` and the REPL show one) is
   its id (`cmdcli.handle_id`). Output into a pipe closed early (`… | head`) ends with exit 141 (SIGPIPE's), no
   traceback (`cli.main`). A read command's required `grovy:path` argument left out is `.` (`grovy files list`, as
-  `ls`; `cmdcli.parse_args`, so the REPL and `grovy watch` too). **`now`**: a twig argument (`--where`, a watch's
+  `ls`; `cmdcli.parse_args`, so the REPL and `grovy watch` too). A command whose last positional argument is a list of paths or words takes
+  every word left (`grovy archive new out.tgz src docs`); as an option, one word is a list of one (`--from src`),
+  and JSON (`--from '["a","b"]'`) still works. **`now`**: a twig argument (`--where`, a watch's
   `--map`/`--filter`) that names `now` freely is sent as its core with `let now = SECONDS;` around it
   (`cmdcli.with_now`: this machine's clock when the call is made, a number with a fraction), and `grovy twig EXPR`
   gets it in its env unless `--env` gives one. twig has no clock (it is deterministic); `now` is the frontend's, not
   a built-in. A watch's map keeps the `now` it was sent with: compare against a time in the value instead, or zip
   `{"every": …}` in a `--spec`.
 * **One renderer** (`grovylib/render.py`) for `grovy NOUN VERB`, `grovy watch` and the REPL: a list of records with
-  the same fields is a table (the command's `columns`, else the order a twig record literal or `pick` wrote them,
+  the same fields (or all holding the command's `columns`: a failed job's record has more) is a table (the command's `columns`, else the order a twig record literal or `pick` wrote them,
   `render.key_order`, else as they come; cut to the terminal's width only on a terminal, never in a pipe), a record
   `key  value` lines (nested values on one line when short), a list of scalars one a line, anything else indented
   JSON-like text; handles with their whole id, an Err `error CODE: message`, an Unknown `unknown: reason`, every
@@ -2461,6 +2463,92 @@ and sends the `confirm`/`seen` it showed), `issue.finish/set/remove` the Finish 
 
 **Live cards** stay as they are (see "The page layer"): moving them onto watches still needs a page-side watch
 multiplexer.
+
+### Archives (`plugins/archive.py`)
+
+Built-in, through the plugin Api only. Jobs from the shared helper (one `grovy.jobs("job", prefix="archive.job")`
+for both kinds: a plugin's jobs all live in one `jobs.json`, so two helpers in one plugin would overwrite each other's;
+the record's `op` says `new` or `open`). Commands: `archive.new {path, from: [grovy:path], format?, if_absent = true}`
+and `archive.open {path, to, on_conflict = fail|skip|replace, max_bytes, max_entries}` (both `handles`: they need a
+grant that allows), `archive.list {path, where?, limit?, after?}` (read, synchronous), `archive.job.get` (watchable
+on `archive.job:ID`), `.list`, `.cancel`, `.remove`, domain type `archive:job` (the caller's own; you: all).
+* **Formats.** tar, tar.gz, tar.bz2, tar.xz, zip, and one file gz / bz2 / xz. `archive.new` takes the format from
+  the path's extension (or `format`); reading, it comes from the file's first bytes, never its name: zip magic,
+  gzip / bzip2 / xz magic and then whether the first 512 decompressed bytes are a tar header (checksum), else one
+  compressed file (extracted as the archive's name without its last extension, `.out` added if it has none); a plain
+  tar by `ustar` or its header checksum; a zip with something before it (self-extracting) by its end record. No zstd
+  (not in the standard library before Python 3.14).
+* **Listing** reads the archive in order and gives `{format, items, next}`: each entry's `name`, `type`
+  (`file|dir|link|hardlink|other`), `size`, `mtime`, `mode`, `target`, and `refused` (why `archive.open` would refuse
+  it: the same check). A page ends at `limit` or 3 s before the call's deadline; `next` is an entry index, and the
+  next page reads the archive again from its start (a compressed tar can't be sought): listing a huge `.tar.gz`
+  costs a pass per page. One that can't even reach `after` in a call is `unavailable`, saying so. It depends on
+  `archive:PATH`, which `archive.new` invalidates when it places an archive there (a change made otherwise isn't
+  seen by a watch).
+* **Extraction is safe for any archive** (tarfile's `data` filter, stricter). Per entry (refused entries are skipped,
+  logged and counted `failed`; the rest go on and the job ends `failed`, saying how many): names absolute, with a
+  `..` part, a NUL, over 128 parts or 4096 bytes; devices, fifos and other kinds; symlinks with an absolute target or
+  one that, resolved lexically from the link's folder, leaves the tree, and, once everything is out, every link made
+  is resolved with `realpath` inside the staging folder (links through links: `d -> .` then `e -> d/..`) and one
+  leading outside is removed and refused; hard links must name a regular file extracted before them, whose bytes are
+  **copied** (never a link to anything). Every folder is opened from the staging folder one component at a time with
+  `O_NOFOLLOW`: a link (even a legitimate one in the archive) or a file where a folder goes fails that entry, so
+  nothing is ever written through a link. Modes: setuid/setgid/sticky and group/other write dropped, a file always
+  `rw` for you and executable by others only if by you; folders get the umask's default (always `rwx` for you);
+  owners never set; folder mtimes not restored. A name given twice: the later one wins (as tar), never over a folder.
+* **Bombs** (the archive refused, nothing placed): more than `max_entries` entries (default 200,000; a zip's count
+  and central directory size, at most 64 MB, are read from its end record before the directory is read into memory),
+  more than `max_bytes` written (default 8 GiB; counted on real decompressed bytes, never the declared sizes), more
+  than 1 MB of tar headers between two entries (pax and GNU long-name headers are read into memory by tarfile: a
+  counting reader under tarfile fails the read past it; every entry's data is read through by the plugin itself, so
+  what tarfile reads between entries is only headers), and the disk keeping less than 1 GiB free (checked every
+  64 MB). The caps are arguments: whoever extracts decides; the defaults stop an archive from a session or a
+  download filling the disk unawares.
+* **All or nothing, then placed.** Everything is extracted into a staging folder named by the job helper
+  (`.NAME~N.grovy-ID.part`, in `to`'s parent when `to` doesn't exist, inside `to` when it does: the same file system
+  either way), each file fsynced (16 threads, at most 64 waiting), each folder fsynced. Then a new `to` is the
+  staging folder renamed into place (`renameat2(RENAME_NOREPLACE)`: something that appeared meanwhile is a
+  `conflict`, nothing placed); an existing `to` is merged: `fail` first walks the whole staged tree against `to` and
+  places nothing if anything is in the way (a file or link where a file goes, anything but a real folder where a
+  folder goes); then each staged name is renamed into place never replacing (a whole new subfolder in one rename),
+  existing real folders are walked into (a bind mount of grovy's own folders, by device and inode, is a failed
+  entry), `skip` leaves what is there, `replace` renames a file over a file or link, never a folder. A damaged
+  archive (any read error), a cap, an fsync error, cancel, or grovyd stopping: the staging folder is removed
+  (`shutil.rmtree`, fd-based: never follows a link) and nothing is placed. After a restart the job is `interrupted`
+  and its staging folder goes (the plugin's `cleanup` removes folders too: the helper's default removes only files
+  and links). Cancel during the merge keeps what was already renamed into place.
+* **Who.** `path` and `to` are `grovy:path` (grants see each, canonical; grovy's own folders refused but for you); `to`
+  is also decided as `grovy:tree` (a deny or ask on anything below it refuses the extraction, as for a copy), and so
+  is each folder in `from`. A merge that meets grovy's own folders through a bind mount fails that entry.
+* **Making.** The sources (each stored under its own name, a folder with everything in it; two with the same name
+  are `invalid`, as is an archive inside a source) are counted first (total, for progress), then walked like a
+  transfer (folder descriptors, no link followed: links stored as links; fifos, devices: failed entries; a file
+  opened `O_NONBLOCK | O_NOFOLLOW` and checked to be the file its lstat saw). The archive is written to its partial
+  name beside `path`, fsynced, and placed: hard-linked into place (`if_absent`: never over something that appeared,
+  `conflict`) or renamed over (`if_absent: false`; a folder there is a `conflict`). A tar header says a file's size
+  first: a file that shrinks while read is padded with zeros, one that grows is cut, and either (or a new mtime) is
+  logged as `changed` and listed (`changed_files`); like a failed entry, the archive is placed and the job ends
+  `failed`, saying so. Zip: names that aren't UTF-8 are failed entries; mtimes before 1980 are 1980; zip64 past 2 GB.
+
+### Environment and programs (`plugins/env.py`)
+
+Read commands about **grovyd's own environment** (the service's: what it runs programs and hooks with, not a
+terminal's or a session's). `env.get` → `{host, user, uid, gid, home, shell, os {system, release, version, machine,
+distro}, python, path [{dir, exists, refused?}], time {now, zone, utc_offset}}` (`time` is volatile: a watch fires on
+a real change only); `env.var.list {where?, sort_by?}` / `env.var.get {name}` → `{name, value, hidden}`;
+`env.program.get {name}` (which -a: `{path, canonical, matches}`, the first match runs; `not_found` if none; a name
+with `/` is `invalid`) and `env.program.list` (every program on PATH by name, the one it runs). Another machine's:
+`--machine pc`, so its clock, time zone and programs can be asked from anywhere (a frontend's `now` is its own).
+* **Secret values.** Variables often hold tokens. Only the user sees every value; anyone else (sessions, `local`
+  programs, rules, forwarded callers) sees every name and the value only of names in `PLAIN` (PATH, HOME, LANG,
+  `LC_*`, TERM, XDG folders, EDITOR...), the rest `hidden: true, value: null`. A local program running as you can
+  read `/proc/PID/environ` itself; grovy just never becomes the channel for a secret to a session (one in a
+  container can't read /proc) or another machine. Grants can deny the commands, never widen what is shown.
+* PATH entries that are empty or relative (relative to grovyd's folder, never what a caller means) are shown,
+  `refused`, never searched; folders in grovy's own folders are not looked into for anyone but you. A program is a
+  regular file you may execute (links followed, `canonical` resolves them).
+* All five depend on the key `env`, which nothing invalidates: grovyd's environment doesn't change while it runs, but
+  a program installed later is seen by the next call, not by a watch.
 
 ### Commands on other machines (phase 7a)
 
@@ -3591,6 +3679,14 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 
 ## Known limitations
 
+* **Archives.** Listing a compressed tar reads it from its start for every page (no seeking in a compressed
+  stream). A new folder is placed in one rename, but a merge into an existing folder places entry by entry (a crash
+  in the merge leaves part placed; the staging folder is removed at the next start). An extracted link may still lead outside `to`
+  through a link that was already in `to` (the staged tree is checked, not what it is merged into). Folder mtimes and
+  owners are not restored; hard links become copies. No zstd, 7z or rar. A staging folder whose job record was lost
+  (an unreadable jobs.json) is not removed at the next start (the job helper's default cleanup removes files only).
+* **env shows grovyd's environment**, not the caller's: a REPL's `$PATH` is its terminal's. Which variable values are
+  "plain" is a fixed list in the plugin, not a grant.
 * **A plugin's domain type can't say its machine.** Only `grovy:session`, `grovy:page` and `grovy:prompt` route by a
   `MACHINE:` prefix (`peercmds.ROUTED`); a plugin type (`taskmgr:process`) is reached on another machine with
   `--machine` beside the arguments, and its ids in a forwarded result stay the peer's own (only `session` and the
