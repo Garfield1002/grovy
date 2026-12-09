@@ -683,7 +683,8 @@ accepted:
   can't shadow them, but unlike menu-openers they produce a conversational effect that works when typed)
 
 Anything else (`/model`, `/config`, `/resume`, …) opens a terminal menu or prints only to the terminal, so it's
-refused with a pointer to `grovy attach`. Skill names that would shadow a built-in or alias (compared case-insensitively)
+refused with a pointer to `grovy attach` (an SDK session has no terminal and takes every command headless claude lists:
+see "SDK sessions"). Skill names that would shadow a built-in or alias (compared case-insensitively)
 are ignored. A message starting with `!` (bash mode) is refused as well. Commands are typed followed by a space, which closes Claude Code's fuzzy menu so
 Enter can't pick a neighbour. Skills confirm through `UserPromptSubmit`; `/clear` and `/compact` emit none and confirm
 through `SessionStart(source=clear|compact)`. Typing `/` in the composer opens a picker of the allowed commands. `/clear`
@@ -1471,7 +1472,7 @@ the `NewProjects` part of `Store`; the page side is `extensions/projects.js`).
   starting or deleting it needs it, so if another tab makes the same name again (which deletes the first, left
   behind), the first tab's Trust is refused rather than trusting a clone it never saw. Closing that sheet, Delete
   the clone, or a failed start after the sheet closed deletes the folder (only one grovy made and that never got a
-  session: `fresh`, in memory). Answering: the session is started as any other, then `newproject.accept_trust`
+  session: `fresh`, in memory). Answering (a terminal session; an SDK one, the default, has no dialog: see "Trust" under SDK sessions): the session is started as any other, then `newproject.accept_trust`
   reads the visible screen (`capture-pane` without scrollback; the only other screen reading grovy does is the plan
   dialog's, see "Plan mode") and presses Down
   only while "No, exit" is the one highlighted line of that question, and Enter only while "Yes, I trust this
@@ -1676,6 +1677,226 @@ sandbox, without the `grovy.send` bridge, and grants nothing else. Republishing 
 shows. **Stop sharing** (`grovy page unshare NAME`) revokes it; sharing again issues a new link, and deleting the page
 revokes it too. Sharing exists **only on the phone**: there is no CLI or socket command for it, so a Claude
 session can publish pages but can't make one public.
+
+## SDK sessions
+
+A second session backend next to Claude Code's terminal UI (the registry entry's `kind`: `"sdk"`, or `"tui"`, which is also
+what a missing key means). An SDK session is web-UI only: claude runs headless, there is nothing to attach to and no live
+token streaming (the phone shows the same events as for a TUI session). It uses the same Claude login and settings.
+
+**Process.** It is still a tmux session `grovy-NAME` with the same tags and environment, so liveness, reconcile, kill,
+rename, the OOM guard (it moves the runner and its child claude) and `import grovy` in scripts work unchanged. The pane runs
+`grovy sdk-run NAME -- ARGS` (`grovylib/sdkrun.py`) instead of claude; `sessions.start_session(..., kind="sdk")` picks that
+argv, and `SessionLifecycle.create(..., kind=)` takes the kind (default `"sdk"`: see "Choosing the backend" below). The runner spawns
+`claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` with the
+session's own flags (`--resume`, `--fork-session`, `--model`, `--permission-mode`; the ⚙ → Model default as for the TUI),
+`--session-id UUID` for a new conversation or a fork (so the id is known at once; verified that claude accepts it with
+`--resume --fork-session`; never with `--continue`/`-c`/`-r`/`--resume ID`/`--resume=ID` alone, which claude refuses: `claude.split_resume`
+recognises every form, and the registry forgets them all so `grovy resume` adds its own `--resume ID`; after `--continue` the id is learned from the stream), and `--settings` of a file with the auto-mode hints and the attachments folder but no hooks and
+no status line (`claude.sdk_settings`). Claude's own system prompt is kept; grovy's context (widget guide, the user's
+`instructions.md`: `claude.session_context(name, issue=False)`, the same text the SessionStart hook gives a TUI session) goes in
+`--append-system-prompt`. An issue's note is **not** there: it can quote text a stranger wrote (a pull request's title), which
+must not become system-prompt text. It goes in as `additionalContext` of the first main-agent UserPromptSubmit callback after each
+SessionStart (start, `/clear`, `/compact`; `Runner.run_hook`), where a TUI session gets it as SessionStart context. When claude exits the runner exits, and reconcile marks the session exited. SIGHUP/SIGTERM
+(tmux kill) terminate claude. claude's stderr goes to the pane.
+
+**Hooks.** `initialize` registers a callback for every event in `claude.HOOK_EVENTS` but PermissionRequest. Each
+`hook_callback` is handed, in order, to `hook.handle(name, payload)`, the function `grovy hook` (`cmd_hook`) also calls; the
+dict it returns is the control response (PostToolUse steering is `additionalContext`, exactly as for the TUI). Verified
+(claude 2.1.335): claude does not send SessionStart for startup or `--resume` to callbacks (it does for `/clear`, `/compact`),
+so the runner synthesizes it right after `initialize` (`source` startup/resume, the session id, the transcript path Claude
+files it under); it is the same record as in the TUI. A `/clear` changes the session id; `handle` keeps the registry's
+`claude_session_id` current, as for the TUI. `can_use_tool` requests (what would be a terminal dialog) are turned into a
+PermissionRequest payload and go through the same `handle`, in a worker thread each; allow answers `updatedInput` (the
+original input, or the answers to an AskUserQuestion), anything else (a deny, a request that ended with no decision) is a
+deny: never an allow. A permission request is sent only once the outbox is empty, so an older event can't land after it
+and undo `needs_input`.
+
+**SDK permission cards.** Claude waits without a timeout for a `can_use_tool` answer (verified: 260 s), and there is no
+terminal to fall back to, so the daemon gives an SDK session's request no expiry (`expires` is null, the card has
+`sdk: true`) and no `PERM_TIMEOUT` park/terminal fallback (`wait_permission`, `decide` and `choose_plan` skip the
+expiry checks): it stays until the user answers, interrupts, or the session ends, and nothing is ever auto-approved or
+auto-declined. The runner's own wait has no timeout either (`ask_permission` ignores the hook's). TUI behaviour is unchanged.
+What ends a card early, each with a note that does not say "terminal": claude withdraws it (`control_cancel_request`: the
+runner closes the daemon's connection, the card expires; the session is then `working` until the turn's result frame ends
+it, never `unknown`, because claude is no longer blocked and the result frame is coming); the turn ends
+(`Store.turn_ended`); the session ends. After a daemon restart the runner asks again, so the card comes back once (the
+daemon's requests are in memory only); a new request with the `tool_use_id` of a pending one replaces it ("asked again"),
+so a reconnect can't leave two cards. A decision already delivered is not asked again (the runner answers claude once,
+then forgets the request). A decision lost with the daemon (written, never received) is asked again: the user decides
+twice, never zero times with an effect.
+*Interrupt.* `Store.interrupt` of an SDK session is allowed with a card open (the TUI refuses: there it is answered in the
+UI). It sends claude the interrupt with `spare_background_tasks: true` (as the TUI's Esc, it ends the turn only: verified on claude 2.1.335 with a
+background Agent running `sleep`, a bare interrupt kills the background agents and their commands (`task_updated` status `killed`), with the flag they carry on); claude cancels the request itself, and the card is expired too (only the main agent's:
+a background agent's card, `agent_id` set, stays, as it does at the end of a turn). The ■ button shows while a card is open,
+but the session is set `working` ("interrupting") only if a main turn was running when it was tapped (working, or a main-agent
+card open) and nothing changed while the runner answered (the turn didn't end, no queued prompt started); with only a background
+agent's card open nothing would ever end "interrupting". The tool is denied by claude's own interrupt (no answer is sent to a withdrawn request).
+*Too large to show.* A request over `MAX_REVIEW` still can't be approved, as in the TUI, but for an SDK session the card
+says so and offers only Deny (the TUI card points at the terminal); Claude is told the denial and can do it in smaller steps.
+*Questions.* AskUserQuestion is the existing question card; its answers go back as `updatedInput` (the original `questions`
+plus `answers` keyed by question text), free text included (verified in a real run).
+*Plans.* ExitPlanMode is answered through the permission response, not by pressing a number in a dialog:
+`Store.choose_plan` (what the plan-mode extension calls, unchanged) replies `allow` with
+`updatedPermissions: [{"type":"setMode","mode":M,"destination":"session"}]`, M = `perms.SDK_PLAN_MODES`: "auto" (the
+option "use auto mode") is mode `auto`, "manual" ("manually approve edits") is `default`. Without `setMode` claude drops
+to `default`. A plain allow of a plan is refused (400); a reject with feedback is a deny carrying the words, Claude revises
+and asks again. The reply reaches the hook output as `updatedPermissions` (`hook.permission_output`, only ever set for SDK).
+*Suggestions.* The card has no "always allow" options in the TUI either, so `permission_suggestions` are passed in the
+request payload but not shown or applied.
+
+**Outbox.** Everything the runner tells the daemon (hook records, status line, turn ends) goes through one ordered queue
+that retries until the daemon answers (it is away for about a second when restarted); each message carries `"ack": true` and
+the next is sent once the daemon has applied the last, because every connection is its own thread there and back-to-back
+sends could be applied out of order. Only `{"ok": true}` counts as applied: a closed connection with no answer (the daemon died
+or failed on it) is sent again, and the daemon acks even a message it refuses as invalid; one that is never acked is dropped
+(logged) after `MAX_FAILS` answers, so it can't block the rest (a daemon that is simply down is waited for without limit).
+The turn-end message goes through the same queue as the hook callbacks (`hookq`), behind those queued before the result frame,
+so a late PostToolUse can't set a finished turn `working` again; a callback claude has cancelled is not run. A PostToolUse waits up to 3 s for its steering answer, then goes on without (and without
+asking for steering, so nothing is taken from the queue for nobody). A permission request that loses its connection to a
+restarting daemon simply asks again. Messages queued while the daemon is down are applied when it is back.
+
+**Daemon to runner.** The runner listens on `<state>/sdk/NAME.sock` (`core.sdk_sock_path`, with the same long-path fallback to
+`$XDG_RUNTIME_DIR` as the daemon's own socket, decided by the longest possible name so a rename never changes the folder: `os.rename`
+can't cross filesystems; renamed with the session) for one JSON line: `{"op":"prompt","text"}` (a user
+message, written whole: no chunked typing and no 20,000-character limit), `{"op":"interrupt"}`, and
+`{"op":"control","request":{"subtype":...}}` for any control request (answered `{"ok":true,"response":...}`). `Store.paste` and
+`Store.key` default to a dispatch on the session's `kind`: the TUI as before, or `sdkrun.command` (Escape is an interrupt, any
+other key an error). `Store._paste` does not take a command like /reload-plugins as "done at Enter" for an SDK session: its
+result frame ends it.
+
+**Ending a turn without a hook.** An interrupt (Esc) fires no hook in the TUI, so there the session is left `unknown`. Here the
+result frame is a confirmation: when a `result` arrives that no Stop/StopFailure hook (or `/clear`, and `/compact` typed by
+us, whose SessionStart is their end) preceded in this turn, the runner sends `{"type":"turn_ended", reason: interrupted |
+command | ended, result, ...}` and `Store.turn_ended` sets a *working* session idle (and confirms an injected prompt: a built-in
+command like `/context` fires no UserPromptSubmit; its answer is `result`, kept for later use). It sends nothing when a Stop
+came first, and nothing when a prompt was written after the turn began (`session_state_changed running` not seen yet: the
+result belongs to the turn before), so a late result can never turn a new turn idle. Needs
+`CLAUDE_CODE_SDK_READS_SESSION_STATE=1` (set by the runner) for those frames; without them nothing is ever sent
+(the state then stays as it was: never guessed).
+
+**Status line.** Claude runs no status line headless. The runner sends the daemon the `statusline` message `grovy statusline`
+sends (`hook.STATUS_FIELDS`): the model (the resolved id from `system/init`, shown by its display name from the `initialize`
+answer), the effort from the hook payloads, `rate_limit_event` windows (a 0-1 fraction there, percent here), and after each
+result the context percentage of `get_context_usage` (`mode: "summary"`, no model call).
+
+**Commands.** An SDK session may be sent every command headless claude lists (`initialize`'s `commands`: built-ins, skills,
+plugins' commands, kept by the runner and refreshed by `system/commands_changed`; the daemon asks it with the socket op
+`{"op":"info"}`, every time: it answers from memory, and a daemon restart loses nothing). `GET /api/sessions/NAME/commands` and `prompts.enqueue` use
+that list, not the TUI's `PHONE_SAFE`; the TUI's rules are unchanged. If the runner doesn't answer, a slash command is
+refused with 409 (its commands aren't known). Not sent, with a message naming the grovy way (`commands.SDK_REFUSED`): what
+claude has no headless equivalent of or grovy does itself (`/resume` and `/continue` -> Continue a conversation, `/rewind`
+and `/fork` -> Rewind, `/exit` -> Kill, `/export` -> Share, `/permissions` `/hooks` `/memory` `/add-dir` -> edit the settings
+or CLAUDE.md files, `/plugin`, `/login`, `/logout` -> a terminal, ...). A name claude doesn't list is refused too: an
+unknown `/x` would reach the model as plain text. `/rename` is refused (it would rename only claude's conversation title,
+not grovy's session): use Rename. `/btw` stays what the page does itself (a side question) for both kinds.
+*Output.* Local built-ins (`/context`, `/usage`, `/model X`, `/effort X`, `/recap`, `/mcp`, `/output-style` ... verified: they
+fire no hook, `num_turns` 0) answer in the result frame; the runner's `turn_ended` (reason `command`) carries the text and
+`Store.turn_ended` records a **`CommandResult`** event `{prompt, text, error}` (nothing for an empty answer, as `/clear` and
+`/compact` give), marks the prompt submitted and sets the session idle, so the queue goes on. The page draws it as a reply
+(markdown, folded when long) under the command's name. Plugins see it in `on("event")` and extensions in `render`; a reply to
+read or forward is still only `Stop`. `/effort X` fires no hook, so the runner takes the new level from its answer
+(`Set effort level to X`) for the status line.
+
+**Settings from the phone.** `GET/POST /api/sessions/NAME/settings` (`grovylib/sdkset.py`; 409 for a terminal session or an
+exited one; proxied to peers; the machine's `/api/info` says `features: ["sdk-settings", "sdk-sessions"]`, which the page checks for `pc:NAME`
+sessions). GET gives what the pickers show, from claude's own `initialize` answer: the models (value, name, description; not
+the `default` entry: `set_model` with null resets to the *account* default, not the launch model, so there is no "reset"),
+the efforts the current model supports, the permission modes, and the current values. POST takes exactly one of `model`,
+`effort`, `mode` and sends the runner a control request: `set_model` (takes effect with the next message), `apply_flag_settings
+{"settings":{"effortLevel":L}}`, `set_permission_mode`. Claude validates only the mode (an invalid effort is answered
+success and ignored), so values are checked against the lists first (400). Modes offered: default, acceptEdits, plan, and
+auto when the model supports it; not dontAsk or bypassPermissions (nothing is approved unasked). The runner applies the
+answer to its status line at once and records a `Settings` event (`{model|effort|mode}`, a line in the conversation).
+*Mode.* The runner follows the permission mode from `initialize`, `system/init`, `system/status`, `set_permission_mode` answers
+and a plan approved with `setMode`, and sends it with the status line (`permission_mode`, only for an SDK session's `meta.mode`).
+The model is known from `initialize` + the launch `--model` before the first message (claude's `system/init` comes with it).
+The page: the context-bar sheet lists the mode, and the built-in extension `extensions/sdk-settings.js` adds ⋯ -> Model and
+permissions and a quiet line above the message box with the mode, model and effort (`st.meta`, from the status line).
+*Fast mode.* Shown, not switchable: `fast_mode_state`/`fast_mode_disabled_reason` come back as `off`/`sdk_opt_in_required` and
+claude answers `/fast on` with "Fast mode is not available in the Agent SDK". `apply_flag_settings {"fastMode":true}` clears the
+opt-in reason, but on the account tested the reason then becomes `preference` and fast mode stays off, so a working toggle
+could not be verified: POST `fast` is refused (409) and the sheet shows it disabled.
+
+**No terminal.** `grovy attach NAME` and `grovy logs NAME` say the session has no terminal; `GET /api/sessions/NAME/screen` and
+`POST /api/sessions/NAME/terminal` answer 409 (so `grovy attach pc:NAME` and `grovy logs pc:NAME`, which call them, print that
+message). The page's hints for a session that needs input, is starting or fails to deliver never send an SDK session to
+the terminal; `grovy attach` text stays for terminal sessions.
+
+**Differences from Terminal sessions.** The one list (the user-facing version is in `docs/guide.md`). *Inherent* = headless
+claude (2.1.335) does it that way; *grovy* = our choice, could be improved later. What is the same: hooks, permission cards, plans,
+questions, steering, subagents, background tasks, the steps view and Rewind work from the same payloads and transcript.
+
+| difference | |
+|---|---|
+| No terminal: `grovy attach`, `grovy logs`, the screen and `POST .../terminal` say so (409); the page never points an SDK session at a terminal | inherent |
+| No live token streaming: the reply appears whole, when the message is complete. Claude can send partial chunks (`--include-partial-messages`, `stream_event` frames); the runner doesn't ask for them and the page has no unfinished-message view | grovy |
+| Fast mode can't be verified headless: the state is shown, the toggle is disabled, `POST fast` is 409 (see "Fast mode" above) | inherent |
+| `/model X` and the model picker apply from the next message | inherent |
+| The effort is unknown until set or the first hook payload (the TUI's status line reports it from the start) | inherent |
+| Terminal-only commands are refused with a pointer to the grovy way (`commands.SDK_REFUSED`: `/resume` `/continue` `/rewind` `/fork` `/exit` `/quit` `/export` `/rename` `/permissions` `/allowed-tools` `/approved-tools` `/hooks` `/memory` `/add-dir` `/plugin` `/plugins` `/login` `/logout` `/status` `/cost` `/theme` `/vim` `/statusline` `/terminal-setup` `/ide` `/keybindings`); any name claude doesn't list is refused as unknown (an unknown `/x` would reach the model as text); `/focus` and `/color` are terminal-only in claude's own list, and what it answers is shown as the reply | inherent (the list) / grovy (the pointers) |
+| `/rename` is refused: it would rename only claude's conversation title; use Rename | grovy |
+| `/mcp` prints only a count of servers, `/agents` (the wizard) doesn't exist | inherent |
+| `/doctor`, `/init`, `/import` are skills that run a model turn (and may ask permissions) | inherent |
+| A user skill named like a refused built-in is not offered or sent: the filter is by name | grovy |
+| The startup/resume SessionStart hook isn't delivered over the stream: grovy synthesizes it (`/clear` and `/compact` are delivered); hooks in the user's settings.json, including their SessionStart, still run | inherent / grovy (the synthesis) |
+| No SessionStart context after `/clear` (the system prompt keeps it; adding it again would duplicate it) | grovy |
+| An edit of `instructions.md` reaches a running session only on Update (the context is in `--append-system-prompt` at start; the SDK fingerprint includes the guide and the instructions, so Update is offered) | inherent |
+| An issue's note reaches an SDK session as context of its first prompt (after each start, `/clear`, `/compact`), not in the system prompt: it can quote a stranger's text | grovy |
+| The workspace-trust dialog is skipped, and the folder's hooks, MCP servers and settings run at once: grovy enforces trust itself (see "Trust") | inherent / grovy (enforcement) |
+| The trust write to `~/.claude.json` isn't locked against a concurrent writer (a write of Claude's in that instant could be lost; trust is only added) | grovy |
+| A request over `MAX_REVIEW` can only be denied (the card offers only Deny; the TUI card points at the terminal) | grovy, same as the TUI |
+| No "always allow" suggestions on the card (`permission_suggestions` are passed on, not shown); the TUI card has none either | grovy, same as the TUI |
+| Permission cards never expire, and no request is auto-answered: nothing to fall back to | grovy |
+| An Allow tapped in the instant claude withdraws the request (`control_cancel_request`) can show as allowed though claude never received it; the card ends `failed` and the session is `working` until the result frame ends the turn (not `unknown`) | inherent (race) |
+| An SDK built-in command may run longer than `CONFIRM_TIMEOUT` with no UserPromptSubmit: the reconcile reaper gives an SDK session's in-flight prompt `states.COMMAND_TIMEOUT` (600 s) while its tmux session lives (the result frame is the receipt: `Store.turn_ended`), where a Terminal session's becomes `unconfirmed` after 30 s. A lost `turn_ended` can therefore block the queue for at most that long | grovy |
+| A lone surrogate in claude's tool input or output can't be written as UTF-8: the event log and state file escape it (`core.json_text`), and the runner writes ASCII JSON to claude (a plain `ensure_ascii=False` dropped permission answers silently) | grovy |
+| Queued messages are never typed (steering is how a message reaches a working session), as for the TUI | grovy |
+| Rate limits come only from `rate_limit_event` (`unifiedWindows`: five-hour and weekly, sent at the start of a turn), so they appear after the first reply and are as fresh as the last turn; `get_usage` isn't used | grovy |
+| The context percentage is `get_context_usage` (summary) after each result, so it's absent until the first reply | inherent |
+| `grovy ls` shows no backend (trunks parse its columns); the session list marks a terminal session with " · terminal" | grovy |
+| `grovy new pc:X` doesn't check that the peer has SDK sessions: an older peer starts a terminal session (the page checks `features`) | grovy |
+| `grovy new --trust` is refused for a peer | grovy |
+| `grovy new` records the trust before the runner starts (claude rewrites `~/.claude.json` at start-up); a start that is then refused leaves the folder trusted: you said so with `--trust` or yes | grovy |
+| Each runner message carries a `mid`; the daemon applies a `mid` once (the last 4096; `SEEN_MIDS` in `grovyd.py`), so a resend after a slow ack is dropped. A daemon restart forgets them: a message applied just before it, whose ack was lost, applies again. A duplicate arriving while the first is still being applied waits for it (up to `DUP_WAIT`, then is not answered and the runner resends) before it is acked, so a later message can't overtake it | grovy |
+| Steering a PostToolUse answer that reached nobody (the runner's 3 s wait ended, or the connection broke) goes back to the queue (`Store.untake_steers`), to be steered at the next tool call or typed-in as a prompt at the turn's end | grovy |
+
+**Choosing the backend.** The field is `kind`: `"sdk"` or `"tui"` (the registry's and the summary's own name for it).
+Every way of starting a session gives SDK unless told `tui`:
+* `POST /api/sessions` `{kind}`: missing or null is `sdk`, anything but the two strings is 400 (`Store.create`). The
+  new-session sheet has a "Runs as" choice (SDK / Terminal), SDK first; it is remembered only within the sheet (going back
+  from a conversation's preview, switching machine), a fresh sheet starts on SDK. It is offered, and `kind` sent, only for a
+  machine that says `"sdk-sessions"` in its `/api/info` `features` (this one always): an older peer would ignore the field and
+  start a terminal session, so for it the choice is hidden and nothing is sent (it starts what it always did). The same
+  daemon's `/api/projects`, `/api/issues` and `/api/projects/start` have no field: SDK.
+* `grovy new [--tui|--sdk] [--trust] NAME PATH`: SDK by default. The flags may follow NAME PATH (before any `--`; they are
+  taken out of the claude arguments, `remote.take_new_flags`). `grovy new --tui pc:NAME` / `trunk:NAME` forward the choice
+  (`--sdk`/`--tui` are sent as `kind`; without either the machine's own default applies). `grovy ls` shows no backend
+  column (its plain columns are parsed by trunks); the session list shows ` · terminal` on a terminal session.
+* Issues (`create_issue(kind=)`, and so the github plugin's review sessions via `Api.start_issue(kind="sdk")`), New project
+  (`start_project(kind=)`) and `Api.start_session(kind=None)`: SDK. `start_session(like=X)` with no `kind` takes X's backend, so
+  Rewind's copy of a conversation runs as the session it was made from. Resume, Update (`Store.restart`) and
+  `grovy resume` restart with the registry's own `kind`; nothing switches a session's backend.
+* `peers.rewrite_summary` keeps `kind` and reduces it to `"sdk"`/`"tui"` (an older peer sends none: `tui`, which is what it
+  runs). `POST /api/sessions` to a peer forwards the body, `kind` included.
+
+**Trust.** A TUI session in a folder Claude hasn't been told to trust stops at the workspace-trust dialog and its hooks wait.
+Headless claude has no dialog and runs the folder's hooks, MCP servers and settings at once, so for an SDK session grovy
+asks for the consent itself, only ever at the moment it is given (nothing is remembered but the trust Claude itself records):
+* The new-session sheet, `create` and `create_issue` only ever start in a folder `projects.trusted_projects()` lists (the
+  same rule as for the terminal: a git repo is its own boundary; an issue's worktree is a linked worktree of a trusted repo),
+  so the folder list *is* the consent, for either backend.
+* `grovy new` of an SDK session in a folder that isn't trusted (`projects.folder_trusted`) refuses unless `--trust` is given
+  or, on a terminal, the user answers yes to "Trust it and start?" (default no); without a terminal and without `--trust` it
+  refuses and names `--trust` and `--tui`. Then `projects.trust_folder` writes `hasTrustDialogAccepted` for the folder (its
+  git root) into `~/.claude.json`, as accepting the dialog does: it replaces the file atomically with every other key
+  untouched, never touches one it can't read, and isn't locked against Claude writing the file in the same instant (a write
+  of Claude's in that moment could be lost; trust is only added). `--trust` is refused for a peer (a folder is trusted there or
+  not). `--tui` keeps the old behaviour (the dialog, and the note about it).
+* New project: the consent is the existing one (the first session of a blank project, or a clone's "Trust" after its list of what
+  it would run). `Lifecycle.trust_folder` records the trust *before* the runner starts (claude rewrites `~/.claude.json` at start-up and would race
+  it; no dialog to press keys in: `accept_trust` is for `kind="tui"` only); a failure to write it starts nothing (409) and the
+  project stays to try again. `grovy new` records it before the runner starts too (a start refused after that leaves the folder trusted).
 
 ## Other machines (peers)
 
@@ -2067,7 +2288,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   because the scope and the monitored `user@UID.service` have the same owner. Setting the property later
   (`systemctl set-property`) does **not** set the attribute; it has to be given at creation. Sessions already running
   are moved too (their already-running children stay where they were), and a resumed session's new Claude is moved
-  on the next pass. Without `busctl`/`journalctl` or a user manager, nothing is done.
+  on the next pass. systemd fails the whole call if any listed PID has exited (an SDK session lists the runner and claude's children, which come and go), so it is retried with a fresh child list and then with the pane's process alone; a session whose shielding still failed is not marked done (`oom_pid` unset) and the next pass tries again, up to `manage.OOM_TRIES` passes (the warning is printed once). Without `busctl`/`journalctl` or a user manager, nothing is done.
 * **Say so.** The session remembers its scopes. When its tmux session vanishes, the daemon asks the user journal
   (`journalctl --user -u SCOPE`) whether the OOM killer took it, and if so records a `Killed` event ("killed by the
   out-of-memory killer"), which the chat shows and the notifier sends.
@@ -2121,7 +2342,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   If a dialog that emits no hook is open (`/model`, `/config`, a rewind menu, the workspace-trust prompt…), the
   keystrokes go to that dialog. grovy only types in hook-confirmed idle states, and every typed prompt must be
   confirmed by `UserPromptSubmit`, but a non-zero window remains. Use the terminal for anything unusual.
-* **Workspace trust.** Claude holds back *all* hooks until a new folder's trust dialog is accepted. ＋ → New project
+* **Workspace trust (Terminal sessions).** Claude holds back *all* hooks until a new folder's trust dialog is accepted. ＋ → New project
   answers it for the projects it makes; for any other git repo you haven't opened in Claude before, `grovy attach`
   once and accept it. Until then the session shows `starting`. The phone only offers folders that won't hit the
   dialog. Answering it relies on the dialog's wording: if a Claude Code update changes it, grovy presses nothing and

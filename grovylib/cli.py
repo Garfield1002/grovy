@@ -135,14 +135,34 @@ def cmd_ls(a):
 
 
 def cmd_new(a):
+    args = remote.take_new_flags(a)
+    if a.tui and a.sdk:
+        core.die("--tui and --sdk are opposites: pick one")
+    kind = "tui" if a.tui else "sdk"
+    a.path = os.path.realpath(os.path.expanduser(a.path))   # as start_session resolves it: the trust check must see the same folder
     try:
-        extra = [x for x in a.claude_args if x != "--"][:20]
-        sessions.start_session(a.name, a.path, extra)
-        sessions.check_started(a.name, a.path, extra)
+        extra = [x for x in args if x != "--"][:20]
+        # SDK: claude runs headless, with no workspace-trust dialog, and runs the folder's hooks and MCP servers as it is.
+        # So an untrusted folder needs your explicit say-so here (--trust, or yes to the question), which is recorded
+        # as accepting the dialog would. (Not for a folder that doesn't exist: start_session says so.)
+        need_trust = kind == "sdk" and os.path.isdir(a.path) and not projects.folder_trusted(a.path)
+        if need_trust:
+            if not a.trust:
+                if not _stdin_tty():
+                    core.die(f"Claude isn't trusted in {a.path}, and an SDK session would run its hooks and MCP servers "
+                             "without asking. Trust it with --trust, or use --tui to get Claude's own trust dialog.")
+                if not tui.confirm(f"{a.path} isn't a trusted folder: Claude would run its hooks and MCP servers. "
+                                   "Trust it and start?", default=False):
+                    core.die("not started")
+        if need_trust:   # before the runner starts: claude rewrites ~/.claude.json at start-up and would race this.
+            projects.trust_folder(a.path)   # A refused start leaves it trusted: you said to (--trust or yes).
+        sessions.start_session(a.name, a.path, extra, kind)
+        sessions.check_started(a.name, a.path, extra, kind=kind)
     except (ValueError, RuntimeError) as e:
         core.die(str(e))
-    tui.done(f"started {a.name} in tmux session {tmuxctl.tmux_name(a.name)}", f"  (grovy attach {a.name})")
-    if not projects.folder_trusted(a.path):
+    tui.done(f"started {a.name} in tmux session {tmuxctl.tmux_name(a.name)}",
+             "  (open it in the browser or on the phone)" if kind == "sdk" else f"  (grovy attach {a.name})")
+    if kind == "tui" and not projects.folder_trusted(a.path):
         tui.caution(f"note: Claude hasn't been trusted in this folder yet, so it is showing the workspace-trust dialog\n"
                     f"and grovy sees nothing until you accept it once: grovy attach {a.name}")
     return 0
@@ -156,7 +176,16 @@ def cmd_resume(a):
     return 0
 
 
+def sdk_refuse(name, what):
+    """An SDK session has no terminal (claude runs headless under grovy's runner): say so, and what to do instead."""
+    reg = sessions.registry()
+    if sessions.kind_of(reg.get(sessions.canonical_name(reg, name))) == "sdk":
+        core.die(f"{name} is an SDK session: it has no terminal, so there is nothing to {what}. "
+                 "Use grovy in the browser or on the phone.")
+
+
 def cmd_attach(a):
+    sdk_refuse(a.name, "attach to")
     if not tmuxctl.tmux_alive(a.name):
         core.die(f"no live managed session {a.name!r}" +
                  (f" here (the trunk's: grovy attach trunk:{a.name})" if remote.trunk_host() else ""))
@@ -200,6 +229,7 @@ def cmd_forget(a):
 
 
 def cmd_logs(a):
+    sdk_refuse(a.name, "show logs of")
     try:
         sys.stdout.write(tmuxctl.capture(a.name, a.lines))
     except (ValueError, RuntimeError) as e:
@@ -387,7 +417,11 @@ def cmd_tail(a):
 def build_parser():
     p = argparse.ArgumentParser(prog="grovy", description="Minimal Claude Code session manager")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("new", help="start Claude Code in a new tmux session")
+    s = sub.add_parser("new", help="start Claude in a new tmux session: headless, for the web UI (--sdk, the default), "
+                       "or its terminal UI (--tui)")
+    s.add_argument("--tui", action="store_true", help="Claude Code's terminal UI, which `grovy attach` opens")
+    s.add_argument("--sdk", action="store_true", help="headless Claude for the web UI (the default)")
+    s.add_argument("--trust", action="store_true", help="trust an untrusted folder (SDK sessions have no trust dialog)")
     s.add_argument("name"), s.add_argument("path")
     s.add_argument("claude_args", nargs=argparse.REMAINDER, help="extra claude arguments, after --")
     s.set_defaults(fn=cmd_new)

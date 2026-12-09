@@ -156,6 +156,18 @@ def sock_path():
     return os.path.join(rt, "grovy-" + hashlib.sha256(state_dir().encode()).hexdigest()[:12] + ".sock")
 
 
+def sdk_sock_path(name):
+    """The Unix socket of an SDK session's runner (grovylib/sdkrun.py), where the daemon sends prompts and interrupts.
+    Same length rule as sock_path, judged by the longest possible name (a rename must never move the socket to another
+    folder: os.rename can't cross filesystems)."""
+    p = os.path.join(state_dir(), "sdk", name + ".sock")
+    if len(os.path.join(state_dir(), "sdk", "x" * 32 + ".sock").encode()) < 100:
+        return p
+    import hashlib
+    rt = os.environ.get("XDG_RUNTIME_DIR") or state_dir()
+    return os.path.join(rt, "grovy-sdk-" + hashlib.sha256((state_dir() + "/" + name).encode()).hexdigest()[:12] + ".sock")
+
+
 def die(msg, code=1):
     from . import tui   # only when it's needed: hooks import this module
     print(tui.paint("grovy:", "red", "bold", stream=sys.stderr) + f" {msg}", file=sys.stderr)
@@ -166,11 +178,22 @@ def valid_name(name):
     return isinstance(name, str) and bool(NAME_RE.fullmatch(name))
 
 
+def json_text(obj, **kw):
+    """JSON with readable non-ASCII, unless it holds a lone surrogate (claude's output can): that can't be written as
+    UTF-8, so it is escaped instead (json.loads reads it back the same)."""
+    text = json.dumps(obj, ensure_ascii=False, **kw)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        text = json.dumps(obj, **kw)
+    return text
+
+
 def atomic_write_json(path, data):
     tmp = f"{path}.tmp.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=1, ensure_ascii=False)
+        f.write(json_text(data, indent=1))
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)

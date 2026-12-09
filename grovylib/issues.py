@@ -258,11 +258,13 @@ class Issues:
                     pass
         return 200, out
 
-    def create_issue(self, folder, text, ask=False, start=None, stem=None, note=None, tag=None, extra=None):
+    def create_issue(self, folder, text, ask=False, start=None, stem=None, note=None, tag=None, extra=None, kind="sdk"):
         """start: a commit to branch from (default: the tip of the default branch); stem: the session/branch name to
         start from (default: from the text); note: what Claude is told at SessionStart instead of the issue note; tag:
         the plugin that owns it (grovy.start_issue): such an issue isn't merged with Finish issue, its plugin ends it.
-        extra: more arguments for claude (after grovy's own). A start commit is checked out with filters and hooks off."""
+        extra: more arguments for claude (after grovy's own). kind: "sdk" (default) or "tui", as for a new session. A start commit is checked out with filters and hooks off."""
+        if kind not in ("tui", "sdk"):
+            return 400, "kind must be tui or sdk"
         if extra is not None and not (isinstance(extra, list) and all(isinstance(a, str) for a in extra)):
             return 400, "extra: a list of claude arguments"
         if start is not None and not (isinstance(start, str) and re.fullmatch(r"[0-9a-f]{40}", start)):
@@ -301,7 +303,8 @@ class Issues:
                 self.issues[name] = issue
                 self._save_issues()   # before the session starts: its SessionStart hook reads this
             try:
-                self.lifecycle.start(name, wt, (["--permission-mode", "default"] if ask is True else []) + (extra or []))
+                self.lifecycle.start(name, wt, (["--permission-mode", "default"] if ask is True else []) + (extra or []),
+                                     kind=kind)
             except (ValueError, RuntimeError) as e:
                 with self.lock:
                     self.issues.pop(name, None)

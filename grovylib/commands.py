@@ -39,6 +39,35 @@ tasks teleport terminal-setup theme todos upgrade usage vim""".split())
 PHONE_SAFE = {"clear", "compact", "goal", "reload-plugins", "reload-skills"}
 NO_TURN = {"reload-plugins", "reload-skills"}  # run synchronously and fire no hook: the Enter is the only receipt
 
+# What an SDK session's runner lists (headless claude's own `commands`) is what the phone may send. These are not
+# available to it, or not that way: an unknown /x would reach the model as plain text, so the phone says no, and where
+# grovy has the same thing it says where. (Compared lowercased.)
+SDK_REFUSED = {
+    "resume": "Use Continue a conversation when you start a session.",
+    "continue": "Use Continue a conversation when you start a session.",
+    "rewind": "Use Rewind (the session's menu).",
+    "fork": "Use Rewind (the session's menu) to branch from a message.",
+    "exit": "Use Kill in the session's menu.", "quit": "Use Kill in the session's menu.",
+    "export": "Use Share on a reply, or the transcript.",
+    "rename": "Use Rename in the session's menu (/rename would only rename Claude's own conversation title).",
+    "permissions": "Edit the permission rules in your settings.json.", "allowed-tools": "Edit your settings.json.",
+    "approved-tools": "Edit your settings.json.", "hooks": "Edit the hooks in your settings.json.",
+    "memory": "Edit the CLAUDE.md files.", "add-dir": "Start the session in the folder you want, or edit settings.json.",
+    "plugin": "Run claude in a terminal to manage plugins.", "plugins": "Run claude in a terminal to manage plugins.",
+    "login": "Run claude in a terminal to sign in.", "logout": "Run claude in a terminal to sign out.",
+    "status": "Tap the context bar for the session's status.", "cost": "/usage shows the usage and cost.",
+    "theme": "Pick the theme in grovy's settings.", "vim": "That is for the terminal.",
+    "statusline": "That is for the terminal.", "terminal-setup": "That is for the terminal.",
+    "ide": "That is for the terminal.", "keybindings": "That is for the terminal.",
+    "btw": "Type /btw in the message box: grovy answers it without changing the conversation."}
+
+def sdk_commands(listed):
+    """What the phone's picker shows for an SDK session: what claude lists, minus what the phone refuses (the list
+    is sorted by name; built-ins and skills are one list there), plus /btw, which grovy answers itself."""
+    out = [{"name": c["name"], "description": c["description"], "hint": c.get("hint") or "", "source": "claude"}
+           for c in listed if c["name"].lower() not in SDK_REFUSED]
+    return [c for c in BUILTIN_COMMANDS if c["name"] == "btw"] + sorted(out, key=lambda c: c["name"])
+
 
 _BLOCK = re.compile(r"[>|][+-]?\d?[+-]?")
 

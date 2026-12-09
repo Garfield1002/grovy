@@ -91,6 +91,19 @@ def _call(peer, method, path, body=None):
     return obj
 
 
+NEW_FLAGS = ("--tui", "--sdk", "--trust")
+
+
+def take_new_flags(a):
+    """`grovy new`'s own flags, which argparse leaves in claude_args when they come after NAME PATH (before any `--`):
+    set on `a`; returns the claude arguments without them."""
+    args = list(a.claude_args)
+    head = args[:args.index("--")] if "--" in args else args
+    for f in NEW_FLAGS:
+        setattr(a, f[2:], getattr(a, f[2:], False) or f in head)
+    return [x for x in head if x not in NEW_FLAGS] + args[len(head):]
+
+
 def run(a):
     try:
         return _run(a)
@@ -110,14 +123,19 @@ def _run(a):
         if nm not in (None, machine):
             core.die(f"a session can't move between machines ({machine} -> {nm})")
         a.new = new
-    if a.cmd == "new" and not a.path.startswith("/"):
-        core.die(f"give the folder on {machine} as an absolute path (it is resolved there, not here)")
+    if a.cmd == "new":
+        a.claude_args = take_new_flags(a)
+        if not a.path.startswith("/"):
+            core.die(f"give the folder on {machine} as an absolute path (it is resolved there, not here)")
+        if a.tui and a.sdk:
+            core.die("--tui and --sdk are opposites: pick one")
     if kind == "trunk":
         argv = {"attach": ["attach", name], "logs": ["logs", name, "-n", str(getattr(a, "lines", 200))],
                 "kill": ["kill", name], "forget": ["forget", name],
                 "resume": ["resume", name, *(["--fresh"] if getattr(a, "fresh", False) else [])],
                 "rename": ["rename", name, getattr(a, "new", "")],
-                "new": ["new", name, getattr(a, "path", ""), *getattr(a, "claude_args", [])]}[a.cmd]
+                "new": ["new", *(f for f in NEW_FLAGS if getattr(a, f[2:], False)), name, getattr(a, "path", ""),
+                        *getattr(a, "claude_args", [])]}[a.cmd]
         return on_trunk(where, argv, tty=a.cmd == "attach")
     peer = where
     q = f"/api/sessions/{name}"
@@ -149,8 +167,10 @@ def _run(a):
     if a.cmd == "new":
         if [x for x in a.claude_args if x != "--"]:
             core.die("extra claude arguments work on the machine itself only")
-        _call(peer, "POST", "/api/sessions", {"name": name, "path": a.path})
-        tui.done(f"started {machine}:{name} in {a.path} on {machine}", f"  (grovy attach {machine}:{name})")
+        if a.trust:
+            core.die("--trust works on the machine itself only (a folder must already be trusted there)")
+        _call(peer, "POST", "/api/sessions", {"name": name, "path": a.path, **({"kind": "tui"} if a.tui else {"kind": "sdk"} if a.sdk else {})})
+        tui.done(f"started {machine}:{name} in {a.path} on {machine}", f"  (grovy attach {machine}:{name})" if a.tui else "")
         return 0
     core.die(f"{a.cmd} doesn't work on another machine")
 

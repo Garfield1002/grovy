@@ -32,7 +32,8 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
   `~/.config/grovy/instructions.md`.
 - **Behind the scenes:** a Python file in `~/.config/grovy/plugins/` can react to what your sessions do (log it,
   send it somewhere, answer in your place) and give your `custom.js` its own data. See
-  [`examples/plugin.py`](../examples/plugin.py). With several machines connected, a plugin runs on the machine its
+  [`examples/plugin.py`](../examples/plugin.py) (it can start sessions as SDK or Terminal with `kind`, and see a command's
+  output, a `CommandResult` event, and settings changes). With several machines connected, a plugin runs on the machine its
   sessions are on, and what it keeps (settings, files) is per machine: install it on each.
 - **Anything else:** grovy is plain Python and one HTML file, with no dependencies and nothing to build. The easiest
   way to change it is to ask Claude, in a grovy session opened on the grovy folder: it knows how to change grovy

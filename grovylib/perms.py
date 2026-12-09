@@ -9,7 +9,8 @@ import uuid
 from . import core
 
 
-MAX_REVIEW = 512 * 1024   # bytes of tool input shown for approval; beyond that, approve in the terminal
+MAX_REVIEW = 512 * 1024   # bytes of tool input shown for approval; beyond that, approve in the terminal (an SDK session
+                          # has none: the card then offers only Deny)
 
 PERM_TIMEOUT = core.PERMISSION_TIMEOUT
 
@@ -26,6 +27,9 @@ PLAN_SETTLE = 3.0   # seconds a pressed plan option gets to make the dialog go a
 # the turn ended. (A request for another tool is checked in open_permission. PreToolUse isn't one: grovy doesn't
 # register that hook, `claude.HOOK_EVENTS`, so it never arrives.)
 PLAN_MOVED_ON = ("PostToolUse", "Stop", "StopFailure")
+# An SDK session has no dialog to press a number in: the plan choice is the permission mode claude leaves plan mode for
+# (the two options' own meaning in the TUI: "use auto mode" and "manually approve edits" = the default mode).
+SDK_PLAN_MODES = {"auto": "auto", "manual": "default"}
 MESSAGE_MAX = 2000  # characters of feedback a phone may attach to a deny
 
 # Sent to Claude when the phone doesn't decide in time and the fallback is "park": decline, don't work around
@@ -100,11 +104,24 @@ class Permissions:
         with self.lock:
             if payload.get("tool_name") != PLAN_TOOL:
                 self._expire_plans(name, payload)
+            sdk = (self.sessions.get(name) or {}).get("kind") == "sdk"
+            if sdk and payload.get("tool_use_id"):
+                # the runner asks again after a daemon restart: the same request is one card, never two
+                for old in self._pending(name):
+                    if old.get("tool_use_id") == payload["tool_use_id"]:
+                        old["decision"], old["status"], old["_note"] = None, "expiring", "asked again"
+                        old["_ev"].set()
             raw = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
             p = {"id": pid, "session": name, "claude_session_id": payload.get("session_id"),
                  "tool_name": str(payload.get("tool_name", "?")), "tool_input": core.clip(raw),
-                 "created": core.now(), "expires": core.now() + PERM_TIMEOUT, "status": "pending",
-                 "decision": None, "answers": None, "_input": raw, "_ev": threading.Event()}
+                 "created": core.now(), "status": "pending",
+                 "decision": None, "answers": None, "_input": raw, "_ev": threading.Event(),
+                 "_agent": payload.get("agent_id")}   # a background agent's request is not the main turn's
+            # An SDK request waits as long as it takes (claude waits too; nobody is at a terminal to fall back to):
+            # no expiry, no timeout fallback. `sdk` tells the page.
+            p["expires"] = None if sdk else core.now() + PERM_TIMEOUT
+            if sdk:
+                p["sdk"], p["tool_use_id"] = True, payload.get("tool_use_id")
             p["kind"] = "question" if p["tool_name"] == QUESTION_TOOL and _questions(raw) else "permission"
             self._record(name, "PermissionRequest", {"id": pid, "tool_name": p["tool_name"], "kind": p["kind"],
                                                       "tool_input": p["tool_input"]}, p["claude_session_id"])
@@ -131,7 +148,7 @@ class Permissions:
                 return 404, "unknown permission request"
             if p["status"] != "pending":
                 return 409, f"already {p['status']}" + (f" ({p['decision']})" if p["decision"] else "")
-            if core.now() > p["expires"]:
+            if p["expires"] is not None and core.now() > p["expires"]:
                 return 409, "expired"
             reply, feedback = {"decision": decision}, None
             if p["kind"] == "question":
@@ -149,7 +166,8 @@ class Permissions:
             elif decision == "answer":
                 return 400, "not a question"
             elif decision == "allow" and p["tool_name"] == PLAN_TOOL:
-                return 400, "a plan can't be allowed this way: approve it with the plan card (plan-mode extension) or in the terminal, or reject it"
+                return 400, "a plan can't be allowed this way: approve it with the plan card (plan-mode extension)" \
+                    + ("" if p.get("sdk") else " or in the terminal") + ", or reject it"
             elif decision == "deny" and isinstance(message, str) and message.strip():
                 # the user's own words (e.g. plan feedback); capped, and never an approval
                 # (a lone surrogate, e.g. from a pair cut in two by the phone, would make the event log's write fail)
@@ -173,7 +191,7 @@ class Permissions:
                 return None, (404, "unknown permission request")
             if p["tool_name"] != PLAN_TOOL:
                 return None, (400, "not a plan")
-            if p["status"] != "pending" or core.now() > p["expires"]:
+            if p["status"] != "pending" or (p["expires"] is not None and core.now() > p["expires"]):
                 return None, (409, f"already {p['status']}" if p["status"] != "pending" else "expired")
             return p, None
         with self.lock:
@@ -181,6 +199,19 @@ class Permissions:
             if err:
                 return err
             name = p["session"]
+            if p.get("sdk"):   # no dialog: the answer is the mode claude goes on in (see SDK_PLAN_MODES)
+                self._record(name, "PlanChoice", {"id": pid, "choice": choice})   # first: a failure must not strand a "deciding" card
+                p["_message"] = None
+                p["status"], p["decision"] = "deciding", "allow"
+                p["_reply"] = {"decision": "allow", "updated_permissions": [
+                    {"type": "setMode", "mode": SDK_PLAN_MODES[choice], "destination": "session"}]}
+                p["_ev"].set()
+                sdk = True
+            else:
+                sdk = False
+        if sdk:
+            self.publish(name)
+            return 200, "sent to Claude"
         try:   # a first read outside the lock refuses early: tmux may be slow, and the lock is every session's
             key = plan_option(self.screen(name), choice)
         except Exception as e:
@@ -239,6 +270,11 @@ class Permissions:
         if s["state"] == "needs_input" and not self._pending(p["session"]):
             if status == "delivered":
                 self._set(p["session"], "working", f"{p['decision']}: {p['tool_name']}")
+            elif p.get("sdk") and status in ("expired", "failed"):
+                # claude withdrew the request (an interrupt; "failed" is an answer tapped in that instant, which found
+                # the connection closed): it isn't blocked on it any more and its turn ends with a result frame
+                # (store.turn_ended), which only a working session takes
+                self._set(p["session"], "working", note)
             elif status == "timeout":
                 self._set(p["session"], "needs_input", f"permission for {p['tool_name']} now in terminal")
             else:
@@ -250,15 +286,17 @@ class Permissions:
         the plan dialog is approved in the terminal (verified 2.1.325; an Esc/No does end it), so the phone's card
         would stay until the timeout, then be "declined". No opinion to Claude, which has already moved on. Called with
         the lock held, for the main agent's events only (a background subagent's say nothing about the dialog)."""
-        if payload.get("agent_id"):
-            return
+        if payload.get("agent_id") or (self.sessions.get(name) or {}).get("kind") == "sdk":
+            return   # (an SDK session's claude stays blocked on its request, whatever else fires; withdrawal ends it)
         for p in self._pending(name):
             if p["tool_name"] == PLAN_TOOL:
                 p["decision"], p["status"], p["_note"] = None, "expiring", "plan answered in the terminal (Claude moved on)"
                 p["_ev"].set()
 
-    def _expire_perms(self, name, note):
+    def _expire_perms(self, name, note, main_only=False):
         for p in self._pending(name):
+            if main_only and p.get("_agent"):
+                continue   # (an SDK session's turn or interrupt doesn't end a background agent's request: claude still waits)
             p["decision"] = None
             p["status"] = "expiring"
             p["_note"] = note
@@ -284,7 +322,7 @@ class Permissions:
         On timeout the fallback is `_timeout_fallback` (park by default). The hook going away -- answered in
         the terminal, or Claude moved on -- is always "no opinion"; only a real timeout parks."""
         while not p["_ev"].wait(0.5):
-            if core.now() > p["expires"]:
+            if p["expires"] is not None and core.now() > p["expires"]:
                 with self.lock:
                     if p["status"] == "pending":
                         self._timeout_fallback(p)
@@ -301,7 +339,8 @@ class Permissions:
                     with self.lock:
                         if p["status"] == "pending":
                             p["status"] = "expiring"
-                            p["_note"] = "hook went away (answered in terminal or Claude moved on)"
+                            p["_note"] = "Claude withdrew the request" if p.get("sdk") else \
+                                "hook went away (answered in terminal or Claude moved on)"
                     break
         with self.lock:
             if p["status"] == "deciding":

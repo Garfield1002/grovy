@@ -2,9 +2,17 @@
 
 [← README](../README.md)
 
-Each Claude session runs in its own tmux session on your computer, exactly as if you had started `claude` in a
-terminal. grovy listens to Claude's hooks and shows everything on a phone-friendly page. The terminal never goes
-away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
+Each Claude session runs on your computer, in its own tmux session, and grovy shows everything on a phone-friendly
+page. A session runs in one of two ways, chosen when you start it (＋ → New session → **Runs as**):
+
+- **SDK** (the default): Claude runs without a terminal, driven by grovy. You use it from the page or phone only: there is
+  nothing to `grovy attach` to. Same Claude, login and settings.
+- **Terminal:** the real Claude Code in tmux, exactly as if you had typed `claude`. `grovy attach NAME` puts you in it
+  (detach with Ctrl-b d). From the command line: `grovy new --tui NAME FOLDER`. Pick it when you want to sit at the terminal too.
+
+A session keeps its way of running for good (resume, update and Rewind keep it); a Terminal session shows "· terminal"
+in the list. In an SDK session, **fast mode** can't be switched on, and a few terminal-only commands (`/resume`, `/rename`,
+`/permissions`, `/plugin`, ...) answer with the grovy way to do it instead.
 
 ## Sessions
 
@@ -25,6 +33,9 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
   Claude's first reply, and a figure disappears once its window has reset until Claude reports again.
 - **Background work:** subagents and commands Claude left running show as "idle · 2 running"; tap the strip above
   the message box to see each one, how long it has run and what it is doing.
+- **Model, effort and permissions (SDK sessions):** ⋯ → Model and permissions changes the model (from the next
+  message), the effort and the permission mode (default, accept edits, plan, auto) of a running session; a quiet line above the
+  message box always shows its mode, model and effort.
 - **Model:** ⚙ → Model picks the Claude model new sessions start with (Opus 5.5, Sonnet 5.5, … or any name `claude
   --model` takes), or leaves it to your Claude Code settings. *New session* can pick another for one session. A
   running session switches on ⋯ → Update session.
@@ -38,7 +49,8 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
 
 - **Chat:** Claude's replies, rendered properly (tables, code, lists), plus what's happening now.
 - **Messages:** type to Claude; messages wait in a queue while Claude is busy. `/` lists the skills and commands
-  that work from the phone.
+  that work from the phone. An SDK session takes every command Claude lists (`/context`, `/usage`, `/mcp`, skills...), and
+  the output of the built-in ones shows as a reply.
 - **Goals:** send `/goal <what you want>` and Claude keeps working until it's done. A banner under the header shows
   the goal, with a Clear button (or send `/goal clear`).
 - **Side questions:** send `/btw <question>` to ask about the session without changing the conversation — the answer
@@ -64,8 +76,8 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
 ## Approvals and questions
 
 When Claude wants to run a command or edit a file, you see the full command or diff and tap Allow or Deny.
-Questions Claude asks you show up as cards you answer with a tap. If you don't answer on the phone, Claude's
-normal question in the terminal is still there.
+Questions Claude asks you show up as cards you answer with a tap. In a Terminal session, if you don't answer on the
+phone, Claude's normal question in the terminal is still there; in an SDK session the card simply waits for you, as long as it takes.
 
 When Claude finishes a plan (plan mode), you get a "Claude's plan" card with the plan to read. Tap Approve (auto mode, or
 review each edit) to let it go ahead, or Reject, add what should change, and Claude revises the plan. Select part of the
@@ -162,9 +174,9 @@ On a wide screen, your sessions and pages stay in a sidebar beside the conversat
 ## Commands
 
 ```sh
-grovy new api ~/src/api        # start Claude in a folder (also from the phone: ＋)
+grovy new api ~/src/api        # start Claude in a folder (also from the phone: ＋); add --tui for a Terminal session
 grovy ls                       # sessions and their state
-grovy attach api               # the real terminal
+grovy attach api               # the real terminal (Terminal sessions only)
 grovy resume api               # continue an ended session
 grovy rename api backend       # rename it
 grovy kill api                 # stop it

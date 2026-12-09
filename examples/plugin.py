@@ -5,7 +5,11 @@ serves the totals at /api/x/worktime/totals.
 A plugin runs inside the daemon. It defines setup(grovy) and uses only `grovy` (grovy's own plugins, in plugins/ in the
 grovy folder, are written the same way: read plugins/git.py for a longer example):
 
-    grovy.on("event", fn)    fn(session, record): each event the conversation records (a copy)
+    grovy.on("event", fn)    fn(session, record): each event the conversation records (a copy). record["type"] is a hook
+                             name (UserPromptSubmit, Stop, ...) or grovy's own (Interrupted, Page, ...). A web (SDK)
+                             session adds CommandResult (data: prompt, text, error: the output of a built-in command
+                             such as /context, which gives no Stop) and Settings (data: model, effort or mode: changed
+                             from the phone). A reply to read aloud, log or forward is still only "Stop".
     grovy.on("state", fn)    fn(session, old, new): a session's state changed (idle, working, needs_input, ...)
     grovy.on("notify", fn)   fn(session, kind, text): the moments GROVY_NOTIFY_CMD runs (kind: input, done, error)
     grovy.route(method, path, fn)   GET or POST /api/x/PLUGIN/PATH, behind grovy's login; fn(request) returns
@@ -26,9 +30,10 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.send(session, text)               send a message, with the phone's rules (never forced)
     grovy.conversation(session)             {id, path, cwd} of a local session's Claude transcript (read only; cwd: the
                                             folder it was started in), or None (nothing said yet, ended, other computer)
-    grovy.start_session(name, folder, resume=None, like=None)   start a session like ＋ → New session; resume: a
-                                            saved conversation id of that folder; like: a session whose model and
-                                            "ask before tools" it keeps; (status, message)
+    grovy.start_session(name, folder, resume=None, like=None, kind=None)   start a session like ＋ → New session;
+                                            resume: a saved conversation id of that folder; like: a session whose model,
+                                            "ask before tools" and backend it keeps; kind: "sdk" (headless Claude, the
+                                            default) or "tui" (its terminal UI), instead of like's; (status, message)
     grovy.stop_if_quiet(session, seconds)   stop a session only if it is idle/error, has no background work, no pending
                                             request or prompt, and was quiet for `seconds`; (status, message)
     grovy.extension_on(name)                whether a page extension is switched on in ⚙ → Extensions
@@ -37,7 +42,7 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.trusted_projects()                 the folders a session may start in (main checkouts and worktrees), a list
     grovy.config_dir()                       the folder of your own grovy files (~/.config/grovy)
     grovy.projects()                         the projects an issue can start in: [{path, base, recent}] (runs git)
-    grovy.start_issue(folder, text, start=None, name=None, note=None)   start an issue of your own, like ＋ → New
+    grovy.start_issue(folder, text, start=None, name=None, note=None, kind="sdk")   start an issue of your own, like ＋ → New
                              issue: a session in a new worktree of `folder`, first message `text`; start: the commit to
                              branch from; note: what Claude is told at SessionStart. No Finish issue for it: you end it
                              with grovy.close_issue(name, idle_only=True) (refused while Claude works, by default).

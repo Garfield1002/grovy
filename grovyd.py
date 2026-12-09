@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import collections
 from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
@@ -36,9 +37,9 @@ GRAFT = core.graft() and not TRUNK_ONLY   # managed from its trunk (docs/setup.m
 # (debugging) turns the page, the login and the cookie back on.
 HEADLESS = GRAFT and core.env("GRAFT_UI") != "1"
 if TRUNK_ONLY:   # nothing that could start or touch a session is imported: there is nothing to reach
-    claude = commands = newproject = oom = projects = terminal = tmuxctl = update = Store = None
+    claude = commands = newproject = oom = projects = sdkrun = terminal = tmuxctl = update = Store = None
 else:
-    from grovylib import claude, commands, newproject, oom, projects, terminal, tmuxctl, update
+    from grovylib import claude, commands, newproject, oom, projects, sdkrun, terminal, tmuxctl, update
     from grovylib.store import Store
 
 
@@ -50,6 +51,12 @@ SSE_PER_CLIENT = 4  # live-update streams kept per client IP (older ones are clo
 
 RECONCILE_EVERY = 10
 STEPS_EVERY = 1        # seconds between reads of working sessions' transcripts
+
+
+SEEN_MIDS = collections.OrderedDict()   # an SDK runner's messages: mid -> (ids of the steers it took, set once applied)
+SEEN_MAX = 4096
+DUP_WAIT = 4.0   # how long a resend waits for the first copy still being applied (the runner's own wait is 5 s)
+SEEN_LOCK = threading.Lock()
 
 
 class SockHandler(socketserver.StreamRequestHandler):
@@ -67,22 +74,58 @@ class SockHandler(socketserver.StreamRequestHandler):
             except OSError:
                 pass
             return
+        mid, ids, dup, done = msg.get("mid") if isinstance(msg, dict) else None, [], False, None
+        if isinstance(mid, str):   # an SDK runner resends what wasn't acked in time: apply each message once
+            with SEEN_LOCK:
+                prior = SEEN_MIDS.get(mid)
+                dup = prior is not None
+                if not dup:
+                    done = SEEN_MIDS[mid] = (ids, threading.Event())
+                    while len(SEEN_MIDS) > SEEN_MAX:
+                        SEEN_MIDS.popitem(last=False)   # ponytail: a daemon restart forgets them, a resend then applies again
+            if dup:
+                # The first copy may still be applying: acked before it finished, the runner would send the next message
+                # (a Stop) to overtake it. Not applied in time, or failed: no answer, the runner resends.
+                if not prior[1].wait(DUP_WAIT) or SEEN_MIDS.get(mid) is not prior:
+                    return
+                ids = prior[0]   # the first answer's steering reached nobody (or is asked for again below)
+                store.untake_steers(list(ids))
+                ids.clear()
+                if not msg.get("want_steer"):
+                    self._ack(msg)
+                    return
+        try:
+            self._dispatch(store, msg, t, ids, dup)
+        except BaseException:
+            if isinstance(mid, str) and not dup:
+                with SEEN_LOCK:
+                    SEEN_MIDS.pop(mid, None)   # not applied: the resend must be
+            raise
+        finally:
+            if done:
+                done[1].set()
+
+    def _dispatch(self, store, msg, t, ids, dup):
         if t == "hook":
             name, payload = msg.get("session") or msg.get("ccs"), msg.get("event")
             if not core.valid_name(name) or not isinstance(payload, dict):
+                self._ack(msg)   # (a runner resends what isn't acked: refused, not lost)
                 return
             if payload.get("hook_event_name") == "PermissionRequest":
                 self._permission(store, name, payload)
             else:
-                store.ingest(name, payload)
+                if not dup:
+                    store.ingest(name, payload)
                 if msg.get("want_steer"):   # the main agent's PostToolUse hook waits for this answer
                     steer = None
                     if payload.get("hook_event_name") == "PostToolUse" and not payload.get("agent_id"):
-                        steer = store.take_steers(name)
+                        steer = store.take_steers(name, ids)
                     try:
                         self._reply({"steer": steer})
-                    except OSError:
-                        pass   # the hook gave up waiting; the message was marked steered but may not have arrived
+                    except OSError:   # the hook gave up waiting
+                        store.untake_steers(ids)
+                elif msg.get("ack"):   # an SDK runner keeps its events in order: one is sent once the last is applied
+                    self._ack(msg)
         elif t == "status":
             self._reply({"sessions": {s["name"]: s for s in store.list_sessions()}, "url": self.server.url,
                          "tls": self.server.tls_cert,
@@ -101,6 +144,12 @@ class SockHandler(socketserver.StreamRequestHandler):
             name = msg.get("session")
             if core.valid_name(name) and isinstance(msg.get("data"), dict):
                 store.status(name, msg["data"])
+            self._ack(msg)
+        elif t == "turn_ended":   # an SDK runner: a turn ended with no Stop hook (sdkrun.py)
+            name = msg.get("session")
+            if core.valid_name(name):
+                store.turn_ended(name, msg)
+            self._ack(msg)
         elif t == "rename":
             code, res = store.rename(str(msg.get("old", "")), msg.get("new"))
             self._reply({"ok": res} if code == 200 else {"error": res})
@@ -140,6 +189,13 @@ class SockHandler(socketserver.StreamRequestHandler):
     def _reply(self, obj):
         self.wfile.write(json.dumps(obj).encode() + b"\n")
         self.wfile.flush()
+
+    def _ack(self, msg):
+        if msg.get("ack"):
+            try:
+                self._reply({"ok": True})
+            except OSError:
+                pass
 
     def _permission(self, store, name, payload):
         p = store.open_permission(name, payload)
@@ -254,6 +310,8 @@ def plugins_on():
 
 
 PLUGIN_PATH = re.compile(r"/api/x/([a-z0-9][a-z0-9_-]{0,31})/(.+)")   # a plugin's own routes (grovylib/plugins.py)
+SDK_NO_TERMINAL = ("this is an SDK session: claude runs headless under grovy, so there is no terminal to attach to "
+                   "or read. Use grovy in the browser.")
 PLUGINS_OFF = {"error": "plugins are turned off here (GROVY_PLUGINS=0)", "code": "no-plugin"}
 
 # A trunk-only daemon (grovylib/trunk.py) answers only these (a peer's own routes are proxied before this is asked):
@@ -688,6 +746,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         if m and core.valid_name(m.group(1)):   # `grovy logs pc:NAME` from the trunk: the pane's recent text
             if self.headers.get("X-Grovy") != "1":
                 return self._err(403, "X-Grovy header missing")
+            if store.sessions.get(m.group(1), {}).get("kind") == "sdk":
+                return self._err(409, SDK_NO_TERMINAL)
             n = parse_qs(url.query).get("lines", ["200"])[0]
             try:
                 text = tmuxctl.capture(m.group(1), min(int(n), 5000) if n.isdigit() else 200)
@@ -733,7 +793,16 @@ class Http(http.server.BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/sessions/([^/]+)/commands", path)
         if m and core.valid_name(m.group(1)):
             s = store.sessions.get(m.group(1))
+            if s and s.get("kind") == "sdk":   # what claude itself lists for this session (skills included)
+                try:
+                    return self._send(200, {"commands": commands.sdk_commands(sdkrun.info(m.group(1))["commands"])})
+                except RuntimeError as e:
+                    return self._err(409, str(e))
             return self._send(200, {"commands": commands.commands_for(s.get("cwd"))}) if s else self._err(404, "unknown session")
+        m = re.fullmatch(r"/api/sessions/([^/]+)/settings", path)   # an SDK session's model, effort, permission mode
+        if m and core.valid_name(m.group(1)):
+            code, res = store.sdk_settings(m.group(1))
+            return self._send(code, res) if code == 200 else self._err(code, res)
         m = re.fullmatch(r"/api/sessions/([^/]+)", path)
         if m and core.valid_name(m.group(1)):
             d = store.detail(m.group(1))
@@ -953,6 +1022,10 @@ class Http(http.server.BaseHTTPRequestHandler):
         if m and core.valid_name(m.group(1)):
             code, res = store.enqueue(m.group(1), body.get("text"), body.get("force") is True)
             return code, (res if code == 200 else {"error": res})
+        m = re.fullmatch(r"/api/sessions/([^/]+)/settings", path)
+        if m and core.valid_name(m.group(1)):
+            code, res = store.sdk_set(m.group(1), body)
+            return code, (res if code == 200 else {"error": res})
         m = re.fullmatch(r"/api/sessions/([^/]+)/side", path)   # a side question (grovy's /btw)
         if m and core.valid_name(m.group(1)):
             code, res = store.ask_side(m.group(1), body.get("question"))
@@ -975,7 +1048,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             return 200, {"token": self.server.token or ""}
         if path == "/api/sessions":
             return wrap(*store.create(body.get("name"), body.get("path"), body.get("ask"),
-                                      body.get("resume"), body.get("fork"), body.get("model")))
+                                      body.get("resume"), body.get("fork"), body.get("model"),
+                                      "sdk" if body.get("kind") is None else body.get("kind")))
         if path == "/api/model":   # ⚙ → Model: what new sessions start with
             return claude.set_default_model(body.get("model"))
         if path == "/api/config":
@@ -1056,6 +1130,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             return self._err(400, "not a terminal request")
         if name is not None and (not core.valid_name(name) or not tmuxctl.tmux_alive(name)):
             return self._err(404, f"no live session {name!r} here")
+        if name is not None and self.server.store.sessions.get(name, {}).get("kind") == "sdk":
+            return self._err(409, SDK_NO_TERMINAL)
         what = "a shell" if name is None else name
         def num(h, d):
             v = self.headers.get(h, "")

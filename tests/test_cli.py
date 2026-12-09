@@ -1241,6 +1241,14 @@ class TestSetupAndCustomCss(unittest.TestCase):
             self.assertEqual(claude.session_fingerprint("fp"), old)
         self.assertEqual(claude.session_fingerprint("fp"), base)
 
+    def test_instructions_change_an_sdk_fingerprint_only(self):
+        """An SDK session gets instructions.md as --append-system-prompt at start: editing it makes the session outdated.
+        (A TUI session reads it at each SessionStart.)"""
+        sdk, tui_ = claude.session_fingerprint("fp", "sdk"), claude.session_fingerprint("fp")
+        with mock.patch.object(claude, "user_instructions", lambda: "be brief"):
+            self.assertNotEqual(claude.session_fingerprint("fp", "sdk"), sdk)
+            self.assertEqual(claude.session_fingerprint("fp"), tui_)
+
     def test_grovy_home_names_the_config_folder(self):
         with mock.patch.dict(os.environ, {"GROVY_HOME": "/h", "GROVY_CONFIG_DIR": "/c"}):
             self.assertEqual(core.config_dir(), "/h")        # the new name wins
@@ -1737,3 +1745,102 @@ class TestConfigCommand(unittest.TestCase):
         with mock.patch("sys.stdout", out), mock.patch.dict(os.environ, {"GROVY_WORDBREAKS": ":"}):
             cli.main(["__complete", "grovy conf"])
         self.assertEqual(out.getvalue().split(), ["config"])
+
+
+class TestNewBackend(unittest.TestCase):
+    """`grovy new`: an SDK session unless --tui; an SDK session in an untrusted folder only with the user's say-so."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(dir=TMP)
+        self.proj = os.path.join(self.home, "proj")
+        os.makedirs(os.path.join(self.proj, ".git"))
+        env = mock.patch.dict(os.environ, {"HOME": self.home})
+        env.start()
+        self.addCleanup(env.stop)
+        self.started = []
+        for p in (mock.patch.object(sessions, "start_session", lambda *a, **k: self.started.append(("start", a[0], a[3] if len(a) > 3 else k.get("kind")))),
+                  mock.patch.object(sessions, "check_started", lambda *a, **k: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def trust(self, on=True):
+        with open(os.path.join(self.home, ".claude.json"), "w") as f:
+            json.dump({"other": 1, "projects": {os.path.realpath(self.proj): {"hasTrustDialogAccepted": on}}}, f)
+
+    def run_new(self, *argv, tty=False, answer="n"):
+        with mock.patch.object(cli, "_stdin_tty", lambda: tty), mock.patch.object(tui, "confirm", lambda *a, **k: answer == "y"), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            try:
+                return cli.main(["new", *argv]), None
+            except SystemExit as e:
+                return e.code, None
+
+    def test_default_is_sdk_and_tui_is_a_flag_before_or_after_the_folder(self):
+        self.trust()
+        for argv, want in ((["a", self.proj], "sdk"), (["--tui", "a", self.proj], "tui"), (["a", self.proj, "--tui"], "tui"),
+                           (["--sdk", "a", self.proj], "sdk"), (["a", self.proj, "--", "--model", "haiku"], "sdk")):
+            self.started.clear()
+            self.assertEqual(self.run_new(*argv)[0], 0, argv)
+            self.assertEqual(self.started, [("start", "a", want)], argv)
+        self.assertEqual(self.run_new("--tui", "--sdk", "a", self.proj)[0], 1)
+
+    def test_flags_are_not_handed_to_claude(self):
+        self.trust()
+        with mock.patch.object(sessions, "start_session") as start:
+            self.run_new("a", self.proj, "--tui", "--", "--model", "haiku")
+        self.assertEqual(start.call_args.args[2], ["--model", "haiku"])
+
+    def test_an_untrusted_folder_needs_a_yes_for_an_sdk_session(self):
+        """Regression-by-design: headless claude has no trust dialog, so without this an SDK session would run the
+        folder's hooks and MCP servers unasked. Consent applies to that one start only."""
+        self.assertEqual(self.run_new("a", self.proj)[0], 1)                   # no terminal, no --trust: refused
+        self.assertEqual(self.run_new("a", self.proj, tty=True, answer="n")[0], 1)   # asked, said no
+        self.assertEqual(self.started, [])
+        self.assertFalse(projects.folder_trusted(self.proj))
+        self.assertEqual(self.run_new("a", self.proj, tty=True, answer="y")[0], 0)
+        self.assertEqual(self.started, [("start", "a", "sdk")])
+        self.assertTrue(projects.folder_trusted(self.proj))                    # recorded, as accepting the dialog does
+
+    def test_a_quoted_tilde_path_is_checked_for_trust_as_started(self):
+        """`grovy new a '~/proj'` (no shell expansion): the check looked at the literal path, found no folder, and let an
+        untrusted one start; start_session resolves it. One normalised path is used for the check, the trust and the start."""
+        self.assertEqual(self.run_new("a", "~/proj")[0], 1)    # untrusted, no terminal, no --trust: refused
+        self.assertEqual(self.started, [])
+        self.assertFalse(projects.folder_trusted(self.proj))
+        paths = []
+        with mock.patch.object(sessions, "start_session", lambda name, path, *a, **k: paths.append(path)):
+            self.assertEqual(self.run_new("--trust", "a", "~/proj")[0], 0)
+        self.assertEqual(paths, [os.path.realpath(self.proj)])
+        self.assertTrue(projects.folder_trusted(self.proj))
+
+    def test_trust_is_recorded_before_the_runner_starts(self):
+        """claude rewrites ~/.claude.json at start-up: the write must not race it. (A refused start leaves the trust.)"""
+        seen = []
+        with mock.patch.object(sessions, "start_session", lambda *a, **k: seen.append(projects.folder_trusted(self.proj))):
+            self.assertEqual(self.run_new("--trust", "a", self.proj)[0], 0)
+        self.assertEqual(seen, [True])
+
+    def test_trust_flag_and_the_terminal_dialog(self):
+        self.assertEqual(self.run_new("--trust", "a", self.proj)[0], 0)
+        self.assertTrue(projects.folder_trusted(self.proj))
+        self.trust(False)
+        self.started.clear()
+        self.assertEqual(self.run_new("--tui", "a", self.proj)[0], 0)           # a terminal session shows its own dialog
+        self.assertEqual(self.started, [("start", "a", "tui")])
+        self.assertFalse(projects.folder_trusted(self.proj))
+
+    def test_trust_folder_keeps_the_rest_of_the_file_and_trusts_the_repo_root(self):
+        self.trust(False)
+        sub = os.path.join(self.proj, "src")
+        os.makedirs(sub)
+        projects.trust_folder(sub)
+        with open(os.path.join(self.home, ".claude.json")) as f:
+            data = json.load(f)
+        self.assertEqual(data["other"], 1)
+        self.assertEqual(list(data["projects"]), [os.path.realpath(self.proj)])   # a repo is its own boundary
+        self.assertTrue(data["projects"][os.path.realpath(self.proj)]["hasTrustDialogAccepted"])
+        with open(os.path.join(self.home, ".claude.json"), "w") as f:
+            f.write("{broken")
+        self.assertRaises(RuntimeError, projects.trust_folder, self.proj)         # never overwrites what it can't read
+        with open(os.path.join(self.home, ".claude.json")) as f:
+            self.assertEqual(f.read(), "{broken")

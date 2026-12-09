@@ -78,7 +78,7 @@ grovy.extension("context-bar", grovy => {
         h("div", {style: `height:100%;width:${m.context}%;background:var(--${level(m.context)})`})));
     grovy.sheet(h("h2", {}, "Session status"), big,
       row("Context used", m.context == null ? null : m.context + "%"), row("Model", m.model), row("Effort", m.effort),
-      row("Fast mode", m.fast ? "on" : "off"),
+      row("Fast mode", m.fast ? "on" : "off"), row("Permission mode", m.mode),   // (mode: only a web session knows it)
       ...windows().map(([k, w]) => row(k == "5h" ? "5-hour usage" : "7-day usage", w.used + "%" + (w.resets ? ", resets " + resetAt(w.resets) : ""))),
       h("div", {class: "note", style: "margin-top:10px;color:var(--mut);font-size:13px"},
         "Near 100% Claude compacts the conversation to free up context."));

@@ -2,7 +2,7 @@
 import threading
 import uuid
 
-from . import commands, core, states, tmuxctl
+from . import commands, core, sdkrun, states, tmuxctl
 
 
 MAX_PROMPT = 100_000     # chars accepted for a browser prompt
@@ -33,11 +33,18 @@ class Prompts:
         if len(text) > MAX_PROMPT:
             return 413, "prompt too long"
         lead = text.lstrip()  # Claude Code trims leading whitespace/newlines before parsing (verified)
-        known = None
-        if lead.startswith("/"):  # reads files (cached 30s): not under the lock
+        known = sdk_known = sdk = None
+        if lead.startswith("/"):  # reads files (cached 30s), or asks the runner: not under the lock
             with self.lock:
                 cwd = (self.sessions.get(name) or {}).get("cwd")
-            known = {c["name"] for c in commands.commands_for(cwd)}
+                sdk = (self.sessions.get(name) or {}).get("kind") == "sdk"
+            if sdk:   # claude itself says which commands it has (None: its runner doesn't answer)
+                try:
+                    sdk_known = {c["name"] for c in sdkrun.info(name)["commands"]}
+                except RuntimeError:
+                    pass
+            else:
+                known = {c["name"] for c in commands.commands_for(cwd)}
         with self.lock:
             if name not in self.sessions:
                 return 404, "unknown session"
@@ -47,7 +54,14 @@ class Prompts:
             if lead.startswith("/"):
                 m = commands.CMD_RE.match(lead)
                 command = m.group(1) if m else None
-                if not command or command.lower() in commands.RESERVED_COMMANDS - commands.PHONE_SAFE or \
+                if sdk:
+                    if sdk_known is None:
+                        return 409, "the session's runner isn't answering, so its commands aren't known"
+                    if command and command.lower() in commands.SDK_REFUSED:
+                        return 400, f"/{command} isn't available in this session. " + commands.SDK_REFUSED[command.lower()]
+                    if not command or command not in sdk_known:
+                        return 400, f"{lead.split()[0]} isn't a command this session knows."
+                elif not command or command.lower() in commands.RESERVED_COMMANDS - commands.PHONE_SAFE or \
                         command not in known:
                     return 400, (f"{lead.split()[0]} can't be run from the phone (only skills, custom commands, "
                                  f"/clear, /compact, /goal and /reload-*). Use the terminal: grovy attach {name}.")
@@ -67,21 +81,47 @@ class Prompts:
     def interrupt(self, name):
         """Press Esc for the user: to interrupt Claude while it is working, or to dismiss a terminal
         dialog grovy can't answer from the phone (a `needs_input` with no phone-answerable request).
-        Never into a pending permission or question -- that is answered in the UI, not escaped."""
+        Never into a pending permission or question -- that is answered in the UI, not escaped (an SDK session's
+        interrupt is not a key press: it stops the turn and claude withdraws the request, so it is allowed there)."""
         with self.lock:  # held across the key press, so no permission can be registered in between
             s = self.sessions.get(name)
             if not s:
                 return 404, "unknown session"
-            if s["state"] not in ("working", "needs_input") or self._pending(name):
+            sdk = s.get("kind") == "sdk"
+            # (An SDK session's pending request is withdrawn by the interrupt: claude cancels it itself.)
+            if s["state"] not in ("working", "needs_input") or (self._pending(name) and not sdk):
                 return 409, f"nothing to interrupt (Claude is {s['state']})"
+            # A main turn runs when the session is working, or a card of the main agent is open: a background agent's card
+            # alone is not one (nothing would ever end "interrupting"). What follows acts only if this still holds.
+            running = s["state"] == "working" or any(not c.get("_agent") for c in self._pending(name))
+            turn0, inj0 = s.get("turn"), s.get("injecting")
+            if not sdk:
+                try:
+                    self.key(name, "Escape")
+                except Exception as e:
+                    return 409, str(e)
+                # Esc emits no hook. We pressed it, so say so instead of leaving a stale state.
+                self._record(name, "Interrupted", {})
+                self._set(name, "unknown", "interrupted from the phone")
+                self._save_state()
+        if sdk:
+            # The runner's answer can take seconds (sdkrun.command waits on claude): never under the lock every session
+            # shares. A permission opened meanwhile is withdrawn by claude itself (control_cancel_request).
             try:
                 self.key(name, "Escape")
             except Exception as e:
                 return 409, str(e)
-            # Esc emits no hook. We pressed it, so say so instead of leaving a stale state.
-            self._record(name, "Interrupted", {})
-            self._set(name, "unknown", "interrupted from the phone")
-            self._save_state()
+            with self.lock:
+                self._record(name, "Interrupted", {})
+                # (claude cancelled them; usually already gone) Only the main agent's: a background agent's card is its own
+                self._expire_perms(name, "interrupted from the phone", main_only=True)
+                # The result frame says when the turn really ended (store.turn_ended): until then it is still
+                # working. Not if it ended meanwhile (a Stop hook, or the result frame, and a queued prompt started):
+                # nothing would ever end "interrupting", and the _set would abort the delivery in flight.
+                if running and s["state"] in ("working", "needs_input") and s.get("turn") is turn0 \
+                        and s.get("injecting") == inj0:
+                    self._set(name, "working", "interrupting")
+                self._save_state()
         self.publish(name)
         return 200, "interrupted"
 
@@ -99,7 +139,19 @@ class Prompts:
         self.publish(p["session"])
         return 200, "cancelled"
 
-    def take_steers(self, name):
+    def untake_steers(self, ids):
+        """Steered prompts whose hook reply reached nobody go back to the queue (the next tool call or the turn's end
+        delivers them)."""
+        with self.lock:
+            back = [p for p in self.prompts if p["id"] in ids and p["status"] == "steered"]
+            for p in back:
+                p["status"], p["updated"] = "queued", core.now()
+            if back:
+                self._save_prompts()
+        if back:
+            self.publish(back[0]["session"])
+
+    def take_steers(self, name, ids=None):
         """Steering: messages queued while Claude works are handed to it by the hook of the main agent's next tool
         call (PostToolUse additionalContext), with no keystrokes, so nothing can land in a dialog. Verified with
         Claude Code 2.1.325, Haiku and Opus: Claude acts on them mid-turn. The leading run of queued plain messages
@@ -121,6 +173,8 @@ class Prompts:
             if not take:
                 return None
             for p in take:
+                if ids is not None:
+                    ids.append(p["id"])
                 p["status"], p["updated"] = "steered", core.now()
                 self._record(name, "Steered", {"prompt": core.clip(p["text"]), "sent": p["created"]})
             self._save_prompts()
@@ -201,7 +255,9 @@ class Prompts:
         with self.lock:
             if not err and p["status"] == "injected":
                 p["typed"] = core.now()  # Enter pressed: Claude Code has it; its hook (the read receipt) may come much later
-                if self._no_turn(p):   # no hook will ever confirm it: the Enter is the receipt, go back to idle
+                if self._no_turn(p) and not (self.sessions.get(p["session"]) or {}).get("kind") == "sdk":
+                    # no hook will ever confirm it: the Enter is the receipt, go back to idle. (An SDK session's
+                    # runner says when the command finished: store.turn_ended.)
                     p["status"], p["updated"], no_turn = "submitted", core.now(), True
                     done = ("goal cleared" if goal_arg(p["text"]) else "goal status") if p["command"] == "goal" \
                         else "ran /" + p["command"]
@@ -212,8 +268,11 @@ class Prompts:
                         commands._cmd_cache.clear()   # a reload exists to pick up new skills: don't serve the stale list
             if err and p["status"] == "injected":
                 p["status"], p["updated"] = "failed", core.now()
-                p["error"] = (err + ". Enter was not pressed; part of it may be left in the terminal input "
-                              "(check it: grovy attach " + p["session"] + ")") if aborted else err
+                if aborted and (self.sessions.get(p["session"]) or {}).get("kind") == "sdk":
+                    p["error"] = err + ". It was not sent."   # (nothing is typed: no terminal input to check)
+                else:
+                    p["error"] = (err + ". Enter was not pressed; part of it may be left in the terminal input "
+                                  "(check it: grovy attach " + p["session"] + ")") if aborted else err
                 if not aborted:
                     self._set(p["session"], "unknown", f"prompt delivery failed: {err}")
             self._save_prompts()

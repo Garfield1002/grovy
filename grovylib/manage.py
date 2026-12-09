@@ -4,7 +4,8 @@ import sys
 from . import claude, commands, core, newproject, projects, sessions, states
 
 
-CONFIRM_TIMEOUT = 30     # seconds for UserPromptSubmit to confirm an injected prompt
+OOM_TRIES = 3         # reconcile passes that try to shield one session's Claude from the OOM killer before giving up
+CONFIRM_TIMEOUT = 30    # seconds for UserPromptSubmit to confirm an injected prompt
 
 
 class Lifecycle:
@@ -15,9 +16,13 @@ class Lifecycle:
         return projects.trusted_projects()
 
     @staticmethod
-    def start(name, path, extra):
-        sessions.start_session(name, path, extra)
-        sessions.check_started(name, path, extra)
+    def start(name, path, extra, kind="tui"):
+        sessions.start_session(name, path, extra, kind)
+        sessions.check_started(name, path, extra, kind=kind)
+
+    @staticmethod
+    def trust_folder(path):
+        projects.trust_folder(path)
 
     @staticmethod
     def accept_trust(name, path):
@@ -66,10 +71,15 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk"):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
-        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's."""
+        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
+        kind "sdk" (the default; every way of starting a session gives it unless told "tui"): claude runs headless under grovy's
+        runner (sdkrun.py) instead of its terminal UI. Either way the folder must already be trusted: that is the consent
+        (an SDK session would run the folder's hooks and MCP servers without any dialog, so it is never started elsewhere)."""
+        if kind not in ("tui", "sdk"):
+            return 400, "kind must be tui or sdk"
         if not core.valid_name(name):
             return 400, "name: letters, digits, - and _ (max 32)"
         if not isinstance(path, str) or path not in self.lifecycle.trusted_projects():
@@ -91,7 +101,7 @@ class SessionLifecycle:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
         try:
-            self.lifecycle.start(name, path, extra)
+            self.lifecycle.start(name, path, extra, kind=kind)
         except (ValueError, RuntimeError) as e:
             # claude can die after the registry entry was written ("exited immediately"): the name was free above, so
             # whatever is held under it is this failed start, and it must not stay in the list, blocking the name.
@@ -244,7 +254,7 @@ class SessionLifecycle:
     def reconcile(self):
         changed, gone = set(), []
         try:   # outside the lock: reads the user's settings files
-            expected = {n: claude.session_fingerprint(n) for n in sessions.registry()}
+            expected = {n: claude.session_fingerprint(n, sessions.kind_of(e)) for n, e in sessions.registry().items()}
         except (OSError, ValueError) as e:
             print(f"grovyd: can't tell whether sessions are up to date: {e}", file=sys.stderr)
             expected = {}
@@ -261,6 +271,7 @@ class SessionLifecycle:
             was, self.aliases = self.aliases, {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
+                s["kind"] = sessions.kind_of(reg.get(name) or s)   # a session predating the SDK backend is "tui"
                 if name in reg:
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")
                     s["start_cwd"] = reg[name].get("cwd")   # where it was started: `cwd` follows Claude's `cd`
@@ -291,7 +302,11 @@ class SessionLifecycle:
                         if p["status"] not in ("pending", "deciding") and core.now() - p["created"] > 3600]:
                 del self.perms[pid]
             for p in self.prompts:
-                limit = states.COMMAND_TIMEOUT if p.get("command") in ("clear", "compact") else CONFIRM_TIMEOUT
+                # An SDK session's built-in command can run for minutes with no UserPromptSubmit (it fires none): the
+                # result frame is its receipt (store.turn_ended), so it gets the long timeout while its runner lives
+                # (and is still reaped then: a lost turn_ended must not block the queue forever).
+                sdk_up = p["session"] in live and (self.sessions.get(p["session"]) or {}).get("kind") == "sdk"
+                limit = states.COMMAND_TIMEOUT if sdk_up or p.get("command") in ("clear", "compact") else CONFIRM_TIMEOUT
                 if p["status"] == "injected" and core.now() - p["updated"] > limit:
                     p["status"], p["updated"] = "unconfirmed", core.now()
                     p["error"] = "no UserPromptSubmit seen; check the terminal"
@@ -339,14 +354,21 @@ class SessionLifecycle:
         for name, pid in todo:
             scope = self.oom.scope(pid)
             scopes = [scope] if scope else []
+            failed = False
             if scope and not scope.startswith("grovy-"):
                 new = self.oom.protect(name, pid)
                 if new:
                     scopes.append(new)
-                else:
-                    print(f"grovyd: couldn't shield {name} from the OOM killer", file=sys.stderr)
+                else:   # not recorded as done (oom_pid): the next reconcile tries again, up to OOM_TRIES passes (each is
+                    # up to three busctl calls: a permanent failure must not repeat them forever); the warning only once
+                    tries = self._oom_tries[(name, pid)] = self._oom_tries.get((name, pid), 0) + 1
+                    failed = tries < OOM_TRIES
+                    if tries == 1:
+                        print(f"grovyd: couldn't shield {name} from the OOM killer", file=sys.stderr)
             with self.lock:
                 s = self.sessions.get(name)
                 if s:
-                    s["oom_pid"], s["scopes"] = pid, scopes
+                    s["scopes"] = scopes
+                    if not failed:
+                        s["oom_pid"] = pid
                     self._save_state()

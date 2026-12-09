@@ -4,7 +4,11 @@
 
 | what you see | what to do |
 |---|---|
-| a session stays "starting" | Claude is asking whether to trust the folder: `grovy attach NAME` and answer |
+| a session stays "starting" (Terminal session) | Claude is asking whether to trust the folder: `grovy attach NAME` and answer |
+| `grovy attach` says there is no terminal | it's an SDK session: use the page or phone. For a real terminal, start it with `grovy new --tui` |
+| fast mode is greyed out | not available in SDK sessions; use a Terminal session |
+| a `/command` is refused | it only works in a terminal (the message says the grovy way, e.g. Rename, Rewind); or Claude doesn't list it for this session, so try `/reload-plugins` |
+| `grovy new` refuses a folder | it isn't trusted: add `--trust` (or answer yes), or use `--tui` |
 | the link doesn't open on the phone | grovy listens only on the computer: rerun `grovy setup` and pick another address |
 | "grovy doesn't know the name …" | open it by IP address, or add the name to `GROVY_HOSTS` |
 | the home-screen app says "login needed" | it doesn't share the browser's login (iPhone): paste the login link into the field on that page (⚙ → Login link on a logged-in device copies it) |

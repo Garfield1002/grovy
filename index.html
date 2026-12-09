@@ -135,6 +135,7 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 .u button.link { border:0; background:none; color:var(--acc); padding:0 0 0 6px; font-size:12px; }
 .u .rdet { white-space:pre-wrap; overflow-wrap:anywhere; margin-top:4px; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color:var(--mut); }
 .a { margin:6px 0 4px; overflow-wrap:anywhere; }
+.cmdh { font:12px ui-monospace, monospace; color:var(--mut); margin:0 0 2px; }
 .a.collapsed .md { max-height:22em; overflow:hidden; -webkit-mask-image:linear-gradient(#000 70%, transparent); }
 .agent { border:1px solid var(--line); border-left:3px solid var(--mut); border-radius:10px; padding:8px 12px; margin:14px 0; }
 .agent .ah { font-size:13px; font-weight:650; color:var(--mut); margin-bottom:4px; }
@@ -686,6 +687,9 @@ const machineHas = (machine, plugin) => { const m = machine == null ? null : mac
 // than the code: it answers a missing plugin with a plain 404 and never says no-plugin)
 const isNoPlugin = (err, machine) => !!err && (err.code === "no-plugin" || (machine != null && /not found/i.test(err.message || "")
   && (machineList.find(x => x.name === machine) || {}).api === 0));
+// can that machine start an SDK session (POST /api/sessions `kind`)? This one always; a peer says so in its /api/info features
+// (an older one would ignore the field and start a terminal session, so it is neither offered nor sent)
+const machineSdk = machine => machine == null || ((machineList.find(x => x.name === machine) || {}).features || []).includes("sdk-sessions");
 const machineOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; };
 const localOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(i + 1) : n; };
 const nameNode = n => machineOf(n) ? [h("span", {class: "mach"}, machineOf(n)), localOf(n)] : [n];
@@ -969,7 +973,7 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
         h("span", {class: "when"}, ago(s.last_event))),
-      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state,
+      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
         s.meta && s.meta.context != null && s.state !== "exited" ? ` · context ${s.meta.context}%` : ""),
       s.activity ? h("div", {class: "prev"}, s.activity) : null),
@@ -1260,7 +1264,23 @@ function eventNode(e, isLatestReply, turn) {
     case "StopFailure": return h("div", {class: "err"}, "⚠ " + (d.error || "error") + (d.last_assistant_message ? "\n" + d.last_assistant_message : ""));
     case "SessionStart": return sysLine(SOURCE[d.source] || "session started");
     case "SessionEnd": return sysLine("Claude exited", d.reason && d.reason !== "other" ? " (" + d.reason.replace(/_/g, " ") + ")" : "");
-    case "Exited": return sysLine("terminal closed");
+    case "Exited": return sysLine(cur && cur.kind === "sdk" ? "session ended" : "terminal closed");
+    case "CommandResult": {   // a built-in command's output (an SDK session: /context, /usage, /model X ...), shown as a reply
+      const text = String(d.text || "");
+      if (d.error) return h("div", {class: "err"}, "⚠ " + (d.prompt ? d.prompt.trim() + "\n" : "") + text);
+      const copy = h("button", {onclick: () => copyText(text, copy)}, "Copy");
+      const el = h("div", {class: "a"}, d.prompt ? h("div", {class: "cmdh"}, d.prompt.trim().split("\n")[0]) : null, md(text));
+      if (text.split("\n").length > 25) {   // /context and friends are long: folded, like an old long reply
+        el.classList.add("collapsed");
+        const btn = h("button", {class: "more"}, "Show more");
+        btn.onclick = () => { el.classList.toggle("collapsed"); btn.textContent = el.classList.contains("collapsed") ? "Show more" : "Show less"; };
+        el.append(btn);
+      }
+      el.append(h("div", {class: "acts"}, h("span", {class: "ar"}, copy)));
+      return el;
+    }
+    case "Settings": return sysLine(d.model ? "model set to " + d.model + " (from the next message)" : d.effort ? "effort set to " + d.effort
+      : d.mode ? "permission mode: " + d.mode : "settings changed");
     case "Steered": return h("div", {class: "u", ctx: () => userCtx(unwrap(d.prompt))}, ...userText(unwrap(d.prompt), h("span", {class: "st in", title: "sent while Claude worked: it read it at its next step"}, sent(d.sent || e.ts), READ())));
     case "Killed": return h("div", {class: "err"}, "⚠ Killed by the system's out-of-memory killer: memory ran short on this machine, "
       + "probably because of a big job (here or elsewhere). Resume continues the conversation.");
@@ -1277,7 +1297,8 @@ function eventNode(e, isLatestReply, turn) {
         : "⏳ no answer in time — declined so the chat isn't left waiting; send a message to continue");
       if (d.kind === "question") return sysLine(d.status === "delivered"
         ? (d.decision === "answer" ? "✓ answered from phone: " + Object.values(d.answers || {}).join(" · ") : "skipped from phone")
-        : d.status === "timeout" ? "question timed out: answer it in the terminal" : "answered in the terminal");
+        : d.status === "timeout" ? "question timed out: answer it in the terminal"
+        : cur && cur.kind === "sdk" ? (d.note || d.status) : "answered in the terminal");   // (an SDK session has no terminal)
       const n = d.status === "delivered" ? (d.decision === "allow" ? "✓ allowed from phone" : "✕ denied from phone" + (d.message ? ": " + d.message : ""))
         : d.status === "timeout" ? "permission timed out: answer it in the terminal"
         : /terminal|went away/.test(d.note || "") ? "answered in the terminal" : (d.note || d.status);
@@ -1440,7 +1461,7 @@ function permNode(p) {
     };
     // decide("allow"|"deny", message?) and choose("auto"|"manual") (a numbered option of Claude Code's own dialog)
     const decide = (d, message) => send("decision", {decision: d, message}, "Sent, waiting for Claude…")();
-    const choose = choice => send("choose", {choice}, "Sent to the terminal…")();
+    const choose = choice => send("choose", {choice}, p.sdk ? "Sent, waiting for Claude…" : "Sent to the terminal…")();
     try {
       card = h("div", {class: "perm"}, PERM_RENDER[p.tool_name](structuredClone(p), {decide, choose, deciding}), note);
       return card;
@@ -1458,7 +1479,8 @@ function permNode(p) {
   allow.disabled = deny.disabled = deciding;
   if (p.truncated && !deciding) {   // never let the user approve input the page can't show in full
     allow.disabled = true;
-    note.textContent = "Too large to show completely here. Review and allow it in the terminal, or deny.";
+    note.textContent = p.sdk ? "Too large to show completely here, so it can't be allowed from here. Deny it and ask Claude to do it in smaller steps."
+      : "Too large to show completely here. Review and allow it in the terminal, or deny.";
   }
   const input = p.tool_input || {}, what = typeof input.command === "string" ? ["Copy command", input.command]
     : typeof input.file_path === "string" ? ["Copy path", input.file_path] : ["Copy input", JSON.stringify(input, null, 2)];
@@ -1477,7 +1499,8 @@ const READ = () => ticks(2, true);
 const sent = ts => typeof ts === "number" ? h("span", {class: "tm"}, clock(ts)) : "";
 function promptNode(p) {
   const [n, label, cls] = p.status === "injected" && p.typed ? [2, TYPED[p.command] || "delivered", ""]
-    : p.status === "unconfirmed" && p.typed ? [2, "typed, but Claude never confirmed it: check the terminal", "warn"]
+    : p.status === "unconfirmed" && p.typed ? [2, cur && cur.kind === "sdk" ? "sent, but Claude never confirmed it" : "typed, but Claude never confirmed it: check the terminal", "warn"]
+    : p.status === "unconfirmed" && cur && cur.kind === "sdk" ? [0, "not confirmed", "warn"]
     : PSTATUS[p.status] || [0, p.status, ""];
   const cancel = p.status === "queued" ? h("button", {class: "link", onclick: async () => {
     try { await api(`/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}); } catch (e) { say(e.message); } refresh(); }}, "cancel") : null;
@@ -1574,11 +1597,13 @@ async function renderDetail(name) {
   hint.textContent = s.state === "exited" ? "Session exited. Resume continues the last conversation."
     : s.accepts_input ? ""
     : d.permissions.length ? (d.permissions.some(p => p.kind === "question") ? "Answer Claude's question above first." : "Answer the request above first.") + " Messages will queue."
-    : s.can_force ? (s.state === "unknown" ? "Claude's state is unknown (e.g. a dialog was answered in the terminal)."
-        : "No activity for a while (an Esc interrupt sends no event).") + " Sending will ask first."
-    : s.state === "needs_input" ? "Claude is waiting on a terminal dialog. Empty the box and tap ■ to dismiss it (Esc), or answer it: grovy attach " + s.name + ". Messages will queue."
-    : s.state === "starting" && serverNow() - (s.last_event || 0) > 20 ? "Still starting: Claude is probably showing "
-        + "the workspace-trust dialog for this folder. Accept it once in the terminal: grovy attach " + s.name + "."
+    : s.can_force ? (s.state === "unknown" ? "Claude's state is unknown" + (s.kind === "sdk" ? "." : " (e.g. a dialog was answered in the terminal).")
+        : "No activity for a while" + (s.kind === "sdk" ? "." : " (an Esc interrupt sends no event).")) + " Sending will ask first."
+    : s.state === "needs_input" ? (s.kind === "sdk" ? "Claude is waiting for something that isn't shown here. Tap ■ to interrupt it. Messages will queue."
+        : "Claude is waiting on a terminal dialog. Empty the box and tap ■ to dismiss it (Esc), or answer it: grovy attach " + s.name + ". Messages will queue.")
+    : s.state === "starting" && serverNow() - (s.last_event || 0) > 20 ? (s.kind === "sdk" ? "Still starting: Claude hasn't answered yet. "
+        + "If this stays, kill the session and run claude once in a terminal to check it is signed in."
+        : "Still starting: Claude is probably showing the workspace-trust dialog for this folder. Accept it once in the terminal: grovy attach " + s.name + ".")
     : "";   // working: the placeholder says it (a message reaches Claude at its next step)
   input.placeholder = s.state === "working" ? "Steer Claude…" : "Message Claude…";   // working: it gets it at its next step
   $("send").disabled = s.state === "exited";
@@ -1594,7 +1619,8 @@ async function renderDetail(name) {
   $("quick").replaceChildren(...(asks ? ["Yes", "No", "Go ahead"].map(t => h("button", {class: "chip", onclick: () => quickSend(t)}, t)) : []));
   // ■ (stop) presses Esc: to interrupt a working turn, or to dismiss a terminal dialog grovy can't
   // answer from the phone (needs_input with no phone-answerable permission above).
-  canStop = (s.state === "working" || s.state === "needs_input") && !d.permissions.length; syncSend();
+  // (an SDK session's ■ also withdraws the open request: the interrupt cancels it)
+  canStop = (s.state === "working" || s.state === "needs_input") && (!d.permissions.length || s.kind === "sdk"); syncSend();
 
   // scrolling: stick to the bottom if we were there (`stuck`, kept by the scroll handler and the ResizeObserver below)
   const maxId = d.events.length ? d.events[d.events.length - 1].id : 0;
@@ -2112,7 +2138,7 @@ function syncSend() {
   const mode = canStop && !typed ? "stop" : cur && cur.state === "working" ? "steer" : "send";
   const b = $("send");
   b.classList.toggle("stop", mode === "stop"); b.classList.toggle("steer", mode === "steer");
-  const stopLbl = cur && cur.state === "needs_input" ? "Dismiss the terminal dialog" : "Interrupt Claude";
+  const stopLbl = cur && cur.state === "needs_input" && cur.kind !== "sdk" ? "Dismiss the terminal dialog" : "Interrupt Claude";
   b.setAttribute("aria-label", mode === "stop" ? stopLbl : mode === "steer" ? "Steer: Claude gets this at its next step" : "Send");
   const lbl = b.getAttribute("aria-label");   // the shortcut sends (not stop/interrupt), and only a keyboard has it
   b.title = mode !== "stop" && finePointer.matches ? lbl + " (" + comboLabel("Ctrl+Enter") + ")" : lbl;
@@ -2136,8 +2162,9 @@ async function sendNow() {
     if (r === "alt") text = "/compact";
   }
   const force = !!(cur && cur.can_force) &&
-    await ask("Claude's state is uncertain. Type this into the terminal anyway?\nOr queue it until Claude reports idle.",
-              "Type anyway", {cancel: "Queue it"});
+    await ask(cur.kind === "sdk" ? "Claude's state is uncertain. Send this anyway?\nOr queue it until Claude reports idle."
+                : "Claude's state is uncertain. Type this into the terminal anyway?\nOr queue it until Claude reports idle.",
+              cur.kind === "sdk" ? "Send anyway" : "Type anyway", {cancel: "Queue it"});
   $("send").disabled = true;
   try {
     await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text, force});
@@ -2167,9 +2194,11 @@ async function askSide(question) {
 
 async function interrupt() {
   if (!view) return;
-  const dialog = cur && cur.state === "needs_input";   // dismissing a terminal dialog, not stopping a turn
+  const sdk = cur && cur.kind === "sdk";   // no terminal: the stop is Claude's own interrupt
+  const dialog = !sdk && cur && cur.state === "needs_input";   // dismissing a terminal dialog, not stopping a turn
   const ok = await ask(dialog
       ? "Dismiss the terminal dialog? Same as pressing Esc in the terminal; Claude's state then becomes uncertain."
+      : sdk ? "Interrupt Claude? The turn stops, and a request waiting for your answer is withdrawn."
       : "Interrupt Claude? (Same as pressing Esc in the terminal.)",
     dialog ? "Dismiss" : "Interrupt", {danger: true});
   if (!ok) return;
@@ -2212,22 +2241,25 @@ function loadAtts() {
 const fmtSize = n => n < 1048576 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / 1048576).toFixed(1) + " MB";
 
 // ---------------------------------------------------------------- slash commands
-// The picker offers only commands that are safe from the phone (skills, bundled skills, custom commands, /clear, /compact, /goal, /reload-*).
+// The picker offers only commands that are safe from the phone (skills, bundled skills, custom commands, /clear, /compact, /goal, /reload-*);
+// for an SDK session, every command claude lists for it (the daemon asks the session's runner).
 let commands = [];
 async function loadCommands() {
   try { commands = (await api(`/api/sessions/${encodeURIComponent(view)}/commands`)).commands; } catch (e) { commands = []; }
 }
+let cmdTry = 0;
 function picker() {
   const v = input.value, pk = $("picker");
   if (!/^\/[\w:.-]*$/.test(v)) return pk.replaceChildren();
+  if (!commands.length && cur && cur.kind === "sdk" && Date.now() - cmdTry > 5000) { cmdTry = Date.now(); loadCommands().then(picker); }   // its runner wasn't ready at the first try
   const q = v.slice(1).toLowerCase();
   const hits = commands.filter(c => c.name.toLowerCase().startsWith(q))
     .concat(commands.filter(c => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q))).slice(0, 8);
   pk.replaceChildren(...(hits.length ? hits.map((c, i) => h("button", {class: "cmd" + (i ? "" : " on"), onclick: () => {
       input.value = "/" + c.name + " "; pk.replaceChildren(); input.focus(); autosize();
       try { localStorage.setItem(draftKey(), input.value); } catch (e) {}
-    }}, h("b", {}, "/" + c.name), c.description ? h("span", {}, c.description) : null))
-    : [h("div", {class: "sys"}, "No phone-safe command matches. Menus like /model need the terminal.")]));
+    }}, h("b", {}, "/" + c.name), c.description || c.hint ? h("span", {}, [c.hint, c.description].filter(Boolean).join(" · ")) : null))
+    : [h("div", {class: "sys"}, cur && cur.kind === "sdk" ? "No command matches." : "No phone-safe command matches. Menus like /model need the terminal.")]));
 }
 // (the box's onInput runs picker() and the quick-reply hold; see `const box = promptBox` above)
 
@@ -2769,6 +2801,10 @@ async function newSession(state = {}) {
   if (picked && !name.value) name.value = unique(base(picked));   // back from an extension's step with a folder chosen
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
+  // Backend: SDK (headless Claude, web UI only) or Terminal (Claude Code's own UI in tmux, attachable). Not offered (and not
+  // sent) for a machine that can't start an SDK session: it starts a terminal one.
+  const canSdk = machineSdk(machine);
+  let kind = canSdk ? (state.kind === "tui" ? "tui" : "sdk") : "tui";
   // Model: ⋯ → Model's default (that machine's own), or one for this session only.
   let minfo = {model: null, choices: []};
   try { minfo = await api("/api/model", undefined, {machine}); } catch (e) { if (machine) minfo.model = undefined; /* the picker still offers the default (an older graft has no /api/model?peer=) */ }
@@ -2779,7 +2815,7 @@ async function newSession(state = {}) {
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
   let convsOpen = !!state.convsOpen;   // the conversations' fold: "‹ Back" from a preview brings it back as it was
-  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen});
+  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen, kind: canSdk ? kind : state.kind});
   const valid = () => { go_.disabled = !(picked && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name.value) && !taken.has(name.value)); };
   let convsSeq = 0;   // only the latest folder's answer is drawn (a slower one for the folder picked before must not replace it)
   const loadConvs = async () => {
@@ -2824,12 +2860,15 @@ async function newSession(state = {}) {
   name.oninput = () => { delete name.dataset.auto; valid(); };
   go_.onclick = async () => {
     go_.disabled = true; note.textContent = "Starting Claude…";
-    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(model.value ? {model: model.value} : {})});
+    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})});
           closeSheet(); go("#/s/" + full(name.value)); }
     catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
   };
   valid(); if (picked) loadConvs();
-  const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m}); };
+  const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m, kind: canSdk ? kind : state.kind}); };
+  const kindBtns = [["sdk", "SDK", "Headless Claude, in the web UI only"], ["tui", "Terminal", "Claude Code's terminal UI: grovy attach opens it"]].map(([k, label, tip]) =>
+    h("button", {class: "btn" + (k === kind ? " sel" : ""), title: tip, onclick: ev => { kind = k; kindBtns.forEach(b => b.classList.toggle("sel", b === ev.currentTarget)); kindNote.textContent = tip; }}, label));
+  const kindNote = h("div", {class: "note"}, kind === "sdk" ? "Headless Claude, in the web UI only" : "Claude Code's terminal UI: grovy attach opens it");
   const where = [...problemNodes(problems), ...(machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
     trunkOnly ? null : h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
@@ -2838,6 +2877,7 @@ async function newSession(state = {}) {
     h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
     startNote,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
+    ...(canSdk ? [h("div", {class: "lbl"}, "Runs as"), h("div", {class: "machines"}, kindBtns), kindNote] : []),
     h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_), convs);
 
   // ---- preview of one past conversation, then continue / fork / jump
@@ -2851,7 +2891,7 @@ async function newSession(state = {}) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(nm.value)) return fail("Name: letters, digits, - and _ only.");
       if (taken.has(nm.value)) return fail(`A session named "${nm.value}" already exists: pick another name.`);
       msg.className = "note"; msg.textContent = fork ? "Forking…" : "Starting Claude…";
-      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
+      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
       catch (e) { fail(e.message); }
     };
     const inCcs = c.open_in && c.open_in.startsWith("grovy:"), inTerm = c.open_in === "terminal";
@@ -2866,7 +2906,7 @@ async function newSession(state = {}) {
       h("div", {class: "sub", style: "color:var(--mut);font-size:13px;margin:-6px 0 12px"},
         `${base(st.picked)} · ${c.messages} message${c.messages === 1 ? "" : "s"} · last active ${ago(c.mtime) || "now"}`),
       inCcs ? h("div", {class: "warnline"}, "Already open in grovy session " + openName + ".")
-        : inTerm ? h("div", {class: "warnline"}, "Open in another terminal right now. A fork continues from here as a copy; the original stays untouched.") : null,
+        : inTerm ? h("div", {class: "warnline"}, "Open in another Claude (a terminal, say) right now. A fork continues from here as a copy; the original stays untouched.") : null,
       c.first ? h("div", {class: "lbl"}, "First message") : null, c.first ? h("div", {class: "u", style: "margin:0 0 12px auto"}, c.first) : null,
       c.last ? h("div", {class: "lbl"}, "Claude's last reply") : null,
       c.last ? h("div", {class: "a", style: "max-height:30vh;overflow-y:auto;border:1px solid var(--line);border-radius:12px;padding:8px 12px;margin-bottom:12px"}, md(c.last)) : null,
@@ -3361,7 +3401,8 @@ window.grovy = Object.freeze({
   // /api/info; api 0 is a grovy too old to have one; skew: it runs another release than this trunk.
   machines: () => [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]),
                    ...machineList.map(m => ({name: m.name, state: m.state, local: false, version: m.version ?? null,
-                                             api: m.api ?? null, plugins: m.plugins ?? null, skew: !!m.skew}))],
+                                             api: m.api ?? null, plugins: m.plugins ?? null, features: m.features ?? null,
+                                             skew: !!m.skew}))],
   // For a flow that runs on ONE machine (New issue, New project, Report): defaultMachine() is where it starts (null: this
   // computer; on a gateway the first graft that is online), machineBar(current, pick) the "Machine" choice to put in its
   // sheet, or null when there is nothing to choose (one machine). pick(name) is called with null for this computer.
