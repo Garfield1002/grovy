@@ -2546,7 +2546,10 @@ forwarded like any command; neither takes a `machine` argument.
   `hostinfo.read()` only.
 * **Steps, not every flicker.** Each value is given with a dead band: it moves only when the measurement is at least
   its step from the value last given, and is then rounded (bytes and cpu down, to whole MiB and a whole percent;
-  load to the nearest 0.1): `STEP` cpu 5 points, load 0.1, memory 64 MiB, disks 256 MiB. So two reads (and a watch) see the same
+  load to the nearest 0.1): `STEP` cpu 5 points, load 0.1, memory 64 MiB, disks 256 MiB, or, when bigger, a `SHARE`
+  of the whole: 1% of the memory (available), 0.5% of the disk (free), 1% of the cores (load). On a 256 GB, 64-core
+  machine under load the fixed steps were noise (available memory moved by ~0.7 GB and the load by 0.2 between two
+  2 s samples: a watch fired every sample); there the steps are 2.6 GB and 0.64. So two reads (and a watch) see the same
   value while nothing moved by a step; a value is never more than one step from the measurement. `uptime` is
   `volatile` (not a change for a watch or a rule's fingerprint). The dead band's centre is one per daemon, shared by
   every caller.

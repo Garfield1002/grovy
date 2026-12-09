@@ -27,6 +27,7 @@ class FakeHost:
         self.disks = [("/", 100 * GIB, 50 * GIB), ("/data", 500 * GIB, 400 * GIB)]
         self.no_proc = False
         self.reads = 0
+        self.cores = 4
 
     def cpu_times(self):
         if self.no_proc:
@@ -41,7 +42,7 @@ class FakeHost:
         if self.no_proc:
             return {"cpu": None, "cores": 4, "load": self.load, "memory": None, "disks": None, "uptime": None,
                     "unknown": {k: hostinfo.NOT_HERE for k in ("cpu", "memory", "disks", "uptime")}}
-        return {"cpu": self.cpu_times(), "cores": 4, "load": self.load, "memory": self.mem, "disks": list(self.disks),
+        return {"cpu": self.cpu_times(), "cores": self.cores, "load": self.load, "memory": self.mem, "disks": list(self.disks),
                 "uptime": self.up, "unknown": {}}
 
 
@@ -283,6 +284,28 @@ class TestMachineGet(Case):
         reads = h.reads
         time.sleep(0.3)
         self.assertEqual(h.reads, reads)
+
+    def test_a_big_busy_machine_doesnt_change_every_sample(self):
+        """UX review: a watch over machine.get fired every 2 s on a 256 GB, 64-core machine: its free memory moved by
+        about 0.7 GB and its load (40) by 0.2 between samples, over the fixed 64 MiB and 0.1 steps. The step is now a
+        share of the total (1% of the memory, 0.5% of a disk) or of the cores (1% of them for the load) when that is
+        bigger."""
+        h = fake_host(self, self.store)
+        h.cores, h.mem, h.load = 64, (256 * GIB, 120 * GIB), (40.0, 37.0, 35.0)
+        h.disks = [("/", 10000 * GIB, 5000 * GIB)]
+        sub = self.store.objects.subscribe(U, "machine.get", {})
+        first = sub.next(2)["result"]
+        self.assertTrue(until(lambda: self.store.objects.watched("machine")))
+        for i in range(4):   # (each sample: within the steps)
+            h.mem = (256 * GIB, 120 * GIB - (i % 2) * 700 * MIB)
+            h.load = (40.0 + (i % 2) * 0.3, 37.0, 35.0)
+            h.disks = [("/", 10000 * GIB, 5000 * GIB - (i % 2) * 2 * GIB)]
+            self.assertIsNone(sub.next(0.3))
+        h.mem = (256 * GIB, 110 * GIB)   # a real change
+        m = sub.next(3)["result"]
+        self.assertEqual(m["memory"]["available"], 110 * GIB)
+        self.assertEqual((m["load"], m["disks"]), (first["load"], first["disks"]))
+        sub.close()
 
     def test_from_a_session_and_denied_by_a_grant(self):
         fake_host(self, self.store)
