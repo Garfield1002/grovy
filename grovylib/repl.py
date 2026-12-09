@@ -14,6 +14,8 @@ A line is one of:
                                              destructive, run in order on this REPL's own authority (`run --yes`)
     watch [--count N] [--min S] CMD [| twig] follows a read command (the twig runs on the server: map)
     follow EXPR                              prints a stream (a handle, an id, or a record with `content`) as it grows
+    copy [--on-conflict skip] SRC DST        a file or folder; pc:/path is on another machine (relayed through here:
+                                             it stops with the REPL; one machine on both ends: a transfer job)
     help, exit
 In a command's words, `$N`, `$name` and `$N.field...` are replaced by those values (text as is, anything else JSON);
 a twig argument (--where) may use them too: they are sent along as literals.
@@ -585,6 +587,8 @@ class Repl:
             return self.watch(rest, machine)
         if word == "follow":
             return self.follow(rest)
+        if word == "copy":
+            return self.copy(rest, machine)
         value, desc = self.value_of(text, machine)
         self.results.append(value)
         self.show(value, desc)
@@ -710,6 +714,66 @@ class Repl:
                 self.say(f"(the last value is ${len(self.results)})", "dim")
         return True
 
+    # ---- copy: a file or a tree, across machines (xcopy: composed here, it stops with the REPL)
+    def copy(self, rest, machine):
+        usage = "copy [--on-conflict fail|skip|replace] SRC DST (pc:/path on another machine)"
+        try:
+            words = [self.expand(w) for w in shell_words(rest)]
+        except ValueError as e:
+            raise ReplError("invalid", f"can't read the line: {e}")
+        mode = "fail"
+        while words and words[0].startswith("--on-conflict"):
+            k, _, v = words.pop(0).partition("=")
+            if not v and words:
+                v = words.pop(0)
+            mode = v
+        if len(words) != 2 or mode not in ("fail", "skip", "replace"):
+            raise ReplError("invalid", usage)
+        from . import xcopy
+        last = [0.0]
+        live = self.interactive and not self.as_json and self._tty()
+
+        def shown(r):
+            f = r.get("files") or {}
+            total = r.get("total")
+            of = f" of {total:,}" if isinstance(total, int) else ""
+            return (f"{f.get('done', 0)}/{compact(f.get('total'))} files, {r.get('bytes', 0):,}{of} bytes"
+                    + (f", {f['skipped']} skipped" if f.get("skipped") else "")
+                    + (f", {f['failed']} failed" if f.get("failed") else ""))
+
+        def progress(r):
+            if live and time.monotonic() - last[0] > 0.2:
+                last[0] = time.monotonic()
+                print("\r\x1b[K" + tui.paint("copying: " + shown(r), "dim", stream=self.out), end="", file=self.out,
+                      flush=True)
+        c = xcopy.Copy(words[0], words[1], mode, progress, machine)
+        try:
+            report = c.run()
+        except KeyboardInterrupt:
+            if live:
+                print("\r\x1b[K", end="", file=self.out)
+            r = c.report
+            self.results.append(r)
+            if r.get("transfer"):   # a job: it goes on without us
+                at = f" @{r['machine']}" if r.get("machine") else ""
+                self.say(f"(stopped following: the transfer goes on; ${len(self.results)}; "
+                         f"transfer get {r['transfer']}{at}, transfer cancel {r['transfer']}{at})", "dim")
+            else:
+                self.say(f"(stopped: {shown(r)}; the file being written was not placed; ${len(self.results)})", "dim")
+            return True
+        except CommandError as e:
+            if live:
+                print("\r\x1b[K", end="", file=self.out)
+            if isinstance(e.data, dict) and "files" in e.data:   # how far it got is a value too
+                self.results.append(e.data)
+                raise ReplError(e.code, f"{e.message} (the report is ${len(self.results)})")
+            raise
+        if live:
+            print("\r\x1b[K", end="", file=self.out)
+        self.results.append(report)
+        self.show(report)
+        return True
+
     # ---- follow: a stream, as it grows
     def follow(self, rest):
         if not rest:
@@ -773,7 +837,7 @@ def _completer(repl):
                     parts = n.split(".")
                     outs.add(parts[len(words)])
             if not words:
-                outs |= {k for k in list(repl.bindings) + ["run", "watch", "follow", "let", "help", "exit"]
+                outs |= {k for k in list(repl.bindings) + ["run", "watch", "follow", "copy", "let", "help", "exit"]
                          if k.startswith(text)}
                 outs |= {k for k in twig.ARITY if k.startswith(text)}
             return sorted(o for o in outs if o.startswith(text))

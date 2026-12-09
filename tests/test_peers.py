@@ -1371,6 +1371,16 @@ class TestPeerCommands(PeerLink):
         self.assertEqual(self.err("stream.get", {"stream": h2}, caller=S("a")).code, "denied")
         self.assertEqual(self.req(f"/api/stream/{h2}")[0], 403)
 
+    def test_a_rule_on_the_machine_binds_a_call_routed_by_a_handle(self):
+        """Shell phase 7: a call routed to pc by a hub handle argument (or with --machine beside one) showed the hub's
+        grants only the handle, so `stream.get(pc)` / `files.new(pc)` never matched it."""
+        h = self.call("stream.new", {"text": "x"}, caller=S("a"), machine="pc")["stream"]["$stream"]
+        write_grants({"deny": ["stream.get(pc)"]})
+        self.assertEqual(self.err("stream.get", {"stream": h}, caller=S("a")).code, "denied")
+        self.assertEqual(self.err("stream.get", {"stream": h}, caller=S("a"), machine="pc").code, "denied")
+        drop_grants()
+        self.assertEqual(self.call("stream.get", {"stream": h}, caller=S("a"))["size"], 1)
+
     def test_completion_across_machines(self):
         names = self.hub.registry.complete(self.hub, "grovy:session", "", USER)
         self.assertIn("pc:a", names)   # from the list the hub already holds
