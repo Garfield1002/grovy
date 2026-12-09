@@ -1188,7 +1188,8 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   are drawn; Pin there says to restart grovy). Only a pin that is definitely gone is dropped (this machine's grovyd
   answers `not_found`); one refused otherwise, another machine's whatever its hub says (its `not_found` only means
   that machine is offline or not listing it right now), and every name not yet tried when grovyd stopped answering
-  stay in the key for the next load.
+  stay in the key for the next load; a name refused 5 times (counted per name in `grovy-pins:tries`; an unreachable
+  grovyd doesn't count) is dropped, so a machine gone for good isn't retried on every load.
 * ＋ → New issue (home screen), or the `Alt+N` shortcut (`grovy.menu`'s `key`, so it's listed under *Settings → Keyboard
   shortcuts → From extensions*), lists the trusted projects that are git repositories (a main checkout, not a linked
   worktree), each with its default branch: origin's HEAD if it has one locally, else `main`, else `master`. Always that
@@ -1717,9 +1718,18 @@ apart while both exist.
   where stricter than grants.json and the defaults, so a session's own `allow` never re-allows what a strict
   grants.json leaves out. They may be a list of such layers (a session started by another carries its starter's
   own too: `grants.layers`). The built-in defaults also **ask** before `prompt.send`, `prompt.side.send`,
-  `prompt.cancel`, `session.cancel` and `session.restart` aimed at another session than the caller's (a condition,
-  `grants.OTHER_SESSION`; `local` callers are outside every session, so they ask too); a grants.json `allow` can't
-  loosen that (ask beats allow), only `"defaults": false` with its own rules. Per resource deny > ask > allow > unmatched (deny); a call naming
+  `prompt.cancel`, `session.cancel`, `session.restart`, `session.stop`, `session.rename` and `session.remove` aimed
+  at another session than the caller's (a condition, `grants.OTHER_SESSION`; `local` callers are outside every
+  session, so they ask too), except a session the caller started itself: `session.new` by a session (or a rule of
+  one) records `starter: {session, created}` in the child's sessions.json entry (the starter's stable id is its
+  `created`), kept across resume and Update (`resume_session` passes it on) and dropped when anyone else starts a
+  session under that name (`start_session` records only what it is given). A condition sees it as each resource's
+  `by` (CONDITION_INPUT): the starter's current name (a rename followed) while its `created` still matches, else null
+  (it was forgotten and made again; another machine's session: always null, so the hub asks). A rule acts on its
+  creator's authority, so it may stop its creator's child, but it never asks (`registry._clear`): on another
+  session those calls are denied. A grants.json `allow` can't loosen any of this (ask beats allow), only
+  `"defaults": false` with its own rules. Limit: a session restarted afresh under its old name (`session.new` on a
+  stopped session's name keeps its entry, `created` included) is still the same starter. Per resource deny > ask > allow > unmatched (deny); a call naming
   several: any deny denies, any ask asks once listing them all; a call naming none is matched by rules without a
   resource only. grants.json binds every caller but the user, your terminal's `local` included. A grants.json that
   can't be read, or holds a bad rule, denies every call but the user's, saying why
@@ -1735,8 +1745,9 @@ apart while both exist.
   core by then) is shown as its twig text (`fns.text`, the exact form), which is what a person can judge; the card
   (and the palette's ask.answer confirm) lists one argument a line, those naming the target first, then the short
   ones (a rule's name), the long or many-line ones last, in full in a block that scrolls. Untrusted text shown for a
-  consent has its invisible and bidi characters shown as markers (`⟨U+202E⟩`), the set (`INVIS`) the approval
-  cards use, so a name can't read as something else. The answer is `ask.answer`, user-only: only the phone answers. A new ask never replaces an open sheet (it waits, counted
+  consent has its invisible and bidi characters shown as markers (`⟨U+202E⟩`), and runs of 3+ blank lines or of 40+
+  spaces as `⟨N blank lines⟩` / `⟨N spaces⟩`, as the approval cards' `vis` does (asks.js keeps a copy, a test checks
+  they stay the same), so a name can't read as something else and nothing is pushed out of view below Allow. The answer is `ask.answer`, user-only: only the phone answers. A new ask never replaces an open sheet (it waits, counted
   until no sheet is open; a dismissed one stays counted in a badge, hidden while any sheet is open and drawn under
   the sheet layer), and Allow works only a second after its card appears. At most 5 asks wait at once per caller, and
   one push per caller every 30 s: a caller is its principal and identified session, so every `local` caller shares one

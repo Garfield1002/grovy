@@ -65,7 +65,7 @@ window.fetch = async (path, opt = {}) => {
     if (name === "ask.list") return askListFails ? reply(500, {error: {code: "failed", message: "boom"}})
       : reply(200, {result: [{id: "a1", who: "session bob", command: "session.stop",   // the asker orders the keys
         args: {text: "x".repeat(150), session: "prod", fn: "x => [\n  " + "y".repeat(300) + "\n]", name: "<img>\u202Eevil"},
-        note: "changed \u2066x\u2069", resources: [["grovy:session", "prod"]]}]});
+        fns: ["fn"], note: "changed \u2066x\u2069", resources: [["grovy:session", "prod"]]}]});
     if (name === "session.list") return reply(200, {result: [{name: "alpha", state: "idle", cwd: "/a", extra: 1}]});
     if (name === "session.set") return reply(200, {result: {session: body.session, pinned: !!body.pinned}});
     if (name === "session.restart" && !body.force) return reply(409, {error: {code: "conflict", message: "not now: Claude is working"}});
@@ -114,6 +114,14 @@ addEventListener("DOMContentLoaded", async () => {
   await migratePins();
   ok("pins: kept what isn't definitely gone", localStorage.getItem("grovy-pins:sessions") === '["pc:off","busy"]',
      localStorage.getItem("grovy-pins:sessions"));
+  // third review: ...but not forever: a name refused 5 times (a machine gone for good) is dropped, with its count
+  ok("pins: refusals counted", localStorage.getItem("grovy-pins:tries") === '{"pc:off":1,"busy":1}',
+     localStorage.getItem("grovy-pins:tries"));
+  for (let i = 0; i < 3; i++) await migratePins();
+  ok("pins: kept until the 5th refusal", localStorage.getItem("grovy-pins:sessions") === '["pc:off","busy"]');
+  await migratePins();
+  ok("pins: dropped after 5 refusals", localStorage.getItem("grovy-pins:sessions") === null
+     && localStorage.getItem("grovy-pins:tries") === null, localStorage.getItem("grovy-pins:tries"));
   localStorage.removeItem("grovy-pins:sessions"); posts.length = 0;
   ok("a key bound to no command is warned about", warned.some(w => /no\.such/.test(w)) && !warned.some(w => /rtest\.hello/.test(w)),
      JSON.stringify(warned));

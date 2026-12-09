@@ -86,8 +86,17 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
   const wobj = (v, what) => { if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(what + " must be an object"); return v; };
   const warr = (v, what, max) => { if (!Array.isArray(v) || !v.length) throw new Error(what + " must be a non-empty list"); return v.slice(0, max); };
   const wlist = (v, what, max) => { if (v == null) return []; if (!Array.isArray(v)) throw new Error(what + " must be a list"); return v.slice(0, max); };
-  const TONES = new Set(["ok", "warn", "bad"]);
-  const tone = t => TONES.has(t) ? t : "";
+  // Words Claude used for a value an enum names otherwise, mapped as the schema check does (index.html
+  // WIDGET_SYNONYMS: keep the two the same): one of `values`, else the default.
+  const SYNONYMS = {in_progress: ["running"], "in-progress": ["running"], active: ["running"], pending: ["todo"],
+    blocked: ["todo"], complete: ["done"], completed: ["done"], cancelled: ["skipped"], canceled: ["skipped"],
+    error: ["failed", "bad"], failed: ["bad"], danger: ["bad"], warning: ["warn"], good: ["ok"], success: ["ok"],
+    lr: ["right"], rl: ["right"], tb: ["down"], td: ["down"], bt: ["down"], checkbox: ["toggle"], radio: ["select"],
+    info: [], neutral: []};
+  const word = (v, values, dflt) => { if (typeof v !== "string") return dflt; const low = v.trim().toLowerCase();
+    const w = [low, ...(Object.prototype.hasOwnProperty.call(SYNONYMS, low) ? SYNONYMS[low] : [])].find(x => values.includes(x));
+    return w === undefined ? dflt : w; };
+  const tone = t => word(t, ["ok", "warn", "bad"], "");
   const fmt = n => Math.abs(n) >= 1e6 || (Math.abs(n) < 1e-3 && n) ? n.toPrecision(3) : String(+n.toFixed(Math.abs(n) < 10 ? 2 : Math.abs(n) < 1000 ? 1 : 0));
   const wtitle = t => t ? h("div", {class: "wt"}, wtext(t, 200)) : null;
   const hsize = n => { n = Math.max(0, n); const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
@@ -106,7 +115,7 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
       });
       const unit = s.unit ? " " + wtext(s.unit, 12) : "";
       const legend = series.length > 1 ? h("div", {class: "lg"}, series.map(x => h("span", {}, h("i", {class: x.c}), x.name || "series"))) : null;
-      const kind = ["bar", "line", "pie"].includes(s.kind) ? s.kind : "bar";   // (an odd word: the default, as its schema says)
+      const kind = word(s.kind, ["bar", "line", "pie"], "bar");   // (an odd word: the default, as its schema says)
       if (kind === "bar") {
         const max = Math.max(...series.flatMap(x => x.values.map(Math.abs))) || 1;
         return [wtitle(s.title), legend, h("div", {class: "bars"}, labels.map((l, i) => h("div", {class: "br"},
@@ -218,7 +227,7 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
     checklist(s) {
       const ICON = {done: "✓", todo: "○", running: "◐", failed: "✕", skipped: "–"};
       return [wtitle(s.title), h("div", {class: "ck"}, warr(s.items, "items", 60).map(it => { wobj(it, "item");
-        const st = ICON[it.status] ? it.status : "todo";
+        const st = word(it.status, Object.keys(ICON), "todo");
         return h("div", {class: "ci " + st}, h("span", {class: "ic"}, ICON[st]),
           h("div", {}, h("div", {}, wtext(it.label, 200)), it.note ? h("div", {class: "wn"}, wtext(it.note, 300)) : null)); }))];
     },
@@ -242,7 +251,7 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
     form(s) {
       const id = "wf" + (++widgetSeq);
       const fields = warr(s.fields, "fields", 12).map((f, i) => { wobj(f, "field");
-        const label = wtext(f.label || f.name, 100), kind = ["text", "textarea", "number", "select", "toggle"].includes(f.kind) ? f.kind : "text", def = f.default;
+        const label = wtext(f.label || f.name, 100), kind = word(f.kind, ["text", "textarea", "number", "select", "toggle"], "text"), def = f.default;
         let el;
         if (kind === "select") {
           if (!f.options) throw new Error(`select "${label}" needs its options`);
@@ -303,7 +312,7 @@ svg.line .dot { fill:var(--card); stroke:var(--c); stroke-width:2; }
         }
       }
       // geometry: wrap labels, size boxes, center each row
-      const right = s.direction === "right";
+      const right = word(s.direction, ["down", "right"], "down") === "right";
       const wrap = t => { const out = []; let line = "";
         for (const w of t.split(/\s+/)) { if (line && (line + " " + w).length > 16) { out.push(line); line = w; } else line = line ? line + " " + w : w; }
         if (line) out.push(line); return out.slice(0, 3).map(l => l.length > 18 ? l.slice(0, 17) + "…" : l); };

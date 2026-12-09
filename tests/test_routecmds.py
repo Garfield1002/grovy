@@ -30,7 +30,7 @@ class FakeLifecycle(manage.Lifecycle):
     def trusted_projects(self):
         return list(self.trusted)
 
-    def start(self, name, path, extra, grants=None):
+    def start(self, name, path, extra, grants=None, starter=None):
         self.started.append((name, path, extra, grants))
 
     def kill(self, name):
@@ -533,11 +533,12 @@ class TestReviewFixes(RouteCmdCase):
 
     def test_cross_session_asks_by_default(self):
         dec = lambda who, name, s: self.store.registry.decide(self.store, who, name, [("grovy:session", s)])[0]  # noqa
-        for name in ("prompt.send", "prompt.side.send", "session.cancel", "session.restart"):
+        for name in ("prompt.send", "prompt.side.send", "session.cancel", "session.restart", "session.stop",
+                     "session.rename", "session.remove"):
             self.assertEqual(dec(S("a"), name, "b"), "ask", name)
             self.assertEqual(dec(LOCAL, name, "b"), "ask", name)
             self.assertEqual(dec(S("a"), name, "a"), "allow", name)
-        self.assertEqual(dec(S("a"), "session.stop", "b"), "allow")   # (the rest as before)
+        self.assertEqual(dec(S("a"), "session.resume", "b"), "allow")   # (the rest as before)
         q = self.call("prompt.send", {"session": "b", "text": "yours"})
         with self.assertRaises(registry.CmdError) as c:   # prompt.cancel names the prompt's session
             self.store.registry.call(self.store, "prompt.cancel", {"prompt": q["id"]}, S("a"), ask=False)
@@ -576,6 +577,104 @@ class TestReviewFixes(RouteCmdCase):
         self.assertEqual(self.life.started[-1][0], "b")
         self.assertEqual(self.err("session.new", {"name": "a", "path": "/t"}, LOCAL).code, "conflict")   # running
         self.assertEqual(self.err("session.new", {"name": "b", "path": "/t"}).code, "conflict")   # (the phone: as before)
+
+
+class TestStarterActsWithoutAsking(RouteCmdCase):
+    """Third review (decided by the user): stopping, renaming or forgetting another session asks first by default, like
+    typing into it, except for a session the caller started itself (session.new records `starter` in sessions.json,
+    by the starter's stable id). Real sessions.json and start_session (tmux faked)."""
+
+    def setUp(self):
+        super().setUp()
+        self.reg.stop()   # the real sessions.json (as sessions.registry reads it), in a state dir of its own
+        self.reg = mock.patch.object(sessions, "registry", lambda: core.read_json(sessions.registry_path(), {}))
+        self.reg.start()
+        env = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP), "GROVY_CLAUDE": sys.executable})
+        env.start()
+        self.addCleanup(env.stop)
+        self.folder = tempfile.mkdtemp(dir=TMP)
+        self.life.trusted = [os.path.realpath(self.folder)]
+
+        def tmux(*a, check=True, **k):
+            return mock.Mock(returncode=1 if a[0] == "has-session" else 0, stdout="%9\n")
+        for p in (mock.patch.object(tmuxctl, "tmux", tmux), mock.patch.object(client, "notify_daemon", lambda *a: None),
+                  mock.patch.object(tmuxctl, "tmux_alive", lambda n: False),
+                  mock.patch.object(sessions, "check_started", lambda *a, **k: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.life.start = lambda name, path, extra, grants=None, starter=None: sessions.start_session(
+            name, path, extra, grants=grants, starter=starter)
+        self.write({"a": {"name": "a", "cwd": "/a", "created": 100}, "b": {"name": "b", "cwd": "/b", "created": 200}})
+
+    def write(self, reg):
+        with sessions.registry_locked() as r:
+            r.clear()
+            r.update(reg)
+
+    def kid_live(self):
+        self.live["kid"] = "%3"
+        self.store.reconcile()
+
+    def dec(self, who, name="session.stop", s="kid"):
+        return self.store.registry.decide(self.store, who, name, [("grovy:session", s)])[0]
+
+    def test_a_session_acts_on_its_own_child_only(self):
+        self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))
+        self.assertEqual(sessions.registry()["kid"]["starter"], {"session": "a", "created": 100})
+        self.kid_live()
+        for name in grants.CROSS_SESSION:
+            if name != "prompt.cancel":   # (names a prompt: its session, as below)
+                self.assertEqual(self.dec(S("a"), name), "allow", name)
+                self.assertEqual(self.dec(S("b"), name), "ask", name)      # another session's child
+                self.assertEqual(self.dec(LOCAL, name), "ask", name)       # a caller outside any session
+        for name in ("session.stop", "session.rename", "session.remove"):
+            self.assertEqual(self.dec(S("a"), name, "b"), "ask", name)   # not its child
+            self.assertEqual(self.dec(S("a"), name, "a"), "allow", name)  # itself
+        with self.assertRaises(registry.CmdError) as c:   # (an ask: refused at once by a form that can't wait)
+            self.store.registry.call(self.store, "session.stop", {"session": "kid"}, S("b"), ask=False)
+        self.assertEqual(c.exception.code, "denied")
+        self.assertIn("OK", c.exception.message)
+        self.assertEqual(self.store.registry.call(self.store, "session.stop", {"session": "kid"}, S("a"), ask=False)
+                         ["session"], "kid")
+        self.assertEqual(self.life.killed, ["kid"])
+        # a rule acts on its creator's authority, and never asks: its creator's child it may stop, another's it can't
+        self.store.rules = mock.Mock(authority_ok=lambda rid: True)
+        rule = lambda who: registry.Caller.for_rule("r1", who)   # noqa: E731
+        self.assertEqual(self.store.registry.call(self.store, "session.stop", {"session": "kid"}, rule(S("a")),
+                                                  ask=False)["session"], "kid")
+        with self.assertRaises(registry.CmdError) as c:
+            self.store.registry.call(self.store, "session.stop", {"session": "kid"}, rule(S("b")))
+        self.assertEqual(c.exception.code, "denied")
+        self.assertIn("a rule never asks", c.exception.message)
+
+    def test_the_starter_must_still_be_the_same_session(self):
+        self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))
+        self.kid_live()
+        reg = sessions.registry()
+        reg["a2"] = dict(reg.pop("a"), name="a2", aliases=["a"])   # renamed: still the starter, by its new name
+        self.write(reg)
+        self.assertEqual(self.dec(registry.Caller("session", "a2")), "allow")
+        reg["a"] = dict(reg.pop("a2"), name="a", created=101)       # forgotten and made again under the name
+        reg["a"].pop("aliases")
+        self.write(reg)
+        self.assertEqual(self.dec(S("a")), "ask")
+
+    def test_kept_across_resume_but_not_by_a_new_session_of_the_name(self):
+        self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))
+        sessions.resume_session("kid", fresh=True)   # resumed (and Update session): still a's child
+        self.assertEqual(sessions.registry()["kid"]["starter"], {"session": "a", "created": 100})
+        self.assertEqual(self.dec(S("a")), "allow")
+        self.call("session.remove", {"session": "kid"})                     # you forget it, and start your own
+        self.call("session.new", {"name": "kid", "path": self.folder})
+        self.assertNotIn("starter", sessions.registry()["kid"])
+        self.assertEqual(self.dec(S("a")), "ask")
+        self.call("session.new", {"name": "kid2", "path": self.folder}, LOCAL)   # a terminal's: no starter either
+        self.assertNotIn("starter", sessions.registry()["kid2"])
+
+    def test_another_machines_session_has_no_starter(self):
+        got = grants.condition_input(S("a"), "session.stop", [("grovy:session", ["pc:kid"])],
+                                     by=lambda: registry._started_by([("grovy:session", "pc:kid")]))
+        self.assertEqual(got["resources"], [{"type": "grovy:session", "value": "pc:kid", "by": None}])
 
 
 class TestCliFallbackHardening(unittest.TestCase):

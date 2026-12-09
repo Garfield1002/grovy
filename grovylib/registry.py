@@ -212,6 +212,32 @@ def _own_grants(session):
     return e.get("grants"), [name, session] + [a for a in (e.get("aliases") or []) if isinstance(a, str)]
 
 
+def _started_by(resources):
+    """Each resource's `by` for grant conditions (grants.CONDITION_INPUT): for this machine's session, the current name
+    of the session that started it (sessions.json `starter`, recorded by session.new), but only while that is still
+    the same session (its `created`: one forgotten and made again under the name is another); else None."""
+    from . import sessions
+    out = [None] * len(resources)
+    if not any(ref == "grovy:session" and isinstance(v, str) and ":" not in v for ref, v in resources):
+        return out
+    try:
+        reg = sessions.registry()
+    except (OSError, ValueError):
+        return out   # can't tell: nobody started it (asks)
+    for i, (ref, v) in enumerate(resources):
+        if ref != "grovy:session" or not isinstance(v, str) or ":" in v:
+            continue   # (another machine's: its starter isn't known here)
+        e = reg.get(sessions.canonical_name(reg, v))
+        st = e.get("starter") if isinstance(e, dict) else None
+        if not isinstance(st, dict) or not isinstance(st.get("session"), str) or st.get("created") is None:
+            continue
+        cur = sessions.canonical_name(reg, st["session"])
+        ce = reg.get(cur)
+        if isinstance(ce, dict) and ce.get("created") == st["created"]:
+            out[i] = cur
+    return out
+
+
 class Registry:
     def __init__(self):
         self.lock = threading.Lock()
@@ -338,7 +364,8 @@ class Registry:
                 except Exception:
                     names = [value]
             named.append((ref, names))
-        return grants.decide(sets, name, named, caller, args=call.args if call is not None else None)
+        return grants.decide(sets, name, named, caller, args=call.args if call is not None else None,
+                             by=lambda: _started_by(resources))
 
     def authorize(self, store, caller, name, resources, call=None):
         """"allow", "ask" or "deny" (see decide). The one place grants are decided, for calls and (phase 3) for a
