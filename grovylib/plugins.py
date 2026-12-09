@@ -278,6 +278,33 @@ class Api:
         if keys:
             self._host.store.objects.invalidate(*[str(k) for k in keys])
 
+    # ---- twig at the boundary (grovylib/fns.py): what grovy's own list commands do with where/sort_by
+    @staticmethod
+    def fn(input=None, doc=""):   # noqa: A002
+        """The schema of a twig function argument, Fn<input, _>: grovy.fn(input=ITEM_SCHEMA, doc="..."). The caller
+        gives source text or a core; the dispatcher compiles and type-checks it against `input` (a misspelt field is
+        invalid before your command runs), and your command gets the core in call.args."""
+        from . import fns
+        return fns.fn_schema(input, doc=doc)
+
+    def where(self, call, items, label=None):
+        """`items` through the call's own `where` (keep those it gives true for) and `sort_by` (order by its value)
+        arguments, as grovy's list commands do (session.list --where): evaluated here, outside every lock, on the
+        caller's twig budget. A condition that isn't true or false for some item is `invalid` for the whole call
+        (never a guess); a spent budget `unavailable`. label(item): a name for an item in that error."""
+        self._alive("where")
+        from . import fns
+        a = call.args if isinstance(call.args, dict) else {}
+        if a.get("where") is None and a.get("sort_by") is None:
+            return items
+        try:
+            return fns.apply_list(items, a.get("where"), a.get("sort_by"), label,
+                                  who=fns.budget_key(call.caller))
+        except fns.BudgetError as e:
+            raise CmdError("unavailable", f"{call.name}: {e}")
+        except ValueError as e:
+            raise CmdError("invalid", f"{call.name}: {e}")
+
     # Copies are made under Store's lock: the originals change under other threads, and a plugin must never hold
     # (or change) grovy's own objects.
     def sessions(self):
