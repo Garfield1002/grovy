@@ -26,8 +26,8 @@ class Lifecycle:
         return projects.trusted_projects()
 
     @staticmethod
-    def start(name, path, extra, grants=None):
-        sessions.start_session(name, path, extra, grants=grants)
+    def start(name, path, extra, grants=None, starter=None):
+        sessions.start_session(name, path, extra, grants=grants, starter=starter)
         sessions.check_started(name, path, extra)
 
     @staticmethod
@@ -78,12 +78,13 @@ class SessionLifecycle:
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
     def create(self, name, path, ask, resume=None, fork=False, model=None, extra_args=None, grants=None, any_folder=False,
-               reuse=False):
+               reuse=False, starter=None):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
         With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
         session.new (corecmds) from a terminal (`grovy new`) also passes claude's own arguments (`extra_args`), the
-        session's own grants, and any_folder: any existing folder (Claude asks its trust question in the terminal)."""
+        session's own grants, and any_folder: any existing folder (Claude asks its trust question in the terminal).
+        `starter`: the session that asked for it (sessions.start_session); None (you, a local caller): none."""
         if not core.valid_name(name):
             return 400, "name: letters, digits, - and _ (max 32)"
         if not isinstance(path, str) or not (path in self.lifecycle.trusted_projects() or (any_folder and resume is None)):
@@ -109,10 +110,8 @@ class SessionLifecycle:
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
         extra += list(extra_args or [])
         try:
-            if grants is None:
-                self.lifecycle.start(name, path, extra)
-            else:
-                self.lifecycle.start(name, path, extra, grants=grants)
+            more = dict({"grants": grants} if grants is not None else {}, **({"starter": starter} if starter else {}))
+            self.lifecycle.start(name, path, extra, **more)
         except (ValueError, RuntimeError) as e:
             return 409, str(e)
         self.reconcile()

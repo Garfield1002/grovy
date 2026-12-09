@@ -37,10 +37,12 @@ def registry():
     return reg if isinstance(reg, dict) else {}
 
 
-def start_session(name, cwd, extra_args=(), grants=None):
+def start_session(name, cwd, extra_args=(), grants=None, starter=None):
     """Create the tmux session running claude. Returns pane id. Never touches other sessions. `grants`: this
     session's own rules ({"allow", "ask", "deny", "defaults"}, grovylib/grants.py), kept for its resumes; None keeps
-    what it had."""
+    what it had. `starter`: the session that started it, {"session": NAME, "created": its created} (session.new;
+    resume_session passes the one it had); None records none, so a new session reusing the name never inherits it
+    (what started it is allowed to act on it without asking: grants.OTHER_SESSION)."""
     if not core.valid_name(name):
         raise ValueError(f"invalid session name {name!r} (use letters, digits, - and _, max 32)")
     cwd = os.path.realpath(os.path.expanduser(cwd))
@@ -95,6 +97,8 @@ def start_session(name, cwd, extra_args=(), grants=None):
         g = grants if grants is not None else prev.get("grants")
         if g:
             reg[name]["grants"] = g
+        if isinstance(starter, dict):
+            reg[name]["starter"] = starter
     client.notify_daemon({"type": "refresh"})
     return pane
 
@@ -182,6 +186,6 @@ def resume_session(name, fresh=False):
     if not fresh and (not sid or not transcript_exists(sid)):
         fresh, note = True, " (previous conversation was never saved: started a new one)"
     extra = list(reg.get("args") or []) + ([] if fresh else ["--resume", sid])
-    start_session(name, reg["cwd"], extra)
+    start_session(name, reg["cwd"], extra, starter=reg.get("starter"))
     check_started(name, reg["cwd"], extra)
     return f"resumed {name}" + (" with a new conversation" if fresh else f" (conversation {sid})") + note

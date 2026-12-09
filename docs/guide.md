@@ -213,7 +213,7 @@ permission rules:
 apply to `grovy` commands typed in your own terminal too; requests waiting for your OK are answered on the phone.
 They cover `grovy new/kill/resume/rename/forget` too (they run `session.new`, `session.stop`, ...), except while
 grovyd isn't running: then those act on tmux directly. By default a session asks you before typing into, asking,
-interrupting or updating another session (allowed on itself); messages a session sends show "from session …". A
+interrupting, updating, stopping, renaming or forgetting another session (allowed on itself and on sessions it started); messages a session sends show "from session …". A
 session's own rules only ever narrow, and a session it starts gets no more than it has (claude's `--model` and
 `--effort` only; other claude flags from the phone, or with grovyd stopped). Your terminal counts as "not you" here
 too: `grovy new` there starts Claude only in a folder Claude trusts or the one you run it in (`cd` there first), and

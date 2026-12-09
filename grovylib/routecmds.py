@@ -151,7 +151,7 @@ def session_new(call):
             grants.parse(g, "grants")
         except grants.GrantsError as e:
             raise CmdError("invalid", f"grants: {e}")
-    reuse = False
+    reuse, starter = False, None
     if not you:   # a session, a rule, a program on this computer: never more than it has itself
         if a.get("resume") is not None or a.get("fork"):
             raise CmdError("denied", "session.new: resuming a past conversation is yours alone (from the phone)")
@@ -194,10 +194,17 @@ def session_new(call):
             except grants.GrantsError as e:
                 raise CmdError("denied", "session.new: " + grants.unreadable(e))
             section = [per[n] for n in dict.fromkeys(names) if n in per]
+            # who started it, by its stable id (sessions.json `created`): it may act on this one without asking
+            # (grants.OTHER_SESSION), while it is still that session
+            reg = sessions.registry()
+            cname = sessions.canonical_name(reg, c.session)
+            created = (reg.get(cname) or {}).get("created")
+            if created is not None:
+                starter = {"session": cname, "created": created}
         g = grants.layers(mine, section, prev, g)
         reuse = True
     unwrap(*st.create(a["name"], path, a.get("ask"), a.get("resume"), a.get("fork") is True, a.get("model"),
-                      extra_args=a.get("args"), grants=g, any_folder=not you, reuse=reuse))
+                      extra_args=a.get("args"), grants=g, any_folder=not you, reuse=reuse, starter=starter))
     return {"session": a["name"], "path": path, "status": "started", "trusted": bool(trusted)}
 
 
