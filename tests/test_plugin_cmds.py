@@ -682,13 +682,17 @@ class TestBuiltinCommandSet(BuiltinCase):
     def test_every_builtin_command_and_what_the_extensions_call(self):
         names = set(self.store.registry.names())
         mine = {n for n in names if self.store.registry.get(n).owner.startswith("plugin:")}
-        self.assertEqual(mine, {
+        taskmgr = {"taskmgr.process.list", "taskmgr.process.get", "taskmgr.process.stop"}
+        self.assertLessEqual(taskmgr, mine)
+
+        self.assertEqual(mine - taskmgr, {
             "git.link.get", "git.file.get", "git.graph.get", "git.ahead.get", "git.commit.get", "git.push", "git.fetch",
             "git.pull", "github.inbox.get", "github.pr.list", "github.pr.get", "github.pr.diff.get", "github.pr.merge",
             "github.draft.set", "github.draft.send", "github.review.start", "github.review.get", "github.review.stop",
             "github.link.get", "worktrees.list", "worktrees.new", "worktrees.remove", "doc.list", "doc.get", "doc.set",
             "doc.comment.new", "doc.reply.new", "doc.comment.remove", "overleaf.get", "overleaf.pull",
-            "overleaf.push", "share.new", "files.list", "files.get", "files.new", "files.rename", "files.remove"})
+            "overleaf.push", "share.new", "files.list", "files.get", "transfer.new", "transfer.get", "transfer.list",
+            "transfer.cancel", "transfer.remove", "files.new", "files.rename", "files.remove"})
         self.assertEqual({k: v for k, v in self.host.warnings.items() if v}, {})   # built-ins load without warnings
         for n in mine:
             c = self.store.registry.get(n)

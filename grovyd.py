@@ -1415,7 +1415,12 @@ class Http(http.server.BaseHTTPRequestHandler):
                 if m.group(1) == "resolve":   # with what this machine decides for that caller (it never asks one)
                     info = {}
                     res = store.registry.resolve(store, m.group(2), body, fwd, info)
-                    return 200, {"result": res, "decision": list(info["decision"]), "versions": info["versions"]}
+                    # and whether the defaults ask before it acts on another session's things (a hub without
+                    # the command can't ask, so it refuses: peercmds.forward)
+                    c = store.registry.get(m.group(2))
+                    extra = {"other_session": c.other_session} if c is not None and c.other_session else {}
+                    return 200, {"result": res, "decision": list(info["decision"]), "versions": info["versions"],
+                                 **extra}
                 return 200, {"result": store.registry.call(store, m.group(2), body, fwd)}
             except registry.CmdError as e:
                 return e.http_status, e.to_json()

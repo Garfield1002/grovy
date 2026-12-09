@@ -1718,7 +1718,8 @@ apart while both exist.
   where stricter than grants.json and the defaults, so a session's own `allow` never re-allows what a strict
   grants.json leaves out. They may be a list of such layers (a session started by another carries its starter's
   own too: `grants.layers`). The built-in defaults also **ask** before `prompt.send`, `prompt.side.send`,
-  `prompt.cancel`, `session.cancel`, `session.restart`, `session.stop`, `session.rename` and `session.remove` aimed
+  `prompt.cancel`, `session.cancel`, `session.restart`, `session.stop`, `session.rename` and `session.remove` (and any
+  command defined with `other_session=`, such as `taskmgr.process.stop`: see "Plugin commands") aimed
   at another session than the caller's (a condition, `grants.OTHER_SESSION`; `local` callers are outside every
   session, so they ask too, except for stopping, renaming or forgetting one, `grants.SESSION_ONLY` with
   `SESSION_OTHER_SESSION`: your terminal stays the way to stop a session when the phone can't, and a forwarded
@@ -1951,16 +1952,43 @@ it), and grovy's built-in plugins offer their actions this way.
   becomes the matching error code, `value["error"]` the message, the other keys its data). Any other exception, a
   result that isn't JSON, over 4 MB, or not matching `returns` is `failed` for that call: plugin results are checked at
   the boundary, always.
-* **`grovy.type(name, schema, resolve, complete, doc)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
-  `complete(prefix, call)` run like a command (a failing `complete` lists nothing).
+* **`grovy.type(name, schema, resolve, complete, doc, in_session=)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
+  `complete(prefix, call)` run like a command (a failing `complete` lists nothing). `in_session=True`: its canonical
+  values are `SESSION/...`, and a call naming one names that `grovy:session` too (`DomainType.also`), so grants on the
+  session, the defaults' asks about another session (below) and an ask's consent (the session's version and stable id)
+  see it. Declarative on purpose: no plugin code runs inside the dispatcher's decision.
+* **`other_session="ask" | "ask_sessions"`** (an option of `define`, core commands too: `registry.Command`): the
+  built-in defaults ask before the command acts on what belongs to another session than the caller's, exactly as for
+  grovy's own (`grants.OTHER_SESSION_ASKS`: `"ask"` like typing into one, `CROSS_SESSION`, `local` callers asked too;
+  `"ask_sessions"` like stopping one, `SESSION_ONLY`, only a session acting on another's), except a session the caller
+  started. Part of the defaults (`grants.declared`, inserted right after them by `grants.sources`): `"defaults": false`
+  drops it, an `allow` can't loosen it. Shown in `command.get` as `other_session`.
+* **`grovy.fn(input=, doc=)`, `grovy.where(call, items, label=)`**: a twig function argument's schema, and a list
+  through the call's own `where`/`sort_by`, as grovy's list commands do (`fns.apply_list`, on the caller's budget).
+* **`grovy.watched(key)`** says whether a live watch depends on an invalidation key now (`Objects.watched`), so a
+  plugin that must look for changes itself samples only while someone looks; **`grovy.panes(fresh=False)`** is
+  `{pane pid: session}` for this grovyd's sessions (`Store.panes`, the identity cache; raises when tmux can't answer).
+  **`grovy.mine(caller, session)`**: whether that session is the caller's own (the user; the session itself; one it
+  started, `registry._started_by`; a rule as its creator), for what a read shows only them (taskmgr's command lines).
 * **`grovy.call(name, args, caller=None)`**: any command, as the principal `plugin:NAME` (grants decide as for any
   caller that isn't the user; `user_only` commands are refused), or on behalf of a `caller` the plugin was given
   (`call.caller`): what that caller may do, never more. Never as the user on its own.
-* **`grovy.cell(value, ttl=)`, `grovy.stream(name=, type=, ttl=, path=)`, `grovy.invalidate(*keys)`** reach
-  `Store.objects`: a cell (`.handle`, `.set`, `.remove`) and a stream (open, written with `.write`/`.close`; or a
-  path-backed one, its original bytes or nothing; `.handle`, `.url` = `/api/stream/ID`) made by `plugin:NAME`
-  (`stream.new`/`cell.new` origins, re-checked on access as every handle's), lost on a restart (an open one fails).
-  `invalidate` recomputes the watches over read commands that depend on those keys.
+* **`grovy.cell(value, ttl=, caller=)`, `grovy.stream(name=, type=, ttl=, path=, caller=)`,
+  `grovy.promise(caller=, ttl=)`, `grovy.invalidate(*keys)`** reach `Store.objects`: a cell (`.handle`, `.set`,
+  `.remove`), a stream (open, written with `.write`/`.close`; or a path-backed one, its original bytes or nothing;
+  `.handle`, `.url` = `/api/stream/ID`) and a promise (`.handle`, `.resolve(value)`, `.reject(code, message)`, once;
+  the Resolver never leaves the plugin), made by `plugin:NAME` (`stream.new`/`cell.new`/`promise.new` origins,
+  re-checked on access as every handle's), lost on a restart (an open stream fails, a pending promise is rejected
+  `interrupted`). With `caller=` (a call the plugin was given, or its `.caller`; never grovy's own recompute) the
+  object is that caller's: its origin is the call's own command and resources (or, for a bare caller, `cell.new`...),
+  so revoking that caller's grant revokes the object, and a stream counts against that caller's share. Not a new
+  primitive: the phase-3 objects, reachable from a plugin. `invalidate` recomputes the watches over read commands that
+  depend on those keys.
+* **`grovy.principal(caller)`**: a stable id for who a caller is, to own things across restarts and renames: `user`,
+  `local`, `session:<its sessions.json created>` (the same session whatever its name; a new session of the old name is
+  someone else), `peer:HUB/...`, `plugin:NAME`; a rule's is its creator's. None when it can't be told (no stable id,
+  sessions.json unreadable): such a caller owns nothing. **`grovy.jobs(noun, run)`**: the job
+  helper below.
 * **`grovy.watched(key)`**: whether a watch someone follows depends on `key` now (`Objects.watched`): a poller works only for what is watched.
 * **`grovy.fn(input=, doc=)`, `grovy.where(call, items, label=)`**: a twig function argument's schema, and a list
   through the call's own `where`/`sort_by` as grovy's list commands do it (`fns.apply_list`, the caller's budget;
@@ -1988,6 +2016,8 @@ the built-in). Reads are `read` and
 | overleaf | `overleaf.get` (on `session:S`, `git:S`) | | `overleaf.pull`, `overleaf.push` |
 | share | | `share.new` (the `file` widget for a path) | |
 | files | `files.list` (on `files:PATH`) | `files.get` (makes the content's stream: not a read) | |
+| transfer | `transfer.get` (on `transfer:ID`), `transfer.list` (on `transfer`): caller-dependent (owner or you) | `transfer.new`, `transfer.cancel`, `transfer.remove` (destructive) | |
+| taskmgr | `taskmgr.process.list`, `taskmgr.process.get` (on `taskmgr`; not caller-independent) | `taskmgr.process.stop` (destructive; asks across sessions) | |
 
 **What runs for whom.** The plugins learn who calls (a route is always the phone; a command's `call.caller`):
 * Only the user viewing a PR (`github.pr.get`, `github.inbox.get` from the phone) ends the review sessions of merged
@@ -2038,6 +2068,165 @@ user-only plugin commands need values only their own pane shows (a head SHA, a d
 `git.push/pull`, `github.pr.merge`, `github.draft.send`, `github.review.start`, `worktrees.remove`). Since phase 7c
 their extensions register `grovy.interactive` forms that open their own pane (see below), so the palette's entries
 for them open where those values are shown.
+
+### Jobs and transfers (shell phase 4)
+
+**Jobs** (`grovylib/jobs.py`, `grovy.jobs(noun, run, cleanup=)`) are composed from the objects, not a primitive
+(docs/commands.md §3): a **record** in the plugin's `data_dir()/jobs.json`, a **cell** with its view, a **stream** of
+JSON lines (its log), a **promise** of its result, and two **Callables**, `watch` (`NOUN.get {NOUN: ID}`) and
+`cancel` (`NOUN.cancel {NOUN: ID}`). The cell, stream and promise are made with `caller=` the starting call, so they
+are the caller's (revoking the caller's grant for that command on those resources revokes them).
+* `run(ctx)` runs on a thread of the helper's own: not the caller's connection, not a plugin slot, no 30 s deadline.
+  A frontend that disconnects (a CLI killed, a phone that closes the tab) leaves it running. At most `RUNNING` (2)
+  of one kind run at once; the rest are `queued`. ctx: `args`, `id`, `progress(**fields)` (merged into the record;
+  watchers hear at most every 0.25 s, and the end at once; jobs.json is rewritten on every state change and at most
+  every 2 s for progress), `log(record)` (at most 8 MB of records per job: past it they are dropped and `log_full` says so; the counts stay
+  whole), `check()`/`cancelled()`, `partial_name(name)`/`partial(path)`/`settled(path)`, `Failed(message, data)`.
+* The promise is settled and the log ended **on the Resolver's and Writer's authority alone**
+  (`promise_settle`/`stream_finish` with `check=False`, from `PluginPromise`/`PluginStream`): a grant revoked while
+  the job ran (or its session gone) must not leave the promise pending and the log open for ever. Whoever reads them
+  is checked against their origin then, as always.
+* States `queued → running → done | failed | cancelled`, or `interrupted`. The record is final (saved, watchers told)
+  before the promise settles: whoever waits on the promise reads a final record. `done` resolves the promise with
+  the final view; the rest reject it (`failed`, with the reason). A `Failed`'s data is merged into the record.
+* **At most once.** A job queued or running when grovyd stopped is `interrupted` at the next start: never resumed, never
+  re-run. Its partial outputs are removed: the journal `ID.partial` holds the ones in flight (one descriptor per
+  job, rewritten in place with pwrite then truncate, one JSON string per line, so no byte of a name, a newline
+  included, can split one), each written right after the job created it (O_EXCL) and dropped once it is placed or
+  removed. At start, every journal left is cleaned (whether or not jobs.json still has its record), and only a path
+  whose name is `.NAME.grovy-ID.part` for that very job and is a file or a link is ever unlinked. Its pending promise
+  and open log are rejected/failed by the objects' own restart rules; its cell is gone, so the record loses its
+  `state` handle (`NOUN.get` still answers). The journal isn't fsynced, and a create is journalled just after it: a
+  crash or power cut in between can leave one `.NAME.grovy-ID.part` behind. A jobs.json that can't be read is
+  moved aside (`jobs.json.unreadable-TIME`, logged), never overwritten: its records are lost, its partials still
+  cleaned.
+* **Who.** Owned by `grovy.principal(caller)`. Only the owner and you see, cancel or remove one; for anyone else it
+  doesn't exist (`not_found`, as rules). A rule acts as its creator: it can watch its creator's jobs. A caller with no
+  stable principal can't start one (`unavailable`). Per owner other than you: 200 records, 8 queued or running,
+  calls at once included (a slot is reserved under the lock before the handles are made; a `new` that fails
+  removes what it made). Finished records are kept 7 days (dropped at the next start or `new`). `NOUN.remove`
+  removes its cell, log and promise too when they were made since grovyd started; older ones live out their TTLs
+  (a day after their last change), so an old record may name handles that are gone.
+* **Ownership of a forwarded caller is name-based.** A call another machine forwards arrives as
+  `peer:HUB/session:NAME` (the peer protocol names a hub's session by its name, attested by the hub): a job pc runs
+  for hub's session `a` is owned by that string, so a later hub session given the name `a` owns it too (sees,
+  cancels, removes it). The user (`user`) and rules (`peer:HUB/rule:ID@CREATOR`) are unaffected. Fixing it needs
+  the hub to send a stable id (a peer-protocol change, not made here; docs/shell-findings.md).
+
+**Transfers** (`plugins/transfer.py`, built-in): `transfer.new {from, to, on_conflict: fail|skip|replace}` (both
+`grovy:path`, so a grant on `transfer.new` is checked on each, canonical; it makes handles, so it needs a grant that
+allows, never one that asks) answers at once with `{transfer, state ($watch), log ($stream), result ($promise),
+cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.list` (read, `where`/`sort_by`, on
+`transfer`), `transfer.cancel`, `transfer.remove` (finished ones only: `conflict` otherwise). The domain type
+`transfer:job` resolves only the caller's own (you: all).
+* `to` is the copy's own path; a folder that exists there is merged into. Refused before starting: `from` missing
+  (`not_found`), not a file or folder, `from`/`to` overlapping (`invalid`), `to`'s folder missing (`not_found`), a
+  file where a folder goes or the reverse (`conflict`, `data.to`).
+* Record: `state`, `bytes` (bytes of files placed and of the one being written; a file that fails or is cancelled
+  gives its bytes back), `total` and `files.total` (Known: `{"$unknown": {"reason": "counting"}}` until the source
+  is counted, then exact), `files {done, failed, skipped}`, `conflicts`, and on failure `failures` and `conflicted`
+  (the first 100 of each; every one is in the log). No rate or ETA is shown: nothing is made up.
+* First the source tree is counted, walked with the same descriptors as the copy (no link followed), and, for
+  `fail`, every conflict found: a file or link where a file goes, anything but a real folder where a folder goes
+  (nothing under such a folder is looked at). If any, it fails with nothing written.
+  Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), fsynced, its mode and mtime set,
+  and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
+  appeared since the count is never clobbered (it stops a `fail` transfer, is skipped by `skip`); where hard links
+  aren't supported, a check then a rename (a narrow race). Each destination folder is fsynced when done: `done` is
+  said only after every rename and fsync. A source file whose size or mtime changed while it was read fails (never a
+  mix of two versions). A file is opened `O_NONBLOCK | O_NOFOLLOW` and must be the same regular file (device,
+  inode) its lstat saw, then read blocking: a fifo swapped in can't hang the job. Links are copied as links; other
+  kinds (fifos, devices) fail. A new folder gets its mode last.
+* **No escape through links.** Both roots are opened from `/` one component at a time with `O_NOFOLLOW`, and every
+  file and folder below relative to its folder's descriptor, never following a link: a link in the destination tree
+  (or one swapped in after grants saw the canonical path) fails that entry (`not a folder at the destination`, the
+  entries under it counted as failed) instead of writing through it.
+* Partial failure: each failed entry is a log record and counted; the transfer goes on, then ends `failed`
+  ("N of M failed"). Cancel: checked between chunks (1 MB) and entries; the file being written is removed, what was
+  placed stays (the log lists it). Log records: `{path, status: done|skipped|failed|conflict, bytes?, error?,
+  replaced?}`, one per line; a log that can't take more says so in the record's `log_full`. A name that isn't
+  UTF-8 is copied as it is, and shown in the log and the record with its odd bytes as `\xNN` (a backslash, x, two hex
+  digits). A file written but not placed (a conflict at the last moment, a failed rename) gives its bytes back.
+* On another machine: `transfer.new --machine pc` runs on pc with both paths there; the handles come back as hub
+  handles (watchable, `promise.get` and `stream.get` routed there). The Callables it returns (`cancel`, `watch`) name
+  no machine: on the hub they must be called with `--machine pc` (docs/shell-findings.md).
+
+**`promise.get {promise, wait}`** (core, read, caller-independent, on `promise:ID`): a promise's `{state, value |
+error}` after its origin is checked; with `wait` (seconds, at most 3600) once it settles or the wait is over (still
+`pending` then: never a guess). A watch may not pass `wait`. The domain type `grovy:promise` takes a hub handle
+standing for a peer's promise and routes the call there, as `grovy:stream` does.
+
+### Task manager (`plugins/taskmgr.py`)
+
+The processes running in grovy's sessions, as commands, through the plugin Api only. Claude Code's own background
+work (its background shells and subagents) stays in `session.get` (`tasks.py`): that list is Claude Code's, this one
+the operating system's; a background shell shows in both, each saying what it knows.
+
+* **What it reaches.** A process is a **member of a session's pane tree**: the process of one of this grovyd's session
+  panes (every window; `grovy.panes`) or a descendant of it, now. Nothing else on the machine is listed or resolved:
+  not grovyd, not its ancestors (the tmux server, when grovyd runs inside it), not a pane's parent (the tmux server),
+  and nothing below grovyd should a pane's tree hold it. A process that left the tree (a double fork, `setsid`, a
+  daemon reparented to init or a subreaper) is out of reach: honest, since grovy can't tell it from anything else the
+  user runs.
+* **Identity.** `taskmgr:process` is `SESSION/PID@START`: START is the process's start time as the system gives it
+  (an opaque token), so a pid reused by another process never matches an old id (`not_found`, "pid N is another
+  process now"). Accepted: the full id, `SESSION/PID`, `PID@START`, a bare `PID` and `self/PID`; resolved to the full
+  id of the process there now. A session part naming another session than the one the process is in now is
+  `not_found`, start time or not (an id from before a rename too: list again). `in_session`: a call naming a
+  process names its session too.
+* **`taskmgr.process.list {session?, where?, sort_by?}`** (read, watchable): `[{process, pid, session, parent, name,
+  argv, state, cpu, rss, started}]`, by session then pid. `state` is `running | sleeping | waiting | stopped | zombie
+  | idle | other`; `cpu` the percent of **one core** used over the time since the previous measurement (over 100 for
+  several busy threads); `rss` resident bytes; `started` epoch seconds. `name`, `argv`, `state`, `cpu`, `rss` and
+  `started` are Known: `{"$unknown": {reason}}` where the system doesn't say (a zombie's command line, a boot time
+  that can't be read), never a guess. `cpu` is over the time since that process's own previous reading (kept per
+  process, so a known process is measured over the whole interval between samples); a process not seen before (or
+  not for 10 s) gets a second reading of its own, of that process alone, 0.25 s later. `cpu` is unknown
+  ("measuring") only where no interval could be measured; a `where` on it needs `??` (otherwise `invalid`, as for
+  every list). A command line longer than 256 arguments or 8 KB is cut, ending with `…(cut)`.
+* **Command lines are private** (they may hold a token or a password): `argv` is shown only to the user, to the
+  process's own session and to a session that started it (a rule: as its creator; `grovy.mine`, the same exemption
+  as the defaults' asks), decided per caller after the shared measurement. Anyone else (another session, your
+  terminal's `local`, a caller another machine forwards) gets `{"$unknown": {"reason": "another session's command
+  line"}}`; `name` (the program's name) stays visible.
+* **Values move in steps**: `cpu` in a dead band of 5 points (then whole points), `rss` of 4 MB (then whole MB), so
+  a watch says "changed" on a real change (a process appearing or exiting, a value moving a step), not each
+  flicker. Watching: the reads depend on `taskmgr`; a sampler measures every 2 s **only while a watch depends on
+  it** (`grovy.watched`) and invalidates the key when the list changed; it stops 10 s after the last watch went
+  (a call in that time keeps it, so a watch being set up isn't missed). A call reuses a measurement younger than 1 s;
+  one that measures anew invalidates the key too when the list changed, so a call between two samples can't take a
+  change away from the watchers.
+* **`taskmgr.process.get {process}`** (read): one, `not_found` once it has exited.
+* **`taskmgr.process.stop {process, force?}`** (destructive): checks again that the id is a pane-tree member with that
+  start time, sends SIGTERM, and watches 2 s for it to go; with `force`, SIGKILL if it is still there after 5 s.
+  Answers `{process, signals: ["TERM"] | ["TERM", "KILL"], gone}`, `gone` as observed (a zombie counts as gone: it
+  has exited), never assumed. Each signal re-checks the start time through a **pidfd** where the system has one, so
+  the check and the signal name the same process (without pidfds: one check right before `kill`, the only race left).
+  Every pane's own process (the process tmux started in it, each window and split pane) is refused (`invalid`,
+  "stop the session instead"). That is the session's Claude when Claude is the pane's process, as grovy starts it;
+  with a `GROVY_CLAUDE` wrapper that doesn't exec Claude, the wrapper is the pane's process and Claude, its child,
+  can be stopped here like any process. A signal the system refuses (a process of another user, after a `sudo -u`
+  say) is `denied`, saying so.
+* **Authority.** `other_session="ask_sessions"`: a session stopping another session's process is asked about on the
+  phone (the ask lists the process and its session), unless it started that session; its own it stops at once;
+  your terminal (`local`) isn't asked, as for `session.stop`. A rule never asks, so a rule of session b can't stop a's
+  processes. Grants name either the session (`taskmgr.process.stop(b)`) or the process (`taskmgr.process.stop(self/*)`,
+  `taskmgr.*(t1/*)`). Reading is never asked about.
+* **Other machines**: `--machine pc` (`machine=`), forwarded like any command; the result's `session` comes back
+  `pc:a`, the `process` id stays the peer's own (`a/123@456`), used with `--machine pc` again (a plugin type can't
+  say its machine: see "Known limitations"). A command with `other_session` (and any command the hub doesn't have)
+  is resolved on the peer first (`peercmds.forward`, `resolve(need=True)`), so the session a process belongs to is a
+  hub resource (`pc:a`): the hub's grants on it apply (`taskmgr.process.stop(pc:a)`) and the defaults' ask fires on
+  the hub as for `session.stop pc:a` (a hub session is never "the same session" as one on another machine). The
+  peer then runs it for `peer:HUB/session:x`, outside every session there (no second ask, as for `session.stop`;
+  its grants.json `"peers"` section still decides). A hub without the command can't make that ask: for a caller
+  other than you it refuses a command the peer says asks across sessions (`/api/peer/resolve` answers
+  `other_session`).
+* **No process start**, decided: a contained session could escape its container through one. So there is no output
+  either: a process's output belongs to whoever started it (grovy starts none here).
+* **System-specific code** is the plugin's HOST section only: `read(pids)` (Linux `/proc`: stat and the boot time),
+  `cmdline(pid)` (read for pane-tree members only) and `signal(pid, start, sig)`. Without `/proc` every command answers
+  `unavailable`, saying why; tmux not answering is `unavailable` too (never "no sessions").
 
 ### The rest (phase 7c)
 
@@ -2385,8 +2574,8 @@ Of a socket's connection slots, long-lived ones (a watch, a `stream.get` that wa
 **Limitations (phase 3).** Not yet on these objects (kept working on their older paths, for phases 4–5): live cards
 (`grovy.show`/`Live`/`liveNode`; a widget whose data is a watch), `grovy.download`'s `/xfile/` offers, uploads,
 `grovy tail`, jobs (`--detach`), and the read-only watch for sandboxed pages (needs the user's agreement). (Watch
-combinators and notifications as records came with phase 6b: "twig in grovy".) Cells and promises have no commands
-yet (no core noun for them), only the Python API. `page.new` and `page.remove` take `if_version`; a session's
+combinators and notifications as records came with phase 6b: "twig in grovy".) Cells have no commands yet (no core
+noun for them), only the Python API; promises have `promise.get` (shell phase 4). `page.new` and `page.remove` take `if_version`; a session's
 version (`session:NAME`, the `at` of `session.get`/`session.list`) moves under `Store.lock` when it stops or starts
 (`_set`, into or out of `exited`), is renamed or forgotten (by `Store.forget`, or by reconcile seeing it gone from
 sessions.json or its `created` changed), or appears anew (`_session`): not with every working/idle flip (an ask about a busy
@@ -3082,6 +3271,13 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 
 ## Known limitations
 
+* **A plugin's domain type can't say its machine.** Only `grovy:session`, `grovy:page` and `grovy:prompt` route by a
+  `MACHINE:` prefix (`peercmds.ROUTED`); a plugin type (`taskmgr:process`) is reached on another machine with
+  `--machine` beside the arguments, and its ids in a forwarded result stay the peer's own (only `session` and the
+  other known fields get the prefix back). So a process listed from `pc` is stopped with `--machine pc` again.
+* **The task manager sees pane trees only**: a process that left its session's tree (double fork, `setsid`) is out
+  of reach, and process ids are Linux's (`/proc`; elsewhere `unavailable`).
+
 * **Issues merge into the default branch only**, by fast-forward: a branch whose base moved on is rebased onto it
   first, by grovy when that's automatic and by Claude (or you) when the rebase conflicts. An issue's conversation stays
   resumable from ＋ but its folder is gone once it's finished.
@@ -3119,6 +3315,13 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   * A peer's shared page link goes through the hub and works only while the peer is reachable.
   * No TLS on the hop from the hub's socket to the peer's grovyd: ssh carries it; `tls: true` is for a peer whose grovyd
     only serves HTTPS, unverified.
+* **Transfers** copy within one machine. A copy from one machine to another is composed by the caller (read a
+  stream there, write one here); a call naming paths on two machines isn't routable (see docs/shell-findings.md).
+  The hub's grants can name only the machine of a forwarded transfer (`transfer.new(pc)`), not its paths: pc's own
+  grants see those. Grants are checked when a transfer starts, not again during it (its handles are, on every use).
+  Ownership and the cross-principal default: anyone but the owner and you gets `not_found`, never an ask (plugins
+  can't declare a default ask; docs/shell-findings.md). On a peer, a hub session's transfers are owned by its name
+  (see "Jobs and transfers").
 * Steps come from Claude Code's transcript file, whose format is undocumented. If it changes, steps silently
   stop appearing (unknown content is skipped, never guessed) and only the final answers show. They arrive per
   finished block (about 1s later), not as streamed text. A first block written before the daemon handled

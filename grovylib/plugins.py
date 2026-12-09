@@ -46,7 +46,7 @@ CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "pro
 STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
 GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
 DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "handles", "depends", "caller_independent",
-               "columns", "positional", "files", "volatile", "every"}
+               "columns", "positional", "files", "volatile", "every", "other_session"}
 
 
 def log(msg):
@@ -169,7 +169,9 @@ class Api:
         args: an object schema ({"type": "object", "properties": ..., "required": [...]}), or just its properties (then
         every one without a "default" is required). meta: doc, returns (a schema the result is checked against),
         read, depends (a list of invalidation keys, "git:{session}"), caller_independent, volatile, destructive,
-        user_only (only the user may run it: what is the user's own decision), handles, columns, positional, files.
+        user_only (only the user may run it: what is the user's own decision), handles, columns, positional, files,
+        other_session ("ask" or "ask_sessions": the built-in defaults ask you before it acts on what belongs to another
+        session, as for typing into one, or stopping one; see grovy.type's in_session).
         A verb outside grovy's list (registry.VERBS) loads with a warning (grovy plugin list). Only inside setup()."""
         bad = set(meta) - DEFINE_META
         if bad:
@@ -200,12 +202,13 @@ class Api:
         self._register("define", add)
         return fn
 
-    def type(self, name, schema=None, resolve=None, complete=None, doc=""):
+    def type(self, name, schema=None, resolve=None, complete=None, doc="", in_session=False):
         """grovy.type("pr", schema={...}, resolve=fn, complete=fn, doc=...): a domain type PLUGIN:NAME, for arguments
         written {"$ref": "github:pr"}. resolve(value, call) returns the canonical value or raises grovy.Error
         (not_found for one that doesn't exist); grants name the resource by that value. complete(prefix, call) lists
         candidates for pickers and tab completion. Both run like a command's function (a thread, the deadline).
-        Only inside setup()."""
+        in_session=True: canonical values are SESSION/...; a call naming one names that grovy:session too, so grants
+        on the session, a command's other_session ask and an ask's consent see it. Only inside setup()."""
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
             raise ValueError("grovy.type: a name such as 'pr' (lowercase)")
         full = f"{self.name}:{name}"
@@ -220,9 +223,13 @@ class Api:
 
         def complete_(prefix, call):
             return host.run_complete(plugin, complete, prefix, call)
-        self._register("type", lambda: host.store.registry.type(full, schema, resolve_ if resolve else None,
-                                                                 complete_ if complete else None, doc,
-                                                                 owner=f"plugin:{plugin}"))
+        def add():
+            reg = host.store.registry
+            reg.type(full, schema, resolve_ if resolve else None, complete_ if complete else None, doc,
+                     owner=f"plugin:{plugin}")
+            if in_session:
+                reg.types[full].also = _session_of
+        self._register("type", add)
         return full
 
     def call(self, name, args=None, caller=None):
@@ -243,22 +250,43 @@ class Api:
         store = self._host.store
         return copy.deepcopy(store.registry.call(store, name, args, caller))
 
-    def cell(self, value=None, ttl=None):
+    def _origin(self, caller, what, default):
+        """(caller, command, resources) an object a plugin makes records as its origin (re-checked on every access):
+        this plugin's own; or, given `caller`, whose it is: a call.caller this plugin was given (its own authority,
+        re-checked, so revoking that caller's grant revokes the object), or the call itself (`call`: its command and
+        the resources its arguments named, so revoking the caller's grant for that command on those revokes it)."""
+        if caller is None:
+            return self._caller(), default, []
+        call = caller if isinstance(caller, PluginCall) else None
+        c = call.caller if call is not None else caller
+        if not isinstance(c, registry.Caller):
+            raise TypeError(f"grovy.{what}: caller is a call this plugin was given, or its .caller")
+        if c.principal == "grovy":   # a caller-independent read's recompute acts for no one (see call())
+            raise registry.CmdError("denied", f"grovy.{what}: a caller-independent read can't make an object on "
+                                              "behalf of its caller (it is shared by everyone who watches it)")
+        if call is not None:
+            return c, call.name, [tuple(r) for r in call.resources]
+        return c, default, []
+
+    def cell(self, value=None, ttl=None, caller=None):
         """A cell: a value that changes, which others watch (`grovy watch HANDLE`, /api/watch?handle=). Returns an object
         with .handle ({"$watch": id}: put it in a result to hand it out), .id, .set(value) (watchers hear only when the
         value really changed; returns its version) and .remove(). Kept in memory: gone when grovyd restarts. ttl:
-        seconds it lives after its last change (default a day)."""
+        seconds it lives after its last change (default a day). caller: whose it is (a call you were given, or its
+        .caller; default: this plugin's): its origin, re-checked on every access."""
         self._alive("cell")
         objs = self._host.store.objects
-        hid, w = objs.cell_new(self._caller(), "cell.new", value, ttl=ttl)
+        c, command, resources = self._origin(caller, "cell", "cell.new")
+        hid, w = objs.cell_new(c, command, value, resources, ttl=ttl)
         return PluginCell(objs, hid, w)
 
-    def stream(self, name=None, type=None, ttl=None, path=None):
+    def stream(self, name=None, type=None, ttl=None, path=None, caller=None):
         """A stream of bytes (docs/commands.md, "Stream"). Without path: an open stream, written with .write(bytes or
         text) and ended with .close() (or .close(error="why")). With path (absolute): that file as it is now, served
         from disk, never copied; its original bytes or nothing (a later change makes reads fail). Returns an object with
         .handle ({"$stream": id}), .id, .url ("/api/stream/ID": a download for the phone), .write, .close, .remove.
-        An open stream fails when grovyd restarts. name: its file name; type: its media type."""
+        An open stream fails when grovyd restarts. name: its file name; type: its media type. caller: as for cell()
+        (a stream made for a caller other than you also counts against that caller's share of streams)."""
         self._alive("stream")
         res = []
         if path is not None:
@@ -267,9 +295,60 @@ class Api:
             path = os.path.realpath(path)
             res = [("grovy:path", path)]
         objs = self._host.store.objects
-        sid, w = objs.stream_new(self._caller(), "stream.new", res, name=name, ctype=type, open_=path is None,
-                                 path=path, ttl=ttl, inside=True)
+        c, command, given = self._origin(caller, "stream", "stream.new")
+        sid, w = objs.stream_new(c, command, given + [r for r in res if r not in given], name=name, ctype=type,
+                                 open_=path is None, path=path, ttl=ttl, inside=True)
         return PluginStream(objs, sid, w)
+
+    def promise(self, caller=None, ttl=None):
+        """A promise: one value, later (docs/commands.md, "Promise / Resolver"). Returns an object with .handle
+        ({"$promise": id}: put it in a result to hand it out), .id, .resolve(value) and .reject(code, message), once
+        (a second time: grovy.Error conflict). Its holders read it with `grovy promise get ID [--wait S]` or watch it
+        (`grovy watch --handle ID`: {state: pending | resolved | rejected, value | error}). The Resolver stays with
+        you. A promise still pending when grovyd restarts is rejected (failed: interrupted), never resolved later.
+        caller: whose it is, as for cell() (default: this plugin's). ttl: seconds it lives after it settles (or is
+        made), default a day."""
+        self._alive("promise")
+        objs = self._host.store.objects
+        hid, r = objs.promise_new(*self._origin(caller, "promise", "promise.new"), ttl=ttl)
+        return PluginPromise(objs, hid, r)
+
+    def principal(self, caller):
+        """A stable id for who a call.caller is, to remember who owns something of yours across restarts and renames:
+        "user", "local", "session:<its stable id>" (the same session whatever it is renamed to; a new session of the
+        same name is another), "peer:HUB/PRINCIPAL" (another machine's caller as its hub attests it: NOT stable for a
+        hub's session, which the peer protocol names by its name: a later hub session given the same name is the same
+        principal here), "plugin:NAME"; a rule's is its creator's (it acts on their authority). None when it can't be told (a session without a stable id, sessions.json
+        unreadable): treat that caller as owning nothing, never as someone else."""
+        if isinstance(caller, PluginCall):
+            caller = caller.caller
+        if not isinstance(caller, registry.Caller):
+            raise TypeError("grovy.principal: a call.caller this plugin was given")
+        if getattr(caller, "rule", None) is not None:
+            c = caller.creator
+            return None if c is None or c.rule is not None else self.principal(c)
+        if caller.is_user:
+            return "user"
+        if caller.principal == "session":
+            from . import sessions
+            try:
+                reg = sessions.registry()
+                e = reg.get(sessions.canonical_name(reg, caller.session)) if caller.session else None
+            except (OSError, ValueError):
+                return None
+            sid = e.get("created") if isinstance(e, dict) else None
+            return None if sid is None else f"session:{sid}"
+        if caller.principal == "grovy":
+            return None
+        return str(caller.principal)
+
+    def jobs(self, noun, run, **options):
+        """The shared job helper (grovylib/jobs.py; not a primitive: a record, a cell, a stream and a promise of
+        yours): work that outlives the call that started it, owned by its caller, persisted in data_dir(), marked
+        `interrupted` (never resumed) when grovyd restarts. plugins/transfer.py uses it; see grovylib/jobs.py."""
+        self._alive("jobs")
+        from . import jobs
+        return jobs.Jobs(self, noun, run, **options)
 
     def invalidate(self, *keys):
         """What the keys name may have changed: watches over read commands that depend on them (depends=[...]) are
@@ -310,6 +389,31 @@ class Api:
             raise CmdError("unavailable", f"{call.name}: {e}")
         except ValueError as e:
             raise CmdError("invalid", f"{call.name}: {e}")
+
+    def mine(self, caller, session):
+        """Whether `session` (this machine's) is `caller`'s to see into as its own: True for the user, the session
+        itself, and a session it started (sessions.json `starter`, while that is still the same session; the
+        defaults' asks exempt the same ones); a rule's caller as its creator. False for anyone else: `local`, another
+        machine's caller, grovy itself, a plugin."""
+        self._alive("mine")
+        c = caller
+        while c is not None and getattr(c, "rule", None) is not None:
+            c = c.creator
+        if not isinstance(c, registry.Caller):
+            return False
+        if c.is_user:
+            return True
+        me = c.session if c.principal == "session" else None
+        if not me or not isinstance(session, str):
+            return False
+        return session == me or registry._started_by([("grovy:session", session)])[0] == me
+
+    def panes(self, fresh=False):
+        """{pid of each pane's process: session name} for this grovyd's sessions (every pane, every window): where
+        each session's process tree starts. Cached a couple of seconds; fresh=True asks tmux now. Raises RuntimeError
+        when tmux can't answer (never read that as "no sessions")."""
+        self._alive("panes")
+        return dict(self._host.store.panes.get(bool(fresh)))
 
     # Copies are made under Store's lock: the originals change under other threads, and a plugin must never hold
     # (or change) grovy's own objects.
@@ -403,6 +507,12 @@ def _scripts(folder):
         return {}
 
 
+def _session_of(value, call):
+    """A grovy.type(..., in_session=True) value's session (SESSION/...), as one more resource the call names."""
+    head = value.split("/", 1)[0] if isinstance(value, str) and "/" in value else None
+    return [("grovy:session", head)] if head and core.valid_name(head) else []
+
+
 class Request:
     def __init__(self, method, path, query, body):
         self.method, self.path, self.query, self.body = method, path, query, body
@@ -415,6 +525,7 @@ class PluginCall:
     def __init__(self, call, deadline):
         self.name, self.args, self.caller = call.name, call.args, call.caller
         self.session = call.caller.session   # the calling session, as identified (never what it claims)
+        self.resources = [tuple(r) for r in getattr(call, "resources", None) or []]   # what its arguments named
         self.cwd = call.caller.cwd
         self.deadline = deadline
         self.method, self.path, self.query, self.body = "CALL", call.name, call.args, call.args
@@ -432,6 +543,23 @@ class PluginCell:
         self._objs.revoke(self.id)
 
 
+class PluginPromise:
+    def __init__(self, objs, pid, resolver):
+        self._objs, self.id, self._r = objs, pid, resolver
+        self.handle = {"$promise": pid}
+
+    # Settled on the Resolver's authority alone: a grant of the caller revoked meanwhile must not leave it pending
+    # for ever (whoever reads it is checked against its origin then).
+    def resolve(self, value=None):
+        return self._objs.promise_settle(self._r, value=value, check=False)
+
+    def reject(self, code="failed", message=""):
+        return self._objs.promise_settle(self._r, error={"code": code, "message": message}, check=False)
+
+    def remove(self):
+        self._objs.revoke(self.id)
+
+
 class PluginStream:
     def __init__(self, objs, sid, writer):
         self._objs, self.id, self._w = objs, sid, writer
@@ -442,8 +570,8 @@ class PluginStream:
             data = data.encode("utf-8", "surrogateescape")
         return self._objs.stream_send(self._w, data)
 
-    def close(self, error=None):
-        return self._objs.stream_finish(self._w, error)
+    def close(self, error=None):   # (on the Writer's authority alone, as a promise is settled)
+        return self._objs.stream_finish(self._w, error, check=False)
 
     def remove(self):
         self._objs.stream_remove(self._w)
