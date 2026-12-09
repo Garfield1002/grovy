@@ -53,8 +53,9 @@ RECONCILE_EVERY = 10
 STEPS_EVERY = 1        # seconds between reads of working sessions' transcripts
 
 
-SEEN_MIDS = collections.OrderedDict()   # an SDK runner's messages already applied: mid -> ids of the steers it took
+SEEN_MIDS = collections.OrderedDict()   # an SDK runner's messages: mid -> (ids of the steers it took, set once applied)
 SEEN_MAX = 4096
+DUP_WAIT = 4.0   # how long a resend waits for the first copy still being applied (the runner's own wait is 5 s)
 SEEN_LOCK = threading.Lock()
 
 
@@ -73,17 +74,21 @@ class SockHandler(socketserver.StreamRequestHandler):
             except OSError:
                 pass
             return
-        mid, ids, dup = msg.get("mid") if isinstance(msg, dict) else None, [], False
+        mid, ids, dup, done = msg.get("mid") if isinstance(msg, dict) else None, [], False, None
         if isinstance(mid, str):   # an SDK runner resends what wasn't acked in time: apply each message once
             with SEEN_LOCK:
                 prior = SEEN_MIDS.get(mid)
                 dup = prior is not None
                 if not dup:
-                    SEEN_MIDS[mid] = ids
+                    done = SEEN_MIDS[mid] = (ids, threading.Event())
                     while len(SEEN_MIDS) > SEEN_MAX:
                         SEEN_MIDS.popitem(last=False)   # ponytail: a daemon restart forgets them, a resend then applies again
             if dup:
-                ids = prior   # the first answer's steering reached nobody (or is asked for again below)
+                # The first copy may still be applying: acked before it finished, the runner would send the next message
+                # (a Stop) to overtake it. Not applied in time, or failed: no answer, the runner resends.
+                if not prior[1].wait(DUP_WAIT) or SEEN_MIDS.get(mid) is not prior:
+                    return
+                ids = prior[0]   # the first answer's steering reached nobody (or is asked for again below)
                 store.untake_steers(list(ids))
                 ids.clear()
                 if not msg.get("want_steer"):
@@ -96,11 +101,15 @@ class SockHandler(socketserver.StreamRequestHandler):
                 with SEEN_LOCK:
                     SEEN_MIDS.pop(mid, None)   # not applied: the resend must be
             raise
+        finally:
+            if done:
+                done[1].set()
 
     def _dispatch(self, store, msg, t, ids, dup):
         if t == "hook":
             name, payload = msg.get("session") or msg.get("ccs"), msg.get("event")
             if not core.valid_name(name) or not isinstance(payload, dict):
+                self._ack(msg)   # (a runner resends what isn't acked: refused, not lost)
                 return
             if payload.get("hook_event_name") == "PermissionRequest":
                 self._permission(store, name, payload)

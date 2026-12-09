@@ -924,3 +924,164 @@ class TestSocketPath(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewFixesStore(StoreCase):
+    """What a review of the SDK backend found in the Store."""
+
+    def sdk(self, name="a"):
+        self.store.sessions[name]["kind"] = "sdk"
+        self.store.key = lambda n, k: None
+
+    def card(self, **kw):
+        return self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}, **kw))
+
+    def test_interrupting_with_only_a_background_agents_card_open_leaves_it_alone(self):
+        self.sdk()
+        c = self.card(agent_id="ag1", tool_use_id="t1")   # no main turn: nothing would ever end "interrupting"
+        self.assertEqual(self.store.interrupt("a"), (200, "interrupted"))
+        self.assertEqual((self.store.sessions["a"]["state"], c["status"]), ("needs_input", "pending"))
+
+    def test_an_interrupt_and_a_turn_end_expire_only_the_main_turns_cards(self):
+        self.sdk()
+        main, bg = self.card(tool_use_id="t1"), self.card(agent_id="ag1", tool_use_id="t2")
+        self.store.turn_ended("a", {"reason": "interrupted"})
+        self.assertEqual((main["status"], bg["status"]), ("expiring", "pending"))
+        main2 = self.card(tool_use_id="t3")
+        self.assertEqual(self.store.interrupt("a"), (200, "interrupted"))
+        self.assertEqual((main2["status"], bg["status"]), ("expiring", "pending"))
+
+    def test_a_turn_that_ended_during_the_interrupt_is_not_set_working_and_keeps_the_next_prompt(self):
+        self.sdk()
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="first"))
+        self.assertEqual(self.store.enqueue("a", "next")[0], 200)
+        # the result frame arrives (and the queue delivers "next") while the runner is still answering the interrupt
+        self.store.key = lambda n, k: self.store.turn_ended("a", {"reason": "interrupted"})
+        self.assertEqual(self.store.interrupt("a"), (200, "interrupted"))
+        s = self.store.sessions["a"]
+        (nxt,) = [p for p in self.store.prompts if p["text"] == "next"]
+        self.assertEqual((nxt["status"], s["injecting"]), ("injected", nxt["id"]))
+        self.assertNotEqual(s["activity"], "interrupting")
+
+    def test_an_answer_tapped_as_claude_withdraws_the_request_does_not_strand_the_turn(self):
+        self.sdk()
+        c = self.card(tool_use_id="t1")
+        self.assertEqual(self.store.decide(c["id"], "allow")[0], 200)
+        self.store.complete_permission(c, delivered=False, error="Broken pipe")   # the reply found the connection closed
+        self.assertEqual((c["status"], self.store.sessions["a"]["state"]), ("failed", "working"))
+        self.store.turn_ended("a", {"reason": "ended"})   # the result frame ends it (not ignored as for "unknown")
+        self.assertEqual(self.store.sessions["a"]["state"], "idle")
+
+    def test_a_slow_builtin_command_is_not_reaped_and_its_output_is_recorded(self):
+        reg = {"a": {"cwd": "/a", "kind": "sdk"}, "b": {"cwd": "/b"}}
+        with mock.patch.object(sessions, "registry", lambda: reg):
+            self.store.reconcile()
+            with self.store.lock:
+                old = core.now() - 2 * manage.CONFIRM_TIMEOUT
+                self.store.prompts.append({"id": "p1", "session": "a", "text": "/usage", "status": "injected", "command": None,
+                                          "created": old, "updated": old, "error": None})
+                self.store._set("a", "working", "sending")
+                self.store.sessions["a"]["injecting"] = "p1"
+            self.store.reconcile()   # the runner is alive: its result frame is the receipt, not a UserPromptSubmit
+            self.assertEqual((self.store.prompts[0]["status"], self.store.sessions["a"]["state"]), ("injected", "working"))
+            self.store.turn_ended("a", {"reason": "command", "result": "used 3%"})
+        self.assertEqual(self.store.prompts[0]["status"], "submitted")
+        self.assertEqual(self.store.sessions["a"]["state"], "idle")
+        self.assertEqual([r["data"]["text"] for r in self.store.events["a"] if r["type"] == "CommandResult"], ["used 3%"])
+
+    def test_a_lone_surrogate_in_a_tool_input_or_prompt_still_makes_a_card_and_a_readable_log(self):
+        self.sdk()
+        c = self.store.open_permission("a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "x\ud800y"}))
+        self.assertEqual(c["status"], "pending")
+        self.store.ingest("b", ev("UserPromptSubmit", prompt="hi \udc80"))   # the TUI path writes the same log
+        with open(self.store.log_path) as f:
+            types = [json.loads(l)["type"] for l in f]
+        self.assertEqual(types, ["PermissionRequest", "UserPromptSubmit"])
+
+
+class TestReviewFixesRunner(SdkCase):
+    """The same review, runner and daemon socket."""
+
+    def test_a_resend_waits_for_the_first_copy_still_being_applied(self):
+        from grovylib import client
+        msg = {"type": "hook", "session": self.NAME, "mid": "slow-1", "ack": True,
+               "event": {"hook_event_name": "PostToolUse", "session_id": "x", "tool_name": "Bash"}}
+        applied, real = threading.Event(), self.store.ingest
+
+        def slow(name, payload):
+            time.sleep(1.0)
+            real(name, payload)
+            applied.set()
+            return True
+        with mock.patch.object(self.store, "ingest", slow):
+            t = threading.Thread(target=lambda: client.sock_request(msg, timeout=5.0))
+            t.start()
+            time.sleep(0.3)
+            self.assertEqual(client.sock_request(msg, timeout=5.0), {"ok": True})
+            self.assertTrue(applied.is_set())   # acked only once the first copy was applied (a Stop can't overtake it)
+            t.join()
+
+    def test_a_message_the_daemon_refuses_is_acked_not_left_to_be_resent(self):
+        from grovylib import client
+        bad = {"type": "hook", "session": "no good!", "mid": "bad-1", "ack": True, "event": {"hook_event_name": "Stop"}}
+        self.assertEqual(client.sock_request(bad, timeout=5.0), {"ok": True})
+
+    def test_the_outbox_resends_what_the_daemon_did_not_answer_and_drops_what_always_fails(self):
+        from grovylib import client
+        calls = []
+
+        def flaky(msg, timeout=2.0, wait_reply=True):
+            calls.append(msg["mid"])
+            return {"ok": True} if len(calls) >= 3 else None   # EOF twice: the daemon died or failed on it
+        box = sdkrun.Outbox()
+        with mock.patch.object(client, "sock_request", flaky):
+            box.post({"type": "hook"})
+            self.assertTrue(box.flush(10))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(set(calls)), 1)   # the same message, by its mid
+        calls.clear()
+        poison = {"type": "hook", "event": "poison"}
+        with mock.patch.object(sdkrun, "MAX_FAILS", 2), mock.patch.object(client, "sock_request",
+                                                                           lambda m, timeout=2.0, wait_reply=True:
+                                                                           calls.append(m.get("event")) or
+                                                                           (None if m.get("event") == "poison" else {"ok": True})):
+            box.post(poison)
+            box.post({"type": "hook", "event": "fine"})
+            self.assertTrue(box.flush(10))
+        self.assertEqual(calls, ["poison", "poison", "fine"])   # dropped after the cap; the next one still goes
+        box.close()
+
+    def runner(self):
+        r = sdkrun.Runner("s1", [])
+        self.order = []
+        r.outbox = mock.Mock()
+        r.outbox.post = lambda m: self.order.append(m["type"])
+        r.run_hook = lambda payload: self.order.append(payload["hook_event_name"])
+        r.respond = lambda rid, response=None, error=None: None
+        return r
+
+    def test_the_turn_end_is_sent_after_the_callbacks_queued_before_it(self):
+        r = self.runner()
+        r.hookq.append(("r1", {"input": {"hook_event_name": "PostToolUse"}}))   # still waiting in the queue
+        r.on_result({"session_id": "x", "num_turns": 1, "result": "ok", "terminal_reason": "aborted_streaming"})
+        r.closing = True
+        r.hook_loop()
+        self.assertEqual(self.order, ["PostToolUse", "turn_ended"])
+
+    def test_a_callback_claude_cancelled_is_not_run(self):
+        r = self.runner()
+        r.hookq.extend([("r1", {"input": {"hook_event_name": "PostToolUse"}}), ("r2", {"input": {"hook_event_name": "Stop"}})])
+        r.cancelled.add("r1")
+        r.closing = True
+        r.hook_loop()
+        self.assertEqual(self.order, ["Stop"])
+
+    def test_a_lone_surrogate_in_an_answer_reaches_claude(self):
+        import io
+        r = sdkrun.Runner("s1", [])
+        buf = io.BytesIO()
+        r.proc = mock.Mock()
+        r.proc.stdin = io.TextIOWrapper(buf, encoding="utf-8")   # claude's stdin is strict UTF-8
+        r.respond("r1", {"behavior": "allow", "updatedInput": {"command": "x\ud800"}})
+        r.proc.stdin.flush()
+        self.assertEqual(json.loads(buf.getvalue())["response"]["response"]["updatedInput"]["command"], "x\ud800")

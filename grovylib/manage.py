@@ -302,7 +302,10 @@ class SessionLifecycle:
                 del self.perms[pid]
             for p in self.prompts:
                 limit = states.COMMAND_TIMEOUT if p.get("command") in ("clear", "compact") else CONFIRM_TIMEOUT
-                if p["status"] == "injected" and core.now() - p["updated"] > limit:
+                # An SDK session's built-in command can run for minutes with no UserPromptSubmit (it fires none): the
+                # result frame is its receipt (store.turn_ended), so it is not reaped while the runner is alive.
+                sdk_up = p["session"] in live and (self.sessions.get(p["session"]) or {}).get("kind") == "sdk"
+                if p["status"] == "injected" and core.now() - p["updated"] > limit and not sdk_up:
                     p["status"], p["updated"] = "unconfirmed", core.now()
                     p["error"] = "no UserPromptSubmit seen; check the terminal"
                     changed.add(p["session"])

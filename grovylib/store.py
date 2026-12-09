@@ -255,7 +255,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     def _record(self, name, etype, data, sid=None):
         self.seq += 1
         rec = {"id": self.seq, "ts": core.now(), "session": name, "claude_session_id": sid, "type": etype, "data": data}
-        self._log.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self._log.write(core.json_text(rec) + "\n")   # (tolerates a lone surrogate in claude's tool input)
         self.events.setdefault(name, deque(maxlen=HISTORY)).append(rec)
         if self.plugins:
             self.plugins.emit("event", name, rec)
@@ -441,7 +441,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             s = self.sessions.get(name)
             if not s or s.get("kind") != "sdk" or s["state"] not in ("working", "needs_input"):
                 return
-            self._expire_perms(name, "the turn ended")   # a request still open belonged to it (control_cancel_request)
+            self._expire_perms(name, "the turn ended", main_only=True)   # a request still open belonged to it (control_cancel_request)
             sent = None
             for p in self.prompts:   # a command's only receipt (no UserPromptSubmit)
                 if p["session"] == name and p["status"] == "injected":

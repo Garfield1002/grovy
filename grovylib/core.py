@@ -177,11 +177,22 @@ def valid_name(name):
     return isinstance(name, str) and bool(NAME_RE.fullmatch(name))
 
 
+def json_text(obj, **kw):
+    """JSON with readable non-ASCII, unless it holds a lone surrogate (claude's output can): that can't be written as
+    UTF-8, so it is escaped instead (json.loads reads it back the same)."""
+    text = json.dumps(obj, ensure_ascii=False, **kw)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        text = json.dumps(obj, **kw)
+    return text
+
+
 def atomic_write_json(path, data):
     tmp = f"{path}.tmp.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=1, ensure_ascii=False)
+        f.write(json_text(data, indent=1))
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)

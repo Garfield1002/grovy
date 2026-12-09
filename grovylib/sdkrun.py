@@ -33,6 +33,7 @@ HOOK_EVENTS = tuple(e for e in claude.HOOK_EVENTS if e != "PermissionRequest")  
 EFFORT_SET = re.compile(r"Set effort level to (\w+)")   # what claude answers /effort X with
 MODEL_KEYS = ("value", "resolvedModel", "displayName", "description", "supportsEffort", "supportedEffortLevels",
               "supportsFastMode", "supportsAutoMode")
+MAX_FAILS = 20          # answers that aren't an ack before the outbox drops a message (it would block every later one)
 STEER_WAIT = 3.0        # how long a PostToolUse waits for the daemon's answer (same as the TUI hook)
 
 
@@ -91,6 +92,10 @@ def claude_argv(name, extra_args, settings=None):
     return argv, sid
 
 
+class NotApplied(OSError):
+    """The daemon didn't confirm a message (connection closed with no answer)."""
+
+
 class Outbox:
     """Everything for the daemon, in order, retried until it is delivered. `post` never waits; `ask` waits (up to its
     timeout) for the daemon's reply. If an `ask` gives up before its message is sent, the message still goes (the
@@ -135,6 +140,8 @@ class Outbox:
         msg = item["msg"]
         if "ev" in item and not item["abandoned"]:
             reply = client.sock_request(msg, timeout=STEER_WAIT)
+            if reply is None:   # EOF: the daemon may not have applied it
+                raise NotApplied("the daemon didn't answer")
             with self.cv:
                 if not item["abandoned"]:
                     item["reply"] = reply
@@ -145,8 +152,10 @@ class Outbox:
         if item.get("abandoned"):
             msg = {k: v for k, v in msg.items() if k != "want_steer"}
         # "ack": the daemon answers once it has applied the message, so the next one can't overtake it (each
-        # connection is its own thread there). A daemon without ack closes the connection: that counts as applied.
-        client.sock_request({**msg, "ack": True}, timeout=5.0)
+        # connection is its own thread there). A closed connection with no answer is not an ack: it is sent again.
+        reply = client.sock_request({**msg, "ack": True}, timeout=5.0)
+        if reply != {"ok": True}:   # EOF (the daemon died, or failed on it): not applied, so not done
+            raise NotApplied("the daemon didn't acknowledge it")
 
     def _run(self):
         delay = 0.1
@@ -159,7 +168,16 @@ class Outbox:
                 continue
             try:
                 self._send(item)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as e:
+                if isinstance(e, NotApplied):   # the daemon answered, wrongly: a message it always fails on must not block the rest
+                    item["fails"] = item.get("fails", 0) + 1
+                    if item["fails"] >= MAX_FAILS:
+                        print(f"grovy sdk-run: dropping a message the daemon never applied: {item['msg'].get('type')}",
+                              file=sys.stderr, flush=True)
+                        with self.cv:
+                            self.q.popleft()
+                            self.cv.notify_all()
+                        continue
                 time.sleep(delay)   # the daemon is restarting (or the reply was lost): same message again, same order
                 delay = min(delay * 2, 1.0)
                 continue
@@ -206,7 +224,7 @@ class Runner:
 
     # ------------------------------------------------------------ claude's stdin/stdout
     def send(self, obj):
-        data = json.dumps(obj, ensure_ascii=False) + "\n"
+        data = json.dumps(obj) + "\n"   # ASCII: claude's stdin is strict UTF-8, which a lone surrogate would break
         with self.wlock:
             self.proc.stdin.write(data)
             self.proc.stdin.flush()
@@ -238,7 +256,7 @@ class Runner:
         try:
             self.send({"type": "control_response", "response": body})
         except (OSError, ValueError):
-            pass   # claude is gone
+            pass   # claude is gone (send() writes ASCII, so no UnicodeError)
 
     def reader(self):
         for line in self.proc.stdout:
@@ -334,9 +352,14 @@ class Runner:
             return
         term = str(f.get("terminal_reason") or "")
         reason = "interrupted" if term.startswith("aborted") else "command" if f.get("num_turns") == 0 else "ended"
-        self.outbox.post({"type": "turn_ended", "session": self.name, "session_id": self.sid, "reason": reason,
-                          "is_error": bool(f.get("is_error")), "terminal_reason": term,
-                          "result": core.clip(f.get("result"), 4000) if isinstance(f.get("result"), str) else None})
+        # Through hookq, behind the callbacks queued before this frame: posted from here it would overtake a PostToolUse
+        # still waiting there, which would then set a finished turn "working" again.
+        with self.hook_cv:
+            self.hookq.append((None, {"post": {
+                "type": "turn_ended", "session": self.name, "session_id": self.sid, "reason": reason,
+                "is_error": bool(f.get("is_error")), "terminal_reason": term,
+                "result": core.clip(f.get("result"), 4000) if isinstance(f.get("result"), str) else None}}))
+            self.hook_cv.notify_all()
 
     def learn_commands(self, cmds):
         """claude's list of commands (built-ins, skills, plugins' commands): kept as the phone offers them."""
@@ -380,8 +403,13 @@ class Runner:
                 if not self.hookq:
                     return
                 rid, req = self.hookq.popleft()
+            if rid in self.cancelled:   # claude no longer waits for it (control_cancel_request): don't run or answer it
+                self.cancelled.discard(rid)
+                continue
             payload = req.get("input") if isinstance(req.get("input"), dict) else {}
-            if rid is None:   # a synthesized one: nobody to answer
+            if "post" in req:   # a message for the daemon that must stay in order with the callbacks (on_result)
+                self.outbox.post(req["post"])
+            elif rid is None:   # a synthesized one: nobody to answer
                 self.run_hook(payload)
             else:
                 self.respond(rid, self.run_hook(payload) or {"continue": True})

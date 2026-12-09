@@ -115,7 +115,8 @@ class Permissions:
             p = {"id": pid, "session": name, "claude_session_id": payload.get("session_id"),
                  "tool_name": str(payload.get("tool_name", "?")), "tool_input": core.clip(raw),
                  "created": core.now(), "status": "pending",
-                 "decision": None, "answers": None, "_input": raw, "_ev": threading.Event()}
+                 "decision": None, "answers": None, "_input": raw, "_ev": threading.Event(),
+                 "_agent": payload.get("agent_id")}   # a background agent's request is not the main turn's
             # An SDK request waits as long as it takes (claude waits too; nobody is at a terminal to fall back to):
             # no expiry, no timeout fallback. `sdk` tells the page.
             p["expires"] = None if sdk else core.now() + PERM_TIMEOUT
@@ -269,9 +270,10 @@ class Permissions:
         if s["state"] == "needs_input" and not self._pending(p["session"]):
             if status == "delivered":
                 self._set(p["session"], "working", f"{p['decision']}: {p['tool_name']}")
-            elif p.get("sdk") and status == "expired":
-                # claude withdrew the request (an interrupt): it isn't blocked on it any more and its turn ends with a
-                # result frame (store.turn_ended), which only a working session takes
+            elif p.get("sdk") and status in ("expired", "failed"):
+                # claude withdrew the request (an interrupt; "failed" is an answer tapped in that instant, which found
+                # the connection closed): it isn't blocked on it any more and its turn ends with a result frame
+                # (store.turn_ended), which only a working session takes
                 self._set(p["session"], "working", note)
             elif status == "timeout":
                 self._set(p["session"], "needs_input", f"permission for {p['tool_name']} now in terminal")
@@ -291,8 +293,10 @@ class Permissions:
                 p["decision"], p["status"], p["_note"] = None, "expiring", "plan answered in the terminal (Claude moved on)"
                 p["_ev"].set()
 
-    def _expire_perms(self, name, note):
+    def _expire_perms(self, name, note, main_only=False):
         for p in self._pending(name):
+            if main_only and p.get("_agent"):
+                continue   # (an SDK session's turn or interrupt doesn't end a background agent's request: claude still waits)
             p["decision"] = None
             p["status"] = "expiring"
             p["_note"] = note

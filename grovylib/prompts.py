@@ -91,6 +91,10 @@ class Prompts:
             # (An SDK session's pending request is withdrawn by the interrupt: claude cancels it itself.)
             if s["state"] not in ("working", "needs_input") or (self._pending(name) and not sdk):
                 return 409, f"nothing to interrupt (Claude is {s['state']})"
+            # A main turn runs when the session is working, or a card of the main agent is open: a background agent's card
+            # alone is not one (nothing would ever end "interrupting"). What follows acts only if this still holds.
+            running = s["state"] == "working" or any(not c.get("_agent") for c in self._pending(name))
+            turn0, inj0 = s.get("turn"), s.get("injecting")
             if not sdk:
                 try:
                     self.key(name, "Escape")
@@ -109,10 +113,13 @@ class Prompts:
                 return 409, str(e)
             with self.lock:
                 self._record(name, "Interrupted", {})
-                self._expire_perms(name, "interrupted from the phone")   # (claude cancelled them; usually already gone)
+                # (claude cancelled them; usually already gone) Only the main agent's: a background agent's card is its own
+                self._expire_perms(name, "interrupted from the phone", main_only=True)
                 # The result frame says when the turn really ended (store.turn_ended): until then it is still
-                # working. Not if it ended meanwhile (a Stop hook): nothing would ever end "interrupting".
-                if s["state"] in ("working", "needs_input"):
+                # working. Not if it ended meanwhile (a Stop hook, or the result frame, and a queued prompt started):
+                # nothing would ever end "interrupting", and the _set would abort the delivery in flight.
+                if running and s["state"] in ("working", "needs_input") and s.get("turn") is turn0 \
+                        and s.get("injecting") == inj0:
                     self._set(name, "working", "interrupting")
                 self._save_state()
         self.publish(name)

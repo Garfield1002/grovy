@@ -1723,8 +1723,11 @@ so a reconnect can't leave two cards. A decision already delivered is not asked 
 then forgets the request). A decision lost with the daemon (written, never received) is asked again: the user decides
 twice, never zero times with an effect.
 *Interrupt.* `Store.interrupt` of an SDK session is allowed with a card open (the TUI refuses: there it is answered in the
-UI). It sends claude the interrupt; claude cancels the request itself, and the card is expired too. The ■ button shows
-while a card is open. The tool is denied by claude's own interrupt (no answer is sent to a withdrawn request).
+UI). It sends claude the interrupt; claude cancels the request itself, and the card is expired too (only the main agent's:
+a background agent's card, `agent_id` set, stays, as it does at the end of a turn). The ■ button shows while a card is open,
+but the session is set `working` ("interrupting") only if a main turn was running when it was tapped (working, or a main-agent
+card open) and nothing changed while the runner answered (the turn didn't end, no queued prompt started); with only a background
+agent's card open nothing would ever end "interrupting". The tool is denied by claude's own interrupt (no answer is sent to a withdrawn request).
 *Too large to show.* A request over `MAX_REVIEW` still can't be approved, as in the TUI, but for an SDK session the card
 says so and offers only Deny (the TUI card points at the terminal); Claude is told the denial and can do it in smaller steps.
 *Questions.* AskUserQuestion is the existing question card; its answers go back as `updatedInput` (the original `questions`
@@ -1741,7 +1744,11 @@ request payload but not shown or applied.
 **Outbox.** Everything the runner tells the daemon (hook records, status line, turn ends) goes through one ordered queue
 that retries until the daemon answers (it is away for about a second when restarted); each message carries `"ack": true` and
 the next is sent once the daemon has applied the last, because every connection is its own thread there and back-to-back
-sends could be applied out of order. A PostToolUse waits up to 3 s for its steering answer, then goes on without (and without
+sends could be applied out of order. Only `{"ok": true}` counts as applied: a closed connection with no answer (the daemon died
+or failed on it) is sent again, and the daemon acks even a message it refuses as invalid; one that is never acked is dropped
+(logged) after `MAX_FAILS` answers, so it can't block the rest (a daemon that is simply down is waited for without limit).
+The turn-end message goes through the same queue as the hook callbacks (`hookq`), behind those queued before the result frame,
+so a late PostToolUse can't set a finished turn `working` again; a callback claude has cancelled is not run. A PostToolUse waits up to 3 s for its steering answer, then goes on without (and without
 asking for steering, so nothing is taken from the queue for nobody). A permission request that loses its connection to a
 restarting daemon simply asks again. Messages queued while the daemon is down are applied when it is back.
 
@@ -1834,7 +1841,9 @@ questions, steering, subagents, background tasks, the steps view and Rewind work
 | A request over `MAX_REVIEW` can only be denied (the card offers only Deny; the TUI card points at the terminal) | grovy, same as the TUI |
 | No "always allow" suggestions on the card (`permission_suggestions` are passed on, not shown); the TUI card has none either | grovy, same as the TUI |
 | Permission cards never expire, and no request is auto-answered: nothing to fall back to | grovy |
-| An Allow tapped in the instant claude withdraws the request (`control_cancel_request`) can show as allowed though claude never received it | inherent (race) |
+| An Allow tapped in the instant claude withdraws the request (`control_cancel_request`) can show as allowed though claude never received it; the card ends `failed` and the session is `working` until the result frame ends the turn (not `unknown`) | inherent (race) |
+| An SDK built-in command may run longer than `CONFIRM_TIMEOUT` with no UserPromptSubmit: the reconcile reaper leaves an SDK session's in-flight prompt alone while its tmux session lives (the result frame is the receipt: `Store.turn_ended`), where a Terminal session's becomes `unconfirmed` | grovy |
+| A lone surrogate in claude's tool input or output can't be written as UTF-8: the event log and state file escape it (`core.json_text`), and the runner writes ASCII JSON to claude (a plain `ensure_ascii=False` dropped permission answers silently) | grovy |
 | Queued messages are never typed (steering is how a message reaches a working session), as for the TUI | grovy |
 | Rate limits come only from `rate_limit_event` (`unifiedWindows`: five-hour and weekly, sent at the start of a turn), so they appear after the first reply and are as fresh as the last turn; `get_usage` isn't used | grovy |
 | The context percentage is `get_context_usage` (summary) after each result, so it's absent until the first reply | inherent |
@@ -1842,7 +1851,7 @@ questions, steering, subagents, background tasks, the steps view and Rewind work
 | `grovy new pc:X` doesn't check that the peer has SDK sessions: an older peer starts a terminal session (the page checks `features`) | grovy |
 | `grovy new --trust` is refused for a peer | grovy |
 | `grovy new` records the trust before the runner starts (claude rewrites `~/.claude.json` at start-up); a start that is then refused leaves the folder trusted: you said so with `--trust` or yes | grovy |
-| Each runner message carries a `mid`; the daemon applies a `mid` once (the last 4096; `SEEN_MIDS` in `grovyd.py`), so a resend after a slow ack is dropped. A daemon restart forgets them: a message applied just before it, whose ack was lost, applies again. A duplicate arriving while the first is still being applied is acked at once | grovy |
+| Each runner message carries a `mid`; the daemon applies a `mid` once (the last 4096; `SEEN_MIDS` in `grovyd.py`), so a resend after a slow ack is dropped. A daemon restart forgets them: a message applied just before it, whose ack was lost, applies again. A duplicate arriving while the first is still being applied waits for it (up to `DUP_WAIT`, then is not answered and the runner resends) before it is acked, so a later message can't overtake it | grovy |
 | Steering a PostToolUse answer that reached nobody (the runner's 3 s wait ended, or the connection broke) goes back to the queue (`Store.untake_steers`), to be steered at the next tool call or typed-in as a prompt at the turn's end | grovy |
 
 **Choosing the backend.** The field is `kind`: `"sdk"` or `"tui"` (the registry's and the summary's own name for it).
