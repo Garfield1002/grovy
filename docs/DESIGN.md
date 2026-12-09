@@ -2418,7 +2418,9 @@ record keys matched by `==` and `unique`, `contains`, `starts_with`, `ends_with`
 round). A literal is decoded once per run and costs its size / 64 each time it's evaluated. Environments are
 linked lists: binding costs one per 4 pattern nodes bound at once (a function's parameters together, a `let`, an arm;
 `bind` one per 4 arguments it holds), and looking a name up one per 16 names passed over on the way, so a function of
-thousands of parameters can't make each lookup or call walk them for one fuel. Running out is fatal: the whole result is `Err fuel`; `??` can't catch it (nor `limit`).
+thousands of parameters can't make each lookup or call walk them for one fuel. A `match` and an `is` are charged
+as one node, so neither may repeat a kind (`a second err arm can never match`, `none is listed twice`) nor have an
+arm after `_` (parser and `bad core` alike): at most five arms, four kinds. Running out is fatal: the whole result is `Err fuel`; `??` can't catch it (nor `limit`).
 **Size**: every list or record built is measured, its total size (1 per value, plus the characters of strings and
 keys, and the code, message and reason of an Err or Unknown inside, nested, a part shared n times counted n
 times: what encoding it would write) memoised per object so a shared

@@ -710,10 +710,10 @@ class _Parser:
             t = self.peek()
             if t.kind == "name" and t.value == "is" and _P_IS >= minp:
                 self.next()
-                kinds = [self.is_kind()]
+                kinds = [self.is_kind([])]
                 while self.at("|"):
                     self.next()
-                    kinds.append(self.is_kind())
+                    kinds.append(self.is_kind(kinds))
                 left = self.node(t, "is", left, kinds)
                 continue
             if t.kind == "op" and t.value in _BIN:
@@ -729,10 +729,12 @@ class _Parser:
             break
         return left
 
-    def is_kind(self):
+    def is_kind(self, seen):
         t = self.next()
         if t.kind != "name" or t.value not in KINDS:
             self.fail("expected ok, err, unknown or none", t)
+        if t.value in seen:   # so an `is` lists at most the four kinds (its cost is charged as a constant)
+            self.fail(f"{t.value} is listed twice", t)
         return t.value
 
     def unary(self):
@@ -905,6 +907,11 @@ class _Parser:
                 kind = k.value
             else:
                 self.fail("expected ok(...), err, unknown, none or _", k)
+            # no arm that can never be taken: so a match has at most five arms (its scan is charged as a constant)
+            if arms and arms[-1][0] == "_":
+                self.fail("an arm after _ can never match", k)
+            if any(a[0] == kind for a in arms):
+                self.fail(f"a second {kind} arm can never match", k)
             names, pat = [], None
             if self.at("("):
                 if kind in ("none", "_"):
@@ -1065,9 +1072,13 @@ def _val(e, d):
         if n < 3:
             raise CoreError("bad core: match needs arms")
         _val(e[1], d + 1)
-        for a in e[2:]:
+        for i, a in enumerate(e[2:], 2):
             if not (isinstance(a, list) and len(a) == 3 and a[0] in (*KINDS, "_")):
                 raise CoreError("bad core: a match arm is [kind, pattern, expr]")
+            if i > 2 and e[i - 1][0] == "_":
+                raise CoreError("bad core: an arm after _ can never match")
+            if any(b[0] == a[0] for b in e[2:i]):
+                raise CoreError(f"bad core: a second {a[0]} arm can never match")
             if a[1] is not None:
                 if a[0] in ("none", "_"):
                     raise CoreError(f"bad core: {a[0]} binds nothing")
@@ -1076,6 +1087,8 @@ def _val(e, d):
     elif h == "is":
         if not (isinstance(e[2], list) and e[2] and all(k in KINDS for k in e[2])):
             raise CoreError("bad core: is takes a list of ok, err, unknown, none")
+        if len(set(e[2])) != len(e[2]):
+            raise CoreError("bad core: is lists a kind twice")
         _val(e[1], d + 1)
     elif h in _FIXED:
         for x in e[1:]:
