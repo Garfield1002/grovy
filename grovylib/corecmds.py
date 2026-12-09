@@ -7,6 +7,7 @@ asks (`ask.list`, `ask.answer`): user_only, so only you answer them.
 import collections
 import difflib
 import os
+import re
 import threading
 import time
 
@@ -373,28 +374,52 @@ def notification_list(call):
     return got
 
 
-NOTE_RATE = (10, 60.0)   # notification.new: at most 10 a minute for each caller other than you (a rule: its creator)
-_notes, _notes_lock = {}, threading.Lock()
+# notification.new, for each caller other than you (each rule on its own, a local program per connection): a burst of
+# NOTE_BURST, then one every NOTE_EVERY seconds, and at most NOTE_HOUR an hour ("failed" buzzes the phone)
+NOTE_BURST, NOTE_EVERY, NOTE_HOUR = 3, 60.0, 30
+_notes, _notes_lock = {}, threading.Lock()   # key -> [tokens, last refill, deque of send times this hour]
+# Out of a notification's text: control characters (new lines too: one line, so it can't fake another) and the
+# invisible and bidirectional formatting ones (it can't reorder what the phone shows).
+NOTE_STRIP = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def _note_key(caller):
+    if caller.rule is not None:
+        return ("rule", caller.rule)
+    if caller.principal == "local":
+        return ("local", id(caller.conn) if caller.conn is not None else None)
+    return (caller.principal, caller.session)
+
+
+def _note_room(caller):
+    now, key = time.monotonic(), _note_key(caller)
+    with _notes_lock:
+        b = _notes.setdefault(key, [float(NOTE_BURST), now, collections.deque()])
+        b[0] = min(float(NOTE_BURST), b[0] + (now - b[1]) / NOTE_EVERY)
+        b[1] = now
+        while b[2] and now - b[2][0] > 3600:
+            b[2].popleft()
+        if b[0] < 1 or len(b[2]) >= NOTE_HOUR:
+            raise CmdError("unavailable", f"notification.new: {caller.describe()} may send {NOTE_BURST} at once, then one "
+                                          f"a minute, at most {NOTE_HOUR} an hour: try again later")
+        b[0] -= 1
+        b[2].append(now)
 
 
 def notification_new(call):
-    """A notification of the caller's own: the phone, push and the notifier get it like grovy's, as a record."""
-    a, c = call.args, call.caller
-    while c.rule is not None and c.creator is not None:   # a rule speaks for its creator
+    """A notification: the phone, push and the notifier get it like grovy's, as a record."""
+    a, caller = call.args, call.caller
+    c = caller
+    while c.rule is not None and c.creator is not None:   # a rule's is filed under its creator's session
         c = c.creator
-    if not c.is_user:
-        key, now = (c.principal, c.session), time.monotonic()
-        with _notes_lock:
-            q = _notes.setdefault(key, collections.deque())
-            while q and now - q[0] > NOTE_RATE[1]:
-                q.popleft()
-            if len(q) >= NOTE_RATE[0]:
-                raise CmdError("unavailable", f"notification.new: at most {NOTE_RATE[0]} a minute for "
-                                              f"{c.describe()}: try again later")
-            q.append(now)
+    text = " ".join(NOTE_STRIP.sub(" ", a["text"]).split())
+    if not text:
+        raise CmdError("invalid", "text: something to say")
+    if not caller.is_user:
+        _note_room(caller)
+        text = f"{caller.describe()}: {text}"   # who says it, always: never grovy's own words
     session = c.session if c.principal == "session" else None
-    text = a["text"] if c.is_user or session else f"{call.caller.describe()}: {a['text']}"   # never passed off as grovy's own
-    n = call.store._notify(session, a["kind"], text)
+    n = call.store._notify(session or "", a["kind"], text)   # ("": no session's)
     return {"n": n, "session": session, "kind": a["kind"], "text": text[:300]}
 
 
@@ -539,8 +564,8 @@ def build(reg):
                             "description": "done (it finished, or just news) or error (something failed)"}}},
                positional=["text"], columns=["n", "kind", "text"],
                doc="Send a notification (to the phone, push, the notifier, and notification.list), e.g. a rule's "
-                   "action. A session's is shown as its own; anyone else's says who sent it. At most "
-                   f"{NOTE_RATE[0]} a minute for a caller other than you.")
+                   "action, on one line. Anyone's but yours says who sent it. A caller other than you: "
+                   f"{NOTE_BURST} at once, then one a minute, at most {NOTE_HOUR} an hour.")
     reg.define("ask.list", ask_list, read=True, user_only=True, depends=["ask"],
                columns=["id", "who", "command", "why"],
                doc="Calls waiting for your OK (a grant said ask): who asks, the command and its arguments.")

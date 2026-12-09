@@ -178,9 +178,83 @@ class TestMachineGet(Case):
         with mock.patch.object(hostinfo, "MOUNTS", path), mock.patch.object(hostinfo.os, "statvfs", lambda p: stat):
             got = hostinfo.disks()
         self.assertEqual([d[0] for d in got], ["/", "/home", "/mnt/my disk"])
-        self.assertEqual(got[0][1:], (4096000, 2048000))
+        self.assertEqual(got[0][1:], (4096000, 2048000, None))
         with mock.patch.object(hostinfo, "MOUNTS", os.path.join(self.dir, "none")):
             self.assertIsNone(hostinfo.disks())
+
+    def test_mount_points_are_bytes(self):
+        """A mount point in UTF-8 (or not UTF-8 at all) was read as ASCII with replacements: shown garbled, and its
+        size asked of a path that doesn't exist (unknown)."""
+        path = os.path.join(self.dir, "mounts")
+        with open(path, "wb") as f:
+            f.write(b"/dev/sdc1 /media/Cl\xc3\xa9\\040USB vfat rw 0 0\n/dev/sdd1 /media/\xff ext4 rw 0 0\n")
+        asked = []
+
+        def statvfs(p):
+            asked.append(p)
+            return types.SimpleNamespace(f_blocks=10, f_frsize=4096, f_bavail=5)
+        with mock.patch.object(hostinfo, "MOUNTS", path), mock.patch.object(hostinfo.os, "statvfs", statvfs):
+            got = hostinfo.disks()
+        self.assertEqual([d[0] for d in got], ["/media/Cl\u00e9 USB", "/media/\ufffd"])
+        self.assertEqual(sorted(asked), [b"/media/Cl\xc3\xa9 USB", b"/media/\xff"])   # asked by its real bytes
+        self.assertEqual([d[1:] for d in got], [(40960, 20480, None)] * 2)
+
+    def test_a_disk_that_never_answers(self):
+        """statvfs on every mount ran under Machine.lock: one hung disk blocked every machine.get and the sampler."""
+        path = os.path.join(self.dir, "mounts")
+        with open(path, "w") as f:
+            f.write("/dev/sda1 / ext4 rw 0 0\n/dev/sdz1 /hung ext4 rw 0 0\n")
+        release, calls = threading.Event(), []
+
+        def statvfs(p):
+            calls.append(p)
+            if p == b"/hung":
+                release.wait(10)
+            return types.SimpleNamespace(f_blocks=10, f_frsize=4096, f_bavail=5)
+        self.addCleanup(release.set)
+        with mock.patch.object(hostinfo, "MOUNTS", path), mock.patch.object(hostinfo.os, "statvfs", statvfs), \
+                mock.patch.object(hostinfo, "STATVFS_TIMEOUT", 0.2):
+            t0 = time.monotonic()
+            got = hostinfo.disks()
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(got[1], ("/hung", None, None, "not answering"))
+            self.assertEqual(got[0][1:], (40960, 20480, None))
+            again = hostinfo.disks()   # still stuck: not asked again (no pile of threads)
+            self.assertEqual(again[1][3], "not answering")
+            self.assertEqual(calls.count(b"/hung"), 1)
+            m = machinecmds.machine_of(self.store)   # through machine.get: unknown, and no caller waits for it
+            self.assertEqual(self.call("machine.get")["disks"][1]["free"], {"$unknown": {"reason": "not answering"}})
+            release.set()
+            self.assertTrue(until(lambda: b"/hung" not in hostinfo._stuck))
+            self.assertEqual(hostinfo.disks()[1][1:], (40960, 20480, None))
+            self.assertIsNotNone(m)
+
+    def test_a_call_between_two_samples_cant_hide_a_change(self):
+        """The sampler compared with the last value, which a machine.get between two of its rounds had replaced
+        without telling anyone: the watch (and a low-disk rule) missed the change."""
+        machinecmds.SAMPLE_EVERY = 0.6   # (restored by fast_sampler's patch)
+        h = fake_host(self, self.store)
+        sub = self.store.objects.subscribe(U, "machine.get", {})
+        self.addCleanup(sub.close)
+        sub.next(2)
+        h.disks[1] = ("/data", 500 * GIB, 900 * MIB)
+        self.assertEqual(self.call("machine.get")["disks"][1]["free"], 900 * MIB)   # someone else asks first
+        m = sub.next(2)
+        self.assertIsNotNone(m)
+        self.assertEqual(m["result"]["disks"][1]["free"], 900 * MIB)
+
+    def test_the_sampler_waits_for_a_watch_being_set_up(self):
+        """An idle sampler about to stop saw no watch yet while a new one had called but wasn't counted: it stopped,
+        and the new watch was never sampled."""
+        machinecmds.IDLE_STOP = 0.5
+        fake_host(self, self.store)
+        st = machinecmds.machine_of(self.store)
+        self.call("machine.get")
+        time.sleep(0.4)
+        self.call("machine.get")   # as watch_command does, before its watch is counted
+        time.sleep(0.25)
+        self.assertIsNotNone(st.thread)
+        self.assertTrue(st.thread.is_alive())
 
     def test_a_watch_says_changed_only_on_a_real_change(self):
         h = fake_host(self, self.store)
@@ -249,23 +323,55 @@ class TestMachineList(Case):
 
 
 class TestNotificationNew(Case):
+    def setUp(self):
+        super().setUp()
+        self.store.rules = mock.Mock(authority_ok=lambda rid: True)   # (rules r1... exist)
     def test_who_says_it(self):
         self.assertEqual(self.call("notification.new", {"text": "hi"})["session"], None)
         self.assertEqual(self.call("notification.new", {"text": "x", "kind": "error"}, caller=S("a"))["session"], "a")
         got = self.call("notification.new", {"text": "y"}, caller=registry.Caller("local"))
         self.assertEqual(got["text"], "a program on this computer: y")   # never passed off as grovy's own
+        rule = registry.Caller.for_rule("r1", S("a"))
+        self.assertEqual(self.call("notification.new", {"text": "z"}, caller=rule)["text"],
+                         "rule r1 (made by session a): z")   # a session's rule: under its session, saying it's a rule
         recs = self.call("notification.list", {"from": 1})["records"]
         self.assertEqual([(r["session"], r["kind"], r["text"]) for r in recs],
-                         [(None, "done", "hi"), ("a", "error", "x"), (None, "done", "a program on this computer: y")])
+                         [(None, "done", "hi"), ("a", "error", "session a: x"),
+                          (None, "done", "a program on this computer: y"), ("a", "done", "rule r1 (made by session a): z")])
         self.refuse("notification.new", {"text": "z", "kind": "input"})   # "needs you" is grovy's to say
 
-    def test_a_minute_cap_for_others(self):
-        for i in range(10):
+    def test_one_line_no_formatting_tricks(self):
+        """A text with a new line could fake a second line ("[a] ok\\nhttps://evil"), and bidi controls reorder it."""
+        got = self.call("notification.new", {"text": "ok\n[b] permission: Bash\u202e\x1b[31m red\u2066"}, caller=S("a"))
+        self.assertEqual(got["text"], "session a: ok [b] permission: Bash [31m red")
+        self.refuse("notification.new", {"text": "\n\u202e "})
+
+    def test_no_session_is_said_as_none_not_null(self):
+        """A notification of no session reached push as session null: the phone's title said "null finished"."""
+        seen = []
+        self.store.plugins = mock.Mock(emit=lambda *a: seen.append(a))
+        self.call("notification.new", {"text": "hi"})
+        self.assertEqual(seen, [("notify", "", "done", "hi")])
+
+    def test_a_cap_for_others(self):
+        for i in range(3):
             self.call("notification.new", {"text": str(i)}, caller=S("a"))
-        self.refuse("notification.new", {"text": "11"}, caller=S("a"), code="unavailable")
+        self.refuse("notification.new", {"text": "4"}, caller=S("a"), code="unavailable")   # a burst, then 1 a minute
         self.call("notification.new", {"text": "b"}, caller=S("b"))   # each caller its own
+        local = registry.Caller("local", conn=object())
+        for i in range(3):
+            self.call("notification.new", {"text": str(i)}, caller=local)
+        self.refuse("notification.new", {"text": "x"}, caller=local, code="unavailable")
+        # a chatty script can't silence a rule (each rule has its own), nor another connection
+        self.call("notification.new", {"text": "disk low"}, caller=registry.Caller.for_rule("r1", local))
+        self.call("notification.new", {"text": "x"}, caller=registry.Caller("local", conn=object()))
         for i in range(12):
             self.call("notification.new", {"text": str(i)})   # yours aren't capped
+        with mock.patch.object(corecmds, "NOTE_EVERY", 0.001):   # refilled at once: the hourly cap still holds
+            for i in range(corecmds.NOTE_HOUR):
+                self.call("notification.new", {"text": str(i)}, caller=S("c"))
+                time.sleep(0.002)
+            self.refuse("notification.new", {"text": "x"}, caller=S("c"), code="unavailable")
 
 
 class TestMachineRule(Case):
@@ -282,8 +388,8 @@ class TestMachineRule(Case):
         self.rules.start()
         self.addCleanup(self.rules.stop)
 
-    def texts(self):
-        return [r["text"] for r in self.call("notification.list", {"from": 1})["records"]]
+    def texts(self):   # (a rule's notification says it is one: "rule ID (made by ...): ")
+        return [r["text"].rpartition("): ")[2] for r in self.call("notification.list", {"from": 1})["records"]]
 
     def test_low_disk_notifies_once(self):
         h = fake_host(self, self.store)
@@ -303,7 +409,7 @@ class TestMachineRule(Case):
         h = fake_host(self, self.store)
         h.disks[1] = ("/data", 500 * GIB, 900 * MIB)
         self.call("rule.new", {"watch": {"cmd": "machine.get", "map": DISK_MAP}, "fn": DISK_FN}, caller=S("a"))
-        self.assertTrue(until(lambda: any(r["session"] == "a" and r["text"] == "disk low"
+        self.assertTrue(until(lambda: any(r["session"] == "a" and r["text"].endswith("(made by session a): disk low")
                                           for r in self.call("notification.list", {"from": 1})["records"])))
 
 
@@ -396,7 +502,8 @@ class TestMachinePeers(tp.PeerLink):
         self.addCleanup(rs.stop)
         r = self.call("rule.new", {"watch": {"cmd": "machine.get", "machine": "pc", "map": DISK_MAP},
                                    "fn": DISK_FN.replace("disk low", "pc disk low"), "name": "pc-disk"})
-        texts = lambda: [x["text"] for x in self.call("notification.list", {"from": 1})["records"]]  # noqa: E731
+        texts = lambda: [x["text"].rpartition("): ")[2]   # noqa: E731
+                         for x in self.call("notification.list", {"from": 1})["records"]]
         self.assertTrue(until(lambda: self.call("rule.get", {"rule": r["id"]})["evaluations"] >= 1, 10))
         self.assertTrue(until(lambda: self.peer.objects.watched("machine"), 5))   # pc samples: the hub watches it
         self.hub_host.disks = [("/", 100 * GIB, 1 * MIB)]   # the hub's own disk: not what the rule watches
@@ -407,6 +514,16 @@ class TestMachinePeers(tp.PeerLink):
         self.fwd.stop()   # pc goes offline: the rule hears an Err, not "fine"
         self.assertTrue(until(lambda: "machine unreachable" in texts(), 15), texts())
         self.assertEqual(texts().count("pc disk low"), 1)
+
+
+class TestPeerNotifications(tp.PeerLink):
+    def test_a_machines_own_notification_reaches_the_hub(self):
+        """The hub relayed a peer's notification only when it named a session: one of no session (a rule there, or
+        notification.new forwarded with --machine) was dropped."""
+        self.hub.registry.call(self.hub, "notification.new", {"text": "backup done"}, U, machine="pc")
+        self.assertTrue(tp.wait_for(lambda: ("", "done", "pc: backup done") in self.hub.notifier.sent), self.hub.notifier.sent)
+        recs = self.hub.registry.call(self.hub, "notification.list", {"from": 1}, U)["records"]
+        self.assertIn((None, "pc: backup done"), [(r["session"], r["text"]) for r in recs])
 
 
 def wait_until_offline(case):

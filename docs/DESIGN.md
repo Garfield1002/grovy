@@ -2209,21 +2209,27 @@ forwarded like any command; neither takes a `machine` argument.
   `memory` bytes in all and bytes a new program could still get without swapping; `disks` one entry per local
   filesystem (on a block device or ZFS; once per device, at its shortest mount point; not tmpfs, proc, overlay,
   read-only images such as snaps, nor network filesystems, whose free space can hang): `total` bytes and `free` bytes
-  an ordinary user can still write, each Known (a mount whose size can't be read); `uptime` whole seconds since the
+  an ordinary user can still write, each Known (a mount whose size can't be read; one that doesn't say it within
+  `STATVFS_TIMEOUT`, 1 s, is `not answering`, and isn't asked again until that call returns, so a suspended pool or
+  a dying USB disk never blocks a caller). A mount point is read as bytes and asked by its bytes; it is shown as
+  UTF-8, with U+FFFD where it isn't. `uptime` whole seconds since the
   machine started. On Linux they come from `/proc` and `statvfs`; without `/proc` (macOS) `cpu`, `memory`, `disks`
   and `uptime` are unknown and `load` and `cores` still known (portable calls). A port adds a branch in
   `hostinfo.read()` only.
 * **Steps, not every flicker.** Each value is given with a dead band: it moves only when the measurement is at least
-  its step from the value last given, and is then rounded down (bytes to whole MiB, load to 0.1, cpu to a whole
-  percent): `STEP` cpu 5 points, load 0.1, memory 64 MiB, disks 256 MiB. So two reads (and a watch) see the same
+  its step from the value last given, and is then rounded (bytes and cpu down, to whole MiB and a whole percent;
+  load to the nearest 0.1): `STEP` cpu 5 points, load 0.1, memory 64 MiB, disks 256 MiB. So two reads (and a watch) see the same
   value while nothing moved by a step; a value is never more than one step from the measurement. `uptime` is
   `volatile` (not a change for a watch or a rule's fingerprint). The dead band's centre is one per daemon, shared by
   every caller.
 * **Sampler.** One `Machine` per Store (`machinecmds.machine_of`). A call reuses a measurement younger than `FRESH`
   (1 s) and starts the sampler thread, which measures every `SAMPLE_EVERY` (2 s) while a derived watch someone
-  follows depends on the key `machine` (`Objects.watched`, a new accessor over `by_dep`), invalidates `machine` only
-  when a value moved, and exits `IDLE_STOP` (10 s) after the last such watch went: with nothing watching, nothing is
-  measured. On a peer the same happens on the peer: a hub's watch there is a derived watch on the peer.
+  follows depends on the key `machine` (`Objects.watched`, a new accessor over `by_dep`), and exits `IDLE_STOP` (10 s)
+  after the last such watch went and the last call (a watch being set up has called but isn't counted yet): with
+  nothing watching, nothing is measured. **Whoever measures** (a call or the sampler) invalidates `machine` when the
+  value moved (uptime aside), outside every lock, so a call between two rounds can't take a change from under a
+  watch. Measurements are taken one at a time (`measuring`, each bounded) and the host is never read under the
+  state lock. On a peer the same happens on the peer: a hub's watch there is a derived watch on the peer.
 * **Across machines.** `machine.get --machine pc` is pc's numbers (forwarded, `peer:HUB/...` gets the peer's session
   defaults: allowed); a peer that doesn't answer is `unavailable` (nothing ran), which a watch or rule over it gets as
   an Err value (its map can `match … err(e) =>`, or `??` a default). A rule on the hub can follow
@@ -2231,12 +2237,17 @@ forwarded like any command; neither takes a `machine` argument.
   `tests/test_machine.py` (`TestMachinePeers`).
 * **`notification.new {text, kind: done|error}`** (core, on the `notification` noun) is how a rule (or a script, or a
   session) tells you something: `Store._notify` like grovy's own (the phone, push, the notifier,
-  `notification.list`). A session's is filed under its name; anyone else's but yours is prefixed with who sent it
-  (`a program on this computer: …`, `rule R (made by …): …`), never passed off as grovy's; `input` ("needs you") is
-  grovy's alone. At most `NOTE_RATE` (10 a minute) per caller other than you (a rule counts as its creator), then
-  `unavailable`. The notifier's own per-session gap still applies.
+  `notification.list`). One line: control characters, new lines and invisible/bidirectional formatting characters
+  become spaces (it can't fake a second line or reorder what's shown). Anyone's but yours says who sent it, always
+  (`session a: …`, `a program on this computer: …`, `rule R (made by session a): …`), never passed off as grovy's;
+  a session's (and its rules') is filed under that session, anyone else's under none (`""` to the notifier and push,
+  whose title then says `grovy`); `input` ("needs you") is grovy's alone. A caller other than you gets a bucket of its
+  own (each rule its own, a `local` program one per connection, so a chatty script can't silence a disk rule):
+  `NOTE_BURST` (3) at once, then one every `NOTE_EVERY` (60 s), at most `NOTE_HOUR` (30) an hour, then
+  `unavailable` ("failed" buzzes the phone). The notifier's own per-session gap still applies. A peer's notification
+  of no session reaches the hub's phone as `pc: …` (the hub relays session-less ones too).
 
-**Limitations.** A value that sits on a step's edge can still flip once per real move of a step. The CPU share's
+**Limitations.** A disk stuck in statvfs keeps its thread until the call returns (one per such mount). A value that sits on a step's edge can still flip once per real move of a step. The CPU share's
 window varies (¼ to 10 s for a call; 2 s under a watch). Disks are local only (no NFS/SMB/sshfs); a container's overlay
 root isn't a disk here. A peer's version needs a call to it. No per-process numbers (that's `taskmgr`, later).
 
@@ -2864,7 +2875,8 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
 * **Notifications.** On the peer, a stream opened with `?notify=1` (a hub) also receives `{"notify": {session, kind,
   text}}` at each `Store._notify` (browsers' streams never do, so they are unchanged); it is counted apart from the
   browsers at the same address in the per-client stream cap (through the tunnel that address is 127.0.0.1). The hub
-  passes each one to its own `_notify` as `pc:NAME`: `GROVY_NOTIFY_CMD`, and plugins' `notify` callbacks. After the link was down, a session that now waits on you and didn't before gets one "needs you (while the
+  passes each one to its own `_notify` as `pc:NAME`: `GROVY_NOTIFY_CMD`, and plugins' `notify` callbacks; one of no
+  session (`notification.new` outside a session there) as the hub's own, its text `pc: …`. After the link was down, a session that now waits on you and didn't before gets one "needs you (while the
   link was down)" notification, read from the peer's state. At most 20 per peer per minute of each class are passed
   on (the rest are dropped and logged): "needs you" has a budget of its own, so a burst of "finished" can never
   swallow a permission request; and a peer removed or replaced in peers.json delivers nothing more, even from a stream that was

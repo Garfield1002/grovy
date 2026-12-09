@@ -944,6 +944,13 @@ await push();""")
         self.assertEqual([x["alert"] for x in r["log"]], [True, False])
         self.assertEqual(r["shown"][0]["title"], "a needs you")
 
+    def test_a_notification_of_no_session(self):
+        """notification.new outside a session reached the phone as session null: titled "null failed"."""
+        r = self.run_sw("""
+await push(M(null, "error", "disk almost full"));""")
+        self.assertEqual(r["shown"][0]["title"], "grovy failed")
+        self.assertEqual(r["shown"][0]["body"], "grovy: disk almost full")
+
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

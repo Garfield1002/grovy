@@ -66,16 +66,27 @@ def _band(prev, raw, step, q):
     return int(raw // q * q) if isinstance(q, int) else round(round(raw / q) * q, 6)
 
 
+def _same(a, b):
+    """The same value but for uptime (volatile: never a change)."""
+    return a is not None and b is not None and dict(a, uptime=0) == dict(b, uptime=0)
+
+
 class Machine:
-    """This daemon's measurements: one per store, shared by every caller (they're the same for all)."""
+    """This daemon's measurements: one per store, shared by every caller (they're the same for all).
+
+    `measuring` orders measurements (each bounded: statvfs has a timeout, the CPU's first pair a quarter second);
+    `lock` guards the state, and is never held while the host is read. Whoever measures (a call or the sampler)
+    invalidates `machine` when the value moved, so no call can take a change from under a watch."""
 
     def __init__(self, store):
         self.store = store
         self.lock = threading.Lock()
+        self.measuring = threading.Lock()
         self.cpu_prev = None    # (monotonic, busy, total)
         self.shown = {}         # field key -> the value last given (the dead band's centre)
         self.value, self.at = None, 0.0
         self.thread = None
+        self.called = 0.0       # monotonic time of the last call: the sampler outlives it by IDLE_STOP
         self.version = None     # Known<str>, read once (it changes only with a restart)
         self.host = hostinfo    # where the numbers come from (read(), cpu_times()): a test gives its own
 
@@ -89,16 +100,14 @@ class Machine:
             self.version = v if isinstance(v, str) and v else unknown("not a git checkout with tags")
         return self.version
 
-    def _cpu(self, raw):
-        """CPU share since the previous reading (a fresh pair of readings if that is too old or too recent)."""
-        now = time.monotonic()
-        prev = self.cpu_prev
-        if prev is None or now - prev[0] > CPU_WINDOW[1]:
-            time.sleep(CPU_WINDOW[0])
-            prev, raw, now = (now, *raw), self.host.cpu_times(), time.monotonic()
-            if raw is None:
-                return None
-        elif now - prev[0] < CPU_WINDOW[0]:
+    def _cpu(self, raw, now, base):
+        """Under self.lock: the CPU share since the previous reading (`base`: a fresh one, when that was missing
+        or too old), or None when there's nothing to say yet."""
+        prev = base or self.cpu_prev
+        if raw is None or prev is None:
+            self.cpu_prev = None
+            return None
+        if now - prev[0] < CPU_WINDOW[0]:
             return self.shown.get("cpu")
         self.cpu_prev = (now, *raw)
         busy, total = raw[0] - prev[1], raw[1] - prev[2]
@@ -112,43 +121,68 @@ class Machine:
         return v
 
     def measure(self):
-        """A new measurement (under self.lock): machine.get's value."""
+        """A new measurement (under self.measuring, never self.lock): machine.get's value."""
+        version = self._version()
+        with self.lock:
+            prev = self.cpu_prev
+        base = None
+        if prev is None or time.monotonic() - prev[0] > CPU_WINDOW[1]:
+            c0, t0 = self.host.cpu_times(), time.monotonic()
+            if c0 is not None:
+                base = (t0, *c0)
+                time.sleep(CPU_WINDOW[0])
         h = self.host.read()
+        now = time.monotonic()
         why = h.get("unknown") or {}
-        out = {"name": peercmds.hub_name(), "version": self._version()}
+        out = {"name": peercmds.hub_name(), "version": version}
         out["cores"] = h["cores"] if isinstance(h.get("cores"), int) else unknown(why.get("cores", "unknown"))
-        cpu = self._cpu(h["cpu"]) if h.get("cpu") is not None else None
-        if cpu is None:
-            self.cpu_prev = None
-            out["cpu"] = unknown(why.get("cpu", "measuring: ask again in a moment"))
-        else:
-            out["cpu"] = self._q("cpu", cpu, "cpu", 1)
-        load = h.get("load")
-        out["load"] = [self._q(f"load{i}", float(x), "load", 0.1) for i, x in enumerate(load)] if load \
-            else unknown(why.get("load", "unknown"))
-        mem = h.get("memory")
-        m_why = unknown(why.get("memory", "unknown"))
-        out["memory"] = {"total": self._q("mem.total", mem[0], "memory", MIB) if mem else m_why,
-                         "available": self._q("mem.avail", mem[1], "memory", MIB) if mem else m_why}
-        ds = h.get("disks")
-        if ds is None:
-            out["disks"] = unknown(why.get("disks", "unknown"))
-        else:
-            out["disks"] = [{"mount": m,
-                             "total": self._q("disk.total:" + m, t, "disk", MIB) if t is not None
-                             else unknown("couldn't read its size"),
-                             "free": self._q("disk.free:" + m, f, "disk", MIB) if f is not None
-                             else unknown("couldn't read its size")} for m, t, f in ds]
+        with self.lock:
+            cpu = self._cpu(h.get("cpu"), now, base)
+            out["cpu"] = unknown(why.get("cpu", "measuring: ask again in a moment")) if cpu is None \
+                else self._q("cpu", cpu, "cpu", 1)
+            load = h.get("load")
+            out["load"] = [self._q(f"load{i}", float(x), "load", 0.1) for i, x in enumerate(load)] if load \
+                else unknown(why.get("load", "unknown"))
+            mem = h.get("memory")
+            m_why = unknown(why.get("memory", "unknown"))
+            out["memory"] = {"total": self._q("mem.total", mem[0], "memory", MIB) if mem else m_why,
+                             "available": self._q("mem.avail", mem[1], "memory", MIB) if mem else m_why}
+            ds = h.get("disks")
+            if ds is None:
+                out["disks"] = unknown(why.get("disks", "unknown"))
+            else:
+                out["disks"] = []
+                for m, t, f, *rest in ds:
+                    no = unknown((rest[0] if rest and rest[0] else None) or "couldn't read its size")
+                    out["disks"].append({"mount": m,
+                                         "total": self._q("disk.total:" + m, t, "disk", MIB) if t is not None else no,
+                                         "free": self._q("disk.free:" + m, f, "disk", MIB) if f is not None else no})
         up = h.get("uptime")
         out["uptime"] = int(up) if up is not None else unknown(why.get("uptime", "unknown"))
         return out
 
+    def refresh(self, force=False):
+        """The current value: a measurement younger than FRESH, else a new one; a new one that moved invalidates
+        `machine` (outside every lock), whoever took it."""
+        with self.measuring:
+            with self.lock:
+                if not force and self.value is not None and time.monotonic() - self.at < FRESH:
+                    return self.value
+            new = self.measure()
+            with self.lock:
+                old, self.value, self.at = self.value, new, time.monotonic()
+        if not _same(old, new):
+            objs = getattr(self.store, "objects", None)
+            if objs is not None:
+                objs.invalidate("machine")
+        return new
+
     def get(self):
+        v = self.refresh()
         with self.lock:
-            if self.value is None or time.monotonic() - self.at >= FRESH:
-                self.value, self.at = self.measure(), time.monotonic()
+            self.called = time.monotonic()
             self._start()
-            return json.loads(json.dumps(self.value))
+        return json.loads(json.dumps(v))
 
     # -- the sampler
     def _start(self):
@@ -165,23 +199,21 @@ class Machine:
             objs = getattr(self.store, "objects", None)
             if objs is None or not objs.watched("machine"):
                 quiet += SAMPLE_EVERY
-                if quiet >= IDLE_STOP:
+                with self.lock:
+                    # (a watch being set up has called already but isn't counted yet: stay for IDLE_STOP after it)
+                    if quiet < IDLE_STOP or time.monotonic() - self.called < IDLE_STOP:
+                        continue
+                    if self.thread is me:
+                        self.thread = None
+                if objs is not None and objs.watched("machine"):   # one came in between: sample on
                     with self.lock:
-                        if self.thread is me:
-                            self.thread = None
-                    return
-                continue
+                        self._start()
+                return
             quiet = 0.0
             try:
-                with self.lock:
-                    old = self.value
-                    self.value, self.at = self.measure(), time.monotonic()
-                    changed = old is None or dict(old, uptime=0) != dict(self.value, uptime=0)
+                self.refresh(force=True)
             except Exception as e:   # never the sampler's end: the next round tries again
                 print(f"grovyd: machine sampler: {type(e).__name__}: {e}", flush=True)
-                continue
-            if changed:
-                objs.invalidate("machine")
 
 
 _lock = threading.Lock()

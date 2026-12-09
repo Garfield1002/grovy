@@ -7,9 +7,12 @@ Another OS gets its own branch here; nothing outside this module knows where the
 
 Which disks: filesystems on a block device (`/dev/...`) or ZFS, one entry per device (its shortest mount point), not
 read-only images (squashfs, iso9660): so no tmpfs, proc, overlay, bind mounts twice, snaps' loop images. Network
-filesystems are left out on purpose: asking a hung NFS server for its free space blocks, and a sampler must not.
+filesystems are left out on purpose (a hung NFS server never answers); a local disk that doesn't say its size within
+STATVFS_TIMEOUT is unknown ("not answering"), and asked again only once that call returns.
 """
 import os
+import threading
+import time
 
 STAT, MEMINFO, UPTIME, MOUNTS = "/proc/stat", "/proc/meminfo", "/proc/uptime", "/proc/self/mounts"
 IMAGES = frozenset({"squashfs", "iso9660", "udf", "erofs"})   # read-only images: their free space is always 0
@@ -21,17 +24,53 @@ def _text(path):
         return f.read(1 << 20)
 
 
-def _unescape(s):
-    """A /proc/mounts field: spaces and the like are octal escapes (\\040)."""
-    out, i = [], 0
-    while i < len(s):
-        if s[i] == "\\" and len(s[i + 1:i + 4]) == 3 and s[i + 1:i + 4].isdigit():
-            out.append(chr(int(s[i + 1:i + 4], 8)))
+def _unescape(b):
+    """A /proc/mounts field (bytes): spaces and the like are octal escapes (\\040). Bytes stay bytes: a mount
+    point is whatever the filesystem says, UTF-8 or not."""
+    out, i = bytearray(), 0
+    while i < len(b):
+        esc = b[i + 1:i + 4]
+        if b[i] == 0x5c and len(esc) == 3 and esc.isdigit():
+            out.append(int(esc, 8) & 0xff)
             i += 4
         else:
-            out.append(s[i])
+            out.append(b[i])
             i += 1
-    return "".join(out)
+    return bytes(out)
+
+
+STATVFS_TIMEOUT = 1.0   # seconds a disk has to say its size (a suspended pool or a dying USB disk never does)
+_stuck, _stuck_lock = set(), threading.Lock()   # mounts whose statvfs hasn't returned yet: not asked again meanwhile
+
+
+def _sizes(mounts, timeout=None):
+    """{mount: (total, free) | why} for each mount (bytes), each asked on its own thread; one that doesn't answer
+    within the timeout is "not answering" (and isn't asked again until its call returns)."""
+    timeout = STATVFS_TIMEOUT if timeout is None else timeout
+    got, threads = {}, []
+
+    def ask(m):
+        try:
+            s = os.statvfs(m)
+            got[m] = (s.f_blocks * s.f_frsize, s.f_bavail * s.f_frsize)
+        except OSError as e:
+            got[m] = f"couldn't read its size ({e.strerror or type(e).__name__})"
+        finally:
+            with _stuck_lock:
+                _stuck.discard(m)
+    for m in mounts:
+        with _stuck_lock:
+            if m in _stuck:
+                got[m] = "not answering"
+                continue
+            _stuck.add(m)
+        t = threading.Thread(target=ask, args=(m,), name="grovy-statvfs", daemon=True)
+        t.start()
+        threads.append((m, t))
+    end = time.monotonic() + timeout
+    for m, t in threads:
+        t.join(max(0.0, end - time.monotonic()))
+    return {m: got.get(m, "not answering") for m in mounts}
 
 
 def cpu_times():
@@ -76,9 +115,11 @@ def uptime():
 
 
 def disks():
-    """[(mount, total bytes or None, free bytes or None)], or None when this system doesn't list its mounts."""
+    """[(mount, total bytes or None, free bytes or None, why or None)], or None when this system doesn't list its
+    mounts. A mount point that isn't UTF-8 is shown with U+FFFD where its bytes don't decode (asked by its bytes)."""
     try:
-        lines = _text(MOUNTS).splitlines()
+        with open(MOUNTS, "rb") as f:
+            lines = f.read(4 << 20).split(b"\n")
     except OSError:
         return None
     best = {}   # device -> mount (the shortest)
@@ -86,18 +127,18 @@ def disks():
         f = line.split()
         if len(f) < 3:
             continue
-        src, mount, fstype = _unescape(f[0]), _unescape(f[1]), f[2]
-        if fstype in IMAGES or not (src.startswith("/dev/") or fstype == "zfs"):
+        src, mount, fstype = _unescape(f[0]), _unescape(f[1]), f[2].decode("ascii", "replace")
+        if fstype in IMAGES or not (src.startswith(b"/dev/") or fstype == "zfs"):
             continue
         if src not in best or len(mount) < len(best[src]):
             best[src] = mount
+    mounts = sorted(set(best.values()))
+    sizes = _sizes(mounts)
     out = []
-    for mount in sorted(set(best.values())):
-        try:
-            s = os.statvfs(mount)
-            out.append((mount, s.f_blocks * s.f_frsize, s.f_bavail * s.f_frsize))
-        except OSError:
-            out.append((mount, None, None))
+    for m in mounts:
+        v = sizes[m]
+        name = m.decode("utf-8", "replace")
+        out.append((name, *v, None) if isinstance(v, tuple) else (name, None, None, v))
     return out
 
 

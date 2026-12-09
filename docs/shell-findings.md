@@ -49,3 +49,17 @@ exercise: see the shell plan). Each says what was hit and what was done. Phase 2
     terminal, `local`) other callers' records without their text, and a `local` caller's own are "other": the
     terminal that made a disk rule sees that a notification came, not what it said (only the phone does). Found with
     the guide's example on a scratch daemon; left as is (it is the limited view `session.get` also gives).
+
+### From the adversarial review of phase 2 (fixed)
+
+14. **A call could hide a change from a watch.** The sampler compared with the last value, which a `machine.get`
+    between two rounds had replaced without invalidating: whoever measures now invalidates. Generalises: a cached
+    read command shared by calls and a sampler must invalidate from every path that refreshes the cache.
+15. **Notifications of no session** reached push as `session: null` (the phone said "null failed"), and the hub
+    dropped a peer's session-less notification. Both fixed (`""`, `grovy` in the title, relayed as `pc: …`).
+    Notification records have no notion of "this machine" or "a rule": the sender lives in the text.
+16. **Mount points aren't text.** `/proc/self/mounts` is bytes; read as ASCII, a UTF-8 mount point was garbled and its
+    size unknown. Fixed (bytes in, U+FFFD only for display), and statvfs runs with a timeout, outside the lock.
+17. **Notification text was free-form**: a new line or bidi control could fake another line in the notifier or push.
+    Now one line, stripped, always prefixed with the sender. A structured `from` field the UI renders would be
+    better than a text prefix.
