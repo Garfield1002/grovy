@@ -637,8 +637,10 @@ class Runner:
                            if isinstance(m, dict) and isinstance(m.get("value"), str)]
         self.learn_commands(init.get("commands"))
         if not self.model_id:   # claude names it (system/init) only with the first message: until then, what it will use
+            # With no --model, claude's own choice (settings.json, env) is not the list's "default" entry (that is
+            # Opus): unknown until the first message names it, never guessed.
             want = next((a[len("--model="):] for a in argv if a.startswith("--model=")), None) or \
-                (argv[argv.index("--model") + 1] if "--model" in argv[:-1] else "default")
+                (argv[argv.index("--model") + 1] if "--model" in argv[:-1] else None)
             hit = next((m for m in self.model_list if m["value"] == want and m.get("resolvedModel")), None)
             self.model_id = hit["resolvedModel"] if hit else None
         self.mode = init.get("current_permission_mode") or self.mode

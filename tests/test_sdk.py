@@ -714,6 +714,10 @@ class TestSdkCommandsAndSettings(SdkCase):
             self.assertTrue(wait(lambda: self.store.prompts[-1]["status"] == "submitted"), self.diag())
             self.assertEqual(self.types().count("CommandResult"), n)
 
+    def test_no_model_is_claimed_before_claude_names_it(self):
+        self.up()   # no --model: claude picks (settings.json), and the list's "default" entry is not that choice
+        self.assertIsNone(self.settings()[1]["model"])
+
     def test_the_pickers_list_what_claude_offers_for_the_current_model(self):
         self.up("--model", "haiku")
         self.say("hello")   # (its hook says the effort)
