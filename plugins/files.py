@@ -62,7 +62,11 @@ ENTRY = {"type": "object", "additionalProperties": False,
              "size": {"type": "integer", "description": "bytes, as lstat says (a folder's is the system's own)"},
              "mtime": {"type": "number", "description": "last modified, seconds since the epoch"},
              "mode": {"type": "string", "description": "permission bits in octal, e.g. 0644"},
-             "target": {"type": ["string", "null"], "description": "a link's target, as written; null otherwise"}}}
+             "target": {"type": ["string", "null"], "description": "a link's target, as written; null otherwise"},
+             "raw_path": {"type": "string", "description": "only for a path that isn't UTF-8 (name and path then "
+                          "show its odd bytes as \\xNN): its exact bytes, base64"},
+             "raw_target": {"type": "string", "description": "only for a link target that isn't UTF-8: its exact "
+                            "bytes, base64"}}}
 GOT = dict(ENTRY, required=ENTRY["required"] + ["content"], properties=dict(
     ENTRY["properties"], content={"type": ["object", "null"],
                                   "description": "a regular file's bytes: a stream handle ({\"$stream\": id})"}))
@@ -77,20 +81,44 @@ def kind(mode):
             else "other")
 
 
+def shown(p):
+    """Text for JSON from a name the file system gave: a name that isn't UTF-8 (Python's surrogateescape) shows its
+    odd bytes as \\xNN, as transfer's log does. Any other text is itself."""
+    return p.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace") if _odd(p) else p
+
+
+def _odd(p):
+    return isinstance(p, str) and any("\udc80" <= c <= "\udcff" for c in p)
+
+
+def _b64(p):
+    import base64
+    return base64.b64encode(os.fsencode(p)).decode()
+
+
 def entry(path, st, target=None):
+    """An entry as the commands give it. A path or link target that isn't UTF-8 is shown escaped (shown()), and its
+    exact bytes are in raw_path / raw_target (base64), only then."""
     t = kind(st.st_mode)
     if t == "link" and target is None:
         try:
             target = os.readlink(path)
         except OSError:
             target = None   # (gone or unreadable since the lstat: the entry is still a link)
-    return {"name": os.path.basename(path) or path, "path": path, "type": t, "size": st.st_size,
-            "mtime": round(st.st_mtime, 3), "mode": format(stat.S_IMODE(st.st_mode), "04o"), "target": target}
+    out = {"name": shown(os.path.basename(path) or path), "path": shown(path), "type": t, "size": st.st_size,
+           "mtime": round(st.st_mtime, 3), "mode": format(stat.S_IMODE(st.st_mode), "04o"),
+           "target": shown(target) if target is not None else None}
+    if _odd(path):
+        out["raw_path"] = _b64(path)
+    if _odd(target):
+        out["raw_target"] = _b64(target)
+    return out
 
 
 def os_error(grovy, path, e):
     """An OSError as grovy's error: missing → not_found, anything else (EACCES, ELOOP, EIO...) failed, saying which."""
     import errno
+    path = shown(path)
     why = f"{path}: {e.strerror or e}"
     if e.errno in (errno.ENOENT,):
         return grovy.Error("not_found", why)
@@ -635,7 +663,7 @@ def _rmtree(top_fd, path, dev, deadline=None, mounts=frozenset()):
     stack = [[top_fd, path, os.listdir(top_fd), False, (tst.st_dev, tst.st_ino)]]
 
     def fail(p, why):
-        failed.append({"path": p, "why": why})
+        failed.append({"path": shown(p), "why": why})
         for s in stack:
             s[3] = True
 

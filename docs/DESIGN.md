@@ -3019,7 +3019,10 @@ itself (no sharing). Derived watches with twig are local only, like the rest.
 **`plugins/files.py`** (a built-in plugin, through the plugin Api only). `files.list {path, where?, sort_by?}` (read,
 caller-independent, depends `files:PATH`): a folder's entries sorted by name, each `{name, path, type: file|dir|link|
 other, size, mtime, mode: "0644", target}` (`lstat`: a link is a link, `target` as written, null otherwise; `size` is
-what lstat says, a folder's included). `where`/`sort_by` are twig over that entry schema (`grovy.fn`), applied with
+what lstat says, a folder's included). A name (or link target) that isn't UTF-8 is shown with its odd bytes as
+`\xNN`, as transfer's log does, and its exact bytes are in `raw_path` / `raw_target` (base64), present only then:
+one such file used to fail the whole listing ("isn't JSON"). Such an entry can't be named back in a command (paths
+are JSON text): a limitation (`docs/shell-findings.md`). `where`/`sort_by` are twig over that entry schema (`grovy.fn`), applied with
 `grovy.where` (`fns.apply_list`, on the caller's budget). `files.get {path}` (`handles`, so not a read): the entry,
 plus `content` for a regular file: a path-backed stream made by `grovy.call("stream.new", {path, ttl: 3600},
 caller=call.caller)`, so its origin is the caller's own `stream.new(PATH)` (grants and revocation apply to every

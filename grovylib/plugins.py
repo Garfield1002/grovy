@@ -642,6 +642,9 @@ def _answer(plugin, name, res, returns):
             raise CmdError("failed", f"plugin {plugin}: {name} returned something its schema doesn't allow: {e}")
     try:
         n = len(json.dumps(res, ensure_ascii=False, allow_nan=False).encode())
+    except UnicodeEncodeError:   # (a str holding surrogates: a file name that isn't UTF-8, given as Python read it)
+        raise CmdError("failed", f"plugin {plugin}: {name} returned text that isn't UTF-8 (a file name read as "
+                                 "bytes?): it should escape it")
     except (TypeError, ValueError):
         raise CmdError("failed", f"plugin {plugin}: {name} returned something that isn't JSON")
     if n > ANSWER_MAX:

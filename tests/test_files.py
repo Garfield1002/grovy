@@ -120,6 +120,25 @@ class TestFilesList(FilesCase):
             self.assertTrue(PluginWait(lambda: other not in self.mod._tracked))
 
 
+class TestOddNames(FilesCase):
+    def test_a_name_that_isnt_utf8_is_shown_escaped_and_given_exactly(self):
+        """Review: one file whose name isn't UTF-8 made files.list fail for the whole folder ("returned something
+        that isn't JSON"): the phone's browser, the REPL and copies between machines with it. Now it is shown with
+        its odd bytes as \\xNN (as transfer's log does), its exact bytes in raw_path (base64)."""
+        odd = os.path.join(os.fsencode(self.d), b"caf\xe9.txt")
+        with open(odd, "w") as f:
+            f.write("x")
+        os.symlink(b"t\xff", os.path.join(os.fsencode(self.d), b"oddlink"))
+        got = {e["name"]: e for e in self.call("files.list", {"path": self.d})}
+        e = got["caf\\xe9.txt"]
+        self.assertEqual(e["path"], self.d + "/caf\\xe9.txt")
+        self.assertEqual(base64.b64decode(e["raw_path"]), odd)
+        self.assertNotIn("raw_path", got["a.txt"])   # (only when needed)
+        self.assertEqual((got["oddlink"]["target"], base64.b64decode(got["oddlink"]["raw_target"])),
+                         ("t\\xff", b"t\xff"))
+        json.dumps(got, ensure_ascii=False).encode()   # (what the socket and HTTP send)
+
+
 def PluginWait(cond, t=5):
     end = time.monotonic() + t
     while time.monotonic() < end:
