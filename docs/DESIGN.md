@@ -1188,7 +1188,8 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   are drawn; Pin there says to restart grovy). Only a pin that is definitely gone is dropped (this machine's grovyd
   answers `not_found`); one refused otherwise, another machine's whatever its hub says (its `not_found` only means
   that machine is offline or not listing it right now), and every name not yet tried when grovyd stopped answering
-  stay in the key for the next load.
+  stay in the key for the next load; a name refused 5 times (counted per name in `grovy-pins:tries`; an unreachable
+  grovyd doesn't count) is dropped, so a machine gone for good isn't retried on every load.
 * ＋ → New issue (home screen), or the `Alt+N` shortcut (`grovy.menu`'s `key`, so it's listed under *Settings → Keyboard
   shortcuts → From extensions*), lists the trusted projects that are git repositories (a main checkout, not a linked
   worktree), each with its default branch: origin's HEAD if it has one locally, else `main`, else `master`. Always that

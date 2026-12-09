@@ -3119,7 +3119,9 @@ function pinCmd(name, s) {
 // the old key goes; only when this grovyd has session.set (a page newer than its daemon tries again next time).
 // Kept for next time: every name not handed over, unless it is definitely gone (this machine's grovyd says it has no
 // such session). Another machine's is kept on any refusal: its hub answers not_found while that machine is offline
-// or not listing it, which says nothing about the session.
+// or not listing it, which says nothing about the session. A name refused PIN_TRIES times (counted per name under
+// OLD_PIN_TRIES; an unreachable grovyd doesn't count) is dropped: a machine that is gone for good isn't retried forever.
+const OLD_PIN_TRIES = "grovy-pins:tries", PIN_TRIES = 5;
 async function migratePins() {
   let old;
   try { old = localStorage.getItem(OLD_PINS); } catch (e) { return; }
@@ -3128,16 +3130,26 @@ async function migratePins() {
   let names = [];
   try { names = JSON.parse(old); } catch (e) {}
   names = (Array.isArray(names) ? names : []).filter(x => typeof x === "string").slice(0, 200);
-  const keep = [];
+  let tries = {};
+  try { const t = JSON.parse(localStorage.getItem(OLD_PIN_TRIES) || "{}");
+    if (t && typeof t === "object" && !Array.isArray(t)) tries = t; } catch (e) {}
+  const keep = [], left = {};
   for (let i = 0; i < names.length; i++) {
     const n = names[i];
     try { await callCmd("session.set", {session: n, pinned: true}); }
     catch (e) {
-      if (!e.code) { keep.push(...names.slice(i)); break; }   // grovyd unreachable: this one and the rest next time
-      if (machineOf(n) || e.code !== "not_found") keep.push(n);
+      if (!e.code) {   // grovyd unreachable: this one and the rest next time, their counts as they were
+        for (const m of names.slice(i)) { keep.push(m); if (Number.isInteger(tries[m])) left[m] = tries[m]; }
+        break;
+      }
+      const tried = (Number.isInteger(tries[n]) ? tries[n] : 0) + 1;
+      if ((machineOf(n) || e.code !== "not_found") && tried < PIN_TRIES) { keep.push(n); left[n] = tried; }
     }
   }
-  try { keep.length ? localStorage.setItem(OLD_PINS, JSON.stringify(keep)) : localStorage.removeItem(OLD_PINS); } catch (e) {}
+  try {
+    keep.length ? localStorage.setItem(OLD_PINS, JSON.stringify(keep)) : localStorage.removeItem(OLD_PINS);
+    Object.keys(left).length ? localStorage.setItem(OLD_PIN_TRIES, JSON.stringify(left)) : localStorage.removeItem(OLD_PIN_TRIES);
+  } catch (e) {}
   refresh(); refreshSide(true);
 }
 
