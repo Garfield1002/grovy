@@ -1467,6 +1467,26 @@ class TestPeerCommands(PeerLink):
                 self.assertEqual(out["r"].code, want)
                 self.assertIn("changed on pc", out["r"].message)
 
+    def test_an_ok_about_a_call_naming_nothing_there_runs(self):
+        """Second review: a hub ask about a call that names nothing on pc (only machine=pc) always ended in "changed on
+        pc meanwhile" after your OK: the check after it didn't ask pc for the versions the one before it had."""
+        write_grants({"sessions": {"b": {"ask": ["session.list"]}}})   # the hub asks; pc allows (its defaults)
+        out = {}
+
+        def run():
+            try:
+                out["r"] = self.call("session.list", {}, caller=registry.Caller("session", "b", wait=5), machine="pc")
+            except registry.CmdError as e:
+                out["r"] = e
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.assertTrue(wait_for(lambda: self.hub.asks()))
+        time.sleep(1.1)   # (Allow works only a second after the card appears)
+        self.hub.ask_answer(self.hub.asks()[0]["id"], "allow")
+        t.join(5)
+        self.assertNotIsInstance(out.get("r"), registry.CmdError, out.get("r"))
+        self.assertIn("pc:a", json.dumps(out["r"]))
+
     def test_user_only_arguments_are_checked_before_forwarding(self):
         self.hub.registry.define("test.forceful", lambda c: c.args, {"type": "object", "properties": {
             "force": {"type": "boolean"}}}, user_only_args=["force"])

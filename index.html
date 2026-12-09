@@ -2925,10 +2925,13 @@ const bidiSafe = t => vis(String(t));
 // One line per top-level argument, each value cut on its own (to max), so a long one can't push the target out of
 // sight: those that name something (domain types: the target) first, then the short ones, the long or many-line ones
 // (a rule's function as twig) last, in a block that scrolls.
-function argLines(args, first = [], max = 160) {
+function argLines(args, first = [], max = 160, fns = []) {   // fns: the arguments that are twig text (lines on purpose):
+  // other text that breaks lines is shown quoted, so it can't fake another argument's line
   const keys = Object.keys(args || {}), lead = keys.filter(k => first.includes(k)), rest = keys.filter(k => !lead.includes(k));
-  const long = k => { const t = short(args[k], max); return t.length > 60 || t.includes("\n"); };
-  return [...lead, ...rest.filter(k => !long(k)), ...rest.filter(long)].map(k => bidiSafe(`${k}: ${short(args[k], max)}`));
+  const one = k => { const v = args[k];
+    return short(typeof v === "string" && !fns.includes(k) && /[\n\r\u0085\u2028\u2029]/.test(v) ? JSON.stringify(v) : v, max); };
+  const long = k => { const t = one(k); return t.length > 60 || t.includes("\n"); };
+  return [...lead, ...rest.filter(k => !long(k)), ...rest.filter(long)].map(k => bidiSafe(`${k}: ${one(k)}`));
 }
 const argBlock = lines => lines.length ? h("pre", {class: "cmdjson cmdargs"}, lines.join("\n")) : null;
 async function confirmText(desc, args, machine = null) {   // -> nodes for ask(): the question, the arguments, the call it decides
@@ -2945,7 +2948,7 @@ async function confirmText(desc, args, machine = null) {   // -> nodes for ask()
       const named = (a.resources || []).length ? Object.keys(a.args || {}).filter(k =>
         (a.resources || []).some(r => r[1] === (a.args || {})[k])) : [];
       out.push(bidiSafe(`${a.who || "?"} asks to run ${a.command}`) + (targets.length ? ", on:" : ":"),
-        argBlock([...targets, ...(targets.length ? [""] : []), ...argLines(a.args, named, 4000)]));
+        argBlock([...targets, ...(targets.length ? [""] : []), ...argLines(a.args, named, 4000, Array.isArray(a.fns) ? a.fns : [])]));
       if (a.note) out.push(bidiSafe(a.note));   // asked again: what changed since the last OK
     }
   }

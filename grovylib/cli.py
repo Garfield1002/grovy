@@ -68,6 +68,7 @@ def cmd_ls(a):
     head = ["NAME", "STATE", "PATH"]
     machine = getattr(a, "machine", None)
     if machine:   # another machine's sessions only
+        remote.not_in_session(f"grovy ls {machine}")   # (from a session: grovy session list --machine NAME)
         kind, where = remote.resolve(machine.rstrip(":"))
         if kind == "trunk":   # with a terminal at both ends, the trunk's grovy gets one too (ssh -t): its colours
             return remote.on_trunk(where, ["ls"], tty=fancy and _stdin_tty())
@@ -92,6 +93,9 @@ def cmd_ls(a):
     got = {}
 
     def others():
+        if core.env("SESSION"):   # read with this machine's key to them: past the grants a session is held to
+            got.update(rows=[], notes=[])
+            return
         rows, notes = remote.peer_lines()
         host = remote.trunk_host()
         if host:

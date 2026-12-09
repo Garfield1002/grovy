@@ -1759,8 +1759,9 @@ apart while both exist.
   section that removes the session). The caller waits as long
   as it said (`timeout` in a socket `cmd`, less a second so the answer arrives before it gives up; at most
   `PERMISSION_TIMEOUT`; 30 s when it didn't say); then, or when its connection closes, the call is refused
-  (`denied`). When grovyd stops (Ctrl-C, SIGTERM from systemd, SIGHUP from `tmux respawn-pane -k`: the handler only
-  starts a thread that ends `serve_forever`, so it takes no lock), every waiting ask is refused (`refuse_asks`; killed
+  (`denied`). When grovyd stops (Ctrl-C, or SIGTERM from systemd: the handler only starts a thread that ends
+  `serve_forever`, so it takes no lock; SIGHUP, which `tmux respawn-pane -k` sends before starting the new daemon at
+  once, still kills it outright, so the old one never holds the socket or port while the new one starts), every waiting ask is refused (`refuse_asks`; killed
   outright, the callers' connections close and their calls fail unrun), and none is ever restored. A decided ask
   stays listed an hour (`asks.KEEP`) with its arguments cut to 200 characters each, at most 20 per caller and 500 in
   all (oldest dropped first), so a caller that hangs up at once can't grow the table.

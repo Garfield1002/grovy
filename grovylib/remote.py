@@ -57,10 +57,19 @@ def on_trunk(host, argv, tty=False):
     os.execvp("ssh", ["ssh", *(["-t"] if tty else []), *peers.COMMAND_OPTS, "--", host, cmd])
 
 
+def not_in_session(what):
+    """Refuse `what` inside a grovy session: it would reach another machine with this machine's key to it (or ssh as
+    your terminal there), past the grants that decide what the session may do there."""
+    if core.env("SESSION"):
+        core.die(f"{what}: not from inside a grovy session (it would reach the other machine with this machine's key "
+                 "to it, past the grants); run it in your own terminal")
+
+
 def cmd_shell(a):
     """`grovy shell MACHINE`: a login shell on another machine, in its tmux session terminal.SHELL_SESSION (joined
     if it's there: a dropped link loses nothing). A graft's through its grovy (its terminal yes); the trunk's over
     your usual ssh."""
+    not_in_session(f"grovy shell {a.machine or ''}".rstrip())
     where = machines_here()
     if not a.machine:
         core.die("which machine? " + (", ".join(where) if where else

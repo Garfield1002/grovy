@@ -1618,11 +1618,14 @@ def pid_path():
     return os.path.join(core.state_dir(), "grovyd.pid")
 
 
-def stop_on_signals(httpd, sigs=(signal.SIGTERM, signal.SIGHUP)):
-    """SIGTERM (systemd) and SIGHUP (tmux respawn-pane -k, a closed terminal) stop the daemon the way Ctrl-C does:
-    serve_forever returns and serve()'s cleanup runs (asks refused, rules stopped, notifications flushed). The
+def stop_on_signals(httpd, sigs=(signal.SIGTERM,)):
+    """SIGTERM (systemd, which waits for the process to exit before starting another) stops the daemon the way Ctrl-C
+    does: serve_forever returns and serve()'s cleanup runs (asks refused, rules stopped, notifications flushed). The
     handler only starts a thread that asks serve_forever to return: it takes no lock, so a signal arriving while
-    one is held can't deadlock."""
+    one is held can't deadlock. SIGHUP keeps its default (die at once): `tmux respawn-pane -k`, the documented
+    restart, sends it and starts the new daemon without waiting, so an old one still answering on the socket or
+    holding the port while it cleaned up would make the new one exit ("already running"), and the grovyd tmux
+    session with it."""
     def stop(signum, frame):
         threading.Thread(target=httpd.shutdown, name="grovy-stop", daemon=True).start()
     for s in sigs:

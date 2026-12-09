@@ -1102,30 +1102,80 @@ class TestStopSignals(unittest.TestCase):
         os.kill(os.getpid(), signal.SIGUSR1)
         self.assertTrue(stopped.wait(5))
 
+    def test_sighup_is_left_to_kill_at_once(self):
+        # `tmux respawn-pane -k` sends SIGHUP and starts the new daemon without waiting: an old one that cleaned up
+        # first kept answering the socket and holding the port, so the new one exited and the grovyd tmux session with
+        # it (seen with a busy daemon; an idle one usually cleans up before the new one starts, hence this check).
+        old = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM)}
+        for s, h in old.items():
+            self.addCleanup(signal.signal, s, h)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        grovyd.stop_on_signals(types.SimpleNamespace(shutdown=lambda: None))
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_DFL)
+        self.assertNotIn(signal.getsignal(signal.SIGTERM), (signal.SIG_DFL, signal.SIG_IGN))
+
+    @staticmethod
+    def _serve(d, port):
+        env = dict(os.environ, GROVY_STATE_DIR=d, GROVY_PLUGINS="0", GROVY_UPDATE_CHECK="off")
+        return subprocess.Popen([sys.executable, os.path.join(ROOT, "grovy.py"), "serve", "--bind", "127.0.0.1",
+                                 "--port", str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    @staticmethod
+    def _free_port():
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    @staticmethod
+    def _wait_pid(d, want=None, timeout=15):
+        pid = os.path.join(d, "grovyd.pid")
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                with open(pid) as f:
+                    got = json.load(f).get("pid")
+                if want is None or got == want:
+                    return got
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        return None
+
     @slow
-    def test_sigterm_and_sighup_run_the_cleanup(self):
-        # systemd sends SIGTERM, `tmux respawn-pane -k` SIGHUP: both used to kill grovyd without its cleanup
+    def test_sigterm_runs_the_cleanup(self):
+        # systemd sends SIGTERM (and waits for the exit): it used to kill grovyd without its cleanup
         # (asks refused, rules stopped, notifications flushed, pid file removed): only Ctrl-C ran it.
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(sig=sig), tempfile.TemporaryDirectory(dir=TMP) as d:
-                with socket.socket() as s:
-                    s.bind(("127.0.0.1", 0))
-                    port = s.getsockname()[1]
-                env = dict(os.environ, GROVY_STATE_DIR=d, GROVY_PLUGINS="0", GROVY_UPDATE_CHECK="off")
-                p = subprocess.Popen([sys.executable, os.path.join(ROOT, "grovy.py"), "serve", "--bind", "127.0.0.1",
-                                      "--port", str(port)], env=env, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
-                try:
-                    pid = os.path.join(d, "grovyd.pid")
-                    end = time.monotonic() + 15
-                    while not os.path.exists(pid) and time.monotonic() < end:
-                        time.sleep(0.05)
-                    self.assertTrue(os.path.exists(pid))
-                    p.send_signal(sig)
-                    p.wait(10)
-                    self.assertFalse(os.path.exists(pid), "the cleanup didn't run")
-                finally:
-                    if p.poll() is None:
+        with tempfile.TemporaryDirectory(dir=TMP) as d:
+            p = self._serve(d, self._free_port())
+            try:
+                self.assertIsNotNone(self._wait_pid(d))
+                p.send_signal(signal.SIGTERM)
+                p.wait(10)
+                self.assertFalse(os.path.exists(os.path.join(d, "grovyd.pid")), "the cleanup didn't run")
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+    @slow
+    def test_sighup_then_an_immediate_new_daemon_comes_up(self):
+        # `tmux respawn-pane -k` (the documented restart) sends SIGHUP and starts the new daemon without waiting. A
+        # SIGHUP handler that cleaned up first left the old daemon answering the socket and holding the port, so the
+        # new one exited ("already running") and the grovyd tmux session died with it.
+        with tempfile.TemporaryDirectory(dir=TMP) as d:
+            port = self._free_port()
+            old = self._serve(d, port)
+            new = None
+            try:
+                self.assertIsNotNone(self._wait_pid(d, old.pid))
+                old.send_signal(signal.SIGHUP)
+                new = self._serve(d, port)
+                self.assertEqual(self._wait_pid(d, new.pid), new.pid, "the new daemon didn't take over")
+                time.sleep(1)
+                self.assertIsNone(new.poll(), "the new daemon exited")
+            finally:
+                for p in (old, new):
+                    if p is not None and p.poll() is None:
                         p.kill()
                         p.wait()
 

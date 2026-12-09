@@ -426,7 +426,7 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
                        if handles else no_ask or "and a watch can't ask: it needs a grant that allows it"))
     if c.bound is not None and "versions" in info:   # you said OK: about what it named there then, the same ones now
         again = {}
-        resolve(store, p, name, new, caller, resources, end, again)
+        resolve(store, p, name, new, caller, resources, end, again, need=True)   # as the first, when nothing named there
         if again.get("versions") != info["versions"] or _unknown(info["versions"][1]):
             raise CmdError("conflict", f"{name}: what you were asked about changed on {p.name} meanwhile (another "
                                        "session of that name, or a new version): call it again")

@@ -268,6 +268,7 @@ class TestAsks(StoreCase):
         (a,) = self.store.asks()
         self.assertIsInstance(a["args"]["fn"], str)
         self.assertEqual(fns.compile_fn(a["args"]["fn"]), fns.compile_fn(src))   # the very function that will run
+        self.assertEqual(a["fns"], ["fn"])   # the card shows it as lines; any other text with a line break, quoted
         self.assertEqual((a["args"]["session"], a["args"]["name"]), ("b", "n"))
         self.store.ask_answer(a["id"], "allow")
         t.join(5)
@@ -526,6 +527,15 @@ class TestSessionSockets(unittest.TestCase):
         self.assertIn("line 2 column", grants.problem())
         drop_grants()
         self.assertIsNone(grants.problem())
+
+    def test_a_grants_json_nested_too_deeply_is_unreadable_not_a_crash(self):
+        """Second review: grants.load_file caught ValueError only, so a pathologically nested file raised
+        RecursionError past every GrantsError handler instead of failing closed with a reason."""
+        write_grants('{"deny": ' + "[" * 100000 + "]" * 100000 + "}")
+        with self.assertRaises(grants.GrantsError) as c:
+            grants.load_file()
+        self.assertIn("nested too deeply", str(c.exception))
+        drop_grants()
 
     def test_stale_sockets_are_cleared_at_start(self):
         self.store.socks.sync({"a"})
@@ -891,7 +901,8 @@ const grovy = {h: el, css() {}, menu() {}, on() {}, say() {}, closeSheet() {}, g
   sheet(n) { card = n; },
   call: async (name) => name === "ask.list" ? [{id: "1", who: "session a\u202Eb", command: "rule.new",
     resources: [["grovy:session", "prod"]], why: "x", note: null,
-    args: {fn: "x => [\\n  1,\\n  2\\n]", name: "<img>\u202Eevil", session: "prod", rate: {burst: 3}}}] : "ok",
+    fns: ["fn"], args: {fn: "x => [\\n  1,\\n  2\\n]", name: "<img>\u202Eevil", session: "prod", rate: {burst: 3},
+      text: "x\\nsession: harmless"}}] : "ok",
   extension: (n, setup) => setup(grovy)};
 """ + src + """
 (async () => {
@@ -905,7 +916,8 @@ const grovy = {h: el, css() {}, menu() {}, on() {}, say() {}, closeSheet() {}, g
         self.assertIsNotNone(got, out.stderr)
         lines = got["args"].split("\n")
         self.assertEqual(lines[:3], ["session: prod", "name: <img>⟨U+202E⟩evil", 'rate: {"burst":3}'])
-        self.assertEqual(lines[3:], ["fn: x => [", "  1,", "  2", "]"])   # the function, as written, last
+        # second review: other text that breaks lines is quoted, so it can't fake a line ("session: harmless")
+        self.assertEqual(lines[3:], ['text: "x\\nsession: harmless"', "fn: x => [", "  1,", "  2", "]"])
         self.assertNotIn("\u202e", got["all"])
         self.assertIn("session a⟨U+202E⟩b", got["all"])
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:   # the same set as the approval cards'

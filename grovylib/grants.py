@@ -263,6 +263,8 @@ def load_file():
                 raw = json.load(f)
         except (OSError, ValueError) as e:
             raise GrantsError(f"{p}: {e}")
+        except RecursionError:   # nested past what the parser can follow: unreadable, so closed, never a crash
+            raise GrantsError(f"{p}: nested too deeply") from None
         if not isinstance(raw, dict):
             raise GrantsError(f"{p}: an object")
         val = {"all": parse(raw, "grants.json"), "sessions": {}}

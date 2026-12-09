@@ -43,7 +43,9 @@ os.environ.pop("CCS_STATE_DIR", None)
 os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "xdg-config")
 # Nor ~/.local/share (setup's bash completion).
 os.environ["XDG_DATA_HOME"] = os.path.join(TMP, "xdg-data")
-for _k in ("GROVY_HOME", "CCS_HOME", "GROVY_CONFIG_DIR", "CCS_CONFIG_DIR", "BASH_COMPLETION_USER_DIR", "GROVY_SOCK"):
+# Nor the grovy session these tests may be run from (GROVY_SESSION changes what the CLI refuses).
+for _k in ("GROVY_HOME", "CCS_HOME", "GROVY_CONFIG_DIR", "CCS_CONFIG_DIR", "BASH_COMPLETION_USER_DIR", "GROVY_SOCK",
+           "GROVY_SESSION", "CCS_SESSION"):
     os.environ.pop(_k, None)
 import grovy  # noqa: E402
 import grovyd  # noqa: E402

@@ -50,10 +50,17 @@ class Asks:
         except (TypeError, ValueError):
             shown = {}
         cmd = self.registry.get(name) if getattr(self, "registry", None) is not None else None
+        fn_keys = []
         if cmd is not None:   # (before clip, which would cut a core's lists into something that isn't one)
+            props = cmd.args.get("properties") if isinstance(cmd.args, dict) else None
+            fn_keys = [k for k, x in shown.items() if isinstance(props, dict) and isinstance(props.get(k), dict)
+                       and "fn" in props[k] and isinstance(x, list)] if isinstance(shown, dict) else []
             shown = _fn_text(cmd.args, shown)
         a = {"id": uuid.uuid4().hex, "session": caller.session, "who": caller.describe(), "command": name,
-             "args": core.clip(shown), "resources": [[t, v] for t, v in resources], "why": str(why)[:500],
+             "args": core.clip(shown),
+             # the arguments shown as twig text (several lines, meant so): any other text is shown quoted, so a line
+             # break in it can't fake another argument's line on the card
+             "fns": fn_keys, "resources": [[t, v] for t, v in resources], "why": str(why)[:500],
              "created": core.now(), "expires": core.now() + wait, "status": "pending",
              # the versions of what it names, as shown: the OK covers these only (registry._clear)
              "versions": dict(versions or {}), "note": note,

@@ -395,6 +395,28 @@ class TestTrunkFromAGraft(unittest.TestCase):
         ex.assert_not_called()
         self.assertIn("not from inside a grovy session", err.getvalue())
 
+    def test_no_shell_or_listing_of_another_machine_from_a_session(self):
+        """Second review: `grovy shell pc|trunk` and `grovy ls pc` reached the other machine with this machine's key
+        (or ssh) from inside a session, as attach and logs did before they were refused; plain `grovy ls` there lists
+        only this machine's sessions."""
+        err = io.StringIO()
+        with mock.patch.object(remote, "trunk_host", lambda: "me@hub"), mock.patch.object(os, "execvp") as ex, \
+                mock.patch.object(remote, "peer_lines") as pl, mock.patch.object(remote, "trunk_lines") as tl, \
+                mock.patch.object(remote.terminal, "attach") as at, \
+                mock.patch.object(remote, "resolve", lambda m: ("trunk", "me@hub") if m == "trunk" else ("peer", m)), \
+                mock.patch.dict(os.environ, {"GROVY_SESSION": "me"}), mock.patch("sys.stderr", err):
+            for argv in (["shell", "trunk"], ["shell", "pc"], ["ls", "pc"], ["ls", "trunk"]):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                    cli.main(argv)
+            with mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError)), \
+                    mock.patch("sys.stdout", io.StringIO()):
+                cli.main(["ls"])
+        ex.assert_not_called()
+        at.assert_not_called()
+        pl.assert_not_called()
+        tl.assert_not_called()
+        self.assertIn("not from inside a grovy session", err.getvalue())
+
     def test_a_failed_login_is_a_note(self):
         rows, notes = remote.trunk_lines("me@hub", run=lambda argv, **kw: subprocess.CompletedProcess(
             argv, 255, "", "me@hub: Permission denied (publickey,password).\n"))

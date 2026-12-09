@@ -36,7 +36,10 @@ grovy.extension("asks", grovy => {
   // short ones, then the long or many-line ones, so what it acts on and its name stay in view above a long function.
   function argText(a) {
     const args = a.args && typeof a.args === "object" ? a.args : {}, keys = Object.keys(args);
-    const val = k => { const v = args[k]; if (typeof v === "string") return v;
+    const fns = Array.isArray(a.fns) ? a.fns : [];   // twig text: several lines on purpose; other text quoted when it
+    // breaks lines, so it can't fake another argument's line
+    const val = k => { const v = args[k];
+      if (typeof v === "string") return fns.includes(k) || !/[\n\r\u0085\u2028\u2029]/.test(v) ? v : JSON.stringify(v);
       const one = JSON.stringify(v); return one.length > 60 ? JSON.stringify(v, null, 2) : one; };
     const named = keys.filter(k => (a.resources || []).some(r => r[1] === args[k]));
     const long = k => val(k).length > 60 || val(k).includes("\n"), rest = keys.filter(k => !named.includes(k));
