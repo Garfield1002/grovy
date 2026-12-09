@@ -37,7 +37,8 @@ running_owner, the most of one owner's running at once (fairness: the rest of th
 the user's own never wait and don't count against `running` (an interactive download isn't queued behind sessions');
 on_interrupted(record), called once for each job that was queued or running when grovyd stopped, as the next start
 marks it interrupted (`was`: the state it had), before that is saved: to undo what the job left running (a process);
-kept, the most records one owner keeps (a history: at new(), the oldest finished ones go first, rather than a refusal).
+kept, the most records one owner keeps (a history: at new(), once it is sure to go ahead, the oldest finished ones go
+first, rather than a refusal; their handles and owned objects aren't removed, they expire EVICTED_TTL later).
 new()'s `owned`: more objects of the job's (streams...: anything with .remove()) removed with its record.
 A job that ends after its plugin was unloaded (grovyd going) leaves its record as it was: the next start says
 interrupted, as if it had stopped with grovyd.
@@ -66,6 +67,7 @@ KEEP = 7 * 24 * 3600    # seconds a finished job's record is kept
 OWNED_MAX = 200         # records one owner other than you may hold (finished included: remove them)
 ACTIVE_MAX = 8          # jobs one owner other than you may have queued or running
 RUNNING = 2             # jobs of one kind running at once (the others wait, queued)
+EVICTED_TTL = 3600      # seconds the handles of a record `kept` pushed out stay readable (then expire)
 LOG_MAX = 8 << 20       # bytes of log records one job writes; past it, records are dropped (the record says so)
 
 
@@ -386,22 +388,23 @@ class Jobs:
         with self.lock:
             self._expire(now)
             mine = [j for j in self.jobs.values() if j.get("owner") == owner]
-            if self.kept is not None and len(mine) >= self.kept:   # a history: the oldest finished ones make room
+            going = []   # a history: the oldest finished ones make room, once the call is sure to go ahead
+            if self.kept is not None and len(mine) >= self.kept:
                 done = sorted((j for j in mine if j["state"] in ENDED), key=lambda j: j.get("created") or 0)
-                for j in done[:len(mine) - self.kept + 1]:
-                    evicted.append((j["id"], self._drop(j["id"])))
-                mine = [j for j in self.jobs.values() if j.get("owner") == owner]
+                going = done[:len(mine) - self.kept + 1]
             held = self.reserved.get(owner, 0)   # (other new() calls of this owner, between this check and their record)
             if owner != "user":
-                if len(mine) + held >= OWNED_MAX:
+                if len(mine) - len(going) + held >= OWNED_MAX:
                     raise CmdError("unavailable", f"you have {len(mine)} {self.noun}s kept: remove finished ones "
                                                   f"({self.prefix}.remove)")
                 if sum(j["state"] not in ENDED for j in mine) + held >= ACTIVE_MAX:
                     raise CmdError("unavailable", f"you have {ACTIVE_MAX} {self.noun}s queued or running already")
+            for j in going:
+                evicted.append((j["id"], self._drop(j["id"])))
             self.reserved[owner] = held + 1
             jid = secrets.token_hex(6)
-        for old, live in evicted:
-            self._let_go(old, live)
+        for old, live in evicted:   # its handles may still be read (a slow reader): they expire, EVICTED_TTL later
+            self._let_go(old, live, linger=EVICTED_TTL)
         made = []
         try:
             cell = self.api.cell(None, caller=call)
@@ -482,12 +485,16 @@ class Jobs:
         self.published.pop(jid, None)
         return self.live.pop(jid, None) or {}
 
-    def _let_go(self, jid, live):
-        # its handles go with it (made since grovyd started: else their TTL), and what new() was given to own
+    def _let_go(self, jid, live, linger=None):
+        # its handles go with it (made since grovyd started: else their TTL), and what new() was given to own;
+        # linger: seconds they are kept at most instead (what can, .linger(): grovy's own objects)
         for o in [live.get(k) for k in ("cell", "stream", "promise")] + list(live.get("owned") or ()):
             if o is not None:
                 try:
-                    o.remove()
+                    if linger is not None and hasattr(o, "linger"):
+                        o.linger(linger)
+                    else:
+                        o.remove()
                 except Exception:
                     pass
         self._forget_files(jid)

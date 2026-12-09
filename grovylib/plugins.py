@@ -49,7 +49,7 @@ STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
 GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
 DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "user_only_args", "handles", "depends",
                "caller_independent", "columns", "positional", "files", "volatile", "every", "other_session",
-               "search"}
+               "search", "full_power", "rest"}
 
 
 def log(msg):
@@ -188,7 +188,10 @@ class Api:
         user_only (only the user may run it: what is the user's own decision), user_only_args (arguments only the user
         may give: anyone else giving one, even its default, is denied), handles, columns, positional, files,
         other_session ("ask" or "ask_sessions": the built-in defaults ask you before it acts on what belongs to another
-        session, as for typing into one, or stopping one; see grovy.type's in_session).
+        session, as for typing into one, or stopping one; see grovy.type's in_session), full_power (True: it gives its
+        caller your full power, as running a program does: refused to another machine's callers, to a session with
+        grants of its own that don't name it, and a rule a session made asks: grants.FULL_POWER), rest (True: on the
+        command line, its last positional, a list of text, takes the rest of the line as it is, options included).
         A verb outside grovy's list (registry.VERBS) loads with a warning (grovy plugin list). Only inside setup()."""
         bad = set(meta) - DEFINE_META
         if bad:
@@ -380,54 +383,19 @@ class Api:
     def contained(self, caller):
         """Why `caller` (a call.caller, or a call) may run inside a container or sandbox of its own, or None when it
         surely doesn't: for what would escape one (starting a process on this machine, on grovyd's side of it).
-        None for you, `local` (a program here, outside every session), a plugin, and a session of this machine
-        whose sessions.json entry names no launcher while sessions start without a GROVY_CLAUDE wrapper. A reason
-        for a session that runs in a launcher (its entry's "launcher"), one grovy can't look up, one started through
-        GROVY_CLAUDE (a wrapper grovy can't see into), another machine's session (its hub doesn't say), and anyone
-        else it can't tell: never a guess. A rule is its creator. Cheap (it reads sessions.json); never raises."""
+        registry.contained says how it is told. Cheap (it reads sessions.json); never raises."""
         self._alive("contained")
         if isinstance(caller, PluginCall):
             caller = caller.caller
-        seen = 0
-        while isinstance(caller, registry.Caller) and getattr(caller, "rule", None) is not None and seen < 8:
-            caller, seen = caller.creator, seen + 1
-        if not isinstance(caller, registry.Caller) or getattr(caller, "rule", None) is not None:
-            return "who this acts for can't be told (a rule whose creator is gone)"
-        p = str(caller.principal)
-        if caller.is_user or p == "local" or p.startswith("plugin:"):
-            return None
-        if p.startswith("peer:"):   # HUB/PRINCIPAL, a rule's ending @ITS-CREATOR's
-            who = p.partition("/")[2]
-            who = who.rpartition("@")[2] if who.startswith("rule:") else who
-            if who in ("local", "unknown") or who.startswith("plugin:"):
-                return None if who != "unknown" else "who this acts for on the other machine can't be told"
-            return (f"{p[len('peer:'):]} is a session on another machine: whether it runs in a container there "
-                    "isn't something its machine tells this one")
-        if p != "session" or not caller.session:
-            return f"whether {caller.describe()} runs in a container can't be told"
-        from . import sessions
-        try:
-            reg = sessions.registry()
-            e = reg.get(sessions.canonical_name(reg, caller.session))
-        except (OSError, ValueError) as ex:
-            return f"sessions.json can't be read ({ex}): whether session {caller.session} runs in a container can't be told"
-        if not isinstance(e, dict):
-            return f"session {caller.session} isn't in sessions.json: whether it runs in a container can't be told"
-        lch = e.get("launcher")
-        if lch:
-            name = lch.get("name") if isinstance(lch, dict) else None
-            return (f"session {caller.session} runs in a container (launcher {name or '?'}): what it starts here "
-                    "would run outside it")
-        if core.env("CLAUDE") is not None:
-            return (f"sessions start through GROVY_CLAUDE ({core.env('CLAUDE')[:80]}), a wrapper grovy can't see into: "
-                    f"whether session {caller.session} runs in a container can't be told")
-        return None
+        return registry.contained(caller)
 
     def environ(self, caller):
         """The environment for a program started on behalf of `caller` (a call.caller, or a call): grovyd's own,
         without what names the pane or session grovyd itself runs in (GROVY_SESSION, GROVY_SOCK, TMUX_PANE), and for a
         session of this machine (a rule: its creator) that session's GROVY_SESSION and GROVY_SOCK, so what the program
-        asks grovy is asked as that session, under its grants, never as `local`. A new dict."""
+        asks grovy through them is asked as that session, under its grants. Advisory only: the program runs outside
+        every pane, so one that unsets them is `local` to grovy (your terminal's power): never hand a program to a
+        caller you wouldn't give that. A new dict."""
         self._alive("environ")
         if isinstance(caller, PluginCall):
             caller = caller.caller
@@ -704,6 +672,10 @@ class PluginCell:
     def set(self, value):
         return self._objs.cell_set(self._w, value)
 
+    def linger(self, seconds):
+        """Let it live at most `seconds` more (its TTL shortened, never lengthened), rather than removed now."""
+        self._objs.linger(self.id, seconds)
+
     def remove(self):
         self._objs.revoke(self.id)
 
@@ -720,6 +692,10 @@ class PluginPromise:
 
     def reject(self, code="failed", message=""):
         return self._objs.promise_settle(self._r, error={"code": code, "message": message}, check=False)
+
+    def linger(self, seconds):
+        """Let it live at most `seconds` more (its TTL shortened, never lengthened), rather than removed now."""
+        self._objs.linger(self.id, seconds)
 
     def remove(self):
         self._objs.revoke(self.id)
@@ -740,6 +716,10 @@ class PluginStream:
 
     def remove(self):
         self._objs.stream_remove(self._w)
+
+    def linger(self, seconds):
+        """Let it live at most `seconds` more (its TTL shortened, never lengthened), rather than removed now."""
+        self._objs.linger(self.id, seconds)
 
 
 def _answer(plugin, name, res, returns):

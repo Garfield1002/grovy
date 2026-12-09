@@ -257,8 +257,10 @@ grovy exec stop ID                                    # TERM, then KILL if it's 
 
 In `grovy twig`, `!` runs one in the shell's folder: `!ls -l`, `!sort < $3` (a file's or a program's output as its
 input), `!make 2>&1`, `!./server.sh &` (in the background). Its result (`$N`) has `exit_code` and its output.
-Sessions may run programs too, unless they run in a container (that would escape it). If grovy stops or restarts,
-programs it started are stopped and show `interrupted`.
+Sessions may run programs too, and a program can do anything you can: a session that may run programs has your full
+power. So it is refused to a session in a container (that would escape it), to one you gave grants of its own unless
+they allow `exec.new` by name, to rules a session made, and to other computers (only you run programs on a joined
+PC). If grovy stops or restarts, programs it started are stopped and show `interrupted`.
 
 ### Copying files
 

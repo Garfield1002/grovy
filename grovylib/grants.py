@@ -27,6 +27,7 @@ caller but the user and `local` (your terminal's programs): a session, a rule of
 caller or a plugin reaches your machine's own services, your LAN or a cloud metadata endpoint only where a rule of
 grants.json (or a session's own, which only narrows) allows it: `{"allow": ["http.*(loopback/127.0.0.1:8080)"]}`,
 `{"allow": [{"rule": "http.*", "when": "..."}]}`. Default closed, opened by an ordinary allow rule.
+Not a boundary against a caller that may run programs (exec.new, FULL_POWER below: it can run curl).
 
 Sources, for every caller that isn't the user: the built-in defaults (allow everything), then
 ~/.config/grovy/grants.json, then the session's own (given at start, kept in sessions.json). Any source may say
@@ -78,6 +79,14 @@ NEVER = frozenset({"permission.answer", "prompt.force", "plugin.enable", "grant.
 # is a user turn). The user, forwarded by a hub, is the user and isn't affected.
 NOT_FORWARDED = frozenset({"rule.new", "rule.set", "session.new", "session.resume", "session.restart",
                            "session.rename", "prompt.send", "prompt.side.send"})
+
+# A command with the user's full power (registry.define full_power=True: exec.new runs any program, which can do
+# anything you can, as you): what grants would otherwise hold a session to aren't boundaries against it. So beyond
+# what the grants decide: refused to another machine's callers (like NOT_FORWARDED; the user forwarded by a hub is the
+# user); refused to a session the user narrowed (grants of its own: a grants.json "sessions" section or grants given
+# at its start) unless those name it explicitly in an allow rule (`exec.new` or `exec.*`, not `*`); and a rule a
+# session made asks (so, since a rule never asks, is refused) unless an allow rule of grants.json names it explicitly
+# (registry.Registry.decide).
 
 RULE_RE = re.compile(r"([a-z0-9_*?-]+(?:\.[a-z0-9_*?-]+){0,3})(?:\((.+)\))?\Z")
 
@@ -207,6 +216,7 @@ class Rule:
         if not m:
             raise GrantsError(f"rule {text!r}: command or command(resource), e.g. session.* or session.stop(self)")
         self.text = text.strip()
+        self.pattern = m.group(1)
         self.command = re.compile(_glob(m.group(1)) + r"\Z")
         self.resource = m.group(2)
         if self.resource is not None and not self.resource.strip():
@@ -517,6 +527,53 @@ def decide_one(sets, name, value_names, caller, ctx=None, tree=False, closed=Fal
         if rank[mine[0]] > rank[got[0]]:
             got = mine
     return got
+
+
+def names_noun(rule, name):
+    """Whether `rule` names command `name` by its noun or itself (`exec.new`, `exec.*`), not as one of every
+    command (`*`, `*.new`): an explicit allow (FULL_POWER)."""
+    noun = rule.pattern.split(".")[0]
+    return not any(c in noun for c in "*?") and noun == name.split(".")[0] and bool(rule.command.match(name))
+
+
+def explicit(rule_sets, name, resources, caller, args=None, by=None):
+    """Whether, for every resource (resources: [(type, [names])], as decide; or none), an allow rule of `rule_sets`
+    ({kind: [Rule]}) that names the command explicitly (names_noun) covers it, its condition exactly true."""
+    allows = [r for rules in rule_sets for r in rules["allow"] if names_noun(r, name)]
+    if not allows:
+        return False
+    ctx = condition_input(caller, name, resources, args, by=by) if any(r.when is not None for r in allows) else None
+    for t, names in (resources or [(None, None)]):
+        def hit(r):
+            if t == TREE and names:
+                ok = r.matches_tree(name, names[0], caller, "allow")
+            else:
+                ok = r.matches(name, names, caller)
+            return ok and r.applies("allow", dict(ctx or {}, resource=names[0] if names else None))
+        if not any(hit(r) for r in allows):
+            return False
+    return True
+
+
+def own_sets(own, names):
+    """The rules the user gave one session of its own: its grants.json sections (under its names) and the grants it
+    was started with (`own`, sessions.json), as [{kind: [Rule]}]; [] when it has none (it isn't narrowed). Raises
+    GrantsError."""
+    out = []
+    f = load_file()
+    if f is not None:
+        out += [f["sessions"][n][0] for n in dict.fromkeys(n for n in names if n) if n in f["sessions"]]
+    for i, layer in enumerate(own if isinstance(own, list) else [] if own is None else [own]):
+        out.append(parse(layer, f"the session's own grants [{i}]")[0])
+    return out
+
+
+def file_sets(names):
+    """Every rule set of grants.json that applies to a session of these names (its top level, its sections)."""
+    f = load_file()
+    if f is None:
+        return []
+    return [f["all"][0]] + [f["sessions"][n][0] for n in dict.fromkeys(n for n in names if n) if n in f["sessions"]]
 
 
 def decide(sets, name, resources, caller, args=None, by=None):

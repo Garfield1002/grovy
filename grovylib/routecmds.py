@@ -200,7 +200,10 @@ def session_new(call):
             cname = sessions.canonical_name(reg, c.session)
             created = (reg.get(cname) or {}).get("created")
             if created is not None:
-                starter = {"session": cname, "created": created}
+                # and whether it may run in a container: what it starts is held to that too (registry.contained),
+                # even once it is gone
+                why = registry.contained(c)
+                starter = {"session": cname, "created": created, "contained": why or False}
         g = grants.layers(mine, section, prev, g)
         reuse = True
     unwrap(*st.create(a["name"], path, a.get("ask"), a.get("resume"), a.get("fork") is True, a.get("model"),

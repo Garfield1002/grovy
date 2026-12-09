@@ -1995,6 +1995,10 @@ it), and grovy's built-in plugins offer their actions this way.
   `"ask_sessions"` like stopping one, `SESSION_ONLY`, only a session acting on another's), except a session the caller
   started. Part of the defaults (`grants.declared`, inserted right after them by `grants.sources`): `"defaults": false`
   drops it, an `allow` can't loosen it. Shown in `command.get` as `other_session`.
+* **`full_power=True`**, **`rest=True`** (options of `define`): the command gives its caller your full power
+  (exec.new: see "Running programs"; `grants.FULL_POWER`, checked in `Registry.decide` after the grants allowed it),
+  and its last positional list takes the rest of the command line verbatim (`cmdcli.split_rest`). Shown in
+  `command.get`.
 * **`grovy.fn(input=, doc=)`, `grovy.where(call, items, label=)`**: a twig function argument's schema, and a list
   through the call's own `where`/`sort_by`, as grovy's list commands do (`fns.apply_list`, on the caller's budget).
 * **`grovy.watched(key)`** says whether a live watch depends on an invalidation key now (`Objects.watched`), so a
@@ -2530,22 +2534,46 @@ stderr, log, result, cancel, watch}`; `exec.get/list/stop/remove` follow. `argv`
 they are, never a shell string (`["sh", "-c", ...]` for one); `argv[0]` is looked up on grovyd's `PATH` (with `env`'s
 `PATH`), or is a path (relative: from `cwd`), and is run by its canonical path (`program` in the record).
 
-* **Who.** Allowed by the default grants (`allow *`, no ask, not user-only), except a caller that may run inside a
-  container: `Api.contained(caller)` answers why for a session whose sessions.json entry names a `launcher` (branch
-  `tup`), a session not in sessions.json, every session while `GROVY_CLAUDE` is set (a wrapper grovy can't see
-  into), another machine's session (`peer:HUB/session:x`, a rule it made: its hub doesn't say whether it is
-  contained), and a rule whose creator is any of these. Those get `denied` (data `contained: true`), saying why: the
-  program would run here, outside the container. You, `local` (a program outside every session), a plugin and a
-  hub's own `local` are never contained.
+* **Full power.** A program can do anything you can, as you, so nothing grovy decides about its caller binds it:
+  an exec-capable caller has your full power. In particular the private-network block on `http.get` (it can run
+  `curl`), env.py's hiding of secret-looking values (it can run `printenv`), a session's own grants and the asks for
+  a session acting on another one are **not boundaries** against it: the program is grovyd's child, outside every
+  pane, so one that unsets the `GROVY_SESSION`/`GROVY_SOCK` it is given (or opens grovy's shared socket) is `local`
+  to grovy (identity.py: outside a pane proves nothing, but nothing on grovy's side tells it from your terminal).
+  So exec.new is defined `full_power=True` (`registry.Command.full_power`, `grants.FULL_POWER`), which holds it to
+  more than the grants say (`Registry.decide`, after the grants allowed it):
+  - **another machine's callers** (`peer:*`: a hub's `local`, plugins, rules, sessions) are refused, like
+    `NOT_FORWARDED` and whatever this machine's `"peers"` section says (a program there could call `rule.new`,
+    `session.new`, `prompt.send` as pc's `local`, read pc's `$STATE/token`, and env.py promises never to hand secrets
+    to another machine); the hub refuses before forwarding (peercmds.forward). You, forwarded by a hub, may.
+  - **a session you narrowed** (grants of its own: a `grants.json` `"sessions"` section under any of its names, or
+    grants it was started with, which a session started by a narrowed one inherits) is refused unless those own
+    grants name it in an allow rule: `exec.new` or `exec.*`, not `*` or `*.new` (`grants.names_noun`/`explicit`).
+    Unreadable sessions.json: treated as narrowed (refused). An unnarrowed session keeps exec by default.
+  - **a rule a session made** gets `ask` (and since a rule never asks, a refusal saying it needs a grant) unless an
+    allow rule of grants.json (top level or that session's section) or of its own grants names exec.new. A rule of
+    yours or of `local` is unaffected.
+* **Contained.** Also refused (data `contained: true`), saying why, is a caller that may run inside a container
+  (`registry.contained`, `Api.contained`): the program would run here, outside it. A session whose sessions.json
+  entry names a `launcher` (branch `tup`), one not in sessions.json, one being (re)started (`starting`: its entry is
+  rewritten only after tmux runs it, so the old one is marked first and isn't read as what the new process runs in),
+  one started by a contained session or by one grovy can't look up any more (`starter`, followed back; session.new
+  records the starter's own answer in `starter.contained`, so it holds once the starter is gone), every session
+  while grovyd's own environment has `GROVY_CLAUDE` (a wrapper grovy can't see into; a wrapper given to some
+  sessions some other way isn't seen), another machine's session, and a rule whose creator is any of these. You,
+  `local` and a plugin are never contained: a program a contained session somehow started outside its container
+  would be `local` too, which nothing tells from your terminal (limitation).
 * **What the grants see.** `cwd` is a `grovy:path` (canonical; grovy's own folders refused for anyone but you,
   protect.py); without one, the caller's folder (else home) is checked the same way (`Api.authorize`), and so is
   the program's canonical path: a deny of `exec.new(/usr/bin/rm)` refuses that program, of `exec.new(DIR)` that folder.
+  A convenience, not a boundary: a copy of the program elsewhere, `sh -c`, `env rm`, an interpreter get round it,
+  and the arguments are never looked at. To keep a session from running programs, deny (or don't allow) `exec.new`.
   A `stdin` stream is read on the caller's authority (probed at the start: one it can't read is refused then).
 * **The process.** Its own session and process group (`setsid`: no terminal, never grovyd's Ctrl-C), descriptors
   closed, stdin `/dev/null`, `input` (text, 1 MB) or a stream read as it grows. Environment: `Api.environ(caller)`:
   grovyd's, without `GROVY_SESSION`/`GROVY_SOCK`/`TMUX_PANE`, and for a session its own `GROVY_SESSION` and
-  `GROVY_SOCK`, so what the program asks grovy it asks as that session, never as `local` (which that session's own
-  deny rules don't bind); `env` adds to it (64 variables; `GROVY_*`/`CCS_*` only by you). The record shows `env`'s
+  `GROVY_SOCK`, so that what the program asks grovy through them it asks as that session: advisory only (see Full
+  power: it can unset them and be `local`); `env` adds to it (64 variables; `GROVY_*`/`CCS_*` only by you). The record shows `env`'s
   names, never its values.
 * **End.** `done` once the program exited, whatever its status: `exit_code`, or `signal` (TERM, KILL, SEGV...) when
   a signal ended it. `exec.stop` sends SIGTERM to the group and SIGKILL `STOP_GRACE` (5 s) later if the program is
@@ -2556,6 +2584,9 @@ they are, never a shell string (`["sh", "-c", ...]` for one); `argv[0]` is looke
   past what a stream keeps (`objects.STREAM_MAX`, 100 MB in all, the last 16 MB readable while it is open; a
   caller other than you: 256 MB of streams in all) the output is still read and counted (`stdout_bytes`) but
   dropped (`dropped`, `output_error`), and the stream ends failed saying how much went. `exec.remove` removes them.
+  The history (`kept`: 100 records an owner): a new() past it drops the oldest finished records once it is sure to go
+  ahead (never for a call then refused), and their streams, cell and promise aren't removed under a reader: their TTL
+  is cut to `jobs.EVICTED_TTL` (an hour, `objects.linger`), so they still count against the 500-streams cap until then.
 * **grovyd going.** Stopping on purpose (SIGTERM, Ctrl-C): serve()'s cleanup runs `Plugins.stop()`: every Api is
   closed (so no job records an ending: the next start says `interrupted`), then the plugins' `stop` handlers run
   (exec's: TERM to every group, KILL 1.5 s later; `STOP_TIMEOUT` 3 s for all). A crash, a kill, SIGHUP (`tmux
@@ -2563,13 +2594,19 @@ they are, never a shell string (`["sh", "-c", ...]` for one); `argv[0]` is looke
   start time, boot id) on disk right after starting it (`progress_now`), and the next start's `on_interrupted`
   kills that group (TERM, then KILL 1 s later) if it is still the one: same boot, and the process at that pid
   started at the recorded time or is gone while the group lives (a pid can't be reused while its group exists).
-  `stopped_at_start` says how many. Left: a crash between the start and that write (milliseconds) orphans it.
+  `stopped_at_start` says how many. At load (inside setup()'s 10 s) it only sends SIGTERM; one thread started after
+  the Jobs helper loaded waits `LEFT_GRACE` once for all groups, then SIGKILLs and reaps what is left, so any number
+  of groups ignoring TERM never fails the plugin's setup. Left: a crash between the start and that write (milliseconds) orphans it.
 * **Another machine.** `--machine pc` / `@pc` runs it on pc like any command: pc's grants decide (its `"peers"`
-  section for the hub's callers), handles come back proxied. A hub's session is refused there (contained-or-not
-  isn't attested by the peer protocol); you and the hub's `local` may.
-* **Frontends.** The CLI takes the rest of the line as `argv` (`grovy exec new --cwd /tmp ls -l --color`: the last
-  positional argument, a list of text, takes every word from where it starts; one word that is a JSON list is
-  that list, as before; `git link get` gained the same). `--wait` on a result with output streams follows them live
+  section for the hub's callers), handles come back proxied. Only you may (Full power): the hub's sessions, rules,
+  plugins and `local` are refused, whatever pc's grants say.
+* **Frontends.** The CLI takes the rest of the line as `argv` (`grovy exec new --cwd /tmp ls -l --color`): a
+  command defined with `rest=True` (`Command.rest`, exec.new only) has its last positional list take every word from
+  where it starts, options included; one word that is a JSON list is that list, as before. grovy's own options
+  (`--machine`, `--wait`, `--json`, `--timeout`, the REPL's `--yes`) are read only before that rest
+  (`cmdcli.split_rest`: the CLI's dispatch looks the command up here first when `--machine` is given, the REPL
+  describes it first), so `exec new ssh --machine x` keeps them. Any other last positional list (git.link.get's
+  `names`, archive.new's `from`) takes the words left but still reads options wherever they are. `--wait` on a result with output streams follows them live
   and exits with the program's status (`cmdclient.foreground`, `exit_status`: the code, 128+N for signal N, 124 for
   a time limit); Ctrl-C runs its `cancel` Callable once, a second stops following. On a terminal, control
   characters (escape sequences included) are shown as `?`, never obeyed. The REPL's `!PROG ARGS` (when `PROG` isn't

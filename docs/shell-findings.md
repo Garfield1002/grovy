@@ -1022,7 +1022,8 @@ stop. Joining the two views is deferred (below).
   branch writes (not on this base: until it merges no session has one); denies a session it can't look up, every
   session while `GROVY_CLAUDE` is set (a wrapper grovy can't see into), and another machine's session.
 - **A session's program would be `local`** (bound by none of the session's own deny rules). `grovy.environ(caller)`
-  gives it the session's GROVY_SESSION/GROVY_SOCK; grovyd's own pane variables are never inherited.
+  gives it the session's GROVY_SESSION/GROVY_SOCK; grovyd's own pane variables are never inherited. (Advisory
+  only: the program can unset them; see review round 2 below.)
 - **Job histories hit hard caps.** A REPL running `!ls` 200 times (or ~166: 3 streams each against 500 per caller)
   would get "you have 200 jobs kept". `grovy.jobs(kept=)` evicts the oldest finished records (and, via
   `jobs.new(owned=)`, their extra streams) instead; exec keeps 100 per owner.
@@ -1034,7 +1035,25 @@ stop. Joining the two views is deferred (below).
 
 ### Open / worked around (cost named)
 - **Peers don't attest containment.** A hub session's `exec.new --machine pc` is refused on pc (never a guess).
-  Proposal: the hub refuses a contained caller itself and attests "not contained" in the principal header.
+  Since review round 2 every forwarded caller but you is refused exec (full power), so this no longer matters for
+  exec; a future command needing it: the hub refuses a contained caller itself and attests "not contained".
+
+### Review round 2 (branch `fix2-exec`)
+- **A program is `local`.** grovyd's child, in no pane: unsetting GROVY_SESSION/GROVY_SOCK made it `local`, past a
+  session's own grants, the asks for acting on another session and the private-network block. Not fixable without
+  telling a program from your terminal, so exec.new is `full_power` (registry.Command, grants.FULL_POWER): refused to
+  another machine's callers, to a narrowed session unless its own grants name exec.new, and a session's rule asks.
+  Docs now say an exec-capable session has your full power (env hiding, http.get's block aren't boundaries).
+- **Containment didn't follow `starter`.** A contained session could session.new an uncontained child; now a
+  session started by a contained (or unknown, or gone-and-unrecorded) one is contained, session.new records the
+  starter's answer, and a session being restarted (`starting`) is refused until its entry is written.
+- **`rest` was implicit.** Any last positional list of text swallowed options (`git link get s1 main --json`);
+  now only a command defined with `rest=True` (exec.new) does, and grovy's options (`--machine`, `--wait`, `--yes`)
+  are read only before that rest, in the CLI and the REPL.
+- **Interrupted-job cleanup ran in setup()** (10 s): 11 groups ignoring TERM failed exec's load. Now TERM at load,
+  one shared grace and the KILL on a thread after setup.
+- **History eviction** happened before the cap refusal, and removed streams possibly being read: now after the
+  checks, and evicted handles linger an hour (Api objects' `.linger(seconds)`) instead.
 - **taskmgr doesn't list exec's processes.** Needs an Api for processes grovy started (or a principal-owned process
   type); deferred.
 - **An open stream's 100 MB cap counts every byte ever written**, though only the last 16 MB are kept: a chatty

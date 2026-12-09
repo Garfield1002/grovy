@@ -126,17 +126,19 @@ def _text_items(sch):
 def parse_args(desc, words):
     """(args dict, options) from the words after `grovy NOUN VERB`. Options: json, timeout, wait (`--wait` or
     `--wait=SECONDS`: wait for the promise the result hands out; not for a command with an argument named wait).
-    The last positional argument, when it is a list of text (exec.new's argv), takes every word from where it starts
-    as one item each, options included: `grovy exec new ls -l --color` (the command's own options go before it)."""
+    The last positional argument of a command defined with rest=True (exec.new's argv) takes every word from where it
+    starts as one item each, options included: `grovy exec new ls -l --color` (the command's own options go before
+    it). Any other last positional list takes the words left too, but options are still read wherever they are."""
     props = (desc.get("args") or {}).get("properties") or {}
     positional = list(desc.get("positional") or [])
     files = list(desc.get("files") or [])
     args, opts, i = {}, {"json": False, "timeout": 30.0, "wait": None}, 0
 
-    def rest(f):   # the last positional, a list of text: the rest of the line
+    def rest(f):   # the last positional of a command defined with rest=True (exec.new's argv): the rest of the line
         s = _prop(props, f)
         items = s.get("items")
-        return positional == [f] and s.get("type") == "array" and isinstance(items, dict) and items.get("type") == "string"
+        return desc.get("rest") is True and positional == [f] and s.get("type") == "array" and \
+            isinstance(items, dict) and items.get("type") == "string"
 
     def rest_of(ws):   # (one word that is a JSON list of text is that list, as it always was)
         if len(ws) == 1 and ws[0].lstrip().startswith("["):
@@ -561,6 +563,43 @@ def lookup(words, machine=None):
     return None
 
 
+GLOBAL_FLAGS = ("--json", "--yes")          # grovy's own options, without a value
+GLOBAL_VALUED = ("--timeout", "--machine")  # ... with one (the next word)
+
+
+def split_rest(desc, words):
+    """(head, rest): the words of a call (after NOUN VERB) before the verbatim rest of a command defined with
+    rest=True (exec.new's argv: the program's own words, `--machine` and `--wait` included, never grovy's), and that
+    rest; (words, []) for any other command. As parse_args reads them: grovy's own options and the command's are
+    skipped (with their values), the positionals before the last one counted, and `--` ends the options."""
+    words = list(words)
+    if not isinstance(desc, dict) or desc.get("rest") is not True:
+        return words, []
+    props = (desc.get("args") or {}).get("properties") or {}
+    need = max(0, len(desc.get("positional") or []) - 1)   # positionals before the rest
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            k = min(len(words), i + 1 + need)
+            return words[:k], words[k:]
+        if w in GLOBAL_FLAGS or w.startswith("--wait") or (w.startswith("--") and "=" in w):
+            i += 1
+        elif w in GLOBAL_VALUED:
+            i += 2
+        elif w.startswith("--") and len(w) > 2:
+            field = w[2:].replace("-", "_")
+            flag = _prop(props, field).get("type") == "boolean" or (
+                field.startswith("no_") and _prop(props, field[3:]).get("type") == "boolean")
+            i += 1 if flag and (i + 1 >= len(words) or words[i + 1] not in ("true", "false")) else 2
+        elif need:
+            need -= 1
+            i += 1
+        else:
+            return words[:i], words[i:]
+    return words, []
+
+
 def _opt(words, name, conv, default=None):
     """Take `--name VALUE` (or --name=VALUE) out of `words`."""
     for i, w in enumerate(words):
@@ -807,8 +846,30 @@ def dispatch(words, legacy):
     if words[0] == "search" and "search" not in legacy:   # `grovy search WORDS...`: search.find, the words one query
         words = search_words(words) or words
     try:
+        orig = list(words)
         machine = _opt(words, "machine", str)   # another machine's command: grovy session list --machine pc
-        got = lookup(words, machine)
+        try:
+            got = lookup(words, machine)
+        except CommandError:
+            if machine is None:
+                raise
+            got = None   # (maybe no such machine: unless --machine was a program's own word, below)
+        if machine is not None and (got is None or got[2].get("rest")):
+            # unless it was the program's own (`exec new ssh --machine x`): a word of the verbatim rest
+            here = got
+            if here is None:
+                try:
+                    here = lookup(list(orig), None)
+                except CommandError:
+                    here = None
+            if here and here[2].get("rest"):
+                n = len(orig) - len(here[1]) if got is None else len(words) - len(got[1])
+                head, _ = split_rest(here[2], orig[n:])
+                if not any(w == "--machine" or w.startswith("--machine=") for w in head):
+                    words, machine = orig, None
+                    got = lookup(words, None)
+            if got is None:
+                got = lookup(words, machine)   # (its error, as before)
     except CommandError as e:   # grovyd can't be asked: for one of grovy's own nouns say so; for anything else
         # (an older subcommand's word, a typo, a plugin's noun) argparse's own usage error says more
         if words[0] in CORE_NOUNS and words[0] not in legacy and len(words) >= 2 and not words[1].startswith("-"):
