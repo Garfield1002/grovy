@@ -416,8 +416,12 @@ class Peer:
         n = msg.get("notify")
         if isinstance(n, dict):
             s, kind, text = n.get("session"), n.get("kind"), n.get("text")
-            if core.valid_name(s) and kind in KINDS and isinstance(text, str) and self._may_notify(kind):
+            if kind not in KINDS or not isinstance(text, str):
+                return
+            if core.valid_name(s) and self._may_notify(kind):
                 self.hub.notify(join(self.name, s), kind, core.norm(text)[:300])
+            elif s in (None, "") and self._may_notify(kind):   # the machine's own (notification.new outside a session)
+                self.hub.notify("", kind, f"{self.name}: " + core.norm(text)[:300])
             return
         if "session" in msg:
             s = msg["session"]
