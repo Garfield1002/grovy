@@ -434,7 +434,7 @@ class TestGitCommands(BuiltinCase):
                                        "url": d["push_url"]})
             self.assertEqual((r["remote"], r["dest"]), ("origin", "main"))
             self.assertEqual(git("rev-parse", "main", cwd=bare), self.first)
-            m = sub.next(5)   # the push invalidated the repository's watches: the graph now has an upstream
+            m = sub.next(20)   # the push invalidated the repository's watches: the graph now has an upstream (git.graph.get recomputes at most every 5 s: under load the wait needs more)
             self.assertEqual(m["result"]["upstream"], "origin/main")
             sub.close()
             other = tempfile.mkdtemp(dir=TMP)
