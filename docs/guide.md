@@ -193,6 +193,17 @@ twig› @pc files list ~                              # the same on another mach
 twig› run [{cmd: "session.stop", args: {session: "t1"}}]   # run commands given as data (asks first if destructive)
 ```
 
+Files can be made, renamed and removed too. Nothing is ever overwritten unless you say so (`--no-if-absent`),
+`files remove` asks first, and a link is renamed or removed itself, never what it points to:
+
+```
+twig› files new notes.md --text 'hello'             # or --dir for a folder
+twig› files get notes.md
+twig› files new copy.md --from $2.content           # a file's content (or any stream) into a new file
+twig› files rename notes.md old/notes.md            # rename or move, on the same disk
+twig› files remove old --recursive                  # asks first; says what it couldn't remove
+```
+
 Tab completes commands, options, session names and paths. It runs as your terminal, not as you: what only you may
 decide stays on the phone (it says "waiting on your phone" when a call needs your OK there). `grovy twig -` reads
 the lines from a file or a pipe instead (`--json`: one JSON line per result).

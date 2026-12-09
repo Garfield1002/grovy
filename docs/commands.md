@@ -480,6 +480,9 @@ reader needs no second round trip.
 
 * Commands `files.list {path, where?, sort_by?}`, `files.get` (stat, small contents), `files.new`, `files.rename`,
   `files.move`, `files.remove` (destructive), `files.upload {to, file: Stream}`. Large reads return a Stream.
+  *Done (shell phases 1 and 3):* list, get, `files.new {path, dir?, text?, from: Stream?, if_absent}` (which is the
+  upload), `files.rename` (moves too, on one file system: `move` isn't a verb), `files.remove`; their paths are
+  `grovy:entry` (a link itself), see `DESIGN.md` → "Files and the twig shell".
 * Page: `files.open` (a `{pane: true}` sheet), right-click items as Callables, `interactive` inline rename.
 * Live: `watch(files.list {path})`; the plugin calls `grovy.invalidate("files", path)` when it sees a change.
 * Grants: `files.remove(~/dev/**)` for a contained session, matched after realpath.

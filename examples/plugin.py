@@ -30,7 +30,9 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              with a warning, shown by `grovy plugin list`). args: a JSON Schema of its one object of
                              named arguments ({"type": "object", "properties": ..., "required": [...]}), or just the
                              properties (each without a "default" is required); {"$ref": "grovy:session"} takes a
-                             session's name (or self), {"$ref": "grovy:path"} a path (made absolute and canonical).
+                             session's name (or self), {"$ref": "grovy:path"} a path (made absolute and canonical),
+                             {"$ref": "grovy:entry"} a path whose folder is canonical and last part kept (a link
+                             itself, for what renames or removes).
                              fn(call): call.args (checked, defaults filled), call.caller (call.caller.is_user: the
                              phone), call.session (the calling session, or None), call.cwd, call.deadline. Return a
                              JSON value, or raise grovy.Error(code, message, data=None) with code invalid, not_found,
@@ -60,6 +62,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.invalidate(key, ...)   what `key` names changed: watches over read commands depending on it are recomputed
                              (watchers hear only if the result really changed).
     grovy.watched(key)       whether someone watches a read command depending on `key` now (poll only then)
+    grovy.authorize(call, [(type, value)])   the grants' answer for this call's caller on more resources: (allow|ask|deny, why)
+
     grovy.fn(input=SCHEMA, doc="")   the schema of a twig function argument (where, sort_by): the caller gives
                              source or a core, checked against `input` before your command runs.
     grovy.where(call, items, label=None)   items through the call's own `where` / `sort_by` arguments, as grovy's
