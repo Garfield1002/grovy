@@ -126,6 +126,36 @@ def _resolve_path(value, call, path):
     return os.path.realpath(value)
 
 
+def _resolve_entry(value, call, path):
+    """A directory entry itself, not what it points to (grovy:entry: what rename and remove act on, like mv and rm):
+    ~ expanded, relative to where a CLI call ran, its folder made canonical (realpath) and its last part kept as
+    given, so a symlink names the link. Trailing slashes are dropped (`link/` is the link too); a last part of `.` or
+    `..` (or `/` itself) names a folder, made canonical whole. Grants see this value."""
+    if "\0" in value:
+        raise CmdError("invalid", f"{path or 'path'}: a path can't hold a NUL")
+    if value.startswith("~"):
+        value = os.path.expanduser(value)
+    if not os.path.isabs(value):
+        if not call.caller.cwd or not os.path.isabs(call.caller.cwd):
+            raise CmdError("invalid", f"{path or 'path'}: an absolute path")
+        value = os.path.join(call.caller.cwd, value)
+    value = value.rstrip("/") or "/"
+    folder, name = os.path.split(value)
+    if name in ("", ".", ".."):
+        return os.path.realpath(value)
+    return os.path.join(os.path.realpath(folder), name)
+
+
+def _entry_ident(store, value):
+    """What an entry is now (device, inode, type, change time; None: nothing there): an ask's OK to rename or remove
+    it covers that one, never a file put in its place or changed since it was shown."""
+    try:
+        st = os.lstat(value)
+    except FileNotFoundError:
+        return None
+    return f"{st.st_dev}:{st.st_ino}:{st.st_mode}:{st.st_ctime_ns}"
+
+
 def _page_grant_names(pid, call):
     """A grant may name a page by SESSION/NAME (page.remove(self/*)) as well as by id."""
     with call.store.lock:
@@ -461,6 +491,10 @@ def build(reg):
              doc="a stream's id (the $stream of a handle)")
     reg.type("grovy:path", {"type": "string", "maxLength": 4096}, _resolve_path,
              doc="a file's path: absolute (from the phone), or relative to where a CLI call runs; made canonical")
+    reg.type("grovy:entry", {"type": "string", "maxLength": 4096}, _resolve_entry,
+             doc="a file, folder or link itself: a path whose folder is made canonical and whose last part is kept "
+                 "(a symlink names the link, not its target)", version_key="entry:{}")
+    reg.types["grovy:entry"].ident = _entry_ident
     one = lambda extra=None, req=("session",): {  # noqa: E731
         "type": "object", "required": list(req),
         "properties": {"session": dict(SESSION, description="the session"), **(extra or {})}}

@@ -3,7 +3,8 @@ REPL"). It is a frontend only: commands run through the daemon's dispatcher as w
 the session whose pane it runs in: never the user), twig runs here, pure, on values already fetched.
 
 A line is one of:
-    files list ~ --where '_.size > 1000'     a command, in the CLI's grammar (cmdcli.parse_args); its result is $N
+    files list ~ --where '_.size > 1000'     a command, in the CLI's grammar (cmdcli.parse_args); its result is $N;
+                                             a destructive one asks first when interactive (--yes doesn't)
     @pc files list ~                         the same on another machine (peer forwarding)
     $1.map(_.name)                           twig, with earlier results in scope ($1, $2, ..., names bound by let);
     _.size                                   a function at the top is applied to the last result (`_` = the last)
@@ -419,6 +420,8 @@ class Repl:
 
     @staticmethod
     def _text(v):
+        if is_handle(v) and v.get("$stream") is not None:   # a handle in a command's words is its id (grovy:stream)
+            return str(v["$stream"])
         return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
 
     def _value(self, src):
@@ -448,12 +451,14 @@ class Repl:
                 raise ReplError("invalid", f"two machines: @{machine} and --machine {m}")
             machine = m
         desc = self.describe(name, machine)
-        words = [self.expand(w) for w in words]
+        props = (desc.get("args") or {}).get("properties") or {}
+        yes = "yes" not in props and "--yes" in words   # (a destructive command typed here asks first: --yes doesn't)
+        words = [self.expand(w) for w in words if not (yes and w == "--yes")]
         try:
             args, opts = cmdcli.parse_args(desc, words)
         except CommandError as e:
             raise ReplError(e.code, e.message)
-        props = (desc.get("args") or {}).get("properties") or {}
+        opts["yes"] = yes
         for k, v in list(args.items()):   # a twig argument using REPL names gets them as literals
             if isinstance(props.get(k), dict) and "fn" in props[k] and isinstance(v, str):
                 args[k] = self.literal_core(v)
@@ -474,6 +479,10 @@ class Repl:
         desc = None
         if got is not None:
             name, args, opts, desc, machine = got
+            if desc.get("destructive") and self.interactive and not opts.get("yes"):
+                shown = tui.safe(json.dumps(args, ensure_ascii=False))   # what you confirm is shown whole
+                if not self.confirm(f"{name} {shown}" + (f" @{machine}" if machine else "") + " (destructive)?"):
+                    raise ReplError("denied", f"not confirmed: {name} didn't run")
             value = self.call(name, args, machine, opts["timeout"])
         else:
             if self._explicit is not None:   # (a default --machine applies to commands only)
@@ -759,7 +768,7 @@ def _completer(repl):
             field = pos[n] if n < len(pos) else None
         sch = props.get(field) if field else None
         ref = sch.get("$ref") if isinstance(sch, dict) else None
-        if ref == "grovy:path" and machine is None:   # your own files, as your shell would complete them
+        if ref in ("grovy:path", "grovy:entry") and machine is None:   # your own files, as your shell would complete them
             return _paths(text)
         if ref:
             return [c for c in cmdclient.complete(ref, text, machine=machine) if isinstance(c, str)]

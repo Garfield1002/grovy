@@ -2727,6 +2727,51 @@ Limits: in a folder over 2,000 entries only additions, removals and renames are 
 second late; another machine's files are its grovyd's (`--machine pc`; a relative path is refused there: the
 forwarded call has no cwd).
 
+**Writing files** (`files.new`, `files.rename`, `files.remove`, same plugin). Their paths are **`grovy:entry`**, a
+core domain type beside `grovy:path` (`corecmds._resolve_entry`): `~` expanded, relative to the CLI's cwd, trailing
+slashes dropped, the *folder* made canonical (realpath) and the *last part kept as given*, so a symlink names the link
+itself (like `mv` and `rm`; `link/` too); a last part of `.` or `..` names a folder, canonical whole; `/` names no
+entry (`invalid`); a NUL is `invalid`. Grants see exactly that value (`files.remove(/home/me/dev/**)`; a rule on a
+link's target doesn't cover the link). Each command opens the entry's folder once (`O_DIRECTORY | O_NOFOLLOW`, checked
+against the canonical path like `files.list`) and acts relative to that descriptor (`dir_fd`): a folder, or one above
+it, swapped for a symlink after the path was resolved is `conflict`, and nothing is written or removed elsewhere.
+- `files.new {path, dir?, text?, from?, if_absent=true}`: a folder (`mkdir`), or a file written to `.grovy-HEX.tmp` in
+  the same folder, fsynced, then renamed in place, so nobody sees it half written (a crash between can leave that
+  temporary file). The content is `text` (UTF-8, at most 4 M characters) or `from`, a stream (`grovy:stream`, its id;
+  the REPL turns a handle in a command's words into its id) read with `stream.get` **on the caller's authority** (its
+  grants and the handle's origin), to its end: at most 100 MB, an open stream is waited for until the call's 30 s
+  deadline (then `unavailable`; a failed stream is `failed`; either way nothing is made). Something already there is
+  `conflict` with `data.exists` (the entry there, or null), checked before reading anything and again atomically at
+  the rename (Linux `renameat2(RENAME_NOREPLACE)` via ctypes; elsewhere a hard link, `EEXIST`, then unlinking the
+  temporary). `if_absent=false` replaces a file (keeping its permission bits) or a link (the link, never written
+  through), never a folder (`conflict`), and keeps a folder that is already there when `dir`. A missing folder is
+  `not_found`; a file in the way of the folder `invalid`.
+- `files.rename {path, to, if_absent=true}`: both are entries (grants check both). Within one file system (the two
+  folders' devices, and `EXDEV` for a bind mount); else `conflict` with `data.cross_device: true` and `data.steps`,
+  the Callables that do it instead (`transfer.new {from, to, on_conflict}`, then `files.remove {path, recursive}`):
+  `run` them. Never replaces with `if_absent` (`renameat2` NOREPLACE; else a file or link is hard-linked then
+  unlinked, and a folder is checked then renamed: in that gap the only thing a racing creator can lose is an empty
+  folder, since rename never replaces a non-empty one or a file with a folder). A folder into itself is `invalid`.
+- `files.remove {path, recursive?}` (`destructive`: the palette and the REPL ask first): a file or link is unlinked
+  (a link itself, never its target); a folder needs to be empty (else `conflict`) unless `recursive`. The recursive
+  walk is grovy's own over descriptors: each folder opened `O_NOFOLLOW` from its parent's descriptor and checked to be
+  the one lstat'ed (links inside are removed, never followed), never into another file system (a folder whose device
+  differs is left and reported; a mount point given as `path` itself is `conflict`; a bind mount of the same file
+  system is not told apart). What can't be removed is reported, not hidden: `failed` with `data.removed` (how many
+  went), `data.remaining` (the first 100 `{path, why}`; the folders holding them stay too) and `data.more`. Something
+  added meanwhile makes its folder remain, said the same way. It stops 3 s before the call's deadline (a plugin
+  command has 30 s) the same way ("out of time": call it again), so it never goes on after the caller was told it
+  failed; a remove that big wants a job (phase 4), with progress and cancel.
+- Every write invalidates `files:FOLDER` for both ends, the entry's own key and those of followed folders inside it, so
+  a live `files.list` hears at once (the poller is only for changes made outside grovy). Results: the entry made or
+  moved, as `files.list` gives it; `{path, type, removed}` for a remove.
+- Authority: defaults allow (permissive, like every command); `files.remove` is a UX `destructive`, not a grant. An
+  ask's OK is bound to the entry shown (`grovy:entry` has `version_key` `entry:PATH` and an `ident`: device, inode,
+  type and change time, or none): a file put in its place, or changed, before the OK is asked about again.
+  Another machine's: `--machine pc` like any command (the hub's grants see the machine, the peer's the entry); a
+  `from` stream that is a hub proxy of a peer's stream routes the whole call to that peer (peer routing), so it writes
+  there: cross-machine copy is the REPL's to compose (open).
+
 **The REPL** (`grovylib/repl.py`): `grovy twig` with no expression (a terminal), or `grovy twig -` (lines from stdin;
 `--json`: one JSON line per result or error; the exit code is the last failing line's, 130 on Ctrl-C, which ends the script). `--machine pc` is the default machine for commands; twig still runs here (only an explicit `@pc` before twig is an error). Error values of any shape are printed through `tui.safe`, and an unexpected exception is an error line, never the end of the shell; `follow` writes the bytes as they are when piped, and on a terminal shows control characters as `?`; a destructive `run` shows its arguments whole. A frontend only: commands go
 through `cmdclient.call` (the socket: `local` or the pane's session, never the user), twig runs in the REPL with the
@@ -2740,7 +2785,8 @@ result (`_` = the last). In a command's words an unquoted `$...` word (or the va
 (`--where`) or a watch's map that uses REPL names is sent as its core with each name bound by a `let` to a literal
 (the daemon has none of them). `run`: the value must be a Callable `{cmd, args}` or a list; each is shown, a
 `user_only` one refuses the whole run before anything is called, a `destructive` one needs a yes (interactive) or
-`--yes`; they run in order, the first failure stops the rest, saying how many ran (their results are kept). `watch`
+`--yes`; they run in order, the first failure stops the rest, saying how many ran (their results are kept). A destructive command typed as a line asks the same way when interactive (its arguments shown
+whole; `--yes` in its words doesn't ask); from stdin it runs as typed, like the CLI. `watch`
 uses the server's watch with the stages as one `map`. `follow` reads a stream (`cmdclient.read`, following) from a
 handle, its id, or a record with `content`. Output: a list of records with the same fields is a table (the command's
 `columns` first; `mtime`-like numbered columns as local time), a record of short fields `key  value` lines, anything

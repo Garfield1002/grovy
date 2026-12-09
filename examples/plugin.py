@@ -30,7 +30,9 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              with a warning, shown by `grovy plugin list`). args: a JSON Schema of its one object of
                              named arguments ({"type": "object", "properties": ..., "required": [...]}), or just the
                              properties (each without a "default" is required); {"$ref": "grovy:session"} takes a
-                             session's name (or self), {"$ref": "grovy:path"} a path (made absolute and canonical).
+                             session's name (or self), {"$ref": "grovy:path"} a path (made absolute and canonical),
+                             {"$ref": "grovy:entry"} a path whose folder is canonical and last part kept (a link
+                             itself, for what renames or removes).
                              fn(call): call.args (checked, defaults filled), call.caller (call.caller.is_user: the
                              phone), call.session (the calling session, or None), call.cwd, call.deadline. Return a
                              JSON value, or raise grovy.Error(code, message, data=None) with code invalid, not_found,

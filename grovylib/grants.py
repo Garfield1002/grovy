@@ -17,7 +17,8 @@ and an ask or deny rule does.
 
 In a resource, `*` matches anything but `/`, `**` anything, `?` one character but `/`; a leading `self` is the caller's
 own session (never matches for a caller outside one). A path (grovy:path) is matched in its canonical form (~ expanded,
-absolute, realpath), so a rule names it absolutely: `session.new(/home/me/dev/**)`.
+absolute, realpath), so a rule names it absolutely: `session.new(/home/me/dev/**)`. An entry (grovy:entry, what
+files.rename/remove act on) has its folder canonical and its last part as given: a link is named, not its target.
 
 Sources, for every caller that isn't the user: the built-in defaults (allow everything), then
 ~/.config/grovy/grants.json, then the session's own (given at start, kept in sessions.json). Any source may say
