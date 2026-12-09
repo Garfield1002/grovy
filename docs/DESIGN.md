@@ -2802,14 +2802,24 @@ them), for hashing or comparing results.
 **Built-ins** (`twig.ARITY`, only ever added to): lists `map filter reduce(xs, init, (acc, x) => …) sort_by sort
 reverse take drop zip flat_map any all count(xs, f?) sum min max group_by unique range(n | a, b) len`; records
 `keys values entries merge pick omit has`, field access and `[k]`; strings `+ len lower upper trim split join
-contains starts_with ends_with replace matches str`; numbers `round floor ceil abs clamp`; time `duration("1h30m")`
-(seconds; `now` is passed in as data); functions `bind(f, args…)` (`f.bind(a)`: explicit partial application, never
+contains starts_with ends_with replace matches glob str`; numbers `round floor ceil abs clamp`, sizes
+`bytes("1.5M")`; time `duration("1h30m")` (seconds; `now` is passed in as data: the REPL and `grovy twig` give it,
+below); functions `bind(f, args…)` (`f.bind(a)`: explicit partial application, never
 automatic currying) and `|>`. `sort_by`/`sort`/`min`/`max` take all numbers or all strings; `group_by` keys are
 strings; `min`/`max` of `[]` is None; `contains` works on strings and (deep equality) lists; `trim` strips ASCII
 whitespace only. `matches` is a linear-time regex subset (literals, `.`, classes `[a-z]`/`[^…]`, `\d \w \s` and
 `\D \W \S`, `\n \t \r`, escaped punctuation, groups, `|`, `* + ?`, `^ $`; no `{n,m}`, backreferences or lookaround),
 compiled to a Thompson NFA and simulated without backtracking (`^(a+)+$` is fast), search semantics; the same code
-in both evaluators. Watches are composed outside the language, by a watch spec (`map`/`filter`/`zip`/`every`: "twig in
+in both evaluators. `glob(s, pattern)` matches the whole of `s` against a shell glob: `*` any run, `?` one character,
+`[abc]` `[a-z]` `[!a]`/`[^a]` one of a set (`]` first is in it, `-` first or last is itself, an unclosed `[` is
+itself), `\x` x itself; none of them matches `/` (so `glob(_.path, "/home/*/x")` stays in one folder); code points,
+case-sensitive, a leading dot matched like any character. It is the classic star-backtracking matcher (O(n·m) at
+worst): one fuel per step and per range of a set tried, charged every 64 steps as it goes, so `*a*a*a*b` on a long
+text stops at the budget; a pattern over 1000 characters is `Err arg`. `bytes(s)`: digits with an optional
+fraction, then nothing, `B`, or K M G T P (either case: powers of 1024, as grovy shows sizes) optionally followed by
+`B` or `iB` (`"1KB"` = `"1KiB"` = `"1K"` = 1024: no SI units, write `1000000`); rounded half up to an integer;
+no sign, exponent or space (`Err arg`); over 2⁵³−1 `Err overflow`. A size literal (`10M`) was not added: it would be
+new syntax in both parsers' consumers for what a call says as plainly. Watches are composed outside the language, by a watch spec (`map`/`filter`/`zip`/`every`: "twig in
 grovy"), not by built-ins. `lower`/`upper` use each runtime's Unicode tables: a character newer than one side's tables could case
 differently.
 

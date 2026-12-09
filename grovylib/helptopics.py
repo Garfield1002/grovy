@@ -83,8 +83,8 @@ TWIG_BUILTINS = (
     ("records", ["keys(r)", "values(r)", "entries(r)", "merge(a, b)", "pick(r, [k..])", "omit(r, [k..])",
                  "has(r, k)"]),
     ("text", ["lower(s)", "upper(s)", "trim(s)", "split(s, sep)", "join(xs, sep)", "contains(s|xs, x)",
-              "starts_with(s, p)", "ends_with(s, p)", "replace(s, old, new)", "matches(s, regex)", "str(x)"]),
-    ("numbers", ["round(x)", "floor(x)", "ceil(x)", "abs(x)", "clamp(x, lo, hi)", 'duration("1h30m")']),
+              "starts_with(s, p)", "ends_with(s, p)", "replace(s, old, new)", "matches(s, regex)", 'glob(s, "*.py")', "str(x)"]),
+    ("numbers", ["round(x)", "floor(x)", "ceil(x)", "abs(x)", "clamp(x, lo, hi)", 'bytes("1.5M")', 'duration("1h30m")']),
     ("functions", ["bind(f, args..)", "x |> f"]),
 )
 
