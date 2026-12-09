@@ -53,8 +53,25 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else b""
         srv.seen.append({"path": self.path, "method": self.command, "headers": dict(self.headers.items()),
-                         "body": body.decode("utf-8", "replace")})
+                         "body": body.decode("utf-8", "replace"),
+                         "accept_encoding": self.headers.get_all("Accept-Encoding") or []})
         p = u.path
+        if p.startswith("/name/"):
+            return self.send(200, b"named", "text/plain")
+        if p == "/deep":
+            return self.send(200, b"[" * 50000, "application/json")
+        if p == "/drip":   # a few bytes now and then, for long (never a read's timeout)
+            self.send_response(200)
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            for _ in range(int(q.get("n", "300"))):
+                try:
+                    self.wfile.write(b"d" * 10)
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.1)
+            return
         if p == "/hello":
             return self.send(200, b"hello", "text/plain; charset=utf-8")
         if p == "/json":
@@ -233,7 +250,7 @@ class TestRequests(ClientCase):
                                    "headers": {"Authorization": "secret", "Cookie": "c=1", "X-Keep": "1"}})
         self.assertNotIn("Authorization", r["json"]["headers"])
         self.assertNotIn("Cookie", r["json"]["headers"])
-        self.assertEqual(r["json"]["headers"]["X-Keep"], "1")
+        self.assertNotIn("X-Keep", r["json"]["headers"])   # (any header of the caller's but a few safe ones)
         e = self.err("http.get", {"url": self.url(self.priv, "/loop"), "redirects": 3})
         self.assertEqual(e.code, "failed")
         self.assertIn("more than 3 redirects", e.message)
@@ -496,6 +513,205 @@ class TestDownloads(ClientCase):
         self.assertEqual((g["state"], (g["error"] or {}).get("code")), ("failed", "denied"), g)
         self.pub.go.set()
         self.assertEqual(self.parts(), [])
+
+
+class TestHardening(ClientCase):
+    """Review round 2: authority re-checked on the hop connected to, canonical paths, this machine's own addresses,
+    cancel and caps, a dripping body, deep JSON, embedded IPv4, credentials on redirects, lookups, names."""
+
+    def wait_state(self, did, want, caller=U, wait=15):
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            g = self.call("http.download.get", {"download": did}, caller)
+            if g["state"] in want:
+                return g
+            time.sleep(0.05)
+        return g
+
+    def test_revoking_an_address_grant_stops_a_body_in_flight(self):
+        port = self.priv.server_address[1]
+        write_grants({"allow": [f"http.download.new(loopback/127.0.0.1:{port})",
+                                f"http.get(loopback/127.0.0.1:{port})"]})
+        t = self.call("http.download.new", {"url": self.url(self.priv, "/slow?n=400000"),
+                                            "to": os.path.join(self.d, "o")}, S("a"))
+        r = self.call("http.get", {"url": self.url(self.priv, "/slow?n=400000")}, S("a"))
+        self.assertTrue(self.priv.half.wait(10))
+        self.assertNotIn("text", r)
+        drop_grants()   # the loopback address is closed again for sessions: what is in flight stops too
+        g = self.wait_state(t["download"], ("failed", "done", "cancelled"))
+        self.assertEqual((g["state"], (g["error"] or {}).get("code")), ("failed", "denied"), g)
+        p = self.settle(r["done"])
+        self.assertEqual((p["state"], p["error"]["code"]), ("rejected", "denied"), p)
+        self.priv.go.set()
+        self.assertFalse(os.path.exists(os.path.join(self.d, "o")))
+
+    def test_revoking_a_redirect_targets_url_stops_its_body(self):
+        port = self.pub.server_address[1]
+        t = self.call("http.download.new", {"url": self.url(self.pub, "/redirect?to=/slow%3Fn%3D400000"),
+                                            "to": os.path.join(self.d, "o")}, S("a"))
+        self.assertTrue(self.pub.half.wait(10))
+        write_grants({"deny": [f"http.download.new(http://127.0.0.2:{port}/slow**)"]})
+        g = self.wait_state(t["download"], ("failed", "done", "cancelled"))
+        self.assertEqual((g["state"], (g["error"] or {}).get("code")), ("failed", "denied"), g)
+        self.pub.go.set()
+
+    def test_paths_have_one_canonical_form_and_ambiguous_ones_are_refused(self):
+        c = self.mod.canon
+        for given, want in (("http://h/%61dmin", "http://h/admin"), ("http://h//admin", "http://h/admin"),
+                            ("http://h/a%7e%2D", "http://h/a~-"), ("http://h/a%3ab", "http://h/a%3Ab"),
+                            ("http://h/a%zz", "http://h/a%25zz"), ("http://h/x?q=%61%2f", "http://h/x?q=a%2F"),
+                            ("http://h/a/%2e%2E/b", "http://h/b"), ("http://h/a;b/c", "http://h/a;b/c")):
+            self.assertEqual(c(given).text, want, given)
+            self.assertEqual(c(want).text, want, want)   # (idempotent)
+        for bad in ("http://h/a/..%2fadmin", "http://h/a/%2F", "http://h/a/..%5cadmin", "http://h/a\\b",
+                    "http://h/a/..;/admin", "http://h/a/.;x/b"):
+            with self.assertRaises(ValueError, msg=bad):
+                c(bad)
+        port = self.pub.server_address[1]
+        write_grants({"deny": [f"http.get(http://127.0.0.2:{port}/hello)",
+                               f"http.get(http://127.0.0.2:{port}/hello/**)"]})
+        for path in ("/hello", "/%68ello", "//hello", "/x/..%2fhello", "/x/..;/hello", "/hello/", "/x/../hello"):
+            e = self.err("http.get", {"url": self.url(self.pub, path)}, S("a"))
+            self.assertIn(e.code, ("denied", "invalid"), path)
+        self.assertEqual(self.pub.seen, [])
+
+    def test_this_machines_own_addresses_are_loopback(self):
+        ip = ipaddress.ip_address
+        self.assertTrue(self.mod.is_local(ip("127.0.0.1")))
+        with mock.patch.object(self.mod, "is_local", lambda a: str(a) == "8.8.8.8"):
+            self.assertEqual(self.mod.address_value(ip("8.8.8.8"), 80), "loopback/8.8.8.8:80")
+            self.assertEqual(self.mod.address_value(ip("8.8.4.4"), 80), "public/8.8.4.4:80")
+            self.assertEqual(self.mod.address_value(ip("::ffff:8.8.8.8"), 80), "loopback/[::ffff:8.8.8.8]:80")
+
+    def test_embedded_ipv4_and_site_local_are_not_public(self):
+        for a, want in (("::127.0.0.1", "loopback"), ("::ffff:0:127.0.0.1", "loopback"),
+                        ("64:ff9b:1::7f00:1", "loopback"), ("::10.0.0.1", "private"), ("fec0::1", "private"),
+                        ("::1", "loopback"), ("::", "loopback"), ("::ffff:0:169.254.169.254", "linklocal")):
+            self.assertEqual(self.mod.classify(ipaddress.ip_address(a)), want, a)
+
+    def test_cancel_is_heard_while_waiting_for_the_head(self):
+        t = self.call("http.download.new", {"url": self.url(self.pub, "/hang"), "to": os.path.join(self.d, "h"),
+                                            "timeout": 30}, S("a"))
+        until = time.monotonic() + 10
+        while not self.pub.seen and time.monotonic() < until:
+            time.sleep(0.02)
+        t0 = time.monotonic()
+        self.call("http.download.cancel", {"download": t["download"]}, S("a"))
+        g = self.wait_state(t["download"], ("failed", "done", "cancelled"), wait=10)
+        self.assertEqual(g["state"], "cancelled", g)
+        self.assertLess(time.monotonic() - t0, 3)
+        self.pub.go.set()
+
+    def test_your_downloads_never_wait_behind_others_and_one_owner_takes_two_slots(self):
+        hang = [self.call("http.download.new", {"url": self.url(self.pub, "/hang"),
+                                                "to": os.path.join(self.d, f"h{i}")}, S("a")) for i in range(3)]
+        other = self.call("http.download.new", {"url": self.url(self.pub, "/hang"),
+                                                "to": os.path.join(self.d, "o")}, S("b"))
+        self.assertEqual(self.wait_state(other["download"], ("running",))["state"], "running")
+        states = [self.call("http.download.get", {"download": h["download"]}, U)["state"] for h in hang]
+        self.assertEqual(sorted(states), ["queued", "running", "running"])
+        more = [self.call("http.download.new", {"url": self.url(self.pub, "/hang"),
+                                                "to": os.path.join(self.d, f"b{i}")}, S("b")) for i in range(2)]
+        mine = self.call("http.download.new", {"url": self.url(self.priv, "/hello"),
+                                               "to": os.path.join(self.d, "mine")}, U)
+        self.assertEqual(self.settle(mine["result"], wait=10)["state"], "resolved")
+        self.pub.go.set()
+        for h in hang + [other] + more:
+            self.settle(h["result"], wait=30)
+
+    def test_a_dripping_body_is_cut(self):
+        with mock.patch.object(self.mod, "SLOW_WINDOW", 1.0):
+            t0 = time.monotonic()
+            r = self.call("http.get", {"url": self.url(self.pub, "/drip"), "timeout": 0.5}, S("a"))
+            p = self.settle(r["done"], wait=20)
+            self.assertEqual((p["state"], p["error"]["code"]), ("rejected", "unavailable"), p)
+            self.assertIn("too slow", p["error"]["message"])
+            self.assertLess(time.monotonic() - t0, 12)
+            t = self.call("http.download.new", {"url": self.url(self.pub, "/drip"), "timeout": 0.5,
+                                                "to": os.path.join(self.d, "drip")}, S("a"))
+            g = self.wait_state(t["download"], ("failed", "done", "cancelled"))
+            self.assertEqual((g["state"], g["error"]["code"]), ("failed", "unavailable"), g)
+
+    def test_deeply_nested_json_is_text_only(self):
+        r = self.call("http.get", {"url": self.url(self.priv, "/deep")})
+        self.assertEqual((r["status"], len(r["text"])), (200, 50000))
+        self.assertNotIn("json", r)
+        self.assertEqual(self.settle(r["done"])["state"], "resolved")
+
+    def test_a_redirect_to_another_origin_keeps_only_safe_headers(self):
+        other = self.url(self.pub, "/echo")
+        r = self.call("http.get", {"url": self.url(self.priv, "/redirect?to=" + other),
+                                   "headers": {"X-Api-Key": "k", "PRIVATE-TOKEN": "t", "Accept": "a/b",
+                                               "User-Agent": "me"}})
+        h = {k.lower(): v for k, v in r["json"]["headers"].items()}
+        self.assertNotIn("x-api-key", h)
+        self.assertNotIn("private-token", h)
+        self.assertEqual((h["accept"], h["user-agent"]), ("a/b", "me"))
+        r = self.call("http.get", {"url": self.url(self.priv, "/redirect?to=/echo"), "headers": {"X-Api-Key": "k"}})
+        self.assertEqual(r["json"]["headers"]["X-Api-Key"], "k")   # the same origin: kept
+
+    def test_lookups_at_once_are_capped(self):
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(host, port, **k):
+            go.wait(20)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", port))]
+        with mock.patch.object(self.mod, "getaddrinfo", slow), \
+                mock.patch.object(self.mod, "_resolving", threading.BoundedSemaphore(1)):
+            e = self.err("http.get", {"url": "http://slow.test/", "timeout": 0.3}, S("a"))
+            self.assertEqual(e.code, "unavailable")
+            e = self.err("http.get", {"url": "http://slow.test/", "timeout": 0.3}, S("a"))
+            self.assertEqual(e.code, "unavailable")
+            self.assertIn("lookups", e.message)
+            go.set()
+
+    def test_accept_encoding_is_sent_once(self):
+        self.call("http.get", {"url": self.url(self.priv, "/hello"), "headers": {"Accept-Encoding": "identity, x"}})
+        self.assertEqual(self.priv.seen[-1]["accept_encoding"], ["identity, x"])
+        self.call("http.get", {"url": self.url(self.priv, "/hello")})
+        self.assertEqual(self.priv.seen[-1]["accept_encoding"], ["identity"])
+
+    def test_a_long_name_from_the_url_fits_the_file_system(self):
+        os.makedirs(os.path.join(self.d, "dl"))
+        ok = "文" * 80   # 240 bytes: a name the file system takes (its partial name must, too)
+        t = self.call("http.download.new", {"url": self.url(self.priv, "/name/" + urllib.parse.quote(ok)),
+                                            "to": os.path.join(self.d, "dl")})
+        self.assertEqual(self.settle(t["result"])["state"], "resolved")
+        self.assertTrue(os.path.exists(os.path.join(self.d, "dl", ok)))
+        e = self.err("http.download.new", {"url": self.url(self.priv, "/name/" + urllib.parse.quote("文" * 90)),
+                                           "to": os.path.join(self.d, "dl")})
+        self.assertEqual(e.code, "invalid")
+
+    def test_each_kind_of_job_keeps_its_folder_whatever_the_order(self):
+        pdir = os.path.join(self.d, "plugs")
+        os.makedirs(pdir)
+        with open(os.path.join(pdir, "kinds.py"), "w") as f:
+            f.write("import os\n"
+                    "def setup(grovy):\n"
+                    "    with open(os.path.join(os.path.dirname(__file__), 'order')) as f:\n"
+                    "        for n in f.read().split():\n"
+                    "            grovy.jobs(n, lambda ctx: None)\n")
+        with open(os.path.join(pdir, "order"), "w") as f:
+            f.write("a b")
+        st = store.Store(self.dir, tmux_live=lambda: {}, paste=lambda *a, **k: None)
+        empty = os.path.join(self.d, "none")
+        os.makedirs(empty)
+
+        def load():
+            with mock.patch("sys.stderr", io.StringIO()), mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.dir}):
+                return plugins.Plugins(st, pdir, builtin=empty).load()
+        host = load()
+        data = os.path.join(self.dir, "plugins", "kinds")
+        self.assertTrue(os.path.exists(os.path.join(data, "jobs.json")))
+        self.assertTrue(os.path.exists(os.path.join(data, "jobs-b", "jobs.json")))
+        host.unload("kinds")
+        with open(os.path.join(pdir, "order"), "w") as f:
+            f.write("b a")
+        host = load()
+        self.assertFalse(os.path.exists(os.path.join(data, "jobs-a")))   # a's records are still where they were
+        self.assertTrue(os.path.exists(os.path.join(data, "jobs-b", "jobs.json")))
+        host.unload("kinds")
 
 
 class TestGrantsUnit(unittest.TestCase):

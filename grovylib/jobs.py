@@ -33,6 +33,8 @@ failed by grovy's own restart rules (objects.py); its cell is gone (the record h
 Options: prefix, the commands' prefix when it isn't the noun (http's servers: noun "server", commands
 http.server.get / .stop; also the invalidation keys PREFIX and PREFIX:ID); cancel_verb (its Callable's verb);
 present(view, record), the view as the plugin shows it (its own state names, say), for every reader alike;
+running_owner, the most of one owner's running at once (fairness: the rest of theirs wait, others' start); user_free,
+the user's own never wait and don't count against `running` (an interactive download isn't queued behind sessions');
 on_interrupted(record), called once for each job that was queued or running when grovyd stopped, as the next start
 marks it interrupted (`was`: the state it had), before that is saved: to undo what the job left running (a process);
 kept, the most records one owner keeps (a history: at new(), the oldest finished ones go first, rather than a refusal).
@@ -125,7 +127,8 @@ class Ctx:
         with self._jobs.lock:
             self._jobs.named += 1
             n = self._jobs.named
-        return f".{name[:110]}~{n:x}{self._jobs.suffix(self.id)}"
+        short = os.fsencode(name)[:110].decode(errors="ignore") if isinstance(name, str) else name[:110]
+        return f".{short}~{n:x}{self._jobs.suffix(self.id)}"   # (110 bytes: within NAME_MAX whatever the name)
 
     def partial(self, path):
         """`path` (named partial_name(...)) exists now and is a partial output until settled(path): call it right
@@ -141,10 +144,13 @@ class Ctx:
 
 class Jobs:
     def __init__(self, api, noun, run, cleanup=None, running=RUNNING, keep=KEEP, prefix=None, cancel_verb="cancel",
-                 present=None, folder=None, on_interrupted=None, kept=None):
+                 present=None, folder=None, on_interrupted=None, kept=None, running_owner=None, user_free=False):
         self.api, self.noun, self.run, self.cleanup_fn = api, noun, run, cleanup
         self.on_interrupted, self.kept = on_interrupted, kept
         self.running_max, self.keep = running, keep
+        # running_owner: at most this many of one owner's running at once (the others queued, so one owner can't
+        # hold every slot); user_free: yours are never queued behind anyone's and don't count against `running`
+        self.running_owner, self.user_free = running_owner, bool(user_free)
         # prefix: the commands' (and invalidation keys') prefix, PREFIX.get / PREFIX.CANCEL_VERB (default: noun);
         # present(view, record): the view as the plugin shows it (every reader: commands, the cell, the promise)
         self.prefix, self.cancel_verb, self.present = prefix or noun, cancel_verb, present
@@ -161,6 +167,8 @@ class Jobs:
         self.live = {}          # id -> {"cell", "stream", "promise"} for jobs of this run of grovyd
         self.cancelling = set()
         self.running = 0
+        self.owner_running = {}   # owner -> jobs of theirs running now that count against `running`
+        self.counted = set()      # ids running that count against `running`
         self.published = {}     # id -> monotonic of the last message to watchers
         self.saved = 0.0
         self.pending_save = False
@@ -501,12 +509,20 @@ class Jobs:
         start = []
         with self.lock:
             for j in sorted(self.jobs.values(), key=lambda x: x.get("created") or 0):
-                if self.running >= self.running_max:
-                    break
-                if j["state"] == "queued" and j["id"] in self.live:
-                    j["state"], j["started"] = "running", time.time()
+                if j["state"] != "queued" or j["id"] not in self.live:
+                    continue
+                owner = j.get("owner")
+                free = self.user_free and owner == "user"
+                if not free:
+                    if self.running >= self.running_max:
+                        continue   # (not break: one of yours further on may still start)
+                    if self.running_owner is not None and self.owner_running.get(owner, 0) >= self.running_owner:
+                        continue
                     self.running += 1
-                    start.append(j)
+                    self.owner_running[owner] = self.owner_running.get(owner, 0) + 1
+                    self.counted.add(j["id"])
+                j["state"], j["started"] = "running", time.time()
+                start.append(j)
         for j in start:
             self._save()
             self._tell(j, final=True)
@@ -525,7 +541,15 @@ class Jobs:
             state, error = "failed", {"code": "failed", "message": f"{type(e).__name__}: {e}"}
             self.api.log(f"{self.noun} {j['id']}: {type(e).__name__}: {e}")
         with self.lock:
-            self.running -= 1
+            if j["id"] in self.counted:
+                self.counted.discard(j["id"])
+                self.running -= 1
+                owner = j.get("owner")
+                n = self.owner_running.get(owner, 0) - 1
+                if n > 0:
+                    self.owner_running[owner] = n
+                else:
+                    self.owner_running.pop(owner, None)
             if self.api._dead:   # unloaded meanwhile (grovyd is going): as if it had stopped with it
                 return
             if isinstance(data, dict):
