@@ -548,6 +548,160 @@ class TestGrants(ArchiveCase):
         self.assertFalse(os.path.exists(cfg + "/plugins-x"))
 
 
+def zip_cd_only(path, n, says):
+    """A zip whose central directory holds n records (one local header, shared) while its end record says `says`."""
+    name = b"a"
+    with open(path, "wb") as out:
+        out.write(struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, len(name), 0) + name)
+        at = out.tell()
+        cd = bytearray()
+        for i in range(n):
+            nm = b"%x" % i
+            cd += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, len(nm), 0, 0, 0, 0, 0,
+                              0) + nm
+        out.write(cd)
+        out.write(struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, says, says, len(cd), at, 0))
+    return path
+
+
+class TestReview2(ArchiveCase):
+    """Round-2 review findings (docs/DESIGN.md, "Archives")."""
+
+    def deep_bomb(self, n=3, depth=100):
+        arc = self.d + "/b.tar.gz"
+        with tarfile.open(arc, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+            for i in range(n):
+                tf.addfile(tarfile.TarInfo(f"u{i}/" + "/".join(["a"] * depth) + "/f"))
+        return arc
+
+    def test_folders_a_deep_name_needs_count_as_entries_and_bytes(self):
+        arc = self.deep_bomb()   # 3 entries, 303 folders, no bytes
+        t, p, rec = self.extract(arc, max_entries=50)
+        self.assertEqual(p["state"], "rejected")
+        self.assertIn("max_entries", p["error"]["message"])
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual(self.parts_left(), [])
+        t, p, rec = self.extract(arc, max_bytes=100 * 4096)
+        self.assertIn("max_bytes", p["error"]["message"])
+        self.assertFalse(os.path.exists(self.out))
+        # the disk (its inodes) is checked every so many things made, not only every 64 MB written
+        real, calls = os.fstatvfs, []
+
+        def low(fd):
+            v = real(fd)
+            calls.append(fd)
+            if len(calls) == 1:
+                return v
+            return os.statvfs_result((v.f_bsize, v.f_frsize, v.f_blocks, v.f_bfree, v.f_bavail, 10 ** 9, 5, 5,
+                                      v.f_flag, v.f_namemax))
+        with mock.patch.object(os, "fstatvfs", low), mock.patch.object(self.mod, "FREE_NODES", 50, create=True):
+            t, p, rec = self.extract(arc)
+        self.assertIn("inodes", p["error"]["message"])
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual(self.parts_left(), [])
+        t, p, rec = self.extract(arc)   # (within the caps: all there)
+        self.assertEqual(p["state"], "resolved")
+        self.assertTrue(os.path.isfile(self.out + "/u2/" + "/".join(["a"] * 100) + "/f"))
+
+    def test_a_zip_central_directory_is_counted_before_zipfile_reads_it(self):
+        z = zip_cd_only(self.d + "/lie.zip", 5000, 1)   # its end record says 1 entry
+        import zipfile as zf_mod
+        real, parsed = zf_mod.ZipFile._RealGetContents, []
+
+        def spy(this):
+            parsed.append(1)
+            return real(this)
+        with mock.patch.object(zf_mod.ZipFile, "_RealGetContents", spy):
+            t, p, rec = self.extract(z, max_entries=100)
+            self.assertIn("max_entries", p["error"]["message"])
+            self.assertEqual(parsed, [])   # refused before a ZipInfo was made
+            with mock.patch.object(self.mod, "LIST_ZIP", 100, create=True):
+                e = self.err("archive.list", {"path": z, "limit": 2}, S("a"))
+            self.assertEqual(e.code, "failed")
+            self.assertIn("entries", e.message)
+            self.assertEqual(parsed, [])
+        self.assertEqual(len(self.call("archive.list", {"path": z, "limit": 2}, S("a"))["items"]), 2)
+
+    def test_merging_closes_each_folder_when_its_merge_ends(self):
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("no /proc")
+        arc = tar_with(self.d + "/many.tar", [({"name": f"d{i:04}", "type": tarfile.DIRTYPE}, None)
+                                              for i in range(300)] + [({"name": "d0000/f"}, b"x")])
+        self.assertEqual(self.extract(arc)[1]["state"], "resolved")
+        seen, real = [], self.mod.Extract.merge
+
+        def spy(this, *a):
+            seen.append(len(os.listdir("/proc/self/fd")))
+            return real(this, *a)
+        with mock.patch.object(self.mod.Extract, "merge", spy):
+            t, p, rec = self.extract(arc, on_conflict="skip")
+        self.assertEqual(p["state"], "resolved")
+        self.assertGreater(len(seen), 300)
+        self.assertLess(max(seen) - min(seen), 50)
+
+    def test_placing_is_never_cancelled_and_a_late_conflict_is_left_alone(self):
+        arc = tar_with(self.d + "/m.tar", [({"name": f"f{i}"}, b"x") for i in range(5)])
+        os.makedirs(self.out)
+        real, box = self.mod.rename_noreplace, {}
+
+        def cancel_once(*a):
+            real(*a)
+            if not box.get("done"):
+                box["done"] = True
+                self.call("archive.job.cancel", {"job": box["t"]["job"]})
+        with mock.patch.object(self.mod, "rename_noreplace", cancel_once):
+            g = self.gate()
+            box["t"] = t = self.call("archive.open", {"path": arc, "to": self.out})
+            g.go.set()
+            p = self.settle(t)
+        self.assertEqual((p["state"], self.job(t)["state"]), ("resolved", "done"))
+        self.assertEqual(sorted(os.listdir(self.out)), [f"f{i}" for i in range(5)])
+        # on_conflict fail: something that appears between the check and its placing is left; the rest placed
+        out2 = self.d + "/out2"
+        os.makedirs(out2)
+
+        def intrude(*a):
+            if not box.get("in"):
+                box["in"] = True
+                with open(out2 + "/f3", "w") as f:
+                    f.write("theirs")
+            real(*a)
+        with mock.patch.object(self.mod, "rename_noreplace", intrude):
+            t, p, rec = self.extract(arc, out2)
+        self.assertEqual(p["error"]["code"], "conflict")
+        self.assertEqual(rec["conflicted"], [out2 + "/f3"])
+        self.assertEqual(sorted(os.listdir(out2)), [f"f{i}" for i in range(5)])
+        self.assertEqual(rd(out2 + "/f3"), "theirs")
+        self.assertEqual(self.parts_left(), [])
+
+    def test_the_conflict_check_doesnt_look_into_grovys_own_folders(self):
+        own = self.d + "/to/m"   # (stands for a bind mount of grovy's settings)
+        os.makedirs(own + "/plugins")
+        with open(own + "/plugins/secret_name.py", "w") as f:
+            f.write("x")
+        st = os.stat(own)
+        arc = tar_with(self.d + "/w.tar", [({"name": "m/plugins/secret_name.py"}, b""),
+                                           ({"name": "m/plugins/guess.py"}, b""), ({"name": "n"}, b"ok")])
+        with mock.patch.object(plugins.Api, "own_folders", lambda api: {(st.st_dev, st.st_ino)}):
+            t, p, rec = self.extract(arc, self.d + "/to", caller=S("a"))
+        self.assertNotEqual(p["error"]["code"], "conflict")
+        self.assertEqual(rec["conflicted"], [])
+        self.assertEqual([x["path"] for x in rec["failures"]], ["m"])
+        self.assertEqual(sorted(os.listdir(own + "/plugins")), ["secret_name.py"])
+        self.assertEqual(rd(self.d + "/to/n"), "ok")
+
+    def test_a_tar_member_of_an_unknown_kind_with_data_is_one_refused_entry(self):
+        arc = tar_with(self.d + "/u.tar", [({"name": "weird", "type": b"Z"}, os.urandom(2 << 20)),
+                                           ({"name": "ok"}, b"fine")])
+        items = self.call("archive.list", {"path": arc})["items"]
+        self.assertEqual([(x["name"], x["type"], x["refused"] is not None) for x in items],
+                         [("weird", "other", True), ("ok", "file", False)])
+        t, p, rec = self.extract(arc)
+        self.assertEqual(p["error"]["code"], "failed")
+        self.assertEqual([x["path"] for x in rec["failures"]], ["weird"])
+        self.assertEqual(rd(self.out + "/ok"), "fine")
+
+
 class TestVariadicCli(unittest.TestCase):
     def test_the_last_positional_list_takes_the_rest_of_the_words(self):
         from grovylib import cmdcli

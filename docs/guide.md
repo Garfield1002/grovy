@@ -300,9 +300,10 @@ grovy archive job list                               # yours; grovy watch archiv
 ```
 
 Extracting is safe whatever the archive: nothing lands outside the folder, links that lead out and device files are
-left out (the log says which), and it stops at 8 GB or 200,000 entries (`--max_bytes`, `--max_entries`) or when the
-disk is nearly full. Everything is unpacked aside first and only put in place at the end: if it's cancelled, damaged
-or grovy restarts, nothing is left behind.
+left out (the log says which), and it stops at 8 GB or 200,000 files and folders (`--max_bytes`, `--max_entries`)
+or when the disk is nearly full. Everything is unpacked aside first and only put in place at the end: if it's
+cancelled, damaged or grovy restarts, nothing is left behind (a cancel that comes while it is putting things in
+place is too late: it finishes).
 
 ### Programs and the environment
 

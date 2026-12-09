@@ -2637,7 +2637,10 @@ on `archive.job:ID`), `.list`, `.cancel`, `.remove`, domain type `archive:job` (
   (`file|dir|link|hardlink|other`), `size`, `mtime`, `mode`, `target`, and `refused` (why `archive.open` would refuse
   it: the same check). A page ends at `limit` or 3 s before the call's deadline; `next` is an entry index, and the
   next page reads the archive again from its start (a compressed tar can't be sought): listing a huge `.tar.gz`
-  costs a pass per page. One that can't even reach `after` in a call is `unavailable`, saying so. It depends on
+  costs a pass per page. One that can't even reach `after` in a call is `unavailable`, saying so. A zip's whole
+  central directory is parsed for any page (zipfile has no other way), so `archive.list` refuses a zip of more than
+  200,000 entries (counted first, as for extraction below): a page costs at most ~100 MB of memory for a moment. It
+  depends on
   `archive:PATH`, which `archive.new` invalidates when it places an archive there (a change made otherwise isn't
   seen by a watch).
 * **Extraction is safe for any archive** (tarfile's `data` filter, stricter). Per entry (refused entries are skipped,
@@ -2651,14 +2654,24 @@ on `archive.job:ID`), `.list`, `.cancel`, `.remove`, domain type `archive:job` (
   nothing is ever written through a link. Modes: setuid/setgid/sticky and group/other write dropped, a file always
   `rw` for you and executable by others only if by you; folders get the umask's default (always `rwx` for you);
   owners never set; folder mtimes not restored. A name given twice: the later one wins (as tar), never over a folder.
-* **Bombs** (the archive refused, nothing placed): more than `max_entries` entries (default 200,000; a zip's count
-  and central directory size, at most 64 MB, are read from its end record before the directory is read into memory),
-  more than `max_bytes` written (default 8 GiB; counted on real decompressed bytes, never the declared sizes), more
-  than 1 MB of tar headers between two entries (pax and GNU long-name headers are read into memory by tarfile: a
-  counting reader under tarfile fails the read past it; every entry's data is read through by the plugin itself, so
-  what tarfile reads between entries is only headers), and the disk keeping less than 1 GiB free (checked every
-  64 MB). The caps are arguments: whoever extracts decides; the defaults stop an archive from a session or a
-  download filling the disk unawares.
+* **Bombs** (the archive refused, nothing placed): more than `max_entries` entries (default 200,000), or more than
+  `max_entries` files, folders and links **made** (a name 128 parts deep makes up to 127 folders: each counts; a
+  3 KB tar.gz of deep names made 25,000 folders before this); more than `max_bytes` (default 8 GiB) counted as the
+  real decompressed bytes written (never the declared sizes) plus 4 KiB for each file, folder and link made (what
+  one costs the disk at least); more than 1 MB of tar headers between two entries (pax and GNU long-name headers are
+  read into memory by tarfile: a counting reader under tarfile fails the read past it; every entry's data is read
+  through by the plugin itself, a member of a kind tarfile doesn't know included, so what tarfile reads between
+  entries is only headers); and the disk keeping less than 1 GiB or 10,000 inodes free (inodes only where the file
+  system counts them; checked at the start, then every 64 MB counted or 4096 things made). A zip: its central
+  directory is read whole into memory by zipfile, which makes an object per record (~10x the directory's size), so
+  before zipfile reads it the directory's size (at most 16 MB) is taken from the end record and its records are
+  **counted** by walking their headers (never the end record's count alone: a zip whose end says 1 entry held
+  1.3 million), and more than `max_entries` is refused. The caps are arguments: whoever extracts decides; the
+  defaults stop an archive from a session or a download filling the disk or the daemon's memory unawares. Memory
+  apart from zipfile's is bounded by what one entry needs: nothing is kept per file or folder made (hard links,
+  links leading out and folder modes are found by walking the staging tree from descriptors); the folders down to
+  the last entry's stay open (at most 128), so a deep tree isn't walked from its top for each entry. Folders are
+  fsynced on the same pool as files.
 * **All or nothing, then placed.** Everything is extracted into a staging folder named by the job helper
   (`.NAME~N.grovy-ID.part`, in `to`'s parent when `to` doesn't exist, inside `to` when it does: the same file system
   either way), each file fsynced (16 threads, at most 64 waiting), each folder fsynced. Then a new `to` is the
@@ -2667,14 +2680,24 @@ on `archive.job:ID`), `.list`, `.cancel`, `.remove`, domain type `archive:job` (
   places nothing if anything is in the way (a file or link where a file goes, anything but a real folder where a
   folder goes); then each staged name is renamed into place never replacing (a whole new subfolder in one rename),
   existing real folders are walked into (a bind mount of grovy's own folders, by device and inode, is a failed
-  entry), `skip` leaves what is there, `replace` renames a file over a file or link, never a folder. A damaged
-  archive (any read error), a cap, an fsync error, cancel, or grovyd stopping: the staging folder is removed
-  (`shutil.rmtree`, fd-based: never follows a link) and nothing is placed. After a restart the job is `interrupted`
-  and its staging folder goes (the plugin's `cleanup` removes folders too: the helper's default removes only files
-  and links). Cancel during the merge keeps what was already renamed into place.
+  entry, and `fail`'s check doesn't look into it either: else its conflicts would tell what is inside), each fsynced
+  and closed when its own merge ends (one descriptor per level, never one per folder merged), `skip` leaves what is
+  there, `replace` renames a file over a file or link, never a folder. A damaged archive (any read error), a cap,
+  an fsync error, cancel, or grovyd stopping while extracting: the staging folder is removed (`shutil.rmtree`,
+  fd-based: never follows a link) and nothing is placed. After a restart the job is `interrupted` and its staging
+  folder goes (the plugin's `cleanup` removes folders too: the helper's default removes only files and links).
+  **Placing is never cancelled**: it is renames (quick), and stopping half-way would leave half of it; a cancel
+  that comes then is too late and the job ends as placing does. Only grovyd dying mid-merge can leave part of a merge
+  placed. With `fail`, something that appears in `to` after the check (another writer racing it) is left as it is:
+  that entry is `conflicted`, the rest is placed, and the job ends `conflict`, saying so.
 * **Who.** `path` and `to` are `grovy:path` (grants see each, canonical; grovy's own folders refused but for you); `to`
   is also decided as `grovy:tree` (a deny or ask on anything below it refuses the extraction, as for a copy), and so
   is each folder in `from`. A merge that meets grovy's own folders through a bind mount fails that entry.
+* **Limitation: a link already in `to`.** Links are checked inside the staging folder, where what `to` already holds
+  isn't. Merging into a `to` that holds a link `L -> /elsewhere`, an extracted link `y -> L/z` (inside, as far as the
+  archive goes) ends up pointing outside `to` through it. Nothing is ever written through either link (every write
+  is from descriptors, `O_NOFOLLOW`; a staged `L/...` meets the link and fails); only a reader that later follows `y`
+  lands outside, as it would through `L` itself.
 * **Making.** The sources (each stored under its own name, a folder with everything in it; two with the same name
   are `invalid`, as is an archive inside a source) are counted first (total, for progress), then walked like a
   transfer (folder descriptors, no link followed: links stored as links; fifos, devices: failed entries; a file

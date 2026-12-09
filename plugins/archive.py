@@ -21,17 +21,23 @@ Extraction is safe for any archive, whoever made it (tarfile's "data" filter, st
   (links to links included), leads outside it. A hard link must name a regular file extracted before it: its bytes
   are copied (never linked to anything outside). Nothing is ever written through a link: every folder is opened from
   the staging folder one component at a time with O_NOFOLLOW, so a link (or file) in the way fails that entry.
+  (Links are judged inside the staging folder: one merged into a `to` that already holds a link can lead outside
+  through that link, never written through.)
 * Modes: setuid, setgid, sticky and group/other write bits dropped; a file is always readable and writable by you,
   executable by others only if by you. Owners are never set. A folder gets the umask's default.
-* Bombs: at most max_entries entries and max_bytes bytes written (default ENTRIES_DEFAULT, BYTES_DEFAULT), at most
-  HEADER_MAX bytes of headers between two entries (pax and GNU long-name headers are read into memory), a zip's
-  central directory at most CD_MAX bytes and its entry count checked before it is read, and it stops when the disk
-  would keep less than MIN_FREE bytes free. Each is the job failing, with nothing placed.
+* Bombs: at most max_entries entries, and as many files, folders and links made (a folder a deeper name needs
+  counts too), at most max_bytes bytes (default ENTRIES_DEFAULT, BYTES_DEFAULT; each thing made also counts NODE_BYTES),
+  at most HEADER_MAX bytes of headers between two entries (pax and GNU long-name headers are read into memory), a
+  zip's central directory at most CD_MAX bytes and its records counted (never its end record's word for it) before
+  zipfile reads it, and it stops when the disk would keep less than MIN_FREE bytes or MIN_INODES inodes free
+  (checked every FREE_EVERY bytes or FREE_NODES things made). Each is the job failing, with nothing placed.
 * Everything is first extracted into a staging folder of the job's (`.NAME~N.grovy-ID.part`: in `to`'s parent when
   `to` doesn't exist, else inside `to`), files fsynced, then placed: renamed into place whole (a new `to`), or merged
   entry by entry (`to` exists: fail checks every conflict first and places nothing if any; skip; replace files,
-  never folders). An archive that is damaged, cancelled, over a cap, or a grovyd restart: the staging folder is
-  removed and nothing is placed.
+  never folders). An archive that is damaged, cancelled, over a cap, or a grovyd restart while extracting: the
+  staging folder is removed and nothing is placed. Placing isn't cancelled (renames, quick): a cancel that comes
+  then is too late, and the job ends as placing does. Something that appears in `to` between fail's check and its
+  placing is left as it is (a conflict: the job ends `conflict`), the rest placed.
 
 archive.new walks its sources like transfer.new (folder descriptors, no link followed: links are stored as links;
 other kinds are failed entries), writes the archive to a partial name beside `path`, fsyncs it and places it (never
@@ -49,14 +55,18 @@ BYTES_MAX = 1 << 40
 ENTRIES_DEFAULT = 200_000    # entries an archive may have, unless max_entries says otherwise
 ENTRIES_MAX = 10_000_000
 HEADER_MAX = 1 << 20         # bytes of tar headers between two entries (pax / long names): more is refused
-CD_MAX = 64 << 20            # bytes of a zip's central directory (read into memory)
+CD_MAX = 16 << 20            # bytes of a zip's central directory (read into memory, ~10x that while parsed)
 MIN_FREE = 1 << 30           # an extraction stops when its disk would have less than this free
+MIN_INODES = 10_000          # ... or fewer inodes than this free (file systems that count them)
 FREE_EVERY = 64 << 20        # bytes written between two free-space checks
+FREE_NODES = 4096            # files, folders and links made between two free-space checks
+NODE_BYTES = 4096            # what each file, folder and link made counts toward max_bytes, besides its bytes
 DEPTH_MAX = 128              # parts of an entry's name
 NAME_BYTES = 4096            # bytes of an entry's name
 LINK_BYTES = 4095            # bytes of a symlink's target
 LIST_LIMIT = 1000            # entries a listing page holds by default
 LIST_MAX = 10_000
+LIST_ZIP = ENTRIES_DEFAULT   # entries a zip may have for archive.list (each page parses its whole directory)
 SNIFF = 20 * 1024            # decompressed bytes read to tell a compressed tar from one compressed file
 INFLIGHT = 64                # files written and waiting for their fsync at once
 SHOWN = 100                  # failures and conflicts listed in the record
@@ -353,15 +363,18 @@ class Meter:
         return self.count
 
 
-def _drain(reader):
+def _drain(reader, check=None):
     if reader is not None:
         while reader.read(CHUNK):
-            pass
+            if check is not None:
+                check()
 
 
-def entries(raw, kind, comp, path, st, max_entries, check=None):
+def entries(raw, kind, comp, path, st, max_entries, check=None, cap="max_entries"):
     """The archive's entries in order (Entry, judged). A file entry's `reader` is read by the consumer (at most to
-    its end); whatever it leaves is read through before the next entry."""
+    its end); whatever it leaves is read through before the next entry, as is the data of a tar member of a kind
+    tarfile doesn't know (else tarfile would skip it inside next(), while the header window is open). `cap` names
+    max_entries in the refusal."""
     if kind == "single":
         stem = os.path.basename(path)
         low = stem.lower()
@@ -376,7 +389,7 @@ def entries(raw, kind, comp, path, st, max_entries, check=None):
         yield e
         return
     if kind == "zip":
-        yield from _zip_entries(raw, max_entries, check)
+        yield from _zip_entries(raw, max_entries, check, cap)
         return
     import tarfile
     meter = Meter(_decompress(comp, raw) if comp else raw)
@@ -394,7 +407,7 @@ def entries(raw, kind, comp, path, st, max_entries, check=None):
             return
         n += 1
         if n > max_entries:
-            raise Fatal(f"more than {max_entries} entries (max_entries): refused")
+            raise Fatal(f"more than {max_entries} entries ({cap}): refused")
         t = ("file" if m.isreg() else "dir" if m.isdir() else "link" if m.issym() else
              "hardlink" if m.islnk() else "other")
         e = Entry(m.name, t, m.size if t == "file" else 0, float(m.mtime), stat.S_IMODE(m.mode),
@@ -402,28 +415,65 @@ def entries(raw, kind, comp, path, st, max_entries, check=None):
                   reader=tf.extractfile(m) if t == "file" else None)
         judge(e)
         yield e
-        _drain(e.reader)
+        _drain(e.reader, check)
+        if e.reader is None and m.size and m.type not in tarfile.SUPPORTED_TYPES:
+            _drain(tf.extractfile(m), check)   # (an unknown kind's data: tarfile reads it as a file's)
 
 
-def _zip_entries(raw, max_entries, check):
+CD_RECORD = b"PK\x01\x02"
+
+
+def _zip_records(raw, rec, limit):
+    """How many records a zip's central directory holds (counted from the records themselves, never its end
+    record's word for it), stopping past `limit`: zipfile makes a ZipInfo of each, so they are counted first."""
+    import struct
+    import zipfile
+    size = rec[zipfile._ECD_SIZE]
+    starts = [rec[zipfile._ECD_LOCATION] - size]
+    starts.append(starts[0] - zipfile.sizeEndCentDir64 - zipfile.sizeEndCentDir64Locator)   # (older zipfile)
+    for start in starts:
+        if start < 0:
+            continue
+        raw.seek(start)
+        if raw.read(4) == CD_RECORD:
+            break
+    else:
+        return 0   # (none, or not where its end says: zipfile refuses it, having made no ZipInfo)
+    n = pos = 0
+    while pos < size:   # (seeks within the reader's buffer: no system call for most)
+        raw.seek(start + pos)
+        h = raw.read(46)
+        if len(h) < 46 or h[:4] != CD_RECORD:
+            break
+        n += 1
+        if n > limit:
+            break
+        name, extra, comment = struct.unpack("<HHH", h[28:34])
+        pos += 46 + name + extra + comment
+    return n
+
+
+def _zip_entries(raw, max_entries, check, cap="max_entries"):
     import zipfile
     end = getattr(zipfile, "_EndRecData", None)
-    if end is not None:   # (the counts before the central directory is read into memory)
-        try:
-            rec = end(raw)
-        except OSError:
-            rec = None
-        if rec:
-            if rec[zipfile._ECD_ENTRIES_TOTAL] > max_entries:
-                raise Fatal(f"{rec[zipfile._ECD_ENTRIES_TOTAL]} entries, more than {max_entries} (max_entries): "
-                            "refused")
-            if rec[zipfile._ECD_SIZE] > CD_MAX:
-                raise Fatal(f"a central directory over {CD_MAX >> 20} MB: refused")
+    if end is None:   # (a Python without it: its central directory can't be measured before it is read)
+        raise Fatal("this Python's zipfile can't be checked for bombs: not read")
+    raw.seek(0)
+    try:
+        rec = end(raw)
+    except OSError:
+        rec = None
+    if rec:
+        if rec[zipfile._ECD_SIZE] > CD_MAX:
+            raise Fatal(f"a central directory over {CD_MAX >> 20} MB: refused")
+        n = max(rec[zipfile._ECD_ENTRIES_TOTAL], _zip_records(raw, rec, max_entries))
+        if n > max_entries:
+            raise Fatal(f"more than {max_entries} entries ({cap}): refused")
     raw.seek(0)
     zf = zipfile.ZipFile(raw)
     infos = zf.infolist()
     if len(infos) > max_entries:
-        raise Fatal(f"more than {max_entries} entries (max_entries): refused")
+        raise Fatal(f"more than {max_entries} entries ({cap}): refused")
     for info in infos:
         if check is not None:
             check()
@@ -483,13 +533,12 @@ class Extract:
         self.bytes = self.done = self.failed = self.skipped = self.conflicts = 0
         self.total = None
         self.failures, self.conflicted = [], []
-        self.files = set()          # rel paths of regular files extracted (what a hard link may name)
-        self.links = []             # rel paths of symlinks made (checked once everything is out)
-        self.dirs = {}              # rel path of each folder made -> its entry's mode (None: made on the way)
-        self.under = {}             # rel folder -> files and links below it (what skipping it costs)
-        self.pending = []           # futures of fsync+close of files written
+        self.nodes = 0              # files, folders and links made in the staging folder (max_entries; NODE_BYTES)
+        self.late = 0               # (on_conflict fail) entries in the way that appeared after the check
+        self.stack = []             # (name, fd) of the folders down to the last one an entry went into
+        self.pending = []           # futures of fsync+close of files (and folders) written
         self.pool = None
-        self.next_free = 0
+        self.next_free = self.next_nodes = 0
         self.umask = _umask()
 
     def show(self):
@@ -536,7 +585,7 @@ class Extract:
                 raise self.fail(f"{f}: nothing placed")
             self.extract(sfd)
             self.ctx.check()
-            if merge:
+            if merge:   # (from here on, never cancelled: placing is renames, and half of it would stay)
                 self.place_merge(sfd, hfd)
             else:
                 os.fchmod(sfd, 0o777 & ~self.umask | 0o700)
@@ -564,6 +613,9 @@ class Extract:
                 self.remove_stage(hfd, stage)
             os.close(hfd)
         self.show()
+        if self.late:
+            raise self.fail(f"{self.late} entries in {self.to} appeared while placing (on_conflict fail): left as "
+                            "they were, the rest placed", "conflict")
         if self.failed:
             raise self.fail(f"{self.failed} entries not extracted (each is in the log)")
         return None
@@ -579,14 +631,33 @@ class Extract:
             return
         self.ctx.settled(self.stage_path)
 
+    def charged(self):
+        """What max_bytes counts: the bytes written, and NODE_BYTES for each file, folder and link made."""
+        return self.bytes + self.nodes * NODE_BYTES
+
     def check_free(self, fd):
+        self.next_free, self.next_nodes = self.charged() + FREE_EVERY, self.nodes + FREE_NODES
         try:
             v = os.fstatvfs(fd)
         except OSError:
             return
         if v.f_bavail * v.f_frsize < MIN_FREE:
             raise Fatal(f"the disk is nearly full (less than {MIN_FREE >> 20} MB free): stopped")
-        self.next_free = self.bytes + FREE_EVERY
+        if v.f_files and v.f_favail < MIN_INODES:   # (f_files 0: a file system that doesn't count them)
+            raise Fatal(f"the disk is nearly out of inodes (fewer than {MIN_INODES} free): stopped")
+
+    def made(self, fd):
+        """One more file, folder or link made (`fd`: on its file system): counted against max_entries and max_bytes,
+        and now and then the disk checked."""
+        self.nodes += 1
+        if self.nodes > self.max_entries:
+            raise Fatal(f"more than {self.max_entries} files, folders and links made (max_entries; a folder a "
+                        "deeper name needs counts too): refused")
+        if self.charged() > self.max_bytes:
+            raise Fatal(f"more than {self.max_bytes} bytes (max_bytes; each file, folder and link made counts "
+                        f"{NODE_BYTES} more): refused")
+        if self.nodes >= self.next_nodes or self.charged() >= self.next_free:
+            self.check_free(fd)
 
     def extract(self, sfd):
         try:
@@ -620,35 +691,36 @@ class Extract:
                 raise self.fail(f"the archive is damaged ({type(x).__name__}: {x}): nothing placed")
         finally:
             raw.close()
+            for _, fd in self.stack:
+                os.close(fd)
+            self.stack = []
         try:
+            self.wait_files()
+            self.total = self.bytes   # (read to its end: now it is known)
+            self.finish(sfd, "")
             self.wait_files()
         except Fatal as f:
             raise self.fail(f"{f}: nothing placed")
-        self.total = self.bytes   # (read to its end: now it is known)
-        self.check_links()
-        self.finish_dirs(sfd)
+        os.fsync(sfd)
 
     # ---- one entry into the staging folder
-    def walk(self, sfd, parts, make):
-        """The descriptor of folder `parts` under the staging folder (made on the way when `make`), never following
-        a link: a link or file in the way is Refused. The caller closes it (it is never sfd itself)."""
+    @staticmethod
+    def _down(fd, p, rel):
+        try:
+            return os.open(p, DIR_FLAGS, dir_fd=fd)
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                raise Refused(f"{'a link or a file' if e.errno != errno.ENOENT else 'nothing'} is at "
+                              f"{shown(rel)}, where a folder goes")
+            raise
+
+    def walk(self, sfd, parts):
+        """The descriptor of folder `parts` under the staging folder, never following a link: a link or file in the
+        way (or nothing) is Refused. The caller closes it (it is never sfd itself)."""
         fd = os.dup(sfd)
         try:
             for i, p in enumerate(parts):
-                rel = "/".join(parts[:i + 1])
-                if make:
-                    try:
-                        os.mkdir(p, 0o700, dir_fd=fd)
-                        self.dirs.setdefault(rel, None)
-                    except FileExistsError:
-                        pass
-                try:
-                    nfd = os.open(p, DIR_FLAGS, dir_fd=fd)
-                except OSError as e:
-                    if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
-                        raise Refused(f"{'a link or a file' if e.errno != errno.ENOENT else 'nothing'} is at "
-                                      f"{shown(rel)}, where a folder goes")
-                    raise
+                nfd = self._down(fd, p, "/".join(parts[:i + 1]))
                 os.close(fd)
                 fd = nfd
             return fd
@@ -656,78 +728,102 @@ class Extract:
             os.close(fd)
             raise
 
+    def walk_make(self, sfd, parts):
+        """walk, making the folders on the way (each counted: made()). The folders down to the last one are kept
+        open (self.stack), so the next entry starts from where its path parts from that one's: a deep tree isn't
+        walked from its top for each entry. Folders are never removed or replaced while extracting: they stay right."""
+        st = self.stack
+        k = 0
+        while k < len(st) and k < len(parts) and st[k][0] == parts[k]:
+            k += 1
+        for _, fd in st[k:]:
+            os.close(fd)
+        del st[k:]
+        for i in range(k, len(parts)):
+            p, parent = parts[i], st[-1][1] if st else sfd
+            try:
+                os.mkdir(p, 0o700, dir_fd=parent)
+                made = True
+            except FileExistsError:
+                made = False
+            st.append((p, self._down(parent, p, "/".join(parts[:i + 1]))))
+            if made:
+                self.made(parent)
+        return os.dup(st[-1][1] if st else sfd)
+
     def put(self, sfd, e):
         parts = e.parts
         if e.type == "dir":
-            if not parts:
-                return
-            os.close(self.walk(sfd, parts, True))
-            self.dirs["/".join(parts)] = e.mode
+            if parts:
+                os.close(self.walk_make(sfd, parts))
             return
-        dfd = self.walk(sfd, parts[:-1], True)
+        dfd = self.walk_make(sfd, parts[:-1])
         try:
-            name, rel = parts[-1], "/".join(parts)
+            name = parts[-1]
             old = lstat_at(dfd, name)
             if old is not None:   # (a name given twice: the later one wins, as tar does; never a folder)
                 if stat.S_ISDIR(old.st_mode):
                     raise Refused("a folder of that name was extracted already")
                 os.unlink(name, dir_fd=dfd)
-                self.files.discard(rel)
-                if rel in self.links:
-                    self.links.remove(rel)
                 self.done -= 1
-                self.count(parts, -1)
+                self.nodes -= 1   # (made again below)
             if e.type == "link":
                 os.symlink(e.target, name, dir_fd=dfd)
-                self.links.append(rel)
+                self.made(dfd)
             elif e.type == "hardlink":
-                src = "/".join(e.link_parts)
-                if src not in self.files:
-                    raise Refused("a hard link to something that isn't a file extracted before it")
-                srcd = self.walk(sfd, e.link_parts[:-1], False)
-                try:
-                    fi = os.open(e.link_parts[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                                 dir_fd=srcd)
-                finally:
-                    os.close(srcd)
+                fi = self.extracted_file(sfd, e.link_parts)
                 try:
                     st = os.fstat(fi)
                     self.write_file(dfd, name, _FdReader(fi), stat.S_IMODE(st.st_mode), st.st_mtime)
                 finally:
                     os.close(fi)
-                self.files.add(rel)
             else:
                 self.write_file(dfd, name, e.reader, e.mode, e.mtime)
-                self.files.add(rel)
         finally:
             os.close(dfd)
         self.done += 1
-        self.count(parts, 1)
         self.ctx.log({"path": shown(e.name), "status": "extracted", "type": e.type})
 
-    def count(self, parts, n):
-        for i in range(len(parts)):
-            k = "/".join(parts[:i])
-            self.under[k] = self.under.get(k, 0) + n
+    def extracted_file(self, sfd, parts):
+        """A regular file extracted before (what a hard link may name), opened from the staging folder without
+        following a link; anything else is Refused. (The staging folder holds only what was extracted.)"""
+        no = Refused("a hard link to something that isn't a file extracted before it")
+        try:
+            srcd = self.walk(sfd, parts[:-1])
+        except Refused:
+            raise no
+        try:
+            fi = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                         dir_fd=srcd)
+        except OSError:
+            raise no
+        finally:
+            os.close(srcd)
+        if not stat.S_ISREG(os.fstat(fi).st_mode):
+            os.close(fi)
+            raise no
+        return fi
 
     def write_file(self, dfd, name, reader, mode, mtime):
         fo = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
                      0o600, dir_fd=dfd)
         n = 0
         try:
+            self.made(fo)
             while reader is not None:
                 self.ctx.check()
                 b = reader.read(CHUNK)
                 if not b:
                     break
-                if self.bytes + len(b) > self.max_bytes:
-                    raise Fatal(f"more than {self.max_bytes} bytes (max_bytes): refused")
+                if self.charged() + len(b) > self.max_bytes:
+                    raise Fatal(f"more than {self.max_bytes} bytes (max_bytes; each file, folder and link made "
+                                f"counts {NODE_BYTES} more): refused")
                 view = memoryview(b)
                 while view:
                     view = view[os.write(fo, view):]
                 n += len(b)
                 self.bytes += len(b)
-                if self.bytes >= self.next_free:
+                if self.charged() >= self.next_free:
                     self.check_free(fo)
                 self.show()
                 if pace is not None:
@@ -770,32 +866,50 @@ class Extract:
             except OSError as e:   # (an fsync that failed: the extraction fails, nothing placed)
                 raise Fatal(f"a file couldn't be written to disk (fsync: {e.strerror or e})")
 
-    def check_links(self):
-        """Every link made, resolved inside the staging folder now that everything is out (links to links too):
-        one leading outside it is removed and refused."""
+    def finish(self, dfd, rel):
+        """Once everything is out, the staging tree walked from descriptors (no link followed; nothing kept but the
+        path down): every link resolved inside the staging folder (links to links too), one leading outside it
+        removed and refused; every folder given its mode (the umask's default; always yours to read, write and
+        enter) and fsynced on the pool."""
         root = os.path.realpath(self.stage_path)
-        for rel in list(self.links):
-            real = os.path.realpath(os.path.join(self.stage_path, rel))
-            if real == root or real.startswith(root + "/"):
+        for name in sorted(os.listdir(dfd)):
+            self.ctx.check()
+            r = f"{rel}/{name}" if rel else name
+            st = lstat_at(dfd, name)
+            if st is None:
                 continue
-            os.unlink(os.path.join(self.stage_path, rel))   # (its folder: a real one, made here)
-            self.links.remove(rel)
-            self.done -= 1
-            self.count(rel.split("/"), -1)
-            self.entry_failed(rel, "a link leading outside the folder (through another link)")
+            if stat.S_ISLNK(st.st_mode):
+                real = os.path.realpath(os.path.join(self.stage_path, r))
+                if real != root and not real.startswith(root + "/"):
+                    os.unlink(name, dir_fd=dfd)
+                    self.done -= 1
+                    self.entry_failed(r, "a link leading outside the folder (through another link)")
+            elif stat.S_ISDIR(st.st_mode):
+                cfd = self._down(dfd, name, r)
+                try:
+                    self.finish(cfd, r)
+                    os.fchmod(cfd, 0o777 & ~self.umask | 0o700)
+                except BaseException:
+                    os.close(cfd)
+                    raise
+                self.sync_later(cfd)
 
-    def finish_dirs(self, sfd):
-        """Each folder made gets its mode (the umask's default; always yours to read, write and enter) and is
-        fsynced, deepest first."""
-        default = 0o777 & ~self.umask | 0o700
-        for rel in sorted(self.dirs, key=lambda r: -r.count("/")):
-            fd = self.walk(sfd, rel.split("/"), False)
-            try:
-                os.fchmod(fd, default)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        os.fsync(sfd)
+    @staticmethod
+    def below(dfd, name):
+        """The files and links in staged folder `name` (what skipping it costs), counted from descriptors."""
+        try:
+            fd = os.open(name, DIR_FLAGS, dir_fd=dfd)
+        except OSError:
+            return 0
+        n = 0
+        try:
+            for c in os.listdir(fd):
+                st = lstat_at(fd, c)
+                if st is not None:
+                    n += Extract.below(fd, c) if stat.S_ISDIR(st.st_mode) else 1
+        finally:
+            os.close(fd)
+        return n
 
     # ---- placing into a folder that exists
     def place_merge(self, sfd, tfd):
@@ -806,15 +920,8 @@ class Extract:
             raise self.fail(f"{len(self.conflicted)} already in {self.to} (on_conflict fail: nothing placed)",
                             "conflict")
         self.conflicted = []
-        touched = []
-        try:
-            self.merge(sfd, tfd, "", touched)
-            for fd in touched:
-                os.fsync(fd)
-            os.fsync(tfd)
-        finally:
-            for fd in touched:
-                os.close(fd)
+        self.merge(sfd, tfd, "")
+        os.fsync(tfd)
 
     def precheck(self, sfd, tfd, rel):
         """Every staged name with something at the destination that isn't a folder where a folder goes."""
@@ -837,6 +944,9 @@ class Extract:
                     os.close(cs)
                     continue
                 try:
+                    st = os.fstat(ct)
+                    if (st.st_dev, st.st_ino) in self.forbidden:
+                        continue   # (never looked into: merge fails it, OWN)
                     self.precheck(cs, ct, r)
                 finally:
                     os.close(cs)
@@ -844,15 +954,16 @@ class Extract:
                 continue
             self.conflicted.append(os.path.join(self.to, r))
 
-    def merge(self, sfd, tfd, rel, touched):
+    def merge(self, sfd, tfd, rel):
+        """Each staged name into `to`: never cancelled (half a placement would stay), each folder walked into fsynced
+        and closed when its merge ends."""
         stage = os.path.basename(self.stage_path)
         for name in sorted(os.listdir(sfd)):
-            self.ctx.check()
             if not rel and name == stage:
                 continue
             r = f"{rel}/{name}" if rel else name
             s = lstat_at(sfd, name)
-            n = self.under.get(r, 0) if stat.S_ISDIR(s.st_mode) else 1
+            isdir = stat.S_ISDIR(s.st_mode)
             d = lstat_at(tfd, name)
             if d is None:
                 try:
@@ -861,31 +972,37 @@ class Extract:
                 except FileExistsError:
                     d = lstat_at(tfd, name)
                 except OSError as e:
+                    n = self.below(sfd, name) if isdir else 1
                     self.done -= n
                     self.entry_failed(r, e.strerror or str(e), n)
                     continue
-            if d is not None and stat.S_ISDIR(s.st_mode) and stat.S_ISDIR(d.st_mode):
+            if d is None:
+                continue
+            if isdir and stat.S_ISDIR(d.st_mode):
                 try:
                     ct = os.open(name, DIR_FLAGS, dir_fd=tfd)
                 except OSError as e:
+                    n = self.below(sfd, name)
                     self.done -= n
                     self.entry_failed(r, f"not a folder at the destination ({e.strerror})", n)
                     continue
-                st = os.fstat(ct)
-                if (st.st_dev, st.st_ino) in self.forbidden:
-                    os.close(ct)
-                    self.done -= n
-                    self.entry_failed(r, OWN, n)
-                    continue
-                touched.append(ct)
-                cs = os.open(name, DIR_FLAGS, dir_fd=sfd)
                 try:
-                    self.merge(cs, ct, r, touched)
+                    st = os.fstat(ct)
+                    if (st.st_dev, st.st_ino) in self.forbidden:
+                        n = self.below(sfd, name)
+                        self.done -= n
+                        self.entry_failed(r, OWN, n)
+                        continue
+                    cs = os.open(name, DIR_FLAGS, dir_fd=sfd)
+                    try:
+                        self.merge(cs, ct, r)
+                    finally:
+                        os.close(cs)
+                    os.fsync(ct)
                 finally:
-                    os.close(cs)
+                    os.close(ct)
                 continue
-            if d is None:
-                continue
+            n = self.below(sfd, name) if isdir else 1   # (what failing or skipping it costs)
             self.conflicts += 1
             if self.mode == "skip":
                 self.done -= n
@@ -893,11 +1010,15 @@ class Extract:
                 self.ctx.log({"path": shown(r), "status": "skipped", "error": "already at the destination",
                               **({"entries": n} if n != 1 else {})})
                 continue
-            if self.mode == "fail":
-                self.conflicted.append(os.path.join(self.to, r))
-                self.ctx.log({"path": shown(r), "status": "conflict"})
-                raise self.fail(f"{os.path.join(self.to, r)} appeared while placing (on_conflict fail)", "conflict")
-            if stat.S_ISDIR(d.st_mode) or stat.S_ISDIR(s.st_mode):
+            if self.mode == "fail":   # (appeared since the check: left as it is, the rest placed)
+                self.done -= n
+                self.late += n
+                if len(self.conflicted) < SHOWN:
+                    self.conflicted.append(os.path.join(self.to, r))
+                self.ctx.log({"path": shown(r), "status": "conflict", "error": "appeared while placing: left as it is",
+                              **({"entries": n} if n != 1 else {})})
+                continue
+            if stat.S_ISDIR(d.st_mode) or isdir:
                 self.done -= n
                 self.entry_failed(r, "a folder is in the way (replace replaces files, not folders)"
                                   if stat.S_ISDIR(d.st_mode) else "a file is where this folder goes", n)
@@ -1493,7 +1614,9 @@ def setup(grovy):
         stop_at = call.deadline - 3
         items, i, nxt = [], 0, None
         try:
-            for e in entries(raw, kind, comp, a["path"], st, ENTRIES_MAX):
+            # (a zip's whole central directory is parsed for any page: at most LIST_ZIP entries; a tar is streamed)
+            cap = (LIST_ZIP, "the most archive.list reads of a zip") if kind == "zip" else (ENTRIES_MAX, "listing")
+            for e in entries(raw, kind, comp, a["path"], st, cap[0], cap=cap[1]):
                 if i >= after:
                     if len(items) >= limit or time.monotonic() > stop_at:
                         nxt = i
@@ -1530,7 +1653,7 @@ def setup(grovy):
 
     @grovy.define("job.cancel", args={"job": JOB}, positional=["job"], returns=RECORD,
                   doc="Stop an archive job: nothing it hadn't placed stays (an extraction places everything at "
-                      "its end).")
+                      "its end; once it is placing, it is too late: it finishes).")
     def job_cancel(call):
         return jobs.cancel(call, call.args["job"])
 

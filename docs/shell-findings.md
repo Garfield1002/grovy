@@ -886,6 +886,17 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
 8. **Containment is unknown on this base** (no launchers here): env and archive don't depend on it (they never run
    a program). Extraction into a session's folder by a contained session runs on the host as grovyd, like transfer.
 
+### Review fixes (branch `fix2-archive`)
+- Folders a deep name needs count toward `max_entries` and 4 KiB each toward `max_bytes`; free inodes checked every
+  4096 things made; nothing kept in memory per file or folder (the staging tree is walked instead).
+- A zip's central-directory records are counted before zipfile parses them (its end record's count was trusted);
+  directory at most 16 MB; `archive.list` of a zip capped at 200,000 entries.
+- Merge closes each folder when its merge ends (was one fd per merged folder: EMFILE at ~1500).
+- Placing is never cancelled; a `fail` conflict appearing mid-merge is left and reported, the rest placed.
+- `fail`'s check no longer looks into grovy's own folders (bind mount): it told what was inside.
+- A tar member of an unknown kind with data is one refused entry (its data counted as headers before).
+- Documented: an extracted link may lead outside `to` through a link already there (never written through).
+
 ### Deferred
 - zstd archives (stdlib only from Python 3.14: `compression.zstd`), 7z/rar (no stdlib reader).
 - Restoring folder mtimes and owners; hard links kept as links (copies now).
