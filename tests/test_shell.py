@@ -190,5 +190,78 @@ class TestOneRenderer(ShellCase):
         self.assertEqual(json.loads(r.stdout)["result"][0]["name"], "a.txt")
 
 
+class TestShellBasics(ShellCase):
+    def test_cd_pwd_and_a_folder_by_default(self):
+        out, err = io.StringIO(), io.StringIO()
+        r = repl.Repl(out=out, err=err)
+        here = os.getcwd()
+        for line in (f"cd {self.d}", "pwd", "files list | len", "cd sub", "files list . | len", "cd -",
+                     "files get a.txt | _.size", "cd nowhere", "cd big.bin", "cd"):
+            r.line(line)
+        self.assertEqual(os.getcwd(), here)   # the REPL's own folder, never the process's
+        self.assertEqual(r.cwd, os.path.expanduser("~"))
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[:5], [self.d, "4", "0", self.d, "5"], out.getvalue())
+        self.assertIn("no such folder", err.getvalue())
+        self.assertIn("not a folder", err.getvalue())
+        self.assertIsNone(cmdclient.CWD)   # set only while a line runs
+        args, _ = cmdcli.parse_args({"name": "files.list", "read": True, "args": {
+            "type": "object", "required": ["path"], "properties": {"path": {"$ref": "grovy:path"}}}}, [])
+        self.assertEqual(args, {"path": "."})
+
+    def test_values_inside_words(self):
+        code, out, err = self.repl(f'let d = "{self.d}"\nlet n = "a"\nlet opt = "--recursive"\n'
+                                   'files get ${d}/${n}.txt | _.size\n'
+                                   'files get "${d}/big.bin" | _.size\n'
+                                   "files get '${d}/a.txt'\n"
+                                   'files get ${opt}x\n'
+                                   'files get $d/a.txt\n'
+                                   'files get ${len($d)}\n', as_json=False)
+        self.assertEqual(out.splitlines()[-2:], ["5", "5000"], out)
+        self.assertIn("${d}/a.txt: No such file", err)   # single quotes: as typed
+        self.assertIn("would read as an option", err)
+        self.assertIn("a value inside a word: ${name}", err)
+        self.assertIn("${N}, ${name} or ${N.field}", err)
+
+    def test_glob_now_and_the_identity(self):
+        code, out, err = self.repl(f"files list {self.d} --where 'glob(_.name, \"*.bin\")' | _.map(_.name)\n"
+                                   f"files list {self.d} --where '_.mtime > now - 3600' | len\n"
+                                   "[3, 1].map(_ => _)\n"
+                                   'bytes("1.5K")\n', as_json=True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual([json.loads(x) for x in out.splitlines()], [["big.bin"], 4, [3, 1], 1536])
+        r = self.cli("files", "list", self.d, "--where", "_.mtime > now - 3600", "--json")
+        self.assertEqual(len(json.loads(r.stdout)), 4, r.stderr)
+        r = self.cli("twig", "now > 1700000000")
+        self.assertEqual(r.stdout.strip(), "true")
+
+    def test_hints_for_a_field_written_bare(self):
+        r = self.cli("files", "list", self.d, "--where", "size > 10")
+        self.assertIn("did you mean _.size?", r.stderr)
+        code, out, err = self.repl(f"files list {self.d}\n$1.filter(size > 10)\n")
+        self.assertIn("(a field: _.size", err)
+
+
+class TestBashCompletion(ShellCase):
+    def complete(self, line):
+        out = io.StringIO()
+        names = sorted(self.store.registry.names())
+        with mock.patch("sys.stdout", out), mock.patch.object(completion, "command_names", lambda: names):
+            self.assertEqual(cli.main(["__complete", line]), 0)
+        return out.getvalue().splitlines()
+
+    def test_options_enum_values_and_ids_from_grovyd(self):
+        job = cmdclient.call("transfer.new", {"from": os.path.join(self.d, "a.txt"), "to": os.path.join(self.d, "b")})
+        self.assertIn("--on_conflict", self.complete("grovy transfer new a b --on"))
+        self.assertEqual(self.complete("grovy transfer new a b --on_conflict "), ["fail", "skip", "replace"])
+        self.assertIn(job["transfer"], self.complete("grovy transfer get "))
+        self.assertIn(job["transfer"], self.complete("grovy watch transfer get "))   # watch's command too
+        self.assertEqual(self.complete("grovy watch fi"), ["files"])
+        self.assertIn("--count", self.complete("grovy watch --c"))
+        self.assertIn("--where", self.complete("grovy files list . --"))
+        self.assertEqual(self.complete("grovy files list "), [])   # a path: bash completes file names
+        self.assertEqual(self.complete("grovy transfer get x "), [])   # no second positional
+
+
 if __name__ == "__main__":
     unittest.main()

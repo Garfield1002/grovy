@@ -1834,7 +1834,13 @@ apart while both exist.
   help. Usage lines show an enum's values as they are typed (`--on_conflict fail|skip|replace`). Wherever a domain
   type other than a path is taken, a handle given as JSON (`{"$promise": "…"}`, as `--json` and the REPL show one) is
   its id (`cmdcli.handle_id`). Output into a pipe closed early (`… | head`) ends with exit 141 (SIGPIPE's), no
-  traceback (`cli.main`).
+  traceback (`cli.main`). A read command's required `grovy:path` argument left out is `.` (`grovy files list`, as
+  `ls`; `cmdcli.parse_args`, so the REPL and `grovy watch` too). **`now`**: a twig argument (`--where`, a watch's
+  `--map`/`--filter`) that names `now` freely is sent as its core with `let now = SECONDS;` around it
+  (`cmdcli.with_now`: this machine's clock when the call is made, a number with a fraction), and `grovy twig EXPR`
+  gets it in its env unless `--env` gives one. twig has no clock (it is deterministic); `now` is the frontend's, not
+  a built-in. A watch's map keeps the `now` it was sent with: compare against a time in the value instead, or zip
+  `{"every": …}` in a `--spec`.
 * **One renderer** (`grovylib/render.py`) for `grovy NOUN VERB`, `grovy watch` and the REPL: a list of records with
   the same fields is a table (the command's `columns`, else the order a twig record literal or `pick` wrote them,
   `render.key_order`, else as they come; cut to the terminal's width only on a terminal, never in a pipe), a record
@@ -2748,7 +2754,10 @@ mean something else: a `_` inside an explicit lambda's body (`_.o.keys().map(k =
 the outer value instead of `_`"; a boundary inside the body may use its own `_`: `x => x.items.map(_.a)`), a `_` in a
 `let`'s value (`let f = _ + 1; …`), and a bare `_` where a function is expected (`xs.sort_by(_)`, `xs.all(_)`,
 `xs |> _`). A bare `_` as an applied function's argument belongs to the boundary outside (`f(_)` = `x => f(x)`).
-Every `_` in one boundary is the same argument (`_ * _` squares). `_` can't be a parameter name.
+Every `_` in one boundary is the same argument (`_ * _` squares). `_ => e` writes that function out: its
+body is a boundary of its own, so `_ => _` is the identity (where a bare `_` is refused) and `_ => _.a` is `_.a`;
+the core is the same `["fn", ["_"], e]`, which `to_text` prints back as `_ => …` wherever the placeholder form
+wouldn't read the same. `_` is no other parameter (`(_, x) =>`, `(_) =>`, inside a pattern: name it).
 
 **Core** (`["twig", 1, expr]`; the semantics are defined here). A JSON string is a **variable**; a number, bool or
 null is itself; everything else is `[head, ...]`: `["lit", json]` (string literals and constant data), `["list",
@@ -2764,7 +2773,7 @@ surrogate in a name: variable, field, record key or pattern key; values get U+FF
 one runs to `Err bad_core`. A field index may be written `1.0` (JS can't tell it from `1`); it is `1`. `to_text(core)` prints source that
 compiles back to the same core for everything the parser produces (a test round-trips every conformance case). A
 hand-written core may not have a text form that parses back identically (a `_` parameter that isn't used as the
-placeholder, a `_` function where no boundary is): it prints with a named parameter (`it`) instead, equivalent but
+placeholder in a way `_ => …` can't say either, e.g. one of several parameters): it prints with a named parameter (`it`) instead, equivalent but
 not identical; `round_trips(core)` tells, and `to_text(core, exact=True)` raises then. A field that is a string but
 not a name (`[".", e, "0"]`, `[".", e, "a b"]`) has no text form at all: it prints as `e["0"]` (an `index`, the
 same value, a different error message on a list), which `round_trips` reports. A piped `-_ |> f` prints back as a
@@ -3160,7 +3169,17 @@ records, format hints, the field order of the line's last twig); handles with th
 or `$N.result` given where a domain id is taken is its id, `cmdcli.handle_id`); every string through `tui.safe`. A
 held call prints "waiting on your phone" (the socket's `progress` lines). `help` lists the line forms; `help NOUN`,
 `help NOUN.VERB` (or `NOUN VERB`), `help twig` are `grovy help`'s; a bare noun (`files`, not a binding) shows its
-verbs. **No shell escape**: a line starting `!name` where `name` isn't a binding, keyword or built-in (`!ls`) is
+verbs. **Folder**: `cd [DIR | -]` and `pwd` (unless bound by `let`) move the REPL's own folder (`Repl.cwd`, checked to
+be a folder you can enter; the process's never changes), which every call of a line carries as its `cwd`
+(`cmdclient.CWD`, set only while a line runs) and from which relative paths are completed and confirmed; the prompt
+shows it. It is this machine's: `@pc cd` is refused (a forwarded call carries no folder). **Values inside words**:
+`${N}`, `${name}`, `${N.field}` (a name or number, then fields, up to the first `}`) inside an unquoted or
+double-quoted word are that value's text (`files get ${dir}/a.txt`); single quotes and `\$` keep it as typed; the
+word stays one word whatever spaces the value has, and a word whose first character comes from a value can't start
+with `-` (never an option). An unquoted `$x/a.txt` fails as twig, saying to use `${x}`. `now` (seconds since 1970,
+this machine's clock as the line runs) is in every line's twig unless `let` binds it, and is sent as a literal with
+a `--where` or watch map like the other REPL names. A twig error for an unbound name that is a field of a value at
+hand says `(a field: _.size, …)`. **No shell escape**: a line starting `!name` where `name` isn't a binding, keyword or built-in (`!ls`) is
 refused, saying so (`!x` is still twig's not). A line means the same in every frontend (a script, a future web REPL,
 `@pc`): an OS command would run outside the dispatcher, grants and the phone's view, on whichever machine the
 terminal happens to be, so it belongs to your own shell. A closed output (`grovy twig - | head`) ends the REPL
@@ -3242,7 +3261,12 @@ alone too when they're unambiguous, from `$STATE/completion-names.json`, written
 fresh before the refresh starts, so a burst of tabs starts one). grovy's commands complete too (`grovy session
 <TAB>`, `grovy session stop <TAB>` its sessions, `grovy call ses<TAB>`, `grovy help <TAB>`), from the names grovyd
 writes to `$STATE/hint.json` beside the hint's nouns once its plugins load (`completion.command_names`): never asked
-of the daemon, and nothing before grovyd has run once. `logs` reads `GET /api/sessions/NAME/screen?lines=N` (X-Grovy).
+of the daemon, and nothing before grovyd has run once. A command's arguments are grovyd's (`completion.
+command_candidates`, also after `grovy watch`, whose own options complete too): its `--field` options, an enum's
+values, `true`/`false`, a domain type's values (`cmdclient.complete`: transfers, HTTP servers, rules, processes,
+sessions) for the positional or option at the cursor, `--machine`'s machines; nothing for a path (bash completes
+file names). Those two asks (`command.get`, `complete`) are bounded by 0.5 s each (`DAEMON_TIMEOUT`): grovyd down,
+a tab gives what it gave before (a session command's sessions, else nothing). `logs` reads `GET /api/sessions/NAME/screen?lines=N` (X-Grovy).
 **attach** (`grovylib/terminal.py`): `POST /api/sessions/NAME/terminal` with the token, `X-Grovy: 1` and `Upgrade:
 grovy-terminal` (a browser can't send Upgrade) gets `101`, then the graft's grovyd runs `tmux attach-session -t
 =grovy-NAME` in a pseudo-terminal (TERM and size from `X-Term`/`X-Rows`/`X-Cols`) and relays it: its output as

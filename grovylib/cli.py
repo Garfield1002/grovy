@@ -596,6 +596,8 @@ def cmd_twig(a):
         kw["input"] = arg(a.input, "input")
     if a.env is not None:
         kw["env"] = arg(a.env, "env")
+    if isinstance(kw.get("env", {}), dict) and "now" not in kw.get("env", {}) and twig._free_in(code[2], "now"):
+        kw["env"] = dict(kw.get("env") or {}, now=time.time())   # the frontend's clock: twig has none
     out = twig.run(code, **kw)
     print(json.dumps(out, ensure_ascii=False))
     return 1 if isinstance(out, dict) and "$err" in out and len(out) == 1 else 0

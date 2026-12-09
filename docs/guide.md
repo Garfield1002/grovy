@@ -191,6 +191,11 @@ twig› follow $5                                     # print it (or a log as it
 twig› watch files list ~/Downloads                  # redraws when something changes; Ctrl-C to stop
 twig› @pc files list ~                              # the same on another machine
 twig› run [{cmd: "session.stop", args: {session: "t1"}}]   # run commands given as data (asks first if destructive)
+twig› cd ~/dev                                      # relative paths are from here; pwd; files list alone lists it
+twig› files list --where 'glob(_.name, "*.py") && _.size > bytes("1M")'
+twig› files list --where '_.mtime > now - 3600'     # changed in the last hour (now: seconds, this computer's clock)
+twig› files get ${dir}/notes.md                     # a value inside a word
+twig› help files.list                               # any command's arguments; help twig: the language
 ```
 
 Files can be made, renamed and removed too. Nothing is ever overwritten unless you say so (`--no-if-absent`),

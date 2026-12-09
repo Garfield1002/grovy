@@ -578,7 +578,7 @@ class _Parser:
 
     def lambda_ahead(self):
         t = self.peek()
-        if t.kind == "name" and t.value not in KEYWORDS:
+        if (t.kind == "name" and t.value not in KEYWORDS) or t.kind == "under":
             return self.at("=>", 1)
         if not self.at("("):
             return False
@@ -598,6 +598,15 @@ class _Parser:
     def lambda_(self):
         start = self.peek()
         names = []
+        if start.kind == "under":   # `_ => e`: the placeholder's function written out (`_ => _` is the identity);
+            self.next()             # its body is a boundary of its own, as `e` alone would be
+            self.expect("=>")
+            self.frames.append(["boundary", None])
+            try:
+                body = self.expr()
+            finally:
+                self.frames.pop()
+            return self.node(start, "fn", ["_"], body)
         if start.kind == "name":
             params = [self.pattern(names)]
         else:
@@ -657,7 +666,7 @@ class _Parser:
             self.next()
             return ["fields", *fields]
         if t.kind == "under":
-            self.fail("_ can't be a parameter: name it", t)
+            self.fail("_ can't be a parameter here: name it (or write `_ => …` for a one-parameter function)", t)
         self.fail("expected a name, [a, b] or {a, b}", t)
 
     def let(self):
@@ -2742,6 +2751,8 @@ class _Printer:
             params, body = e[1], e[2]
             if params == ["_"] and boundary and body != "_" and _free_in(body, "_") and not _bad_under(body):
                 return self.fmt(body)
+            if params == ["_"] and not _bad_under(body):   # `_ => …` reads back as this very function
+                return "_ => " + self.scoped(["_"], lambda: self.pr(body, 0)), 0
             if "_" in _pat_names(params):
                 taken = _all_names(body)
                 fresh = next(n for n in (f"it{i}" if i else "it" for i in range(10000))
@@ -3326,7 +3337,12 @@ def check(core, input=None, env=None, positions=None):   # noqa: A002
             if isinstance(t, tuple):
                 c.apply(t, [input], c.where(e, (1, 1) if positions is not None else None))
             elif _kinds(t) is not None:
-                c.error(c.where(e, None), f"expected a function to apply to the input, got {_label(t)}")
+                props = input.get("properties") if isinstance(input, dict) else None
+                env_props = (env or {}).get("properties") or {} if isinstance(env, dict) else {}
+                fields = [k for k in (props or {}) if _is_ident(k) and k not in env_props and _free_in(e, k)]
+                hint = (" (did you mean " + ", ".join("_." + f for f in fields[:3]) + "? the input's fields are read "
+                        "from _)") if fields else ""
+                c.error(c.where(e, None), f"expected a function to apply to the input, got {_label(t)}{hint}")
     except RecursionError:
         c.error(None, "too deeply nested to check")
     return c.errors

@@ -165,6 +165,10 @@ def parse_args(desc, words):
             f = positional.pop(0)
             args[f] = coerce(_prop(props, f), w, f, files)
         i += 1
+    if desc.get("read"):   # a read command's folder not given is where you are (`files list`, as `ls`)
+        for k in (desc.get("args") or {}).get("required") or []:
+            if k not in args and _prop(props, k).get("$ref") == "grovy:path":
+                args[k] = "."
     return args, opts
 
 
@@ -194,6 +198,25 @@ def render(desc, result, order=None):
     print("\n".join(r.lines(result, desc, order, None if _tty(sys.stdout) else 1 << 20)))
 
 
+def with_now(v):
+    """A twig argument that names `now` gets it bound (`let now = SECONDS; …`, this machine's clock as the call is
+    made): the frontend provides the time, twig has no clock. Anything else is given back as it is."""
+    from . import twig
+    import time
+    try:
+        core = v if isinstance(v, list) else twig.parse(v)[0] if isinstance(v, str) else None
+    except twig.TwigError:
+        return v   # (the command says what is wrong with it)
+    if not (isinstance(core, list) and len(core) == 3 and core[0] == "twig") or not twig._free_in(core[2], "now"):
+        return v
+    return ["twig", core[1], ["let", "now", ["lit", time.time()], core[2]]]
+
+
+def _fn_args(desc, args):
+    props = (desc.get("args") or {}).get("properties") or {}
+    return {k: with_now(v) if "fn" in _prop(props, k) else v for k, v in args.items()}
+
+
 def describe(name, machine=None):
     return call("command.get", name=name, timeout=5.0, machine=machine)
 
@@ -205,7 +228,7 @@ def run(name, words, desc=None, machine=None):
     try:
         desc = desc or describe(name, machine)
         args, opts = parse_args(desc, words)
-        res = call(name, args, timeout=opts["timeout"], machine=machine)
+        res = call(name, _fn_args(desc, args), timeout=opts["timeout"], machine=machine)
     except CommandError as e:
         return _fail(e, as_json)
     if as_json:
@@ -493,7 +516,7 @@ def cmd_watch(words):
         count = _opt(words, "count", int)
         timeout = _opt(words, "timeout", float)
         handle = _opt(words, "handle", str)
-        fn = lambda t: coerce({"fn": {}}, t, "map")   # noqa: E731
+        fn = lambda t: with_now(coerce({"fn": {}}, t, "map"))   # noqa: E731
         map_, filter_ = _opt(words, "map", fn), _opt(words, "filter", fn)
         spec = _opt(words, "spec", lambda t: json.loads(_read_at(t)[0]))
         every = _opt(words, "every", str)
@@ -519,6 +542,7 @@ def cmd_watch(words):
                                               "grovy watch --handle ID")
             name, rest, desc = got
             args, _ = parse_args(desc, rest)
+            args = _fn_args(desc, args)
             if map_ is not None:
                 desc = {"columns": None}   # the command's columns and formats are of what it returns, not the map's
             it = watch(name, args, min_interval=mi, timeout=timeout, map=map_, filter=filter_, machine=machine)

@@ -16,9 +16,11 @@ A line is one of:
     follow EXPR                              prints a stream (a handle, an id, or a record with `content`) as it grows
     copy [--on-conflict skip] SRC DST        a file or folder; pc:/path is on another machine (relayed through here:
                                              it stops with the REPL; one machine on both ends: a transfer job)
-    help, exit
-In a command's words, `$N`, `$name` and `$N.field...` are replaced by those values (text as is, anything else JSON);
-a twig argument (--where) may use them too: they are sent along as literals.
+    cd [DIR | -], pwd                        this REPL's folder: relative paths in commands are from it
+    help [NOUN[.VERB] | twig], exit
+In a command's words, `$N`, `$name` and `$N.field...` are replaced by those values (text as is, anything else JSON),
+and `${name}` / `${N.field}` inside a word or "double quotes" too (`${dir}/a.txt`); a value is never an option. A
+twig argument (--where) may use them too: they are sent along as literals, with `now` (seconds since 1970).
 `grovy twig -` reads lines from stdin (scriptable): results printed one after another (--json: one JSON line each).
 """
 import json
@@ -36,6 +38,8 @@ HISTORY = "twig_history"
 FUEL = twig.DEFAULT_FUEL
 HELP = __doc__.split("A line is one of:\n", 1)[1]
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+REF = re.compile(r"\$(?:\d+|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:\d+|[A-Za-z_][A-Za-z0-9_]*))*")
+REF_INNER = re.compile(r"(?:\d+|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:\d+|[A-Za-z_][A-Za-z0-9_]*))*")
 
 
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # all but \t and \n
@@ -139,6 +143,18 @@ def rewrite_refs(src):
     return "".join(out)
 
 
+def _field_hint(msg, values):
+    """For `unbound variable "size"` where a value at hand has a field size: say how to read it (`_.size`)."""
+    m = re.search(r'unbound variable "([A-Za-z_][A-Za-z0-9_]*)"', msg)
+    if not m:
+        return ""
+    for v in values:
+        rec = v[0] if isinstance(v, list) and v and isinstance(v[0], dict) else v
+        if isinstance(rec, dict) and m.group(1) in rec:
+            return f" (a field: _.{m.group(1)}, or x.{m.group(1)} in x => ...)"
+    return ""
+
+
 def _unrefs(msg):
     return re.sub(r"\b__(\d+)\b", r"$\1", str(msg))
 
@@ -168,6 +184,17 @@ class Repl:
         self.confirm = confirm or self._ask_tty
         self._explicit = None  # the machine a line names with @ (vs the REPL's default)
         self._order = None     # the field order the last line's twig wrote its records in (render.key_order)
+        self._cwd = None       # `cd`: this REPL's folder, sent as the caller's with every call (cmdclient.CWD);
+        self._oldcwd = None    # None until then: the process's
+
+    @property
+    def cwd(self):
+        if self._cwd is not None:
+            return self._cwd
+        try:
+            return os.getcwd()
+        except OSError:
+            return os.path.expanduser("~")
 
     # ---- output
     def say(self, text, style=None):
@@ -208,8 +235,11 @@ class Repl:
 
     # ---- values
     def env_for(self, core_):
-        """The REPL names a core uses: {name: value} for $N (as __N) and let bindings it refers to freely."""
+        """The REPL names a core uses: {name: value} for $N (as __N), let bindings it refers to freely, and `now`
+        (seconds since 1970, as this machine's clock says when the line runs: twig itself has no clock)."""
         env = {}
+        if "now" not in self.bindings and twig._free_in(core_[2], "now"):
+            env["now"] = time.time()
         for i, v in enumerate(self.results, 1):
             if twig._free_in(core_[2], f"__{i}"):
                 env[f"__{i}"] = v
@@ -254,7 +284,9 @@ class Repl:
         got = twig.run(c, **kw)
         if isinstance(got, dict) and set(got) == {"$err"}:
             code, msg = err_parts(got["$err"])
-            raise ReplError("failed", _unrefs(f"twig: {code}: {msg}"))
+            hint = _field_hint(msg, ([input_] if has_input else []) + list(kw["env"].values()) +
+                               self.results[-1:]) if code == "unbound" else ""
+            raise ReplError("failed", _unrefs(f"twig: {code}: {msg}{hint}"))
         self._order = render_mod.key_order(c)
         return got
 
@@ -305,8 +337,11 @@ class Repl:
 
     def expand(self, raw):
         """A command word as typed (quotes included): unquoted, `$...` is a REPL value (text as is, anything else
-        JSON), and so is the value of `--field=$...`; a quoted word is its text, `$` and all. An expanded value is
-        always a value, never an option: one starting with - must be given as --field=$x."""
+        JSON), and so is the value of `--field=$...`; a quoted word is its text, `$` and all, but for `${...}` inside
+        it unquoted or in double quotes (interpolate). An expanded value is always a value, never an option: one
+        starting with - must be given as --field=$x."""
+        if "${" in raw:
+            return self.interpolate(raw)
         quoted = any(c in raw for c in "'\"\\")
         try:
             word = shlex.split(raw)[0] if quoted else raw
@@ -319,13 +354,17 @@ class Repl:
             return k + "=" + self._text(self._value(v))
         if not word.startswith("$") or word == "$":
             return word
-        v = self._text(self._value(word))
+        try:
+            v = self._text(self._value(word))
+        except ReplError as e:
+            if REF.fullmatch(word) or e.code == "not_found":
+                raise
+            raise ReplError(e.code, f"{e.message} (a value inside a word: ${{name}}, e.g. ${{dir}}/a.txt)")
         if v.startswith("-"):
             raise ReplError("invalid", f"{word} is {v[:40]!r}, which would read as an option: give it as --FIELD={word}")
         return v
 
-    @staticmethod
-    def _resolved(desc, args, machine):
+    def _resolved(self, desc, args, machine):
         """The arguments as you confirm them: on this machine, a path argument as the daemon will resolve it
         (canonical; an entry's folder canonical, its last part kept), so `..` or a link shows what it names."""
         if machine is not None:
@@ -338,12 +377,56 @@ class Repl:
             if isinstance(v, str) and ref in ("grovy:path", "grovy:entry"):
                 try:
                     if ref == "grovy:entry":
-                        out[k] = corecmds.canonical_entry(v, os.getcwd(), k)
+                        out[k] = corecmds.canonical_entry(v, self.cwd, k)
                     else:
-                        out[k] = os.path.realpath(os.path.join(os.getcwd(), os.path.expanduser(v)))
+                        out[k] = os.path.realpath(os.path.join(self.cwd, os.path.expanduser(v)))
                 except Exception:   # (refused there too: the daemon says why)
                     pass
         return out
+
+    def interpolate(self, raw):
+        """A word with `${N}`, `${name}`, `${N.field}` (up to the first }) replaced by those values' text, unquoted
+        or inside "double quotes" ('single quotes' keep it as typed; \\$ too). Quotes and backslashes are read as
+        the shell reads them; the result is one word, whatever spaces a value has, and never an option: a word whose
+        first character comes from a value can't start with -."""
+        out, q, i, n, lead = [], None, 0, len(raw), None
+        while i < n:
+            c = raw[i]
+            if q == "'":
+                if c == "'":
+                    q = None
+                else:
+                    out.append(c)
+                i += 1
+            elif c == "\\" and i + 1 < n:
+                if q == '"' and raw[i + 1] not in '"\\$':
+                    out.append(c)
+                out.append(raw[i + 1])
+                i += 2
+            elif q is None and c in "'\"":
+                q, i = c, i + 1
+            elif q == '"' and c == '"':
+                q, i = None, i + 1
+            elif c == "$" and raw[i + 1:i + 2] == "{":
+                j = raw.find("}", i + 2)
+                inner = raw[i + 2:j].strip() if j > 0 else ""
+                if j < 0 or not REF_INNER.fullmatch(inner):
+                    raise ReplError("invalid", f"{raw[i:j + 1 if j > 0 else n]}: ${{N}}, ${{name}} or ${{N.field}}")
+                v = self._text(self._value("$" + inner))
+                if lead is None and not "".join(out):
+                    lead = v
+                out.append(v)
+                i = j + 1
+            else:
+                out.append(c)
+                i += 1
+        if q:
+            raise ReplError("invalid", f"can't read {raw!r}: no closing quotation")
+        word = "".join(out)
+        if lead is not None and word.startswith("-"):
+            raise ReplError("invalid", f"{raw} is {word[:40]!r}, which would read as an option: give it as "
+                                       f"--FIELD={raw}")
+        return word
 
     @staticmethod
     def _text(v):
@@ -438,6 +521,9 @@ class Repl:
         text = text.strip()
         if not text or text.startswith("#") or text.startswith("//"):
             return True
+        was = cmdclient.CWD
+        if self._cwd is not None:
+            cmdclient.CWD = self._cwd
         try:
             return self._line(text)
         except ReplError as e:
@@ -452,6 +538,8 @@ class Repl:
             raise   # the output was closed (`grovy twig - | head`): nothing more can be said
         except Exception as e:   # a bug here never ends the shell
             self.error("failed", f"internal error: {type(e).__name__}: {e}")
+        finally:
+            cmdclient.CWD = was
         return True
 
     def _line(self, text):
@@ -468,6 +556,11 @@ class Repl:
             return False
         if word == "help":
             return self.help(rest, machine)
+        if word == "cd" and "cd" not in self.bindings:
+            return self.cd(rest)
+        if word == "pwd" and not rest and "pwd" not in self.bindings:
+            self.say(self.cwd)
+            return True
         if text.startswith("!") and self._shell_escape(text):
             raise ReplError("invalid", "there is no shell escape here: a line runs grovy's commands (as "
                                        f"{self.who()}, under its grants) or twig, where ! is `not`. Run "
@@ -498,6 +591,34 @@ class Repl:
         value, desc = self.value_of(text, machine)
         self.results.append(value)
         self.show(value, desc, order=self._order)
+        return True
+
+    def cd(self, rest):
+        """`cd [DIR | -]`: this REPL's folder (no DIR: your home; -: the one before). Relative paths in commands are
+        from it. This machine's: a command for another machine carries no folder (give its paths whole)."""
+        if self._explicit is not None:
+            raise ReplError("invalid", "cd is this machine's folder: a call to another machine carries none (give "
+                                       "its paths whole, or ~/...)")
+        try:
+            words = [self.expand(w) for w in shell_words(rest)]
+        except ValueError as e:
+            raise ReplError("invalid", f"can't read the line: {e}")
+        if len(words) > 1:
+            raise ReplError("invalid", "cd [DIR | -]: one folder")
+        if words and words[0] == "-":
+            if self._oldcwd is None:
+                raise ReplError("invalid", "cd -: no folder before this one")
+            target = self._oldcwd
+        else:
+            target = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(words[0] if words else "~")))
+        if not os.path.isdir(target):
+            raise ReplError("not_found" if not os.path.exists(target) else "invalid",
+                            f"{tui.safe(target)}: {'no such folder' if not os.path.exists(target) else 'not a folder'}")
+        if not os.access(target, os.X_OK):
+            raise ReplError("denied", f"{tui.safe(target)}: you can't enter it")
+        self._oldcwd, self._cwd = self.cwd, target
+        if words and words[0] == "-":
+            self.say(self.cwd)
         return True
 
     def help(self, rest, machine):
@@ -745,6 +866,9 @@ def _completer(repl):
 
     def candidates(buf, text):
         machine = repl.machine
+        if re.fullmatch(r"@[A-Za-z0-9_.-]*", buf):   # @pc: another machine (grovy peer ls)
+            from . import completion
+            return ["@" + m for m in sorted(completion.machines()) if ("@" + m).startswith(buf)]
         m = re.match(r"@([A-Za-z0-9_.-]+)\s+", buf)
         if m:
             machine, buf = m.group(1), buf[m.end():]
@@ -796,7 +920,7 @@ def _completer(repl):
         sch = props.get(field) if field else None
         ref = sch.get("$ref") if isinstance(sch, dict) else None
         if ref in ("grovy:path", "grovy:entry") and machine is None:   # your own files, as your shell would complete them
-            return _paths(text)
+            return _paths(text, repl.cwd)
         if ref:
             return [c for c in cmdclient.complete(ref, text, machine=machine) if isinstance(c, str)]
         if isinstance(sch, dict) and isinstance(sch.get("enum"), list):
@@ -874,12 +998,15 @@ def completions(candidates, buf, begidx):
     return out
 
 
-def _paths(text):
+def _paths(text, cwd=None):
+    """Names that complete `text` as a path (relative ones from `cwd`, the REPL's folder), as they would be typed."""
     import glob
     base = os.path.expanduser(text) if text.startswith("~") else text
+    root = "" if os.path.isabs(base) or cwd is None else os.path.join(cwd, "")
     out = []
-    for p in sorted(glob.glob(glob.escape(base) + "*"))[:200]:
-        shown = text + p[len(base):] if text.startswith("~") else p
+    for p in sorted(glob.glob(glob.escape(root + base) + "*"))[:200]:
+        rel = p[len(root):]
+        shown = text + rel[len(base):] if text.startswith("~") else rel
         out.append(shown + ("/" if os.path.isdir(p) else ""))
     return out
 
@@ -906,7 +1033,8 @@ def interactive(machine=None, as_json=False):
     try:
         while True:
             try:
-                text = input(f"twig@{machine}› " if machine else "twig› ")
+                where = tui.short(repl.cwd)
+                text = input(f"twig@{machine} {where}› " if machine else f"twig {where}› ")
             except EOFError:
                 print(file=repl.out)
                 break
