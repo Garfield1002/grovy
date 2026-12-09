@@ -233,7 +233,9 @@ def route(store, name, args, machine=None):
     p = ps.get(m) if ps else None
     if p is None:
         raise CmdError("not_found", f"no machine named {m!r} (see `grovy peer ls`)")
-    return p, new, resources or [("grovy:machine", m)], used
+    if ("grovy:machine", m) not in resources:   # always: a rule on the machine (`files.*(pc)`) binds a call routed
+        resources.append(("grovy:machine", m))  # there by a handle or with --machine as well as one naming pc:x
+    return p, new, resources, used
 
 
 def forwarded(caller):

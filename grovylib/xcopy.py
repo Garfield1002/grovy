@@ -26,7 +26,8 @@ from . import cmdclient
 from .cmdclient import CommandError
 
 PLACE = re.compile(r"([a-z0-9][a-z0-9_-]{0,15}):(?=[/~])(.*)\Z", re.S)   # pc:/path or pc:~/path (peers.PEER_RE)
-CHUNK = 1 << 20          # bytes read and sent at a time (stream.get's own maximum)
+CHUNK = 1 << 20          # bytes read at a time (stream.get's own maximum)
+SEND = 128 << 10         # bytes sent at a time: a forwarded call's body is at most 256 KB (grovyd.MAX_BODY), base64
 TTL = 3600               # seconds the streams it makes last if it dies before removing them
 NEW_TIMEOUT = 40.0       # seconds files.new may take there (a plugin command has 30 s)
 SHOWN = 100              # failures and conflicts listed in a report (the counts are whole)
@@ -114,8 +115,8 @@ class Copy:
             it.close()
         if self.report.get("state") != "done":
             err = self.report.get("error") or {}
-            raise CommandError(err.get("code") or "failed", err.get("message") or f"the transfer {self.report.get('state')}",
-                               self.report)
+            code = "conflict" if self.mode == "fail" and self.report.get("conflicted") else err.get("code") or "failed"
+            raise CommandError(code, err.get("message") or f"the transfer {self.report.get('state')}", self.report)
         return self.report
 
     def listing(self, machine, folder):
@@ -268,10 +269,12 @@ class Copy:
             while not out:   # files.new answering early (a conflict) stops the reading
                 got = _call("stream.get", {"stream": s["stream"]["$stream"], "from": sent, "max": CHUNK}, self.sm)
                 data = base64.b64decode(got["data"])
-                if data:
-                    _call("stream.send", {"writer": w["writer"], "at": sent, "data": got["data"]}, self.dm)
-                    sent += len(data)
-                    self.report["bytes"] += len(data)
+                for i in range(0, len(data), SEND):
+                    part = data[i:i + SEND]
+                    _call("stream.send", {"writer": w["writer"], "at": sent,
+                                          "data": base64.b64encode(part).decode()}, self.dm)
+                    sent += len(part)
+                    self.report["bytes"] += len(part)
                     self.progress()
                 if got.get("state") == "failed":
                     err = got.get("error") if isinstance(got.get("error"), dict) else {}
