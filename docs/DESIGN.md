@@ -2186,6 +2186,60 @@ names a machine. A rule or derived watch over a remote watch holds a connection 
 The extensions (git, github, doc, overleaf, worktrees) still use their routes for another machine's sessions. A peer
 can't call the hub (one-way link; later, with delegation).
 
+### Machines (`machine.*`)
+
+`grovylib/machinecmds.py` (commands, sampler) and `grovylib/hostinfo.py` (the only host-specific code). Both commands
+are read-only, `caller_independent`, declare their `returns` schema, and are allowed by the default grants (deny them
+in grants.json like any command: `machine.*`). Another machine's: `machine` beside the arguments (`--machine pc`),
+forwarded like any command; neither takes a `machine` argument.
+
+* **`machine.list`** → `[{name, here, state, last_seen, error, version}]`: this machine first (`here: true`, `state:
+  "online"`, `last_seen: null`, `name` its short host name, as it names itself to peers), then each peer in
+  peers.json with what the hub's link to it says (`Peer.status`): `connecting` (no fresh list yet), `online`, `stale`
+  (its stream is up but its lists fail), `offline` (with `error`, why). `last_seen` (when it last answered, seconds,
+  rounded down to the minute so a watch isn't told of every ping) is null for a peer never seen. `version` is
+  Known&lt;string&gt;: this machine's (its newest git tag) or unknown; a peer's is always unknown here (the hub doesn't
+  ask; `machine.get --machine pc` says it). A graft doesn't list its trunk: the link is one way, so a graft can't tell
+  whether its trunk answers. Recomputed when a peer's state changes (that publishes "anything changed").
+* **`machine.get`** → `{name, version, cores, cpu, load, memory: {total, available}, disks: [{mount, total, free}],
+  uptime}`. Every measured field is **Known**: the value, or `{"$unknown": {"reason"}}` when this system can't tell
+  (twig's `??`, `?.`, `match`, `is unknown` take it). Meaning, independent of the OS: `cpu` the whole percent of all
+  cores' time spent busy (not idle, not waiting on I/O) since the previous measurement (at least ¼ s, at most 10 s
+  back: a call with no recent measurement takes two, ¼ s apart); `load` the 1, 5 and 15 minute run-queue averages;
+  `memory` bytes in all and bytes a new program could still get without swapping; `disks` one entry per local
+  filesystem (on a block device or ZFS; once per device, at its shortest mount point; not tmpfs, proc, overlay,
+  read-only images such as snaps, nor network filesystems, whose free space can hang): `total` bytes and `free` bytes
+  an ordinary user can still write, each Known (a mount whose size can't be read); `uptime` whole seconds since the
+  machine started. On Linux they come from `/proc` and `statvfs`; without `/proc` (macOS) `cpu`, `memory`, `disks`
+  and `uptime` are unknown and `load` and `cores` still known (portable calls). A port adds a branch in
+  `hostinfo.read()` only.
+* **Steps, not every flicker.** Each value is given with a dead band: it moves only when the measurement is at least
+  its step from the value last given, and is then rounded down (bytes to whole MiB, load to 0.1, cpu to a whole
+  percent): `STEP` cpu 5 points, load 0.1, memory 64 MiB, disks 256 MiB. So two reads (and a watch) see the same
+  value while nothing moved by a step; a value is never more than one step from the measurement. `uptime` is
+  `volatile` (not a change for a watch or a rule's fingerprint). The dead band's centre is one per daemon, shared by
+  every caller.
+* **Sampler.** One `Machine` per Store (`machinecmds.machine_of`). A call reuses a measurement younger than `FRESH`
+  (1 s) and starts the sampler thread, which measures every `SAMPLE_EVERY` (2 s) while a derived watch someone
+  follows depends on the key `machine` (`Objects.watched`, a new accessor over `by_dep`), invalidates `machine` only
+  when a value moved, and exits `IDLE_STOP` (10 s) after the last such watch went: with nothing watching, nothing is
+  measured. On a peer the same happens on the peer: a hub's watch there is a derived watch on the peer.
+* **Across machines.** `machine.get --machine pc` is pc's numbers (forwarded, `peer:HUB/...` gets the peer's session
+  defaults: allowed); a peer that doesn't answer is `unavailable` (nothing ran), which a watch or rule over it gets as
+  an Err value (its map can `match … err(e) =>`, or `??` a default). A rule on the hub can follow
+  `{"cmd": "machine.get", "machine": "pc", "map": …}` like any watch spec: see the guide's low-disk example and
+  `tests/test_machine.py` (`TestMachinePeers`).
+* **`notification.new {text, kind: done|error}`** (core, on the `notification` noun) is how a rule (or a script, or a
+  session) tells you something: `Store._notify` like grovy's own (the phone, push, the notifier,
+  `notification.list`). A session's is filed under its name; anyone else's but yours is prefixed with who sent it
+  (`a program on this computer: …`, `rule R (made by …): …`), never passed off as grovy's; `input` ("needs you") is
+  grovy's alone. At most `NOTE_RATE` (10 a minute) per caller other than you (a rule counts as its creator), then
+  `unavailable`. The notifier's own per-session gap still applies.
+
+**Limitations.** A value that sits on a step's edge can still flip once per real move of a step. The CPU share's
+window varies (¼ to 10 s for a call; 2 s under a watch). Disks are local only (no NFS/SMB/sshfs); a container's overlay
+root isn't a disk here. A peer's version needs a call to it. No per-process numbers (that's `taskmgr`, later).
+
 ### Objects: watches, streams, promises (phase 3)
 
 **Objects and grants together.** A watch never asks: a grant saying `ask` for its read command refuses the watch at
@@ -2525,7 +2579,8 @@ at once; a writer thread appends it to the file (no file I/O under
 `Store.lock`, where `_notify` is often called); grovyd flushes it when it stops. `notification.list {from?, max?}` → `{records, next, earliest}` (without `from`: the latest);
 reading before `earliest` is `gone` with `data.earliest`. A watch on it says "more came" (key `notification`).
 Another session's records come without their `text` (`limited: true`), as `session.get` limits; you and rules you
-made see all. The push plugin keeps its own path (`plugins.emit("notify")`) for now.
+made see all. The push plugin keeps its own path (`plugins.emit("notify")`) for now. `notification.new` adds one of
+your own (a rule's action): see "Machines".
 
 **Rules** (`grovylib/rules.py`, `Store.rules`, started by grovyd after the first reconcile). `rule.new {watch: SPEC
 | stream: "notification", fn, name?, rate?, from_start?}`: `fn` is checked with the env `{now, rule}` and, for a
