@@ -18,7 +18,7 @@ are never read or written for anyone but the user (the dispatcher refuses the pa
 walk, by device and inode, is a failed entry). Only
 the transfer's owner (its caller's stable principal) and you see it or act on it; for anyone else it doesn't exist.
 
-How a file is copied: into a temporary name beside its destination (`.NAME.grovy-ID.part`), its mode and mtime set,
+How a file is copied: into a temporary name beside its destination (`.NAME~N.grovy-ID.part`), its mode and mtime set,
 fsynced, then placed: renamed over (replace) or hard-linked into place only if nothing is there (fail, skip: never
 clobbering what appeared meanwhile), and its folder fsynced before the file counts as done. Small files go in
 batches (BATCH_FILES, BATCH_BYTES, BATCH_AGE): written to their temporary names, then fsynced together (SYNC_THREADS
@@ -628,6 +628,7 @@ def setup(grovy):
     JOB = {"$ref": "transfer:job"}
 
     grovy.type("job", {"type": "string", "maxLength": 32}, resolve=jobs.resolve, complete=jobs.complete,
+               listed_by="list",
                doc="a transfer's id (transfer list)")
 
     @grovy.define("new", args={

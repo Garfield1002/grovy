@@ -212,13 +212,15 @@ class Api:
         self._register("define", add)
         return fn
 
-    def type(self, name, schema=None, resolve=None, complete=None, doc="", in_session=False):
+    def type(self, name, schema=None, resolve=None, complete=None, doc="", in_session=False, listed_by=None):
         """grovy.type("pr", schema={...}, resolve=fn, complete=fn, doc=...): a domain type PLUGIN:NAME, for arguments
         written {"$ref": "github:pr"}. resolve(value, call) returns the canonical value or raises grovy.Error
         (not_found for one that doesn't exist); grants name the resource by that value. complete(prefix, call) lists
         candidates for pickers and tab completion. Both run like a command's function (a thread, the deadline).
         in_session=True: canonical values are SESSION/...; a call naming one names that grovy:session too, so grants
-        on the session, a command's other_session ask and an ask's consent see it. Only inside setup()."""
+        on the session, a command's other_session ask and an ask's consent see it. listed_by: the command of yours
+        that lists these ("process.list"): a caller other than the user gets candidates only where its grants allow
+        that command (else none: completion lists names). Only inside setup()."""
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
             raise ValueError("grovy.type: a name such as 'pr' (lowercase)")
         full = f"{self.name}:{name}"
@@ -239,6 +241,8 @@ class Api:
                      owner=f"plugin:{plugin}")
             if in_session:
                 reg.types[full].also = _session_of
+            if listed_by:
+                reg.types[full].listed_by = f"{plugin}.{listed_by}"
         self._register("type", add)
         return full
 

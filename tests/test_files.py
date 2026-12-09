@@ -143,8 +143,28 @@ class TestOddNames(FilesCase):
         found = self.call("files.find", {"path": self.d})
         json.dumps(found, ensure_ascii=False).encode()
         self.assertIn(self.d + "/d\\xfe/in", [e["path"] for e in found["items"]])
-        page = self.call("files.find", {"path": self.d, "limit": 1, "after": self.d + "/d\\xfe"})["items"]
+        cur = "b64:" + base64.b64encode(os.path.join(os.fsencode(self.d), b"d\xfe")).decode()
+        page = self.call("files.find", {"path": self.d, "limit": 1, "after": cur})["items"]
         self.assertEqual(page[0]["path"], self.d + "/d\\xfe/in")   # (a cursor through such a folder)
+
+    def test_paging_ends_when_a_name_shows_like_another(self):
+        """Review: `q\\xff` (a byte) and the literal name `q\\\\xff` show the same: the cursor (the shown path)
+        named the wrong one and files.find paged forever. The cursor is the real path now (its bytes in base64
+        when it isn't UTF-8), entries in the order of their bytes."""
+        d = os.fsencode(self.d)
+        open(os.path.join(d, b"q\xff"), "w").close()
+        open(os.path.join(d, b"q\\xff"), "w").close()
+        whole = [e["path"] for e in self.call("files.find", {"path": self.d})["items"]]
+        got, after = [], None
+        for _ in range(len(whole) + 2):
+            page = self.call("files.find", {"path": self.d, "limit": 1, **({"after": after} if after else {})})
+            got += [e["path"] for e in page["items"]]
+            after = page["next"]
+            if after is None:
+                break
+        self.assertIsNone(after)
+        self.assertEqual(got, whole)
+        self.assertEqual(sum(1 for x in got if x.endswith("/q\\xff")), 2)   # both, each once
 
 
 class TestFind(FilesCase):
@@ -226,6 +246,39 @@ class TestFind(FilesCase):
         got = self.call("files.find", {"path": top, "max_depth": 2}, L)
         self.assertFalse([e for e in got["items"] if e["path"].startswith(own + "/")])
         self.assertTrue(any(x["path"] == own for x in got["skipped"]), got["skipped"])
+
+    def test_a_page_costs_what_it_reaches_not_the_whole_folder(self):
+        """Review: each page lstat'ed, authorized (with a rule inside) and filtered every entry of the folder it
+        resumed in: a 100k-entry folder with one deny took 21.8 s for 10 entries, and --where ran out of fuel. Now
+        only the entries a page reaches are looked at, each counted against the scan budget."""
+        big = os.path.join(self.d, "big")
+        os.mkdir(big)
+        for i in range(3000):
+            os.close(os.open(os.path.join(big, f"f{i:05d}"), os.O_CREAT | os.O_WRONLY))
+        write_grants({"deny": [f"files.find({big}/f02999)"]})
+        from grovylib import fns
+        decided, judged = [0], [0]
+        real_decide, real_apply = self.store.registry.decide, fns.apply_list
+
+        def decide(*a, **k):
+            decided[0] += 1
+            return real_decide(*a, **k)
+
+        def apply_list(items, *a, **k):
+            judged[0] += len(items)
+            return real_apply(items, *a, **k)
+        with mock.patch.object(self.store.registry, "decide", decide), mock.patch.object(fns, "apply_list", apply_list):
+            got = self.call("files.find", {"path": big, "limit": 10, "where": "_.size >= 0"})
+            self.assertEqual(len(got["items"]), 10)
+            decided[0] = judged[0] = 0
+            got = self.call("files.find", {"path": big, "limit": 10, "where": "_.size >= 0", "after": got["next"]})
+        self.assertEqual(got["items"][0]["name"], "f00010")
+        self.assertLess(decided[0], 100)   # (at most FIND_AHEAD past what it reaches)
+        self.assertLess(judged[0], 100)
+        with mock.patch.object(self.mod, "FIND_SCAN", 100):   # a where nothing passes: pages end on the budget
+            got = self.call("files.find", {"path": big, "where": "_.size > 0"})
+        self.assertEqual(got["items"], [])
+        self.assertRegex(got["next"], "/big/f000[0-9][0-9]$")   # (a grants decision costs FIND_ASK lstats)
 
     def test_files_list_pages_by_name(self):
         names = [e["name"] for e in self.call("files.list", {"path": self.d})]

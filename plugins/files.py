@@ -857,6 +857,8 @@ def remove(grovy, call):
 FIND_LIMIT = 1000        # entries a page holds by default (at most ENTRIES_MAX)
 FIND_SCAN = 200000       # entries one call looks at, at most (a narrow `where` over a huge tree): then it pages
 FIND_SLACK = 5.0         # seconds before the call's deadline at which a page ends, whatever it holds
+FIND_ASK = 10            # what one grants decision costs against FIND_SCAN (about ten lstats' time)
+FIND_AHEAD = 64          # entries of a folder read (lstat, grants, where in one twig call) together, as they are reached
 
 
 class _Only:
@@ -867,16 +869,38 @@ class _Only:
 
 
 class _Frame:
-    __slots__ = ("fd", "path", "shown", "entries", "idx", "checked", "depth", "id", "name", "keep")
+    __slots__ = ("fd", "path", "names", "idx", "checked", "depth", "id", "name", "resume", "ahead")
 
-    def __init__(self, fd, path, entries, checked, depth, ident, name):
-        self.fd, self.path, self.shown, self.entries, self.keep = fd, path, shown(path), entries, None
-        self.idx, self.checked, self.depth, self.id, self.name = 0, checked, depth, ident, name
+    def __init__(self, fd, path, names, checked, depth, ident, name):
+        self.fd, self.path, self.names, self.idx, self.ahead = fd, path, names, 0, {}
+        self.checked, self.depth, self.id, self.name = checked, depth, ident, name
+        self.resume = None   # (index, the cursor's components left below that entry): where the page before stopped
+
+
+def cursor_of(path):
+    """A path as `next`: itself when it is UTF-8 text, else "b64:" and its bytes in base64 (a path is absolute, so
+    the two never meet): never the escaped form, which another file can have as its real name."""
+    import base64
+    return path if not _odd(path) else "b64:" + base64.b64encode(os.fsencode(path)).decode()
+
+
+def path_of_cursor(text):
+    import base64
+    import binascii
+    if text.startswith("b64:"):
+        try:
+            return os.fsdecode(base64.b64decode(text[4:], validate=True))
+        except (binascii.Error, ValueError):
+            return None
+    return text
 
 
 class Find:
-    """One files.find call: a depth-first walk in name order (each folder's entries sorted by name, a folder's own
-    entries right after it), from descriptors (no link followed), never into another file system."""
+    """One files.find call: a depth-first walk, each folder's entries in the order of their names' bytes (a
+    folder's own entries right after it), from descriptors (no link followed), never into another file system.
+    Each page reads the names of the folders on the way down to where the page before stopped (cheap: no lstat),
+    and lstats, authorizes and filters only the entries it reaches, each counted against FIND_SCAN and the
+    deadline: a page's cost is bounded whatever a folder holds."""
 
     def __init__(self, grovy, call):
         a = call.args
@@ -890,13 +914,15 @@ class Find:
         self.own = set() if self.user else set(grovy.own_folders())
         self.end = call.deadline - FIND_SLACK
         self.stack = []
+        self.seen = 0
         after = a.get("after")
         self.cursor = None
         if after is not None:
-            top = shown(self.root).rstrip("/") + "/"
-            if not after.startswith(top) or after == top:
+            raw = path_of_cursor(after)
+            top = self.root.rstrip("/") + "/"
+            if raw is None or not raw.startswith(top) or raw == top:
                 raise grovy.Error("invalid", f"after: a path under {shown(self.root)} (the `next` of the page before)")
-            self.cursor = after[len(top):].split("/")
+            self.cursor = raw[len(top):].split("/")
 
     def skip(self, path, why):
         if len(self.skipped) < REPORT_MAX:
@@ -908,38 +934,15 @@ class Find:
         """(decision, why) of the grants for the caller running files.find on `path`."""
         if self.user:
             return "allow", ""
+        self.seen += FIND_ASK
         return self.grovy.authorize(self.call, [(ref, path)])
 
-    def read(self, fd, path, checked):
-        """The entries of open folder fd (canonical `path`), sorted by name: [(shown name, raw name, stat, target,
-        wanted)]; wanted: what where and the grants let through (None: not shown, for a reason given)."""
-        out = []
+    @staticmethod
+    def names(fd):
+        """The names in open folder fd, in the order of their bytes (each a distinct key: no ties)."""
         with os.scandir(fd) as it:
-            names = [e.name for e in it]
-        for n in names:
-            try:
-                st = os.stat(n, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            except OSError as e:
-                self.skip(os.path.join(path, n), e.strerror or str(e))
-                continue
-            target = None
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    target = os.readlink(n, dir_fd=fd)
-                except OSError:
-                    target = None
-            out.append([shown(n), n, st, target, True])
-        out.sort(key=lambda x: x[0])
-        if checked:   # a folder the grants say something about below: each entry asked on its own
-            for x in out:
-                p = os.path.join(path, x[1])
-                d, why = self.allowed("grovy:path", p)
-                if d != "allow":
-                    x[4] = None
-                    self.skip(p, f"the grants {'ask about' if d == 'ask' else 'refuse'} it ({why})"
-                                 + (": list it on its own (files list), where you can be asked" if d == "ask" else ""))
+            out = [e.name for e in it]
+        out.sort(key=os.fsencode)
         return out
 
     def open(self, parent, name, path, st, checked, depth):
@@ -953,12 +956,12 @@ class Find:
             ft = os.fstat(fd)
             if (ft.st_dev, ft.st_ino) != (st.st_dev, st.st_ino):
                 raise OSError(0, "changed while being read")
-            entries = self.read(fd, path, checked)
+            names = self.names(fd)
         except OSError as e:
             os.close(fd)
             self.skip(path, e.strerror or str(e))
             return None
-        return _Frame(fd, path, entries, checked, depth, (st.st_dev, st.st_ino), name)
+        return _Frame(fd, path, names, checked, depth, (st.st_dev, st.st_ino), name)
 
     def reopen(self, i):
         """Frame i's descriptor, opened again from the nearest open ancestor without following a link, and checked
@@ -1002,8 +1005,8 @@ class Find:
             mounts = _mounts_below(root)
             self.mounts = set(mounts or ()) - {root}
             d, _ = self.allowed("grovy:tree", root)
-            entries = self.read(fd, root, d != "allow")
-            self.stack = [_Frame(fd, root, entries, d != "allow", 1, (rst.st_dev, rst.st_ino), None)]
+            names = self.names(fd)
+            self.stack = [_Frame(fd, root, names, d != "allow", 1, (rst.st_dev, rst.st_ino), None)]
             fd = None   # (the frame's now)
             self.seek(self.stack[0], self.cursor)
             return self.walk()
@@ -1017,78 +1020,131 @@ class Find:
                     os.close(f.fd)
             self.stack = []
 
-    def seek(self, frame, cursor):
+    @staticmethod
+    def seek(frame, cursor):
         """Resume after `cursor` (the components left of the `after` path, below this frame): skip what is before
         it here, and mark the entry it names (shown already: only its own entries are still to come)."""
         if not cursor:
             return
         import bisect
-        names = [x[0] for x in frame.entries]
-        i = bisect.bisect_left(names, cursor[0])
+        keys = [os.fsencode(n) for n in frame.names]
+        c = os.fsencode(cursor[0])
+        i = bisect.bisect_left(keys, c)
         frame.idx = i
-        if i < len(names) and names[i] == cursor[0]:
-            frame.entries[i] = list(frame.entries[i]) + [cursor[1:]]   # (a 6th item: resume inside it)
+        if i < len(keys) and keys[i] == c:
+            frame.resume = (i, cursor[1:])
+
+    def spent(self):
+        return self.seen >= FIND_SCAN or time.monotonic() > self.end
 
     def walk(self):
-        last, seen = None, 0
+        last, moved = None, False
         while self.stack:
             f = self.stack[-1]
-            if f.idx >= len(f.entries):
+            if f.idx >= len(f.names):
                 if f.fd is not None:
                     os.close(f.fd)
                     f.fd = None
                 self.stack.pop()
                 continue
-            if seen and (seen >= FIND_SCAN or time.monotonic() > self.end):
+            if moved and self.spent():   # (never before one new entry: every page moves on)
                 return self.page(last)
-            x = f.entries[f.idx]
+            i = f.idx
+            name = f.names[i]
             f.idx += 1
-            sname, raw, st, target, wanted = x[:5]
-            resume = x[5] if len(x) > 5 else None
+            resume = f.resume[1] if f.resume is not None and f.resume[0] == i else None
             if resume is None:   # (going back down to where the page before stopped costs no budget: it must end)
-                seen += 1
-            p = os.path.join(f.path, raw)
-            last = f.shown.rstrip("/") + "/" + sname
-            if wanted is None:
+                self.seen += 1
+                moved = True
+            p = os.path.join(f.path, name)
+            last = p
+            fd = f.fd if f.fd is not None else self.reopen(len(self.stack) - 1)
+            if resume is not None:   # (on the page before: only the way back down to where it stopped)
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if f.checked and self.allowed("grovy:path", p)[0] != "allow":
+                    continue
+                self.descend(f, fd, name, st, p, resume)
                 continue
-            if resume is None and self.wanted(f, f.idx - 1):   # (a resumed entry was on the page before)
-                self.items.append(entry(p, st, target))
+            if i not in f.ahead:
+                self.read_ahead(f, fd, i)
+            st, e, keep = f.ahead.pop(i)
+            if st is None:
+                continue
+            if keep:
+                self.items.append(e)
                 if len(self.items) >= self.limit:
                     return self.page(last)   # (its own entries, if a folder: on the next page)
-            self.descend(f, x, p, resume)
+            self.descend(f, fd, name, st, p, None)
         return self.page(None)
 
-    def wanted(self, f, i):
-        """Whether `where` keeps entry i of frame f: one where per folder, on the caller's budget."""
-        if self.where is None:
-            return True
-        if f.keep is None:
-            es = {j: entry(os.path.join(f.path, y[1]), y[2], y[3]) for j, y in enumerate(f.entries) if y[4] is not None}
-            kept = {id(z) for z in self.grovy.where(_Only(self.call, where=self.where), list(es.values()),
+    def read_ahead(self, f, fd, i):
+        """Entries i.. of frame f, up to FIND_AHEAD (never the resumed one): each lstat'ed, asked of the grants in a
+        folder that holds a rule (refused: left out, and said), and the rest given to `where` in one twig call, on
+        the caller's budget. f.ahead[j] = (stat or None, entry, kept)."""
+        todo = []
+        for j in range(i, min(len(f.names), i + FIND_AHEAD)):
+            if f.resume is not None and f.resume[0] == j:
+                break
+            name = f.names[j]
+            p = os.path.join(f.path, name)
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                f.ahead[j] = (None, None, False)
+                continue
+            except OSError as e:
+                self.skip(p, e.strerror or str(e))
+                f.ahead[j] = (None, None, False)
+                continue
+            if f.checked:   # a folder the grants say something about below: each entry asked on its own
+                d, why = self.allowed("grovy:path", p)
+                if d != "allow":
+                    self.skip(p, f"the grants {'ask about' if d == 'ask' else 'refuse'} it ({why})"
+                                 + (": list it on its own (files list), where you can be asked" if d == "ask" else ""))
+                    f.ahead[j] = (None, None, False)
+                    continue
+            target = None
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.readlink(name, dir_fd=fd)
+                except OSError:
+                    target = None
+            e = entry(p, st, target)
+            f.ahead[j] = (st, e, True)
+            todo.append((j, e))
+        if self.where is not None and todo:
+            kept = {id(z) for z in self.grovy.where(_Only(self.call, where=self.where), [e for _, e in todo],
                                                     label=lambda z: z["path"])}
-            f.keep = {j for j, z in es.items() if id(z) in kept}
-        return i in f.keep
+            for j, e in todo:
+                if id(e) not in kept:
+                    f.ahead[j] = (f.ahead[j][0], e, False)
+        if i not in f.ahead:
+            f.ahead[i] = (None, None, False)
 
-    def descend(self, f, x, p, resume):
-        """Go into entry x (a folder) of frame f, unless it is too deep, another file system, grovy's own, or the
-        grants say something about it as a whole and it isn't allowed: each said (but too deep)."""
-        st = x[2]
+    def descend(self, f, fd, name, st, p, resume):
+        """Go into entry `name` (a folder, lstat'ed as st) of frame f, unless it is too deep, another file system,
+        grovy's own, or the grants say something about it as a whole and it isn't allowed: each said (but too
+        deep)."""
         if not stat.S_ISDIR(st.st_mode):
             return False
         if self.max_depth is not None and f.depth >= self.max_depth:
             return False
         if st.st_dev != self.dev or p in self.mounts:
-            self.skip(p, "a mount point: not crossed")
+            if resume is None:
+                self.skip(p, "a mount point: not crossed")
             return False
         if (st.st_dev, st.st_ino) in self.own:
-            self.skip(p, "grovy's own folder: not read for anyone but you")
+            if resume is None:
+                self.skip(p, "grovy's own folder: not read for anyone but you")
             return False
         checked = False
         if f.checked:
             d, _ = self.allowed("grovy:tree", p)
             checked = d != "allow"
-        fd = f.fd if f.fd is not None else self.reopen(len(self.stack) - 1)
-        child = self.open(fd, x[1], p, st, checked, f.depth + 1)
+        child = self.open(fd, name, p, st, checked, f.depth + 1)
         if child is None:
             return False
         self.push(child)
@@ -1097,7 +1153,7 @@ class Find:
         return True
 
     def page(self, nxt):
-        out = {"items": self.items, "next": nxt, "skipped": self.skipped}
+        out = {"items": self.items, "next": cursor_of(nxt) if nxt is not None else None, "skipped": self.skipped}
         if self.more_skipped:
             out["skipped_more"] = self.more_skipped
         sort_by = self.call.args.get("sort_by")
@@ -1105,7 +1161,7 @@ class Find:
             if nxt is not None:
                 raise self.grovy.Error("invalid", "sort_by sorts a whole result, and this one is more than a page "
                                                   f"(limit {self.limit}): narrow it (where, max_depth), raise limit, "
-                                                  "or sort the pages yourself", {"next": nxt})
+                                                  "or sort the pages yourself", {"next": out["next"]})
             out["items"] = self.grovy.where(_Only(self.call, sort_by=sort_by), self.items,
                                             label=lambda z: z["path"])
         return out

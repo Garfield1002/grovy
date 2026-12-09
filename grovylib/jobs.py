@@ -99,8 +99,12 @@ class Ctx:
 
     def partial_name(self, name):
         """The name a partial output of this job must have (beside `name`, in the same folder): what partial()
-        takes and what a restart's cleanup removes, never anything else."""
-        return f".{name[:120]}{self._jobs.suffix(self.id)}"
+        takes and what a restart's cleanup removes, never anything else. Unique within the job (a counter): two
+        names sharing their first 110 characters, written at once (a transfer's batch), never take the same one."""
+        with self._jobs.lock:
+            self._jobs.named += 1
+            n = self._jobs.named
+        return f".{name[:110]}~{n:x}{self._jobs.suffix(self.id)}"
 
     def partial(self, path):
         """`path` (named partial_name(...)) exists now and is a partial output until settled(path): call it right
@@ -137,6 +141,7 @@ class Jobs:
         self.pending_save = False
         self.reserved = {}      # owner -> new() calls between their cap check and their record (caps hold)
         self.inflight = {}      # id -> {"fd": the journal's descriptor, "paths": [partial outputs now]}
+        self.named = 0          # partial names given (ctx.partial_name: each one unique)
         self._load()
 
     # ------------------------------------------------------------ persistence

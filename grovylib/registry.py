@@ -197,6 +197,9 @@ class DomainType:
         # ident(value) -> a stable id of the thing named now (a session's sessions.json `created`), or None: an
         # ask's OK names that one thing, never another that took its name since
         self.ident = None
+        # the command that lists these (taskmgr.process.list): completion for anyone but the user only where it is
+        # allowed (peercmds.listing_for)
+        self.listed_by = None
         # also(value, call) -> more (domain type, canonical value) resources the call names through this one (a
         # queued prompt names its session), so grants and asks see them too
         self.also = None

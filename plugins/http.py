@@ -682,6 +682,7 @@ def setup(grovy):
     JOB = {"$ref": "http:server"}
 
     grovy.type("server", {"type": "string", "maxLength": 32}, resolve=jobs.resolve, complete=jobs.complete,
+               listed_by="server.list",
                doc="an HTTP server's id (http server list)")
 
     @grovy.define("server.new", args={

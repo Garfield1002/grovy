@@ -1650,7 +1650,10 @@ apart while both exist.
   machines"); with no such machine it is `unavailable`. Each can list candidates (`/api/cmd-complete`, socket
   `complete`; for you, a session's include other machines' `pc:NAME` from the lists the hub holds, and a `pc:` prefix
   asks that machine). Completion lists names, so anyone else gets a session's or page's candidates only where its
-  grants allow `session.list` / `page.list` (`peercmds.COMPLETE_AS`), and other types' none. `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
+  grants allow `session.list` / `page.list` (`peercmds.COMPLETE_AS`), a plugin type's where they allow the listing
+  command it declares (`grovy.type(..., listed_by="process.list")`: taskmgr's processes, transfers, http servers;
+  `peercmds.listing_for`), and other types' none from another machine (here, their own `complete(prefix, call)`
+  decides: it gets the caller). `session.set` alone keeps another machine's `pc:NAME` here (`corecmds.PEER_OK`: a pin is kept on
   the daemon that lists it), for a machine in peers.json.
 * **Results and errors.** A result is JSON; the frontends format it. Errors are
   `{"error": {"code", "message", "data"?}}` with `invalid` (400, exit 2), `not_found` (404, 3), `denied` (403, 4),
@@ -1979,7 +1982,7 @@ it), and grovy's built-in plugins offer their actions this way.
   becomes the matching error code, `value["error"]` the message, the other keys its data). Any other exception, a
   result that isn't JSON, over 4 MB, or not matching `returns` is `failed` for that call: plugin results are checked at
   the boundary, always.
-* **`grovy.type(name, schema, resolve, complete, doc, in_session=)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
+* **`grovy.type(name, schema, resolve, complete, doc, in_session=, listed_by=)`** defines `PLUGIN:NAME`; `resolve(value, call)` and
   `complete(prefix, call)` run like a command (a failing `complete` lists nothing). `in_session=True`: its canonical
   values are `SESSION/...`, and a call naming one names that `grovy:session` too (`DomainType.also`), so grants on the
   session, the defaults' asks about another session (below) and an ask's consent (the session's version and stable id)
@@ -2130,10 +2133,11 @@ are the caller's (revoking the caller's grant for that command on those resource
   job, one JSON string per line, so no byte of a name, a newline included, can split one), each appended right after
   the job created it (O_EXCL) and dropped once it is placed or removed (several at once: `ctx.settled(*paths)`, one
   rewrite in place with pwrite then truncate). At start, every journal left is cleaned (whether or not jobs.json still has its record), and only a path
-  whose name is `.NAME.grovy-ID.part` for that very job and is a file or a link is ever unlinked. Its pending promise
+  whose name is `.NAME~N.grovy-ID.part` (NAME cut to 110 characters, N a counter unique in the job, so names
+  sharing a long start never collide in a batch) for that very job and is a file or a link is ever unlinked. Its pending promise
   and open log are rejected/failed by the objects' own restart rules; its cell is gone, so the record loses its
   `state` handle (`NOUN.get` still answers). The journal isn't fsynced, and a create is journalled just after it: a
-  crash or power cut in between can leave one `.NAME.grovy-ID.part` behind. A jobs.json that can't be read is
+  crash or power cut in between can leave one `.NAME~N.grovy-ID.part` behind. A jobs.json that can't be read is
   moved aside (`jobs.json.unreadable-TIME`, logged), never overwritten: its records are lost, its partials still
   cleaned.
 * **Who.** Owned by `grovy.principal(caller)`. Only the owner and you see, cancel or remove one; for anyone else it
@@ -2180,7 +2184,7 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
   first, or appearing while copying with `fail`) fails it with the code `conflict` (its record's `error.code` and its
   promise's rejection), as `files.new`/`files.rename` say it; any other failure is `failed` (`JobFailed(message, data,
   code)` in the job helper).
-  Then each file is written to `.NAME.grovy-ID.part` beside its destination (O_EXCL), its mode and mtime set,
+  Then each file is written to `.NAME~N.grovy-ID.part` beside its destination (O_EXCL), its mode and mtime set,
   fsynced, and placed: `replace` renames over; `fail`/`skip` hard-link into place only if nothing is there, so a file that
   appeared since the count is never clobbered (it stops a `fail` transfer, is skipped by `skip`); where hard links
   aren't supported, a check then a rename (a narrow race). **Batches**: small files (under 1 MB) are written to
@@ -3086,15 +3090,26 @@ entries after `where` is still `failed` (never a cut list), now saying how to pa
 for the first page's follow-up.
 
 **`files.find {path, where?, max_depth?, limit=1000?, after?, sort_by?}`** → `{items, next, skipped,
-skipped_more?}`: every entry below a folder (the folder itself excluded), depth first, each folder's entries in name
-order and a folder's own entries right after it (so a path's order is fixed). A page holds at most `limit` (≤ 10,000)
+skipped_more?}`: every entry below a folder (the folder itself excluded), depth first, each folder's entries in the
+order of their names' bytes (distinct keys: no ties) and a folder's own entries right after it (so a path's order is
+fixed). A page holds at most `limit` (≤ 10,000)
 and ends early on a scan budget (`FIND_SCAN`, 200,000 entries looked at: a narrow `where` over a huge tree) or 5 s
 before the call's deadline; `next` is then the path where the walk stopped (pass it as `after`: the walk goes back down
-to it, opening each folder on the way, and goes on strictly after it), null when the walk is over. The cursor is that
+to it, opening each folder on the way, and goes on strictly after it), null when the walk is over. `next` is the real
+path, never its escaped display: a path that isn't UTF-8 is `b64:` and its bytes in base64 (paths are absolute, so
+the two forms never meet); the escaped form could be another file's real name (`q\xff` the byte vs the four
+characters), which made a pager loop for ever. **A page costs what it reaches**: going back down reads each
+folder's names only (no lstat); entries are then lstat'ed, asked of the grants (in a folder holding a rule) and given
+to `where` as they are reached, `FIND_AHEAD` (64) at a time in one twig call, each counted against `FIND_SCAN` (a
+grants decision as `FIND_ASK`, 10). A 100,000-entry folder with one deny inside: 10 entries in 0.14 s (it was
+21.8 s); with a `where` nothing passes, a page of 4.5 s that ends on its budget with `next` (it ran out of fuel). The cursor is that
 path, not server state: nothing to expire, it survives a restart; an entry added before it meanwhile is missed, one
 removed is simply gone (like `ls` run twice). `where` filters entries (one evaluation per folder, on the caller's
 budget); a folder it drops is still walked. `sort_by` needs the whole result in one page (else `invalid`: a sort of
-one page would read as a sort of all). `max_depth` 1 is the folder's own entries. Not watchable (`read` is false: no
+one page would read as a sort of all). `max_depth` 1 is the folder's own entries. An entry's `path` is for showing:
+with `raw_path` there (not UTF-8), passing `path` back names another file or none (a command takes text): use the
+entry's folder with transfer.new, or the cursor form for paging; no command takes the raw form yet (shell-findings
+UXB.2). Not watchable (`read` is false: no
 key covers a tree; watch `files list` on a folder). The same walk as a recursive remove: descriptors only, each folder
 opened `O_NOFOLLOW` relative to its parent and checked (device, inode) to be what was lstat'ed, at most 32 open (an
 ancestor's is closed and opened again from the nearest open one, by name, checked); links are entries, never
