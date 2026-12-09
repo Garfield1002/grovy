@@ -77,10 +77,14 @@ class StoreCase(unittest.TestCase):
                                 resubmit=lambda n, t: self.resubmits.append((n, t)) and False)
         self.reg = mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a"}, "b": {"cwd": "/b"}})
         self.reg.start()
+        # undone as a cleanup, so after a subclass's own patches of sessions.registry (cleanups run last-in first-out):
+        # stopped in tearDown, before them, the subclass's stop put this fake back for every later test file. Late
+        # bound: a subclass may replace self.reg (stopping this one and starting its own).
+        self.addCleanup(lambda: self.reg.stop())
         self.store.reconcile()
 
     def tearDown(self):
-        self.reg.stop()
+        pass
 
     def wait_pasted(self, n):
         for _ in range(100):

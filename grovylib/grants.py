@@ -38,18 +38,22 @@ import re
 from . import core
 
 KINDS = ("allow", "ask", "deny")
-# What acts on another session (types into its conversation, asks it, interrupts, restarts, stops, renames or forgets
-# it, takes back a message queued for it) asks you first by default: allowed only on the caller's own session (`self`)
-# and on a session it started itself (a resource's `by`, the starter's current name while that is still the same
-# session: Registry.decide). A caller outside any session (`local`) is "another" too. grants.json can't loosen this
-# but by dropping the defaults ("defaults": false).
-OTHER_SESSION = ("c => c.caller.session == null || "
-                 "c.resources.any(r => r.type == \"grovy:session\" && r.value != c.caller.session "
-                 "&& r.by != c.caller.session)")
-CROSS_SESSION = ("prompt.send", "prompt.side.send", "prompt.cancel", "session.cancel", "session.restart",
-                 "session.stop", "session.rename", "session.remove")
+# What acts on another session asks you first by default: allowed only on the caller's own session (`self`) and on a
+# session it started itself (a resource's `by`, the starter's current name while that is still the same session:
+# Registry.decide). Typing into it, asking it, interrupting or restarting it, taking back a message queued for it
+# (CROSS_SESSION) ask for a caller outside any session (`local`, a terminal) too. Stopping, renaming or forgetting it
+# (SESSION_ONLY) ask only when a session acts on another one: your terminal stays the way to stop a session when the
+# phone can't (a forwarded caller's own hub checks its sessions). grants.json can't loosen this but by dropping the
+# defaults ("defaults": false).
+_OTHER = ("c.resources.any(r => r.type == \"grovy:session\" && r.value != c.caller.session "
+          "&& r.by != c.caller.session)")
+OTHER_SESSION = "c => c.caller.session == null || " + _OTHER
+SESSION_OTHER_SESSION = "c => c.caller.session != null && " + _OTHER
+CROSS_SESSION = ("prompt.send", "prompt.side.send", "prompt.cancel", "session.cancel", "session.restart")
+SESSION_ONLY = ("session.stop", "session.rename", "session.remove")
 DEFAULTS = {"allow": ["*"],   # defaults are permissive: grovy protects the user's decisions, not a fence around Claude
-            "ask": [{"rule": n, "when": OTHER_SESSION} for n in CROSS_SESSION]}
+            "ask": [{"rule": n, "when": OTHER_SESSION} for n in CROSS_SESSION]
+                   + [{"rule": n, "when": SESSION_OTHER_SESSION} for n in SESSION_ONLY]}
 # Never granted to a caller other than the user, whatever a grants file says (besides commands marked user_only).
 # Reserved for what later phases add: answering permissions, forcing a prompt, enabling plugins, editing grants and
 # the login link. Answering an ask is ask.answer, which is user_only.

@@ -536,7 +536,8 @@ class TestReviewFixes(RouteCmdCase):
         for name in ("prompt.send", "prompt.side.send", "session.cancel", "session.restart", "session.stop",
                      "session.rename", "session.remove"):
             self.assertEqual(dec(S("a"), name, "b"), "ask", name)
-            self.assertEqual(dec(LOCAL, name, "b"), "ask", name)
+            # a terminal stops, renames or forgets one without the phone (its way out when the phone can't)
+            self.assertEqual(dec(LOCAL, name, "b"), "allow" if name in grants.SESSION_ONLY else "ask", name)
             self.assertEqual(dec(S("a"), name, "a"), "allow", name)
         self.assertEqual(dec(S("a"), "session.resume", "b"), "allow")   # (the rest as before)
         q = self.call("prompt.send", {"session": "b", "text": "yours"})
@@ -622,11 +623,14 @@ class TestStarterActsWithoutAsking(RouteCmdCase):
         self.call("session.new", {"name": "kid", "path": self.folder}, S("a"))
         self.assertEqual(sessions.registry()["kid"]["starter"], {"session": "a", "created": 100})
         self.kid_live()
-        for name in grants.CROSS_SESSION:
+        for name in grants.CROSS_SESSION + grants.SESSION_ONLY:
             if name != "prompt.cancel":   # (names a prompt: its session, as below)
                 self.assertEqual(self.dec(S("a"), name), "allow", name)
                 self.assertEqual(self.dec(S("b"), name), "ask", name)      # another session's child
-                self.assertEqual(self.dec(LOCAL, name), "ask", name)       # a caller outside any session
+                # a caller outside any session: asked before typing into or interrupting one; stopping, renaming
+                # or forgetting one stays the terminal's way out when the phone can't (full suite: grovy kill pc:a
+                # was refused, the peer never asking a forwarded call)
+                self.assertEqual(self.dec(LOCAL, name), "allow" if name in grants.SESSION_ONLY else "ask", name)
         for name in ("session.stop", "session.rename", "session.remove"):
             self.assertEqual(self.dec(S("a"), name, "b"), "ask", name)   # not its child
             self.assertEqual(self.dec(S("a"), name, "a"), "allow", name)  # itself

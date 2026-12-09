@@ -1720,7 +1720,9 @@ apart while both exist.
   own too: `grants.layers`). The built-in defaults also **ask** before `prompt.send`, `prompt.side.send`,
   `prompt.cancel`, `session.cancel`, `session.restart`, `session.stop`, `session.rename` and `session.remove` aimed
   at another session than the caller's (a condition, `grants.OTHER_SESSION`; `local` callers are outside every
-  session, so they ask too), except a session the caller started itself: `session.new` by a session (or a rule of
+  session, so they ask too, except for stopping, renaming or forgetting one, `grants.SESSION_ONLY` with
+  `SESSION_OTHER_SESSION`: your terminal stays the way to stop a session when the phone can't, and a forwarded
+  caller's hub checks its own sessions), except a session the caller started itself: `session.new` by a session (or a rule of
   one) records `starter: {session, created}` in the child's sessions.json entry (the starter's stable id is its
   `created`), kept across resume and Update (`resume_session` passes it on) and dropped when anyone else starts a
   session under that name (`start_session` records only what it is given). A condition sees it as each resource's
