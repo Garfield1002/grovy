@@ -1968,6 +1968,8 @@ it), and grovy's built-in plugins offer their actions this way.
 * **`grovy.watched(key)`** says whether a live watch depends on an invalidation key now (`Objects.watched`), so a
   plugin that must look for changes itself samples only while someone looks; **`grovy.panes(fresh=False)`** is
   `{pane pid: session}` for this grovyd's sessions (`Store.panes`, the identity cache; raises when tmux can't answer).
+  **`grovy.mine(caller, session)`**: whether that session is the caller's own (the user; the session itself; one it
+  started, `registry._started_by`; a rule as its creator), for what a read shows only them (taskmgr's command lines).
 * **`grovy.call(name, args, caller=None)`**: any command, as the principal `plugin:NAME` (grants decide as for any
   caller that isn't the user; `user_only` commands are refused), or on behalf of a `caller` the plugin was given
   (`call.caller`): what that caller may do, never more. Never as the user on its own.
@@ -2070,17 +2072,24 @@ the operating system's; a background shell shows in both, each saying what it kn
 * **Identity.** `taskmgr:process` is `SESSION/PID@START`: START is the process's start time as the system gives it
   (an opaque token), so a pid reused by another process never matches an old id (`not_found`, "pid N is another
   process now"). Accepted: the full id, `SESSION/PID`, `PID@START`, a bare `PID` and `self/PID`; resolved to the full
-  id of the process there now (the session part follows a rename; a `SESSION/PID` naming the wrong session is
-  `not_found`). `in_session`: a call naming a process names its session too.
+  id of the process there now. A session part naming another session than the one the process is in now is
+  `not_found`, start time or not (an id from before a rename too: list again). `in_session`: a call naming a
+  process names its session too.
 * **`taskmgr.process.list {session?, where?, sort_by?}`** (read, watchable): `[{process, pid, session, parent, name,
   argv, state, cpu, rss, started}]`, by session then pid. `state` is `running | sleeping | waiting | stopped | zombie
   | idle | other`; `cpu` the percent of **one core** used over the time since the previous measurement (over 100 for
   several busy threads); `rss` resident bytes; `started` epoch seconds. `name`, `argv`, `state`, `cpu`, `rss` and
   `started` are Known: `{"$unknown": {reason}}` where the system doesn't say (a zombie's command line, a boot time
-  that can't be read), never a guess. `cpu` needs two readings: a measurement with nothing recent to compare with, or
-  with a process not seen before, takes a second reading 0.25 s after the first, so `cpu` is unknown ("measuring")
-  only for a process that appeared in between; a `where` on it needs `??` (otherwise `invalid`, as for every list). A command line longer than 256 arguments or 8 KB is cut,
-  ending with `…(cut)`.
+  that can't be read), never a guess. `cpu` is over the time since that process's own previous reading (kept per
+  process, so a known process is measured over the whole interval between samples); a process not seen before (or
+  not for 10 s) gets a second reading of its own, of that process alone, 0.25 s later. `cpu` is unknown
+  ("measuring") only where no interval could be measured; a `where` on it needs `??` (otherwise `invalid`, as for
+  every list). A command line longer than 256 arguments or 8 KB is cut, ending with `…(cut)`.
+* **Command lines are private** (they may hold a token or a password): `argv` is shown only to the user, to the
+  process's own session and to a session that started it (a rule: as its creator; `grovy.mine`, the same exemption
+  as the defaults' asks), decided per caller after the shared measurement. Anyone else (another session, your
+  terminal's `local`, a caller another machine forwards) gets `{"$unknown": {"reason": "another session's command
+  line"}}`; `name` (the program's name) stays visible.
 * **Values move in steps**: `cpu` in a dead band of 5 points (then whole points), `rss` of 4 MB (then whole MB), so
   a watch says "changed" on a real change (a process appearing or exiting, a value moving a step), not each
   flicker. Watching: the reads depend on `taskmgr`; a sampler measures every 2 s **only while a watch depends on
@@ -2094,8 +2103,11 @@ the operating system's; a background shell shows in both, each saying what it kn
   Answers `{process, signals: ["TERM"] | ["TERM", "KILL"], gone}`, `gone` as observed (a zombie counts as gone: it
   has exited), never assumed. Each signal re-checks the start time through a **pidfd** where the system has one, so
   the check and the signal name the same process (without pidfds: one check right before `kill`, the only race left).
-  A pane's own process (the session's Claude) is refused (`invalid`, "stop the session instead"): ending a session
-  is `session.stop`'s, with its own grants and asks.
+  Every pane's own process (the process tmux started in it, each window and split pane) is refused (`invalid`,
+  "stop the session instead"). That is the session's Claude when Claude is the pane's process, as grovy starts it;
+  with a `GROVY_CLAUDE` wrapper that doesn't exec Claude, the wrapper is the pane's process and Claude, its child,
+  can be stopped here like any process. A signal the system refuses (a process of another user, after a `sudo -u`
+  say) is `denied`, saying so.
 * **Authority.** `other_session="ask_sessions"`: a session stopping another session's process is asked about on the
   phone (the ask lists the process and its session), unless it started that session; its own it stops at once;
   your terminal (`local`) isn't asked, as for `session.stop`. A rule never asks, so a rule of session b can't stop a's
@@ -2103,9 +2115,14 @@ the operating system's; a background shell shows in both, each saying what it kn
   `taskmgr.*(t1/*)`). Reading is never asked about.
 * **Other machines**: `--machine pc` (`machine=`), forwarded like any command; the result's `session` comes back
   `pc:a`, the `process` id stays the peer's own (`a/123@456`), used with `--machine pc` again (a plugin type can't
-  say its machine: see "Known limitations"). On the peer a forwarded session is `peer:HUB/session:x`, outside every
-  session there, so `ask_sessions` doesn't ask (as for `session.stop`; the peer's grants.json `"peers"` section
-  decides).
+  say its machine: see "Known limitations"). A command with `other_session` (and any command the hub doesn't have)
+  is resolved on the peer first (`peercmds.forward`, `resolve(need=True)`), so the session a process belongs to is a
+  hub resource (`pc:a`): the hub's grants on it apply (`taskmgr.process.stop(pc:a)`) and the defaults' ask fires on
+  the hub as for `session.stop pc:a` (a hub session is never "the same session" as one on another machine). The
+  peer then runs it for `peer:HUB/session:x`, outside every session there (no second ask, as for `session.stop`;
+  its grants.json `"peers"` section still decides). A hub without the command can't make that ask: for a caller
+  other than you it refuses a command the peer says asks across sessions (`/api/peer/resolve` answers
+  `other_session`).
 * **No process start**, decided: a contained session could escape its container through one. So there is no output
   either: a process's output belongs to whoever started it (grovy starts none here).
 * **System-specific code** is the plugin's HOST section only: `read(pids)` (Linux `/proc`: stat and the boot time),

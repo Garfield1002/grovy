@@ -209,12 +209,29 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
     stream either (output only for what grovy started, and taskmgr starts nothing). A pane's own process (the
     session's Claude) is listed but not stopped: `session.stop` owns that, with its own grants. Claude Code's own
     background tasks stay in `session.get` (`tasks.py`); taskmgr doesn't duplicate them.
-11. **Forwarded callers and `ask_sessions`.** On a peer a forwarded session is `peer:HUB/session:x`, outside every
-    session there, so `ask_sessions` doesn't ask (as for `session.stop`), and the hub, seeing only `grovy:machine`
-    for a `--machine` call, doesn't either: a hub session can stop any of the peer's session processes unless the
-    peer's grants.json `"peers"` section says otherwise. Same as `session.stop` today; with finding 3 (routed plugin
-    types) the hub could ask about the peer's session like it does for `pc:t1`.
+11. **Forwarded callers and `ask_sessions`: a hole, found in review, fixed.** I had written "same as `session.stop`";
+    it wasn't. `session.stop pc:a` names a routed `grovy:session`, so the hub resolves it on the peer and asks; a
+    `--machine` call naming a plugin type gave the hub only `grovy:machine` (`peercmds.forward` resolved on the peer
+    only for routed types), and on the peer the forwarded caller has no session, so `ask_sessions` didn't ask
+    either: hub session a stopped pc:a's processes with no ask, and hub grants naming the session never matched.
+    *Done:* `forward` resolves on the peer whenever the command has `other_session` or the hub doesn't know the
+    command, so the also-session comes back as `pc:a` and the hub's grants and the declared ask apply; the peer's
+    `/api/peer/resolve` says `other_session`, and a hub without the command refuses such a call for anyone but
+    you (it can't ask). *General lesson:* anything grants rely on that a plugin type adds (`also`) has to survive
+    forwarding; a routed plugin type (finding 3) would make this the normal path.
 12. **Testing on a shared tmux.** A scratch daemon's "private" tmux via `TMUX_TMPDIR` is ignored while `$TMUX` is
     set (tmux uses the current server's socket): the scratch sessions landed on the user's own tmux server, briefly
     (tagged with the scratch state dir, so the live grovyd ignored them; removed). CLAUDE.md's scratch recipe should
     say `env -u TMUX` (or `tmux -L`, which grovy's own tmux calls don't take).
+13. **Read commands leak by default** (found in review). `process.list` gave every session's full command lines
+    (tokens, `-p` passwords) to any session, `local` and forwarded callers; `session.get` already trims what
+    non-user callers see, but nothing in the Api helped a plugin do the same, and a shared (caller-independent)
+    computation can't. *Done:* `grovy.mine(caller, session)` (the user, the session itself, a session it started:
+    the defaults' own exemption, `registry._started_by`), and taskmgr hides `argv` from anyone else after the shared
+    sample. *Proposal:* a schema mark for private fields (`"private": "session"`) the dispatcher masks, so every
+    read gets it right without each plugin remembering.
+14. **Smaller review fixes**: another user's process (`PermissionError` on the signal) is `denied`, not a raw
+    failure; an id whose session part isn't the process's session is `not_found` even with a start time; a new
+    process costs one reading of its own instead of re-baselining everything (and known processes are measured over
+    the whole interval between samples); "never a session's Claude" is only true when Claude is the pane's process
+    (a non-exec `GROVY_CLAUDE` wrapper makes Claude an ordinary child): documented as such.

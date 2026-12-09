@@ -4,7 +4,7 @@ pane list faked to name them), here and on a peer."""
 from _base import *  # noqa: F401,F403
 import signal
 
-from grovylib import grants, identity, registry, sessions, watches
+from grovylib import grants, identity, peercmds, registry, sessions, watches
 
 U = registry.Caller.user()
 S = lambda name: registry.Caller("session", name)   # noqa: E731
@@ -188,28 +188,48 @@ class TestList(TaskmgrCase):
         self.assertEqual([p["pid"] for p in got], [self.b.pid])
         e = self.err("taskmgr.process.list", {"where": "_.cpuu > 5"})   # a misspelt field: before it runs
         self.assertEqual(e.code, "invalid")
-        # one that appears between the two readings of a measurement: its cpu is unknown, and a condition on it is
-        # no guess
-        k3, n, real = self.a.spawn(), [0], self.mod.read
-
-        def late(pids=None):
-            got = real(pids)
-            if pids is None:
-                n[0] += 1
-                if n[0] % 2:
-                    got.pop(k3, None)
-            return got
-        with mock.patch.object(self.mod, "read", late), mock.patch.object(self.mod, "CPU_WINDOW", (0.0, 0.0)):
+        # no interval to measure over (a clock that doesn't move): cpu is unknown, and a condition on it is no guess
+        k3 = self.a.spawn()
+        with mock.patch.object(self.mod, "clock", lambda: 1000.0):
             e = self.err("taskmgr.process.list", {"where": "_.cpu > 5"})
             self.assertEqual(e.code, "invalid")
             self.assertIn("??", e.message)
-            got = {p["pid"]: p["cpu"] for p in self.call("taskmgr.process.list")}
-            self.assertEqual(got[k3], {"$unknown": {"reason": "measuring: ask again in a moment"}})
-            self.assertIsInstance(got[k1], int)
         k4 = self.a.spawn()   # one not seen before: measured twice, so known at once
         self.assertIsInstance(next(p for p in self.call("taskmgr.process.list") if p["pid"] == k4)["cpu"], int)
-        self.assertEqual(self.call("taskmgr.process.list", {"where": "_.argv.any(x => x == \"300\") ?? false"},
-                                   S("b"))[0]["pid"], k1)   # any session may read them all
+        self.assertEqual([p["pid"] for p in self.call("taskmgr.process.list", {
+            "where": "_.argv.any(x => x == \"300\") ?? false"}, S("a"))], [k1, k2, k3, k4])
+
+    def test_a_new_process_costs_one_reading_of_its_own(self):
+        """Review: any new process made a measurement re-read every process twice (two full /proc reads and a
+        0.25 s sleep for all), and measured cpu over that 0.25 s only."""
+        self.call("taskmgr.process.list")
+        k = self.a.spawn()
+        seen, real = [], self.mod.read
+
+        def counted(pids=None):
+            seen.append(None if pids is None else sorted(pids))
+            return real(pids)
+        with mock.patch.object(self.mod, "read", counted):
+            got = {p["pid"]: p for p in self.call("taskmgr.process.list")}
+        self.assertEqual(seen, [None, [k]])   # one full reading, then the new one alone
+        self.assertIsInstance(got[k]["cpu"], int)
+
+    def test_command_lines_only_for_the_session_and_you(self):
+        """Review: a command line may hold a token or a password: any session, your terminal or another machine
+        got every session's."""
+        k = self.a.spawn()
+        hidden = {"$unknown": {"reason": "another session's command line"}}
+        argv = lambda who: next(p for p in self.call("taskmgr.process.list", {}, who) if p["pid"] == k)["argv"]  # noqa: E731
+        self.assertEqual(argv(U), ["sleep", "300"])
+        self.assertEqual(argv(S("a")), ["sleep", "300"])
+        self.assertEqual(argv(S("b")), hidden)
+        self.assertEqual(argv(LOCAL), hidden)
+        self.assertEqual(argv(registry.Caller("peer:hub/session:a")), hidden)
+        self.assertEqual(self.call("taskmgr.process.get", {"process": str(k)}, S("b"))["argv"], hidden)
+        self.assertEqual(self.call("taskmgr.process.get", {"process": str(k)}, S("b"))["name"], "sleep")
+        self.store.rules = mock.Mock(authority_ok=lambda rid: True)
+        self.assertEqual(self.call("taskmgr.process.get", {"process": str(k)},
+                                   registry.Caller.for_rule("r1", S("a")))["argv"], ["sleep", "300"])
 
     def test_unavailable_where_processes_cant_be_read(self):
         def no_proc(pids=None):
@@ -243,6 +263,7 @@ class TestGet(TaskmgrCase):
             self.assertEqual(self.call("taskmgr.process.get", {"process": v})["process"], full, v)
         self.assertEqual(self.call("taskmgr.process.get", {"process": f"self/{k}"}, S("a"))["process"], full)
         self.assertEqual(self.err("taskmgr.process.get", {"process": f"b/{k}"}).code, "not_found")   # not b's
+        self.assertEqual(self.err("taskmgr.process.get", {"process": f"b/{k}@{start_of(k)}"}).code, "not_found")
         self.assertEqual(self.err("taskmgr.process.get", {"process": "1"}).code, "not_found")        # init: outside
         self.assertEqual(self.err("taskmgr.process.get", {"process": "a/x"}).code, "invalid")
         self.assertEqual(self.err("taskmgr.process.get", {"process": f"self/{k}"}).code, "invalid")   # the phone
@@ -280,6 +301,17 @@ class TestStop(TaskmgrCase):
         got = self.call("taskmgr.process.stop", {"process": str(k), "force": True})
         self.assertEqual((got["signals"], got["gone"]), (["TERM", "KILL"], True))
         self.assertTrue(until(lambda: not alive(k)))
+
+    def test_another_users_process_is_denied_not_a_crash(self):
+        k = self.a.spawn()
+
+        def refuse(*a):
+            raise PermissionError(1, "Operation not permitted")
+        with mock.patch.object(self.mod._signal, "pidfd_send_signal", refuse), mock.patch.object(os, "kill", refuse):
+            e = self.err("taskmgr.process.stop", {"process": str(k)})
+        self.assertEqual(e.code, "denied")
+        self.assertIn("another user", e.message)
+        self.assertTrue(alive(k))
 
     def test_never_a_sessions_own_process(self):
         e = self.err("taskmgr.process.stop", {"process": str(self.a.pid)})
@@ -328,8 +360,11 @@ class TestAuthority(TaskmgrCase):
         self.assertTrue(self.call("taskmgr.process.stop", {"process": str(k)}, LOCAL, ask=False)["gone"])   # terminal
         k = self.b.spawn()   # c didn't start b
         self.assertEqual(self.err("taskmgr.process.stop", {"process": str(k)}, S("c"), ask=False).code, "denied")
-        # reading is never asked about
+        # reading is never asked about; the command line is for the session and the one that started it
         self.assertEqual(self.call("taskmgr.process.get", {"process": str(k)}, S("a"))["pid"], k)
+        k = self.a.spawn()
+        self.assertEqual(self.call("taskmgr.process.get", {"process": str(k)}, S("c"))["argv"], ["sleep", "300"])
+        self.assertIn("$unknown", self.call("taskmgr.process.get", {"process": str(k)}, S("b"))["argv"])
 
     def test_the_ask_on_the_phone(self):
         k = self.a.spawn()
@@ -465,8 +500,42 @@ class TestTaskmgrOnAPeer(__import__("test_peers").PeerLink):
             self.hub_call("taskmgr.process.get", {"process": mine["process"]})
         self.assertEqual(c.exception.code, "not_found")
 
-    def hub_call(self, name, args, caller=U):
-        return self.hub.registry.call(self.hub, name, args, caller, machine="pc")
+    def hub_call(self, name, args, caller=U, **kw):
+        return self.hub.registry.call(self.hub, name, args, caller, machine="pc", **kw)
+
+    def hub_err(self, name, args, caller, **kw):
+        with self.assertRaises(registry.CmdError) as c:
+            self.hub_call(name, args, caller, **kw)
+        return c.exception
+
+    def test_a_hub_session_is_asked_before_stopping_a_peer_sessions_process(self):
+        """Review: forwarded with --machine, the hub saw only grovy:machine and the peer a caller outside every
+        session: hub session a stopped pc:a's process without any ask (session.stop pc:a asks)."""
+        load_taskmgr(self, self.hub)   # the hub has the plugin too, as usual
+        k = self.pane.spawn()
+        e = self.hub_err("taskmgr.process.stop", {"process": str(k)}, S("a"), ask=False)
+        self.assertEqual(e.code, "denied")
+        self.assertIn("OK", e.message)
+        self.assertTrue(alive(k))
+        res, _ = peercmds.resolve(self.hub, self.pc(), "taskmgr.process.stop", {"process": str(k)}, S("a"), [],
+                                  need=True)
+        self.assertIn(("grovy:session", "pc:a"), res)   # what the hub's grants and asks see
+        write_grants({"deny": ["taskmgr.process.stop(pc:a)"]})   # hub grants naming the peer's session apply
+        self.addCleanup(drop_grants)
+        self.assertIn("not allowed", self.hub_err("taskmgr.process.stop", {"process": str(k)}, S("b"),
+                                                  ask=False).message)
+        drop_grants()
+        self.assertTrue(self.hub_call("taskmgr.process.stop", {"process": str(k)})["gone"])   # you: as before
+
+    def test_a_hub_without_the_command_refuses_what_would_ask(self):
+        k = self.pane.spawn()
+        e = self.hub_err("taskmgr.process.stop", {"process": str(k)}, S("a"), ask=False)
+        self.assertEqual(e.code, "denied")
+        self.assertIn("no such command", e.message)
+        self.assertTrue(alive(k))
+        got = self.hub_call("taskmgr.process.list", {}, S("a"))   # a read: allowed; no command lines though
+        self.assertIn("$unknown", next(p for p in got if p["pid"] == k)["argv"])
+        self.assertTrue(self.hub_call("taskmgr.process.stop", {"process": str(k)})["gone"])
 
 
 if __name__ == "__main__":

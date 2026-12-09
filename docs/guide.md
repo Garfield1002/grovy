@@ -247,11 +247,13 @@ grovy taskmgr process stop api/4242@1234567                 # SIGTERM; --force: 
 ```
 
 A process is named `SESSION/PID@START` (a bare pid works too), so a pid reused by another program is never mistaken
-for the old one. Only processes in grovy's sessions are reachable, never grovy itself or the rest of the computer; a
-session's own Claude is stopped with `grovy session stop`. A session stopping another session's process asks you on
-the phone first, unless it started that session. CPU (percent of one core) and memory move in steps, so a watch only
-speaks up on a real change; what the system doesn't say shows as unknown. Another machine's: `--machine pc`. Claude's
-own background tasks are on the session's page as before.
+for the old one. Only processes in grovy's sessions are reachable, never grovy itself or the rest of the computer;
+the process a session's terminal started (normally its Claude) is stopped with `grovy session stop`. A session
+stopping another session's process asks you on the phone first, unless it started that session (from another
+machine's session too). A command line (it may hold a password) is shown only on the phone, to its own session and
+to the session that started it. CPU (percent of one core) and memory move in steps, so a watch only speaks up on a
+real change; what the system doesn't say shows as unknown. Another machine's: `--machine pc`. Claude's own
+background tasks are on the session's page as before.
 
 ### Grants
 

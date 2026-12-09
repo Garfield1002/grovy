@@ -318,6 +318,24 @@ class Api:
         except ValueError as e:
             raise CmdError("invalid", f"{call.name}: {e}")
 
+    def mine(self, caller, session):
+        """Whether `session` (this machine's) is `caller`'s to see into as its own: True for the user, the session
+        itself, and a session it started (sessions.json `starter`, while that is still the same session; the
+        defaults' asks exempt the same ones); a rule's caller as its creator. False for anyone else: `local`, another
+        machine's caller, grovy itself, a plugin."""
+        self._alive("mine")
+        c = caller
+        while c is not None and getattr(c, "rule", None) is not None:
+            c = c.creator
+        if not isinstance(c, registry.Caller):
+            return False
+        if c.is_user:
+            return True
+        me = c.session if c.principal == "session" else None
+        if not me or not isinstance(session, str):
+            return False
+        return session == me or registry._started_by([("grovy:session", session)])[0] == me
+
     def panes(self, fresh=False):
         """{pid of each pane's process: session name} for this grovyd's sessions (every pane, every window): where
         each session's process tree starts. Cached a couple of seconds; fresh=True asks tmux now. Raises RuntimeError

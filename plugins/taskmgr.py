@@ -12,8 +12,11 @@ Commands:
 What it reaches. A process is listed (and `taskmgr:process` resolves) only while it is in the process tree of one of
 this grovyd's session panes (the pane's process and its descendants): never anything else on the machine, never
 grovyd, its ancestors (the tmux server, when it runs in one) or a pane's parent (the tmux server), and never what a
-process in a pane detached from it (a double fork or setsid reparents it out of the tree). A pane's own process (the
-session's Claude) is listed but not stopped here: session.stop stops a session.
+process in a pane detached from it (a double fork or setsid reparents it out of the tree). A pane's own process
+(every window and split pane's; the session's Claude when Claude is it, as grovy starts it) is listed but not stopped
+here: session.stop stops a session. With a GROVY_CLAUDE wrapper that doesn't exec Claude, Claude is the wrapper's
+child, an ordinary process here. Command lines (they may hold secrets) are shown only to the user, the process's own
+session and a session that started it (grovy.mine); others get them as unknown.
 
 Identity. A process is named SESSION/PID@START: START is when it started (an opaque token from the system), so a pid
 the system has given to another process since is never mistaken for it: that id is not_found. stop checks it again
@@ -24,10 +27,11 @@ first by default, unless a session stops its own or one in a session it started 
 for session.stop).
 
 Values. cpu is the percent of one core it used over the sampling window (more than 100 with several busy threads),
-rss its resident memory in bytes; both move in steps (a dead band of STEP, then rounded), so a watch says "changed"
+rss its resident memory in bytes; both are whole numbers (points, MB) that move only past a dead band of STEP, so
+a watch says "changed"
 when something really changed, not on every flicker. A value the system doesn't give is {"$unknown": {reason}},
-never a guess: cpu is unknown for a process that appeared during the measurement ("measuring"); one not seen
-before gets a second reading CPU_WINDOW[0] later. Watching: the list depends on the key
+never a guess: cpu is over the time since each process's previous reading, and one not seen before gets a second
+reading of its own CPU_WINDOW[0] later; unknown ("measuring") only where no interval could be measured. Watching: the list depends on the key
 `taskmgr`; a sampler measures every SAMPLE_EVERY seconds only while a watch depends on it (grovy.watched), and
 invalidates it when the list changed (a process appeared, exited, or a value moved a step).
 
@@ -82,6 +86,10 @@ STOPPED = {"type": "object", "additionalProperties": False, "required": ["proces
 
 class Unavailable(Exception):
     pass
+
+
+class Refused(Exception):
+    """The system refused to signal it (another user's process)."""
 
 
 # ------------------------------------------------------------------ HOST: Linux /proc (the only system-specific part)
@@ -178,6 +186,8 @@ def signal(pid, start, sig):
         return True
     except ProcessLookupError:
         return False
+    except PermissionError:
+        raise Refused(f"the system won't let grovyd signal process {pid} (it belongs to another user)")
     finally:
         if fd is not None:
             os.close(fd)
@@ -210,6 +220,10 @@ def owners(procs, panes):
     return out
 
 
+def clock():
+    return time.monotonic()
+
+
 def _band(prev, raw, step, q):
     if prev is not None and abs(raw - prev) < step:
         return prev
@@ -222,34 +236,49 @@ class Sampler:
     def __init__(self, grovy):
         self.grovy = grovy
         self.lock = threading.Lock()
-        self.base, self.base_at = None, 0.0   # {(pid, start): cpu_time} at monotonic base_at
+        self.base = None   # {(pid, start): (monotonic, cpu_time)}: each process's previous reading
         self.shown = {}                        # (pid, start) -> {"cpu", "rss"} last given (the dead band's centre)
         self.value, self.at = None, 0.0
         self.thread, self.called = None, 0.0
 
     def measure(self):
-        """A new measurement (under self.lock)."""
+        """A new measurement (under self.lock). cpu is over the time since each process's previous reading (kept
+        per process); one not seen before (or not for over CPU_WINDOW[1]) gets a second reading of its own
+        CPU_WINDOW[0] later."""
         panes = self.grovy.panes()
-        procs, now = read(), time.monotonic()
+        procs, now = read(), clock()
         own = owners(procs, panes)
-        if (self.base is None or now - self.base_at > CPU_WINDOW[1]
-                or any((p, procs[p]["start"]) not in self.base for p in own)):
-            # nothing recent to measure against (or a process not seen before): a second reading shortly after
-            self.base, self.base_at = {(p, r["start"]): r["cpu_time"] for p, r in procs.items()}, now
+        base = self.base or {}
+        at = {p: now for p in own}
+        new = [p for p in own if (p, procs[p]["start"]) not in base
+               or now - base[(p, procs[p]["start"])][0] > CPU_WINDOW[1]]
+        fresh = {(p, procs[p]["start"]) for p in new}
+        if new:
+            for p in new:
+                base[(p, procs[p]["start"])] = (now, procs[p]["cpu_time"])
             time.sleep(CPU_WINDOW[0])
-            procs, now = read(), time.monotonic()
-            own = owners(procs, panes)
-        elif now - self.base_at < CPU_WINDOW[0] and self.value is not None:
-            return self.value
-        dt = now - self.base_at
-        out, shown = [], {}
+            again, then = read(new), clock()
+            for p in new:
+                if p in again and again[p]["start"] == procs[p]["start"]:
+                    procs[p], at[p] = again[p], then
+                else:
+                    own.pop(p, None)   # it exited in between
+        out, shown, nbase = [], {}, {}
         for pid in sorted(own, key=lambda p: (own[p], p)):
             r = procs[pid]
             key = (pid, r["start"])
             old = self.shown.get(key, {})
-            prev = self.base.get(key)
-            cpu = unknown("measuring: ask again in a moment") if prev is None or dt <= 0 else _band(
-                old.get("cpu"), max(0.0, 100.0 * (r["cpu_time"] - prev) / dt), STEP["cpu"], 1)
+            t0, c0 = base.get(key, (None, None))
+            dt = at[pid] - t0 if t0 is not None else 0
+            if t0 is not None and dt < CPU_WINDOW[0] and key not in fresh:
+                cpu = old.get("cpu") if old.get("cpu") is not None else unknown("measuring: ask again in a moment")
+                nbase[key] = (t0, c0)   # too soon to measure again: keep the earlier reading as the baseline
+            elif t0 is None or dt <= 0:
+                cpu = unknown("measuring: ask again in a moment")
+                nbase[key] = (at[pid], r["cpu_time"])
+            else:
+                cpu = _band(old.get("cpu"), max(0.0, 100.0 * (r["cpu_time"] - c0) / dt), STEP["cpu"], 1)
+                nbase[key] = (at[pid], r["cpu_time"])
             rss = _band(old.get("rss"), r["rss"], STEP["rss"], MIB)
             shown[key] = {"cpu": cpu if isinstance(cpu, int) else None, "rss": rss}
             why = r["why"]
@@ -259,8 +288,7 @@ class Sampler:
                         "argv": argv if argv is not None else unknown(no),
                         "state": r["state"], "cpu": cpu, "rss": rss,
                         "started": r["started"] if r["started"] is not None else unknown(why.get("started", "unknown"))})
-        self.base = {(p, r["start"]): r["cpu_time"] for p, r in procs.items()}
-        self.base_at, self.shown = now, shown
+        self.base, self.shown = nbase, shown
         return out
 
     def get(self, need=None):
@@ -347,6 +375,8 @@ def setup(grovy):
             return fn(*a)
         except Unavailable as e:
             raise grovy.Error("unavailable", str(e))
+        except Refused as e:
+            raise grovy.Error("denied", str(e))
         except RuntimeError as e:   # tmux can't answer: never read as "no sessions"
             raise grovy.Error("unavailable", f"the session panes can't be listed now: {e}")
 
@@ -367,7 +397,7 @@ def setup(grovy):
                               "exited, or was never one of theirs")
         if start is not None and procs[pid]["start"] != start:
             raise grovy.Error("not_found", f"process {value} has exited (pid {pid} is another process now)")
-        if sess is not None and start is None and sess != own[pid]:
+        if sess is not None and sess != own[pid]:
             raise grovy.Error("not_found", f"process {pid} is in session {own[pid]}, not {sess}")
         return f"{own[pid]}/{pid}@{procs[pid]['start']}", pid in panes
 
@@ -386,8 +416,20 @@ def setup(grovy):
                in_session=True,
                doc="a process in a grovy session's pane tree: SESSION/PID@START (taskmgr process list), or its pid")
 
+    def shown(call, items):
+        """Command lines (they may hold tokens and passwords) only for the user, a process's own session, and a
+        session it started: decided per caller, after the shared measurement."""
+        mine = {}
+        for p in items:
+            s = p["session"]
+            if s not in mine:
+                mine[s] = grovy.mine(call.caller, s)
+            if not mine[s] and not (isinstance(p["argv"], dict) and "$unknown" in p["argv"]):
+                p["argv"] = unknown("another session's command line")
+        return items
+
     def process_list(call):
-        items = host(sampler.get)
+        items = shown(call, host(sampler.get))
         s = call.args.get("session")
         if s is not None:
             items = [p for p in items if p["session"] == s]
@@ -395,7 +437,7 @@ def setup(grovy):
 
     def process_get(call):
         pid = call.args["process"]
-        got = next((p for p in host(sampler.get, pid) if p["process"] == pid), None)
+        got = next((p for p in shown(call, host(sampler.get, pid)) if p["process"] == pid), None)
         if got is None:
             raise grovy.Error("not_found", f"process {pid} has exited")
         return got
@@ -439,8 +481,9 @@ def setup(grovy):
         read=True, depends=["taskmgr"], returns={"type": "array", "items": PROCESS},
         columns=["process", "name", "state", "cpu", "rss"],
         doc="The processes running in grovy's sessions (each session pane's process tree): name, command line, "
-            "state, cpu (percent of one core, in steps of 5), rss (bytes, in steps of 4 MB), when it started; "
-            "unknown with why where the system doesn't say. Watchable.")
+            "state, cpu (whole percent of one core; it moves only by 5 or more), rss (bytes, whole MB; it moves only by "
+            "4 MB or more), when it started; unknown with why where the system doesn't say. The command line is "
+            "shown to you, the process's own session and a session that started it. Watchable.")
     grovy.define("process.get", process_get, args={"process": {"$ref": "taskmgr:process"}}, read=True,
                  depends=["taskmgr"], returns=PROCESS,
                  doc="One process in a session's pane tree (taskmgr process list). not_found once it has exited.")
@@ -450,5 +493,6 @@ def setup(grovy):
                   "description": f"if it is still there {FORCE_GRACE:g}s after SIGTERM, SIGKILL"}},
         destructive=True, other_session="ask_sessions", returns=STOPPED,
         doc="Stop a process in a session's pane tree: SIGTERM (it may clean up), and with force SIGKILL if it hasn't "
-            "gone after a few seconds. Says what it sent and whether the process is gone. Never a session's own "
-            "Claude (session.stop), never anything outside the sessions' trees. Another session's asks you first.")
+            "gone after a few seconds. Says what it sent and whether the process is gone. Never a pane's own process "
+            "(the session's Claude: session.stop), never anything outside the sessions' trees. Another session's asks "
+            "you first.")

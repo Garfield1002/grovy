@@ -332,6 +332,8 @@ def resolve(store, p, name, args, caller, resources, end=None, info=None, need=F
     got = obj.get("result") if code == 200 else None
     if not isinstance(got, list):
         raise _error(p, code, obj)
+    if info is not None and obj.get("other_session") in grants.OTHER_SESSION_ASKS:
+        info["other_session"] = obj["other_session"]
     d = obj.get("decision")
     if info is not None and isinstance(d, list) and len(d) == 2 and d[0] in ("allow", "ask", "deny"):
         info["decision"] = (d[0], _clean(d[1], 500))
@@ -405,7 +407,15 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
         check_origin(store, px)
     typed_deny(reg, store, caller, name, args, resources)
     info = {}
-    resources, names = resolve(store, p, name, new, caller, resources, end, info)
+    # A command that asks before acting on another session's things (other_session), or one this machine doesn't
+    # know (it might): ask the peer what the call names there, so the session it belongs to (pc:a) is one of the
+    # resources the grants and the defaults' asks see here, whatever type named it (a plugin's, not routed).
+    may_ask = cmd is None or bool(getattr(cmd, "other_session", None))
+    resources, names = resolve(store, p, name, new, caller, resources, end, info, need=may_ask)
+    if cmd is None and info.get("other_session") and not caller.is_user:
+        raise CmdError("denied", f"{name}: this machine has no such command, so it can't ask you before it acts on "
+                                 f"another session's things on {p.name}: only you can, from the phone (or install "
+                                 "the same plugin here)")
     c = registry.Call(store, name, args or {}, caller)
     c.resources, c.grant_names = list(resources), names
     handles = cmd is not None and cmd.handles

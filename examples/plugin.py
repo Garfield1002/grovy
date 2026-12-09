@@ -65,6 +65,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.where(call, items, label=None)   items through the call's own `where` / `sort_by` arguments, as grovy's
                              list commands do: run on the caller's twig budget, never a guess (a condition that isn't
                              true or false is invalid for the whole call). plugins/files.py uses both.
+    grovy.mine(caller, session)   whether that session is the caller's own (the user; the session itself; one it
+                             started): what to show only them (taskmgr shows command lines this way).
     grovy.panes(fresh=False)   {pid of each session pane's process: session name}, where each session's process
                              tree starts (raises RuntimeError when tmux can't answer).
     grovy.cell(value)        a value others can watch (`grovy watch`): .handle to hand out, .set(value), .remove().
