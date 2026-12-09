@@ -41,7 +41,8 @@ def _known(schema):
 
 
 DISK = {"type": "object", "additionalProperties": False, "required": ["mount", "total", "free"], "properties": {
-    "mount": {"type": "string"}, "total": KNOWN_INT, "free": dict(KNOWN_INT, description="bytes you can still use")}}
+    "mount": {"type": "string"}, "total": dict(KNOWN_INT, format="bytes"),
+    "free": dict(KNOWN_INT, description="bytes you can still use", format="bytes")}}
 GET_RETURNS = {"type": "object", "additionalProperties": False, "required": [
         "name", "version", "cores", "cpu", "load", "memory", "disks", "uptime"], "properties": {
     "name": {"type": "string", "description": "its host name"},
@@ -50,14 +51,17 @@ GET_RETURNS = {"type": "object", "additionalProperties": False, "required": [
     "cpu": dict(KNOWN_INT, description="percent of all cores busy lately (0-100)"),
     "load": _known({"type": "array", "items": {"type": "number"}, "description": "1, 5 and 15 minute averages"}),
     "memory": {"type": "object", "additionalProperties": False, "required": ["total", "available"],
-               "properties": {"total": KNOWN_INT, "available": KNOWN_INT}},
+               "properties": {"total": dict(KNOWN_INT, format="bytes"),
+                              "available": dict(KNOWN_INT, format="bytes")}},
     "disks": _known({"type": "array", "items": DISK}),
-    "uptime": dict(KNOWN_INT, description="seconds since it started (not a change for a watch)")}}
+    "uptime": dict(KNOWN_INT, description="seconds since it started (not a change for a watch)",
+                   format="duration")}}
 LIST_ITEM = {"type": "object", "additionalProperties": False, "required": [
         "name", "here", "state", "last_seen", "error", "version"], "properties": {
     "name": {"type": "string"}, "here": {"type": "boolean", "description": "this machine (the one answering)"},
     "state": {"enum": ["online", "connecting", "stale", "offline"]},
-    "last_seen": {"type": ["integer", "null"], "description": "when it last answered (seconds, to the minute)"},
+    "last_seen": {"type": ["integer", "null"], "description": "when it last answered (seconds, to the minute)",
+                  "format": "time"},
     "error": {"type": ["string", "null"]}, "version": _known({"type": "string"})}}
 
 

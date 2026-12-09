@@ -76,8 +76,9 @@ PROCESS = {"type": "object", "additionalProperties": False, "required": [
     "state": _known({"type": "string", "description": "running, sleeping, waiting (on the disk), stopped, zombie "
                                                        "(exited, not yet collected by its parent), idle or other"}),
     "cpu": _known({"type": "integer", "description": "percent of one core over the last few seconds"}),
-    "rss": _known({"type": "integer", "description": "resident memory, bytes"}),
-    "started": _known({"type": "integer", "description": "when it started, seconds since the epoch"})}}
+    "rss": _known({"type": "integer", "description": "resident memory, bytes", "format": "bytes"}),
+    "started": _known({"type": "integer", "description": "when it started, seconds since the epoch",
+                       "format": "time"})}}
 STOPPED = {"type": "object", "additionalProperties": False, "required": ["process", "signals", "gone"], "properties": {
     "process": {"type": "string"},
     "signals": {"type": "array", "items": {"enum": ["TERM", "KILL"]}, "description": "what was sent, in order"},

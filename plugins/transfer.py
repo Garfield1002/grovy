@@ -53,13 +53,14 @@ CALLABLE = {"type": "object", "required": ["cmd", "args"], "properties": {"cmd":
 RECORD = {"type": "object", "required": ["transfer", "state", "from", "to", "on_conflict", "bytes", "total", "files",
                                          "conflicts"], "properties": {
     "transfer": {"type": "string"}, "state": STATE, "who": {"type": ["string", "null"]},
-    "created": {"type": ["number", "null"]}, "started": {"type": ["number", "null"]},
-    "ended": {"type": ["number", "null"]},
+    "created": {"type": ["number", "null"], "format": "time"},
+    "started": {"type": ["number", "null"], "format": "time"},
+    "ended": {"type": ["number", "null"], "format": "time"},
     "from": {"type": "string"}, "to": {"type": "string"}, "on_conflict": {"enum": ["fail", "skip", "replace"]},
     "kind": {"enum": ["file", "dir"]},
     "bytes": dict(KNOWN_INT, description="bytes placed so far (files done) and being written; unknown once "
-                                         "interrupted (what reached the disk then isn't known from it)"),
-    "total": KNOWN_INT,
+                                         "interrupted (what reached the disk then isn't known from it)", format="bytes"),
+    "total": dict(KNOWN_INT, format="bytes"),
     "files": {"type": "object", "properties": {"done": {"type": "integer"}, "failed": {"type": "integer"},
                                                "skipped": {"type": "integer"}, "total": KNOWN_INT}},
     "conflicts": {"type": "integer", "description": "entries found already at the destination"},
