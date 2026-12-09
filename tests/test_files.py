@@ -986,6 +986,7 @@ class TestFilesWriteReview2(FilesCase):
             os.close(fd)
             fd = nfd
         os.close(fd)
+        base = len(os.listdir("/proc/self/fd"))   # (what earlier tests left open in this process)
         most = [0]
         real = os.listdir
 
@@ -996,7 +997,9 @@ class TestFilesWriteReview2(FilesCase):
             got = self.call("files.remove", {"path": top, "recursive": True})
         self.assertEqual(got["removed"], 301)
         self.assertFalse(os.path.exists(top))
-        self.assertLess(most[0], 60)   # (the test process's own descriptors, plus at most OPEN_MAX + a few)
+        # at most OPEN_MAX + a few more than before the walk (counted from a baseline: in a full run other tests'
+        # threads and sockets are open too, and the count moves a little while the walk runs)
+        self.assertLess(most[0] - base, 8 + 20)
 
     def test_a_deep_tree_moved_meanwhile_stops(self):
         top = self.d + "/deep"

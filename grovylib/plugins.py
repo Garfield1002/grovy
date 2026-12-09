@@ -45,8 +45,8 @@ CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "pro
 # A route's (status, value) answer from a command function: the error code each status becomes.
 STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
 GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
-DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "handles", "depends", "caller_independent",
-               "columns", "positional", "files", "volatile", "every", "other_session"}
+DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "user_only_args", "handles", "depends",
+               "caller_independent", "columns", "positional", "files", "volatile", "every", "other_session"}
 
 
 def log(msg):
@@ -169,7 +169,8 @@ class Api:
         args: an object schema ({"type": "object", "properties": ..., "required": [...]}), or just its properties (then
         every one without a "default" is required). meta: doc, returns (a schema the result is checked against),
         read, depends (a list of invalidation keys, "git:{session}"), caller_independent, volatile, destructive,
-        user_only (only the user may run it: what is the user's own decision), handles, columns, positional, files,
+        user_only (only the user may run it: what is the user's own decision), user_only_args (arguments only the user
+        may give: anyone else giving one, even its default, is denied), handles, columns, positional, files,
         other_session ("ask" or "ask_sessions": the built-in defaults ask you before it acts on what belongs to another
         session, as for typing into one, or stopping one; see grovy.type's in_session).
         A verb outside grovy's list (registry.VERBS) loads with a warning (grovy plugin list). Only inside setup()."""
@@ -312,6 +313,20 @@ class Api:
         objs = self._host.store.objects
         hid, r = objs.promise_new(*self._origin(caller, "promise", "promise.new"), ttl=ttl)
         return PluginPromise(objs, hid, r)
+
+    def authorized(self, call):
+        """Whether the authority `call` (a call this plugin was given) had still holds: its caller may still run its
+        command on the resources its arguments named (one grants decision, as a handle's origin is re-checked; only
+        "allow" counts). For work that outlives the call: re-check it as you go and stop when it no longer holds.
+        The user always may; never raises."""
+        self._alive("authorized")
+        if not isinstance(call, PluginCall):
+            raise TypeError("grovy.authorized: a call this plugin was given")
+        store = self._host.store
+        try:
+            return store.registry.authorize(store, call.caller, call.name, [tuple(r) for r in call.resources]) == "allow"
+        except Exception:
+            return False
 
     def principal(self, caller):
         """A stable id for who a call.caller is, to remember who owns something of yours across restarts and renames:

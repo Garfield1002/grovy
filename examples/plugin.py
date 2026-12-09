@@ -41,6 +41,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              read=True for one that changes nothing; depends: the invalidation keys a watch over it is
                              recomputed on ("worktime", "worktime:{session}"); user_only=True for what is the user's
                              own decision (only the phone may run it: grovy's github plugin posts and merges this way);
+                             user_only_args=["name"]: arguments only the phone may give (anyone else giving one, even
+                             its default value, is denied: grovy's http plugin's bind);
                              destructive=True asks "are you sure?" on the phone; every=SECONDS: a watch over a costly
                              read is recomputed at most that often. Runs like a route: a thread of its own, 30s, never
                              under grovy's lock (2 of the 8 slots are kept for the phone; any other caller gets 3 at
@@ -83,6 +85,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              (revoked when their grant for that call is), not your plugin's.
     grovy.principal(caller)  a stable id for who a caller is ("user", "local", "session:<stable id>", ...; a rule's is
                              its creator's), to remember who owns what across restarts and renames; None: can't tell.
+    grovy.authorized(call)   whether the authority a call you were given had still holds (its caller may still run
+                             that command on those resources): re-check it in work that outlives the call.
     grovy.jobs(noun, run)    work that outlives its call, as grovy's transfer plugin does it (grovylib/jobs.py): a
                              record kept in data_dir(), a watchable state, a log stream, a result promise, a cancel
                              Callable; owner-only; `interrupted` (never re-run) if grovyd restarts. run(ctx) gets
