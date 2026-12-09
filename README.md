@@ -32,6 +32,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
   [another computer →](docs/setup.md#another-computer)
 - **Notifications** when a session needs you, finishes or fails.
 - **Stays current:** a daily check tells you under ⚙ when there's a newer grovy release (opt out, or track your own fork).
+- **Task manager:** what runs in each session, with CPU and memory, live; stop a stuck process from your phone. [guide →](docs/guide.md#processes)
 - **Scriptable:** every action is a command, for you, your scripts and Claude alike: `grovy help`. [guide →](docs/guide.md#commands)
 - **Rules:** run commands when something changes, e.g. when a session goes idle. [guide →](docs/guide.md#rules)
 - **Desktop too:** a sidebar, right-click menus, a command palette (`Ctrl`/`⌘`+`K`) and keyboard shortcuts on a wide screen.
