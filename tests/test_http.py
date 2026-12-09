@@ -556,6 +556,11 @@ class TestHttp(unittest.TestCase):
             self.assertEqual(self.req("/api/sessions", headers={"Cookie": "grovy_token=wrong"})[0], 401)
             # phones logged in before the rename still carry the old cookie name
             self.assertEqual(self.req("/api/sessions", headers={"Cookie": "ccs_token=s3cret"})[0], 200)
+            # cookie tossing: any page on this host (cookies ignore the port) can set a junk grovy_token with a longer
+            # Path, which the browser sends first: it must not lock you out, and alone never gets in
+            self.assertEqual(self.req("/api/sessions", headers={"Cookie": "grovy_token=junk; grovy_token=s3cret"})[0],
+                             200)
+            self.assertEqual(self.req("/api/sessions", headers={"Cookie": "grovy_token=junk; grovy_token=x"})[0], 401)
         finally:
             self.httpd.token = ""
 

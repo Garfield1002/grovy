@@ -111,7 +111,7 @@ passphrase is refused, never prompted for. The reconcile loop (10s) reloads it w
 the login cookie is `__Secure-grovy_token` (`Secure`), and the plain `grovy_token` is deleted, also when the page
 loads for a phone that logged in over plain HTTP (it would otherwise keep sending it in the clear to the old
 `http://` address). A different name because a browser won't let `http://` overwrite a Secure cookie of the same
-name: turning HTTPS off again would lock phones out until they cleared the site's data. Links (`grovy url`, `status`) say
+name: turning HTTPS off again would lock phones out until they cleared the site's data. Every token cookie (and a Bearer header) a request carries is tried, not only the first (`_authed`): cookies ignore the port, so a page served on this host (another local server, `http.server`) could set a junk `grovy_token` with a longer Path, which the browser sends first, and lock you out (cookie tossing); a junk one alone never gets in. Links (`grovy url`, `status`) say
 `https`, and `status` reports which certificate is served.
 
 `grovy tls init [--name NAME ...]` (`grovylib/tls.py`, using the `openssl` command; default name: this machine's full
