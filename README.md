@@ -42,6 +42,7 @@ page you open on your phone (or any browser) over your home network or VPN. Noth
 - **Copy files as jobs:** start a copy, close the terminal, follow or cancel it from anywhere. [guide →](docs/guide.md#copying-files)
 - **Archives:** make, list and safely extract tar, zip and gz archives as jobs. [guide →](docs/guide.md#archives)
 - **Programs:** which program a name runs, the host, OS, PATH and clock of any of your machines. [guide →](docs/guide.md#programs-and-the-environment)
+- **Fetch URLs:** requests and downloads (as jobs) with checked certificates; sessions reach your own network only if your grants say so. [guide →](docs/guide.md#fetching-urls)
 - **Serve a folder:** a local web server for a folder at a secret address (no symlinks, no dotfiles), followed and stopped like any job; only you can open it to other devices. [guide →](docs/guide.md#serving-a-folder)
 - **Desktop too:** a sidebar, right-click menus, a command palette (`Ctrl`/`⌘`+`K`) and keyboard shortcuts on a wide screen.
 - **Yours to change:** plain Python and one HTML file, no dependencies, nothing to build. Pick a theme or restyle it, add buttons

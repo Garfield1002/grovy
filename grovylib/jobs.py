@@ -5,9 +5,13 @@ primitive: a job is a **record** (persisted in the plugin's data_dir), a **cell*
 records, a **promise** of its result and a **Callable** that cancels it:
 
     jobs = grovy.jobs("transfer", run, cleanup=None, running=2, prefix=None, cancel_verb="cancel", present=None)
-    jobs.new(call, args, progress={...})   -> {transfer: ID, state: its cell, log, result: its promise, cancel, watch}
+    jobs.new(call, args, progress={...}, context=None)   -> {transfer: ID, state: its cell, log, result: its promise,
+                                                              cancel, watch}
     jobs.get(call, ID) / jobs.list(call) / jobs.cancel(call, ID) / jobs.remove(call, ID)
 
+`context`: any Python object, kept in memory only and handed to run as ctx.context (a live object the job needs:
+the call itself, to re-check its authority with grovy.authorize/authorized as it goes). A restart ends the job
+(interrupted), so nothing ever runs without it.
 `run(ctx)` runs on a thread of the helper's own (never the caller's connection, never a plugin slot: a caller that
 disconnects leaves it running), at most `running` jobs at once, the rest `queued`. ctx.args, ctx.id; ctx.progress(**f)
 (merged into the record; watchers hear at most every PUBLISH s, the last of a burst at the end of that interval,
@@ -81,6 +85,7 @@ class Ctx:
     def __init__(self, jobs, job):
         self._jobs, self._job = jobs, job
         self.id, self.args, self.owner = job["id"], job["args"], job["owner"]
+        self.context = (jobs.live.get(job["id"]) or {}).get("context")   # jobs.new(context=): in memory only
 
     def cancelled(self):
         """Cancel was asked, or the plugin was unloaded (its grovyd is going: stop; the record is left as it was,
@@ -120,7 +125,7 @@ class Ctx:
 
 class Jobs:
     def __init__(self, api, noun, run, cleanup=None, running=RUNNING, keep=KEEP, prefix=None, cancel_verb="cancel",
-                 present=None):
+                 present=None, folder=None):
         self.api, self.noun, self.run, self.cleanup_fn = api, noun, run, cleanup
         self.running_max, self.keep = running, keep
         # prefix: the commands' (and invalidation keys') prefix, PREFIX.get / PREFIX.CANCEL_VERB (default: noun);
@@ -128,7 +133,10 @@ class Jobs:
         self.prefix, self.cancel_verb, self.present = prefix or noun, cancel_verb, present
         self.publish_lock = threading.Lock()   # (taken before self.lock, never inside it)
         self.trailing = set()   # ids with a publish to watchers scheduled (the last progress is always told)
-        self.dir = api.data_dir()
+        # folder: where its records and journals live (Api.jobs: the plugin's data_dir for its first kind of job, a
+        # folder of their own for any other: two kinds sharing jobs.json would overwrite each other's records)
+        self.dir = folder or api.data_dir()
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.path = os.path.join(self.dir, "jobs.json")
         self.lock = threading.RLock()   # (re-entered: _expire forgets a job's files under it)
         self.save_lock = threading.Lock()
@@ -334,7 +342,7 @@ class Jobs:
         self._tell(j, final=True)
 
     # ------------------------------------------------------------ commands
-    def new(self, call, args, progress=None):
+    def new(self, call, args, progress=None, context=None):
         owner = self.api.principal(call.caller)
         if owner is None:
             raise CmdError("unavailable", f"{self.prefix}.new: who you are can't be told for sure now (a session needs "
@@ -368,7 +376,8 @@ class Jobs:
                  "handles": {"state": cell.handle, "log": stream.handle, "result": promise.handle}}
             with self.lock:
                 self.jobs[jid] = j
-                self.live[jid] = {"cell": cell, "stream": stream, "promise": promise, "log_ok": True, "logged": 0}
+                self.live[jid] = {"cell": cell, "stream": stream, "promise": promise, "log_ok": True, "logged": 0,
+                                  "context": context}
         except BaseException:
             for o in made:   # nothing half-made stays behind
                 try:
@@ -484,6 +493,7 @@ class Jobs:
             j["state"], j["ended"], j["error"] = state, time.time(), error
             self.cancelling.discard(j["id"])
             live = self.live.get(j["id"]) or {}
+            live.pop("context", None)   # (its live object: not needed past the job)
             view = self.view(j)
         self._forget_files(j["id"])   # (its partial outputs: dealt with by the job itself)
         self._save()

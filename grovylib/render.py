@@ -198,6 +198,27 @@ def _ordered(keys, order):
     return first + [k for k in keys if k not in first]
 
 
+def _flat(x):
+    """A non-empty record whose values are all scalars (shown as `  name: value` lines)."""
+    return isinstance(x, dict) and bool(x) and not is_handle(x) and set(x) not in ({"$err"}, {"$unknown"}) and all(
+        _scalar(y) for y in x.values())
+
+
+def _text_fields(v, returns):
+    """The string fields of record `v` whose schema says format "text" (shown as a block of lines, last)."""
+    if not isinstance(v, dict) or is_handle(v):
+        return []
+    return [k for k, x in v.items() if isinstance(x, str) and (_sub(returns, k) or {}).get("format") == "text"]
+
+
+def _blocks(v, keys):
+    out = []
+    for k in keys:
+        out.append(f"{tui.safe(k)}:")
+        out += [tui.safe(line) for line in v[k].rstrip("\n").split("\n")]
+    return out
+
+
 def lines(v, desc=None, order=None, width=None):
     """The lines for a person (see the module's doc). `desc`: the command's description (`columns`, `returns`);
     `order`: field names in the order to show them; `width`: the table's width (None: the terminal's)."""
@@ -230,11 +251,32 @@ def lines(v, desc=None, order=None, width=None):
         got = _with_tables(v, desc, width)
         if got is not None:
             return got
-    if isinstance(v, dict) and v and not is_handle(v) and all(_scalar(x) or _one_line(x, 60) is not None
-                                                              for x in v.values()):
+    blocks = _text_fields(v, desc.get("returns"))
+    if isinstance(v, dict) and v and not is_handle(v) and all(
+            _scalar(x) or (_one_line(x, 60) is not None and not (_flat(x) and len(_one_line(x, 60)) > 80))
+            for k, x in v.items() if k not in blocks):
+        rest = [k for k in v if k not in blocks]
         w = min(20, max(len(k) for k in v))
-        return [f"{tui.safe(k):<{w}}  " + (compact(v[k], 200) if _scalar(v[k]) else _one_line(v[k], 60))
-                for k in _ordered(v, order)]
+        out = [f"{tui.safe(k):<{w}}  " + (compact(v[k], 200) if _scalar(v[k]) else _one_line(v[k], 60))
+               for k in _ordered(rest, order)]
+        return out + _blocks(v, blocks)
+    if isinstance(v, dict) and v and not is_handle(v) and all(
+            _scalar(x) or _one_line(x, 200) is not None or _flat(x) for k, x in v.items() if k not in blocks):
+        # a record with a nested record of short values (an HTTP answer's headers): that one as `  name: value`
+        # lines under its key, the others aligned; a long text field (format "text") as lines after them all
+        w = min(20, max(len(k) for k in v))
+        out = []
+        for k in _ordered([k for k in v if k not in blocks], order):
+            x = v[k]
+            if _scalar(x) or (_one_line(x, 200) is not None and not _flat(x)):
+                out.append(f"{tui.safe(k):<{w}}  " + (compact(x, 200) if _scalar(x) else _one_line(x, 200)))
+            else:
+                out.append(tui.safe(k))
+                for n, y in x.items():   # (a value of several lines: one line each, its name repeated)
+                    for part in (y.split("\n") if isinstance(y, str) else [None]):
+                        out.append(f"  {tui.safe(str(n))}: " + (tui.safe(part) if part is not None
+                                                                 else compact(y, 200)))
+        return out + _blocks(v, blocks)
     if isinstance(v, Shown):
         return [str(v)]
     if isinstance(v, str):

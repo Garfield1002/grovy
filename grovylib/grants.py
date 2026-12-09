@@ -21,6 +21,12 @@ absolute, realpath), so a rule names it absolutely: `session.new(/home/me/dev/**
 files.rename/remove act on) has its folder canonical and its last part as given: a link is named, not its target.
 A tree (grovy:tree, a folder and everything below it: a recursive remove, a folder renamed) is matched by
 Rule.matches_tree: a deny or ask rule that could match anything below counts, an allow rule only if it covers it all.
+A network address (grovy:address, what the http client connects to: `CLASS/IP:PORT`, CLASS one of public, loopback,
+private, linklocal; plugins/_http_client.py) that isn't public is **not covered by the built-in allow-all** for any
+caller but the user and `local` (your terminal's programs): a session, a rule of a session, another machine's
+caller or a plugin reaches your machine's own services, your LAN or a cloud metadata endpoint only where a rule of
+grants.json (or a session's own, which only narrows) allows it: `{"allow": ["http.*(loopback/127.0.0.1:8080)"]}`,
+`{"allow": [{"rule": "http.*", "when": "..."}]}`. Default closed, opened by an ordinary allow rule.
 
 Sources, for every caller that isn't the user: the built-in defaults (allow everything), then
 ~/.config/grovy/grants.json, then the session's own (given at start, kept in sessions.json). Any source may say
@@ -91,6 +97,18 @@ def _glob(pattern):
         out.append("[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c))
         i += 1
     return "".join(out)
+
+
+# A network address a command connects to ("CLASS/IP:PORT"): one that isn't public isn't covered by the built-in
+# defaults' allow-all for a caller other than the user and `local` (only a rule of grants.json allows it).
+ADDRESS = "grovy:address"
+ADDRESS_OPEN = ("local",)   # principals the built-in allow-all covers a non-public address for (and the user)
+
+
+def restricted(t, names, caller):
+    """A non-public network address, for a caller the built-in allow-all doesn't cover it for."""
+    return t == ADDRESS and caller.principal not in ADDRESS_OPEN and not (
+        names and isinstance(names[0], str) and names[0].startswith("public/"))
 
 
 # A resource of this type is a folder and everything below it (a recursive remove, a folder renamed): decided by
@@ -471,10 +489,11 @@ def condition_input(caller, name, resources, args=None, value_names=None, now=No
             "now": time.time() if now is None else now}
 
 
-def decide_one(sets, name, value_names, caller, ctx=None, tree=False):
+def decide_one(sets, name, value_names, caller, ctx=None, tree=False, closed=False):
     """One resource (or none: value_names None): "deny" | "ask" | "allow", and the rule that decided it. `ctx`:
     the condition input without its `resource` (condition_input), for rules that carry a `when`. `tree`: the
-    resource is a folder and everything below it (TREE)."""
+    resource is a folder and everything below it (TREE). `closed`: the built-in defaults' allow rules don't cover
+    it (a non-public network address: restricted())."""
     def hit(r, kind):
         if tree and value_names:
             return r.matches_tree(name, value_names[0], caller, kind)
@@ -483,6 +502,8 @@ def decide_one(sets, name, value_names, caller, ctx=None, tree=False):
     def first(rule_sets):
         for kind in ("deny", "ask", "allow"):
             for rules in rule_sets:
+                if closed and kind == "allow" and _defaults and rules is _defaults[0]:
+                    continue
                 for r in rules[kind]:
                     if hit(r, kind) and (
                             r.when is None or r.applies(kind, dict(ctx or {}, resource=value_names[0] if value_names
@@ -510,10 +531,12 @@ def decide(sets, name, resources, caller, args=None, by=None):
     worst, why = "allow", []
     rank = {"allow": 0, "ask": 1, "deny": 2}
     for t, names in resources:
-        d, rule = decide_one(sets, name, names, caller, ctx, tree=t == TREE)
+        d, rule = decide_one(sets, name, names, caller, ctx, tree=t == TREE, closed=restricted(t, names, caller))
         label = (names[0] + "/**" if t == TREE else names[0]) if names else "?"
         if rank[d] > rank[worst]:
             worst, why = d, []
         if d == worst:
-            why.append(f"{label}: " + (f"rule {rule}" if rule else "no rule allows it"))
+            why.append(f"{label}: " + (f"rule {rule}" if rule else "no rule allows it" + (
+                " (a non-public address: the built-in defaults don't allow it; a rule in grants.json can)"
+                if restricted(t, names, caller) else "")))
     return worst, "; ".join(why)

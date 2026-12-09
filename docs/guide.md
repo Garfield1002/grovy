@@ -305,6 +305,24 @@ a name starting with `.` (`.git`, `.env`, `.ssh`), never grovy's own files. It l
 making it reachable from other devices (`--bind 0.0.0.0`, then visit it by IP address) is yours alone: only the
 phone can ask for it. Sessions may start one without asking you unless your grants say otherwise (see Grants). If grovy restarts, the server shows `interrupted` and isn't started again.
 
+### Fetching URLs
+
+`grovy http get URL` fetches a web page or API: it shows the status, the headers and, for a small text answer, the
+text itself. `grovy http request send` does the same with any method and a body, and `grovy http download new` saves
+a file as a job you can follow and cancel:
+
+```sh
+grovy http get https://example.com/                                  # status, headers, the text
+grovy http request send https://api.example.com/x --method POST --json '{"a": 1}' --headers '{"Authorization": "Bearer T"}'
+grovy http download new https://example.com/big.iso ~/Downloads/     # in the folder, under its own name
+grovy watch http download get ID                                      # bytes so far, of how many
+```
+
+Certificates are always checked, nothing of grovy's (its login, its cookie) is ever sent, and a download appears only
+once whole, never replacing a file unless you say `--no-if-absent`. Sessions can't reach this computer or your
+local network (localhost, 192.168..., cloud metadata) unless your grants allow it, e.g.
+`{"allow": ["http.*(loopback/127.0.0.1:8080)"]}` (see Grants); you and your terminal can.
+
 An app that only speaks MCP can use the same commands as tools: `claude mcp add grovy -- grovy mcp` (off unless you
 add it; grovy's own sessions don't need it).
 

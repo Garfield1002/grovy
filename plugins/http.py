@@ -1,5 +1,6 @@
 """grovy's built-in http plugin: serve a folder over HTTP on the machine it runs on, as a job you can leave and come
-back to (docs/DESIGN.md, "HTTP servers"). Through the plugin Api only, like any plugin; another machine's are its own
+back to (docs/DESIGN.md, "HTTP servers"); and the HTTP client (http.get, http.request.send, http.download.*: in
+plugins/_http_client.py, loaded by setup() below; docs/DESIGN.md, "The HTTP client"). Through the plugin Api only, like any plugin; another machine's are its own
 grovyd's (`--machine pc`: the folder and the port there, forwarded by the hub like any command, its handles proxied).
 
 Commands:
@@ -815,3 +816,19 @@ def setup(grovy):
                   doc="Forget a stopped HTTP server (its request log goes with it).")
     def remove(call):
         return jobs.remove(call, call.args["server"])
+
+    client().setup(grovy)   # http.get, http.request.send, http.download.* (after the servers: their jobs.json stays)
+
+
+def client():
+    """The HTTP client (plugins/_http_client.py: a module of this plugin, not a plugin of its own), loaded afresh
+    with this plugin (as grovy_plugin_http_client: tests reach it there)."""
+    import importlib.util
+    import sys
+    name = "grovy_plugin_http_client"
+    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                     "_http_client.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod

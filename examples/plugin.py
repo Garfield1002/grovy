@@ -99,6 +99,9 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              Callable; owner-only; `interrupted` (never re-run) if grovyd restarts. run(ctx) gets
                              ctx.args, ctx.progress(**f), ctx.log(record), ctx.check() (cancel), ctx.partial_name(n),
                              ctx.partial(path) (just created: removed if grovyd restarts first), ctx.settled(path).
+                             jobs.new(call, args, progress, context=obj): ctx.context is obj (in memory only: the
+                             call, say, to re-check its authority as it goes). Several kinds per plugin: one
+                             grovy.jobs per noun (the first keeps data_dir()/jobs.json, others data_dir()/jobs-NOUN/).
     (Defined commands and types live while the plugin is loaded: a plugin that fails to load leaves none behind.)
     grovy.sessions(), grovy.session(name)   the session list / one session's detail (copies)
     grovy.send(session, text)               send a message, with the phone's rules (never forced)

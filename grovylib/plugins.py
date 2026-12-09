@@ -373,10 +373,19 @@ class Api:
     def jobs(self, noun, run, **options):
         """The shared job helper (grovylib/jobs.py; not a primitive: a record, a cell, a stream and a promise of
         yours): work that outlives the call that started it, owned by its caller, persisted in data_dir(), marked
-        `interrupted` (never resumed) when grovyd restarts. plugins/transfer.py uses it; see grovylib/jobs.py."""
+        `interrupted` (never resumed) when grovyd restarts. plugins/transfer.py uses it; see grovylib/jobs.py.
+        A plugin may run several kinds (nouns): the first keeps its records in data_dir(), each other one in a folder
+        of its own there (jobs-NOUN)."""
         self._alive("jobs")
         from . import jobs
-        return jobs.Jobs(self, noun, run, **options)
+        kinds = self.__dict__.setdefault("_job_kinds", [])
+        if not isinstance(noun, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", noun):
+            raise ValueError("grovy.jobs: a noun such as 'transfer' (lowercase)")
+        if noun in kinds:
+            raise ValueError(f"grovy.jobs: {noun!r} is made already (one helper per kind of job)")
+        folder = os.path.join(self.data_dir(), f"jobs-{noun}") if kinds else None
+        kinds.append(noun)
+        return jobs.Jobs(self, noun, run, folder=folder, **options)
 
     def authorize(self, call, resources):
         """What the grants say about the caller of `call` (a call this plugin was given) running that same command on
