@@ -1182,9 +1182,13 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   new name yet); removing one goes through the peer, and the page then unpins it. The page knows those pins
   from the last list it fetched and from each `session.set` answer; opening such a session on its own fetches the list
   (`loadPins`), so its ⋯ menu says Pin or Unpin rightly. Before, pins were kept per browser in
-  `localStorage` (`grovy-pins:sessions`): at start-up the page hands those to grovyd once (`session.set` for each; a
-  name that no longer exists is dropped) and removes the key, but only when grovyd has `session.set` (a page newer
-  than its daemon keeps them for the next load).
+  `localStorage` (`grovy-pins:sessions`): at start-up the page hands those to grovyd once (`session.set` for each)
+  and removes the key, but only when grovyd has `session.set` (a page newer than its daemon keeps them for the next
+  load, and shows them meanwhile: a session list with no `pinned` in it is an older grovyd's, so the old key's pins
+  are drawn; Pin there says to restart grovy). Only a pin that is definitely gone is dropped (this machine's grovyd
+  answers `not_found`); one refused otherwise, another machine's whatever its hub says (its `not_found` only means
+  that machine is offline or not listing it right now), and every name not yet tried when grovyd stopped answering
+  stay in the key for the next load.
 * ＋ → New issue (home screen), or the `Alt+N` shortcut (`grovy.menu`'s `key`, so it's listed under *Settings → Keyboard
   shortcuts → From extensions*), lists the trusted projects that are git repositories (a main checkout, not a linked
   worktree), each with its default branch: origin's HEAD if it has one locally, else `main`, else `master`. Always that
@@ -1521,7 +1525,12 @@ you send it like any message. The terminal shows the raw JSON, so `grovy help wi
   right: not an object, a list or object missing or of the wrong kind, a list too short, a list item that doesn't fit
   (`series[0].values[0]: expected number, got string "x"`), a required field given as something it can't be read as
   (a note whose text is a list), and a number that is there but can't be read, even an optional one (`max: "10
-  files"` would otherwise draw 3 of 100). A test draws ~70 variations that drew before the registry. The strict schemas stay what `grovy help`, the docs and the
+  files"` would otherwise draw 3 of 100). A test draws ~70 variations that drew before the registry. **Without the
+  meta tag** (a page newer than its grovyd, until it is restarted) nothing checks the block before its renderer, so
+  `extensions/widgets.js` keeps a few checks of its own that change nothing on a checked spec: numbers given as text
+  read, lists cut to the schema's size, an unknown chart or field kind the default, and a list or object of the wrong
+  kind refused with a readable Error (`series must be a non-empty list`), never a TypeError (a test draws the same
+  ~70 old variations with no schemas). The strict schemas stay what `grovy help`, the docs and the
   hint describe. Renderers keep only what a schema can't say: a series as long as its labels, a pie that adds up to
   more than 0, unique node ids (an edge naming an unknown node adds it, labelled with its id, as Graphviz does), a
   progress value that is a number, an image's `src` and a file's `url` in the shape grovy prints, a select with
@@ -1722,7 +1731,12 @@ apart while both exist.
 * **Ask** (`grovylib/asks.py`, `Store.grant_asks`, in memory only): the call is held and the phone is told (an SSE
   message carrying `ask`, and a push notification, with no session link for a caller outside one); the built-in extension `extensions/asks.js` (on `grovy.on("event")`, `grovy.sheetOpen` and
   `grovy.call("ask.list")`) shows who asks, the command, what it names, its arguments and the rule, with Allow once /
-  Deny (`ask.answer`, user-only: only the phone answers). A new ask never replaces an open sheet (it waits, counted
+  Deny. An ask keeps the arguments as validated, except a function (an `fn` argument, rule.new's `fn`: compiled
+  core by then) is shown as its twig text (`fns.text`, the exact form), which is what a person can judge; the card
+  (and the palette's ask.answer confirm) lists one argument a line, those naming the target first, then the short
+  ones (a rule's name), the long or many-line ones last, in full in a block that scrolls. Untrusted text shown for a
+  consent has its invisible and bidi characters shown as markers (`⟨U+202E⟩`), the set (`INVIS`) the approval
+  cards use, so a name can't read as something else. The answer is `ask.answer`, user-only: only the phone answers. A new ask never replaces an open sheet (it waits, counted
   until no sheet is open; a dismissed one stays counted in a badge, hidden while any sheet is open and drawn under
   the sheet layer), and Allow works only a second after its card appears. At most 5 asks wait at once per caller, and
   one push per caller every 30 s: a caller is its principal and identified session, so every `local` caller shares one
@@ -1736,7 +1750,7 @@ apart while both exist.
   that machine's: its `/api/peer/resolve` also answers the `versions` there, and after an OK the hub asks again and
   refuses `conflict` if they moved, `peercmds.forward`); after the OK,
   under `Store.lock`, any that moved means the call doesn't run on it: it is asked again (the new ask's `note` says
-  it changed; `extensions/asks.js` doesn't show the note yet), at most `registry.ASK_ROUNDS` (3) times in all, then
+  it changed, shown on the card), at most `registry.ASK_ROUNDS` (3) times in all, then
   `conflict`. The versions also go to the command (`Call.bound_version`), which checks them in its own critical
   section where it can: `page.remove` deletes only if the page is still the version you saw (and the caller's own
   `if_version` holds too: one never replaces the other), `session.rename` renames only if the session's is. For
@@ -1819,7 +1833,10 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
 * **Other machines.** A binding on a `pc:` session or page calls the command, which the hub forwards (see "Commands
   on other machines"). When that machine's grovy is older (`not_found` with `data.older`), or the hub is older than
   the page (`unavailable` "aren't supported yet"), `callCmd` uses the older route that does the same (`PEER_ROUTES`:
-  kill, resume, rename, forget, page delete), which the hub forwards too, with or without `machine`. `session.set`
+  kill, resume, rename, forget, page delete), which the hub forwards too, with or without `machine`. So does a
+  binding on this machine's session or page when grovyd is older than the page (a bare `not found` for
+  `/api/cmd/NAME`, or `not_found` "no command"); one with no older route (`session.set`: Pin) then says to restart
+  grovy. `session.set`
   stays here (see Domain types). **The palette (only) asks the open session's machine**: with a `pc:` session open,
   `loadCmdList("pc")` fetches `GET /api/cmd?machine=pc` and takes it only when the reply says `machine: "pc"` (a hub
   older than the page ignores `?machine=` and sends its own); that machine's registry, never merged with this one's
@@ -1860,6 +1877,10 @@ The page is a frontend of the registry like the CLI (`index.html` "commands", be
   call anything anyway. Names are `noun.verb`; none may use one of grovy's own nouns (`CORE_NOUNS`), and where a
   plugin's daemon command has the same name the daemon command is the one run. `args` is a schema in the same subset,
   for a form; a page command runs at once only with no arguments, or when it has required ones and all are bound.
+  Its arguments are checked against `args` (`wcheck`, strict: grovyd's verdicts) and get its defaults before `run`
+  sees them, however it was run (palette form, menu or key); a refusal is said like a command's error. A
+  `grovy.key` bound to a name that is neither grovyd's command nor a page command is warned about in the console
+  once this machine's list is loaded at start-up.
 * **`grovy.interactive(name, fn)`** replaces the generated form for a command (grovyd's or a page one): `fn(args,
   {form})` gets the bound arguments and does its own asking (then `grovy.call`); `form()` opens the generated form
   instead. It takes over everything the form did, confirming a destructive command included. A failure it throws (or

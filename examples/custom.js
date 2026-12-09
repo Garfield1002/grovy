@@ -20,6 +20,7 @@
                                         grovy.extension("notes", …) a name is made to start with "notes.". run(args)
                                         may be async; args, a schema like grovyd's ({type: "object", properties:
                                         {...}, required: [...]}), makes the palette ask for them with a form
+                                        (run gets them checked against it, its defaults filled in)
      grovy.interactive(name, fn)        replace the form the palette builds for a command ("session.rename" ...):
                                         fn(args, {form}) gets the arguments already known (e.g. {session}), asks in
                                         its own way, then calls grovy.call; form() opens the usual form instead

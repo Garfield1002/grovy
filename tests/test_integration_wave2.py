@@ -76,7 +76,7 @@ class TestNounsAndVersions(StoreCase):
         with open(os.path.join(ROOT, "extensions", "asks.js")) as f:
             self.assertIn("a.note", f.read())
         with open(os.path.join(ROOT, "index.html")) as f:
-            self.assertIn("if (a.note) out.push(String(a.note))", f.read())
+            self.assertIn("if (a.note) out.push(bidiSafe(a.note))", f.read())
 
 
 if __name__ == "__main__":

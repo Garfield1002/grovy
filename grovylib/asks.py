@@ -11,11 +11,24 @@ import socket
 import threading
 import uuid
 
-from . import core
+from . import core, fns
 
 KEEP = 3600   # seconds a decided ask stays listed (as decided), for the phone to see what became of it
 MAX_PENDING = 5      # asks waiting at once per caller; more are refused, without bothering the phone
 NOTIFY_GAP = 30      # seconds between push notifications for one caller's asks (the sheet still shows each)
+
+
+def _fn_text(s, v, depth=0):
+    """`v` (call arguments, validated) with each function argument (an fn schema: compiled to core by now) as twig
+    source text, which is what a person can read and judge; everything else as it is."""
+    if depth > 16 or not isinstance(s, dict):
+        return v
+    if "fn" in s and isinstance(v, list):
+        return fns.text(v)
+    props = s.get("properties")
+    if isinstance(v, dict) and isinstance(props, dict):
+        return {k: _fn_text(props.get(k), x, depth + 1) for k, x in v.items()}
+    return v
 
 
 def _public(a):
@@ -32,6 +45,9 @@ class Asks:
             shown = json.loads(json.dumps(args))
         except (TypeError, ValueError):
             shown = {}
+        cmd = self.registry.get(name) if getattr(self, "registry", None) is not None else None
+        if cmd is not None:   # (before clip, which would cut a core's lists into something that isn't one)
+            shown = _fn_text(cmd.args, shown)
         a = {"id": uuid.uuid4().hex, "session": caller.session, "who": caller.describe(), "command": name,
              "args": core.clip(shown), "resources": [[t, v] for t, v in resources], "why": str(why)[:500],
              "created": core.now(), "expires": core.now() + wait, "status": "pending",

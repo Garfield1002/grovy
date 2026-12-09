@@ -28,6 +28,20 @@ grovy.extension("asks", grovy => {
   document.body.append(badge);
 
   const next = () => pending.find(a => !shown.has(a.id));
+  // What the caller sent is untrusted: invisible and bidi characters (which can make text read as something else) are
+  // shown as markers, ⟨U+202E⟩, as on grovy's approval cards (index.html INVIS: keep the two sets the same).
+  const INVIS = /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+  const safe = t => String(t).replace(INVIS, c => "⟨U+" + c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "⟩");
+  // One argument a line (a function as its twig text, grovylib/asks.py): those naming the target first, then the
+  // short ones, then the long or many-line ones, so what it acts on and its name stay in view above a long function.
+  function argText(a) {
+    const args = a.args && typeof a.args === "object" ? a.args : {}, keys = Object.keys(args);
+    const val = k => { const v = args[k]; if (typeof v === "string") return v;
+      const one = JSON.stringify(v); return one.length > 60 ? JSON.stringify(v, null, 2) : one; };
+    const named = keys.filter(k => (a.resources || []).some(r => r[1] === args[k]));
+    const long = k => val(k).length > 60 || val(k).includes("\n"), rest = keys.filter(k => !named.includes(k));
+    return [...named, ...rest.filter(k => !long(k)), ...rest.filter(long)].map(k => safe(`${k}: ${val(k)}`)).join("\n");
+  }
 
   function sync() {
     const up = card_ && card_.el.isConnected && grovy.sheetOpen ? card_.id : null;   // grovy empties a sheet it closes
@@ -59,11 +73,11 @@ grovy.extension("asks", grovy => {
     deny.onclick = () => done("deny");
     return h("div", {},
       h("h3", {}, "OK to run this?"),
-      h("div", {}, String(a.who), " asks to run"),
-      h("div", {class: "ask-what"}, String(a.command), target ? ` (${target})` : ""),
-      h("pre", {class: "ask-args"}, JSON.stringify(a.args || {}, null, 2)),
-      a.note ? h("div", {class: "ask-why"}, String(a.note)) : null,   // asked again: what changed since your OK
-      h("div", {class: "ask-why"}, "A grant says to ask: ", String(a.why || "")),
+      h("div", {}, safe(a.who), " asks to run"),
+      h("div", {class: "ask-what"}, safe(a.command), target ? ` (${safe(target)})` : ""),
+      h("pre", {class: "ask-args"}, argText(a)),
+      a.note ? h("div", {class: "ask-why"}, safe(a.note)) : null,   // asked again: what changed since your OK
+      h("div", {class: "ask-why"}, "A grant says to ask: ", safe(a.why || "")),
       h("div", {class: "ask-row"}, deny, allow));
   }
 

@@ -26,6 +26,8 @@ const CMDS = {
   "test.echo": {name: "test.echo", doc: "Says hi.", destructive: false, args: {type: "object", properties: {
                   n: {type: "integer"}, mode: {enum: ["a", "b"]}, opts: {type: "object"}}}},
 };
+let daemonIsOld = false;   // a grovyd older than the page (until restarted): no /api/cmd/*, no `pinned` in its list
+const warned = []; const _warn = console.warn; console.warn = (...a) => { warned.push(a.join(" ")); _warn(...a); };
 let haveSetCmd = true, askListFails = false, peerIsOld = false, hubIsOld = false, pcDown = false;   // hubIsOld: ignores ?machine=   // peerIsOld: pc's grovy has no forwarded commands   // false: an older grovyd without session.set (GET /api/cmd/session.set is a 404)
 const reply = (code, d) => ({ok: code < 400, status: code, statusText: "x", headers: new Headers({"content-type": "application/json"}),
   json: async () => d, text: async () => JSON.stringify(d)});
@@ -33,6 +35,7 @@ window.fetch = async (path, opt = {}) => {
   const u = new URL(path, "http://x"), body = opt.body ? JSON.parse(opt.body) : undefined;
   if (opt.method === "POST") { posts.push([decodeURIComponent(u.pathname), body]); queries.push(u.search); }
   else gets.push(u.pathname + u.search);
+  if (daemonIsOld && u.pathname.startsWith("/api/cmd")) return reply(404, {error: "not found"});
   if (u.pathname === "/api/sessions") return reply(200, {sessions: [{name: "alpha", cwd: "/home/u/a", state: "idle", pinned: false},
     {name: "beta", cwd: "/home/u/b", state: "exited", pinned: true}, {name: "pc:delta", cwd: "/d", state: "idle", pinned: true}], now: Date.now() / 1000, peers: []});
   if (u.pathname === "/api/pages") return reply(200, {pages: [{id: "p1", title: "Notes", version: 1, updated: 0, session: "alpha"}]});
@@ -56,10 +59,13 @@ window.fetch = async (path, opt = {}) => {
       return reply(404, {error: {code: "not_found", message: "pc: its grovy is older", data: {machine: "pc", older: true}}});
     if (name === "session.get" && body.session !== "alpha") return reply(404, {error: {code: "not_found", message: `no session '${body.session}'`}});
     if (name === "session.set" && body.session === "gone") return reply(404, {error: {code: "not_found", message: "no session 'gone'"}});
+    if (name === "session.set" && body.session === "pc:off") return reply(404, {error: {code: "not_found", message: "no session 'pc:off'"}});
+    if (name === "session.set" && body.session === "busy") return reply(503, {error: {code: "unavailable", message: "try later"}});
     if (name === "test.echo") return reply(200, {result: "hi"});
     if (name === "ask.list") return askListFails ? reply(500, {error: {code: "failed", message: "boom"}})
       : reply(200, {result: [{id: "a1", who: "session bob", command: "session.stop",   // the asker orders the keys
-        args: {text: "x".repeat(150), session: "prod"}, resources: [["grovy:session", "prod"]]}]});
+        args: {text: "x".repeat(150), session: "prod", fn: "x => [\n  " + "y".repeat(300) + "\n]", name: "<img>\u202Eevil"},
+        note: "changed \u2066x\u2069", resources: [["grovy:session", "prod"]]}]});
     if (name === "session.list") return reply(200, {result: [{name: "alpha", state: "idle", cwd: "/a", extra: 1}]});
     if (name === "session.set") return reply(200, {result: {session: body.session, pinned: !!body.pinned}});
     if (name === "session.restart" && !body.force) return reply(409, {error: {code: "conflict", message: "not now: Claude is working"}});
@@ -75,6 +81,9 @@ try { localStorage.setItem("grovy-pins:sessions", JSON.stringify(["alpha", "gone
 grovy.extension("rtest", g => {
   g.define("hello", args => { window.helloRan = (window.helloRan || 0) + 1; window.helloArgs = args; }, {doc: "Say hello"});
   g.key("Alt+Q", "rtest.hello");
+  g.key("Alt+Y", "no.such");   // a typo: warned about once the command list is in
+  g.define("defs", args => { window.defArgs = args; }, {args: {type: "object", properties: {
+    n: {type: "integer", default: 3}, s: {type: "string", maxLength: 3}}}});
 });
 grovy.define("my.thing", () => 42, {doc: "A thing"});
 grovy.define("opt.thing", () => { window.optRan = true; }, {args: {type: "object", properties: {x: {type: "string"}}}});
@@ -99,6 +108,15 @@ addEventListener("DOMContentLoaded", async () => {
   await migratePins();
   ok("older grovyd: kept", localStorage.getItem("grovy-pins:sessions") === '["alpha"]' && !posts.length, JSON.stringify(posts));
   localStorage.removeItem("grovy-pins:sessions"); haveSetCmd = true;
+  // review fix: only a pin that is definitely gone is dropped (this machine's not_found); another machine's is kept
+  // whatever its hub says (offline, or not listing it right now), and so is one refused for now
+  localStorage.setItem("grovy-pins:sessions", '["pc:delta", "pc:off", "alpha", "gone", "busy"]');
+  await migratePins();
+  ok("pins: kept what isn't definitely gone", localStorage.getItem("grovy-pins:sessions") === '["pc:off","busy"]',
+     localStorage.getItem("grovy-pins:sessions"));
+  localStorage.removeItem("grovy-pins:sessions"); posts.length = 0;
+  ok("a key bound to no command is warned about", warned.some(w => /no\.such/.test(w)) && !warned.some(w => /rtest\.hello/.test(w)),
+     JSON.stringify(warned));
   const order = orderSessions([{name: "a", cwd: "/a"}, {name: "b", cwd: "/b", pinned: true}]).map(([s]) => s.name);
   ok("pinned first (from grovyd)", same(order, ["b", "a"]), order.join());
 
@@ -245,6 +263,13 @@ addEventListener("DOMContentLoaded", async () => {
   const call = blocks[1] || [];
   ok("decided call: target first, each argument on its own line", call[0] === "grovy:session: prod" &&
      call.includes("session: prod") && call.indexOf("session: prod") < call.findIndex(l => l.startsWith("text: ")), JSON.stringify(call));
+  // review fixes: a reordering control is written out, never obeyed; short arguments (a rule's name) before long
+  // ones; a function's text in full, not cut at 160
+  ok("bidi controls written out", !/[\u202E\u2066\u2069]/.test(said) && call.includes("name: <img>⟨U+202E⟩evil") &&
+     /changed ⟨U\+2066⟩x⟨U\+2069⟩/.test(said), JSON.stringify(call));
+  ok("short before long", call.indexOf("name: <img>⟨U+202E⟩evil") < call.findIndex(l => l.startsWith("text: ")) &&
+     call.findIndex(l => l.startsWith("fn: ")) > call.findIndex(l => l.startsWith("text: ")), JSON.stringify(call));
+  ok("a function in full", call.some(l => l === "  " + "y".repeat(300)), JSON.stringify(call));
   btn("Cancel").click(); await ticks();
   askListFails = true;
   document.querySelector("#sheetbody form").requestSubmit(); await ticks();
@@ -333,6 +358,41 @@ addEventListener("DOMContentLoaded", async () => {
   await runCommand("test.flag"); await ticks();
   ok("interactive failure said", /nope \(denied\)/.test((document.querySelector("#sheetbody p") || {}).textContent || ""));
   closeSheet();
+
+  // ---- review fix: a page command's arguments get its schema's defaults and checks, as grovyd's do
+  await submitCmd(pageCmds.get("rtest.defs"), {s: "ab"}); await ticks();
+  ok("page command: defaults", same(window.defArgs, {s: "ab", n: 3}), JSON.stringify(window.defArgs));
+  window.defArgs = null;
+  await submitCmd(pageCmds.get("rtest.defs"), {s: "abcd"}); await ticks();
+  ok("page command: checked", window.defArgs === null && /s: at most 3 characters/.test((document.querySelector("#sheetbody p") || {}).textContent || ""),
+     (document.querySelector("#sheetbody p") || {}).textContent);
+  closeSheet();
+  await submitCmd(pageCmds.get("rtest.defs"), {n: "x"}); await ticks();
+  ok("page command: typed", window.defArgs === null, JSON.stringify(window.defArgs));
+  closeSheet();
+
+  // ---- review fix: a grovyd older than the page (it reloads at once, grovyd only when restarted) answers a bare
+  // "not found" for /api/cmd/*: the bindings go through the older routes, and pins show this browser's old ones
+  daemonIsOld = true; posts.length = 0;
+  p = runEntry(sessionCmds("alpha", {state: "idle"}).find(i => i.label === "Stop session")); btn("Stop").click(); await p;
+  ok("older grovyd: stop via the route", same(last(), ["/api/sessions/alpha/kill", {}]), JSON.stringify(posts));
+  await runEntry(sessionCmds("beta", {state: "exited"}).find(i => i.label === "Resume session"));
+  ok("older grovyd: resume via the route", same(last(), ["/api/sessions/beta/resume", {}]), JSON.stringify(last()));
+  p = runEntry(sessionCmds("beta", {state: "exited"}).find(i => i.label === "Remove from list")); btn("Remove").click(); await p;
+  ok("older grovyd: remove via the route", same(last(), ["/api/sessions/beta/forget", {}]), JSON.stringify(last()));
+  p = deletePage("p1", "Notes"); btn("Delete").click(); await p;
+  ok("older grovyd: page delete via the route", same(last(), ["/api/pages/p1/delete", {}]), JSON.stringify(last()));
+  posts.length = 0;
+  await runEntry(sessionCmds("alpha", {state: "idle"}).find(i => i.label === "Pin session"));
+  ok("older grovyd: pin says to restart", /restart grovy/.test((document.querySelector("#sheetbody p") || {}).textContent || "")
+     && posts.length === 1, (document.querySelector("#sheetbody p") || {}).textContent);
+  closeSheet();
+  localStorage.setItem("grovy-pins:sessions", '["beta"]');
+  const oldList = [{name: "alpha", cwd: "/a"}, {name: "beta", cwd: "/b"}];
+  ok("older grovyd: this browser's pins show", same(orderSessions(oldList).map(([x]) => x.name), ["beta", "alpha"]) &&
+     sessionCmds("beta", {state: "idle"}).length && (notePins(oldList), isSessionPinned("beta", oldList[1])));
+  localStorage.removeItem("grovy-pins:sessions"); notePins([]);
+  daemonIsOld = false;
 
   // ---- grovy.define, grovy.interactive, grovy.key with a name
   ok("extension's command is named after it", pageCmds.has("rtest.hello") && pageCmds.has("my.thing"), [...pageCmds.keys()].join());

@@ -279,6 +279,27 @@ console.log(JSON.stringify(C.map(c => { try { return text(widgetNode(c)); } catc
             self.assertFalse(out.startswith("ERR "), (c, out))
             self.assertNotRegex(out, r"\bundefined\b|\bnull\b|NaN|\[object", c)
 
+    def test_without_the_schemas_widgets_still_draw(self):
+        """Review fix: a page newer than its grovyd (index.html and extensions/ reload at once, grovyd only when
+        restarted) gets no grovy-widgets meta, so nothing checked the blocks and the renderers met raw specs:
+        "values":["1","2"] was "n.toFixed is not a function", "value":"3" an error, bad blocks raw TypeErrors."""
+        with open(os.path.join(ROOT, "tests", "widget_old_cases.json")) as f:
+            cases = self.OLD_GUIDE + self.OLD_VARIANTS + json.load(f)
+        bad = [{"type": "chart", "labels": ["a"], "series": "nope"}, {"type": "chart", "labels": ["a"], "series": [5]},
+               {"type": "stats", "items": [None]}, {"type": "progress", "items": [{"label": "x"}]},
+               {"type": "form", "fields": ["x"]}, {"type": "diagram", "nodes": [{"id": "a"}], "edges": "a->b"},
+               {"type": "log", "lines": "x"}, {"type": "checklist"}]
+        got = self.run_js("const C = " + json.dumps(cases) + ", BAD = " + json.dumps(bad) + self.DRAW + r"""
+const text = n => n == null ? "" : n instanceof El ? n.kids.map(text).join(" ") + " " + Object.values(n.a).filter(v => typeof v === "string").join(" ") : String(n);
+console.log(JSON.stringify({drawn: C.map(c => { try { return text(widgetNode(c)); } catch (e) { return "ERR " + e.message; } }),
+  bad: BAD.map(draw)}));""", meta={"schemas": {}, "user": []})
+        for c, out in zip(cases, got["drawn"]):
+            self.assertFalse(out.startswith("ERR "), (c, out))
+            self.assertNotRegex(out, r"\bundefined\b|\bnull\b|NaN|\[object", c)
+        self.assertEqual(got["bad"], ["series must be a non-empty list", "series item must be an object",
+                                      "item must be an object", "value must be a number", "field must be an object",
+                                      "edges must be a list", "lines must be a list", "items must be a non-empty list"])
+
     def test_lenient_but_not_silently_wrong(self):
         """Second review of 7b: "multi":"true" (or 1) became a single choice, whose tap fills the message box at once;
         a required text given as a list was dropped (an empty note); a max that can't be read was dropped (3 of 100)."""
