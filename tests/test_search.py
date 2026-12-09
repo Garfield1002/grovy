@@ -3,7 +3,7 @@ plugin's) becomes by declaring `search=` when it is defined. Through the public 
 watches), as conformance tests."""
 from _base import *  # noqa: F401,F403
 from _base import StoreCase  # noqa: F401
-from grovylib import grants, plugins, registry, repl  # noqa: E402
+from grovylib import grants, peercmds, plugins, registry, repl  # noqa: E402
 
 U = registry.Caller.user()
 S = lambda name: registry.Caller("session", name)   # noqa: E731
@@ -195,6 +195,33 @@ class TestSlots(SearchCase):
         states = {s["source"]: s["state"] for s in got["res"]["providers"] if s["source"].startswith("slow.")}
         self.assertEqual(set(states.values()), {"ok"}, states)   # each waited for a slot: none failed
 
+    def test_a_provider_hung_past_its_budget_gives_its_slot_back(self):
+        """Regression: a plugin provider that ignores call.deadline kept its search slot until it returned (up to
+        30 s), though the search had said `timeout`: three such searches of yours and every plugin provider was
+        `unavailable`. Now the slot is given back at its budget's end, and the provider isn't started again while
+        it still runs (`busy`)."""
+        self.load({"hung.py": r"""
+import threading, time
+GO = threading.Event()
+def setup(grovy):
+    for n in ("h1", "h2", "h3"):
+        grovy.define(n + ".list", lambda call: (GO.wait(10), [])[1], read=True,
+                     search={"kinds": ["thing"], "args": lambda q: {}, "hits": lambda r, q: [], "budget": 0.5})
+    grovy.define("quick.list", lambda call: [], read=True, search={"kinds": ["thing"], "args": lambda q: {},
+                 "hits": lambda r, q: [{"title": "x thing"}], "budget": 1.5})
+"""})
+        mod = sys.modules["grovy_plugin_hung"]
+        self.addCleanup(mod.GO.set)
+        first = {s["source"]: s["state"] for s in self.find("x", kinds=["thing"])["providers"]}
+        self.assertEqual(first, {"hung.h1.list": "timeout", "hung.h2.list": "timeout", "hung.h3.list": "timeout",
+                                 "hung.quick.list": "ok"})
+        again = {s["source"]: s["state"] for s in self.find("x", kinds=["thing"])["providers"]}
+        self.assertEqual(again["hung.quick.list"], "ok")
+        self.assertEqual({again["hung.h%d.list" % i] for i in (1, 2, 3)}, {"busy"})
+        mod.GO.set()
+        time.sleep(0.3)
+        self.assertEqual(self.status(self.find("x", kinds=["thing"]), "hung.h1.list")["state"], "ok")
+
     def test_quick_providers_get_a_slot_before_the_long_walks(self):
         """Regression: a session's two slots went to the long walks (started first, in name order) and the quick
         providers timed out waiting. Now a slot goes to the provider whose time ends first."""
@@ -250,6 +277,39 @@ def setup(grovy):
         mine = {h["title"]: h for h in self.find("far", caller=S("a"), kinds=["far"])["hits"]}
         self.assertNotIn("far thing", mine)
         self.assertEqual(mine["far odd"]["actions"], [{"cmd": "session.list", "args": {}}])
+
+    def test_actions_get_what_a_forwarded_call_would_be_refused(self):
+        """Regression: an action on another machine was decided by the grants alone, not refused like forward
+        refuses it (a command with your full power, an argument only you may give); a local action's argument
+        only you may give wasn't refused either."""
+        self.load({"fp.py": r"""
+def setup(grovy):
+    grovy.define("run", lambda call: {}, args={"argv": {"type": "array", "items": {"type": "string"}}},
+                 full_power=True)
+    grovy.define("item.get", lambda call: {}, args={"force": {"type": "boolean", "default": False}}, read=True,
+                 user_only_args=["force"])
+    grovy.define("item.list", lambda call: [], read=True, search={"kinds": ["fp"], "args": lambda q: {}, "hits":
+        lambda r, q: [{"title": "fp far", "actions": [{"cmd": "fp.run", "args": {"argv": ["x"]}, "machine": "pc"}]},
+                      {"title": "fp forced", "actions": [{"cmd": "fp.item.get", "args": {"force": True}}]},
+                      {"title": "fp plain", "actions": [{"cmd": "fp.item.get", "args": {}}]}]})
+"""})
+        write_grants({"allow": ["fp.*"]})
+        route = lambda st, n, a, m=None: (object(), a, [("grovy:machine", m)], [])   # noqa: E731  (a machine pc)
+        with mock.patch.object(peercmds, "route", route):
+            titles = [h["title"] for h in self.find("fp", caller=S("a"), kinds=["fp"])["hits"]]
+        self.assertEqual(titles, ["fp plain"])
+
+    def test_an_action_naming_this_machine_runs_here(self):
+        """Regression: an action naming this machine by its own name kept `machine`, so running it asked to route
+        to a machine of that name (not_found)."""
+        here = peercmds.hub_name()
+        self.load({"me.py": r"""
+def setup(grovy):
+    grovy.define("item.list", lambda call: [], read=True, search={"kinds": ["me"], "args": lambda q: {}, "hits":
+        lambda r, q: [{"title": "me thing", "actions": [{"cmd": "session.list", "args": {}, "machine": %r}]}]})
+""" % here})
+        hit = self.find("me", kinds=["me"])["hits"][0]
+        self.assertEqual(hit["actions"], [{"cmd": "session.list", "args": {}}])
 
     def test_a_machine_that_isnt_there_is_said(self):
         """Regression: machines=["typo"] answered nothing, silently."""
@@ -423,6 +483,19 @@ class TestFrontends(unittest.TestCase):
         r.line('run {cmd: "a.b\u001b[2J", args: {}, machine: "pc\u001b]0;x\u0007"}')
         self.assertNotIn("\x1b", out.getvalue() + err.getvalue())
 
+
+    def test_repl_run_asks_before_a_full_power_command(self):
+        """Regression: `run` asked only before a destructive command: a hit's action with your full power (exec.new
+        and a data-supplied argv) ran at once."""
+        out, err = io.StringIO(), io.StringIO()
+        r = repl.Repl(out=out, err=err)
+        ran = []
+        r.call = lambda name, args, machine, timeout=30.0: ran.append(name) or {"ok": 1}
+        r.describe = lambda name, machine: {"name": name, "full_power": True, "args": {}}
+        r.interactive = False
+        r.line('run {cmd: "exec.new", args: {argv: ["sh", "-c", "x"]}}')
+        self.assertEqual(ran, [])
+        self.assertIn("not confirmed", err.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

@@ -2915,9 +2915,10 @@ async function runCommand(name, args = {}, {machine = null} = {}) {   // machine
   return form();
 }
 const errText = e => (e && e.message || String(e)) + (e && e.code ? ` (${e.code})` : "");
-// Asked before it runs: a destructive command, and one only you may run that isn't a read (ask.answer: it decides
-// another caller's call). The question names what it acts on, so a picked suggestion can't change it unseen.
-const mustConfirm = d => !d.page && (d.destructive || (d.user_only && !d.read));
+// Asked before it runs: a destructive command, one with your full power (exec.new: a program can do anything you can),
+// and one only you may run that isn't a read (ask.answer: it decides another caller's call). The question names what
+// it acts on, so a picked suggestion can't change it unseen.
+const mustConfirm = d => !d.page && (d.destructive || d.full_power || (d.user_only && !d.read));
 const short = (v, max = 160) => { const t = typeof v === "string" ? v : JSON.stringify(v); return t.length > max ? t.slice(0, max) + "…" : t; };
 // Text from a caller shown for a consent: invisible and bidi characters as visible markers, as on approval cards
 // (vis, INVIS above), so "<img…>\u202Eevil" can't read as something else.
@@ -2973,9 +2974,10 @@ async function submitCmd(desc, args, again = null, machine = null) {   // again:
   showResult(desc, r);
 }
 // A Callable {cmd, args, label?, machine?} (a search hit's action: data from grovyd, a plugin or another machine) run
-// as a tap: asked first, naming the real command, its machine and its arguments (never only its label), when
-// mustConfirm says so, or when grovy can't tell what it is (its machine's commands can't be listed, or have no such
-// command). -> {ran: true, result, desc} or {ran: false} (you said no).
+// as a tap: asked first, naming the real command, its machine and its arguments (never only its label), unless it
+// is a read: its arguments are data, not yours, so anything that acts (exec.new with a hit's argv) waits for your OK,
+// as does one grovy can't tell (its machine's commands can't be listed, or have no such command).
+// -> {ran: true, result, desc} or {ran: false} (you said no).
 async function runCallable(c) {
   if (!c || typeof c !== "object" || typeof c.cmd !== "string" || !CMD_NAME.test(c.cmd))
     throw new Error("grovy.runCallable: a Callable {cmd, args}");
@@ -2986,7 +2988,7 @@ async function runCallable(c) {
   const known = !!desc;
   if (!known) desc = {name: c.cmd, args: {properties: {}}, destructive: true,
                       doc: "grovy can't tell what this command does" + (machine ? ` (${machine}'s commands can't be listed now)` : "")};
-  if ((!known || mustConfirm(desc)) && !await ask(await confirmText(desc, args, machine), "Run", {danger: true})) return {ran: false};
+  if ((!known || !desc.read || mustConfirm(desc)) && !await ask(await confirmText(desc, args, machine), "Run", {danger: true})) return {ran: false};
   const result = await callCmd(c.cmd, args, machine);
   refresh(); refreshSide(true);
   return {ran: true, result, desc: {name: desc.name, columns: desc.columns || []}};

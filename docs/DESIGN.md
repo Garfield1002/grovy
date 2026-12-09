@@ -2977,8 +2977,10 @@ words before the first option are the query: `cmdcli.search_words`), the REPL `s
 the page `grovy.search` / ⋯ → Search everything (`extensions/search.js`, Ctrl+/), MCP and scripts the command. The
 page runs one search at a time (typing while one runs searches once more, for the latest words, when it is done; 400 ms
 debounce), and a hit's actions run through `grovy.runCallable` (`index.html`): the confirm a tap in the palette gets
-(`mustConfirm`: destructive, or only yours and not a read), and also for any command grovy can't describe (its
-machine's list can't be had, or has no such command). The confirm and each action's button name the real command
+(`mustConfirm`: destructive, with your full power, or only yours and not a read), and for **any command that isn't
+a read** (its arguments are a hit's data, not what you typed: a tap must never run exec.new with a provider's argv)
+or that grovy can't describe (its machine's list can't be had, or has no such command). The REPL's `run` asks before
+a destructive or full-power one (`--yes` skips it). The confirm and each action's button name the real command
 and machine, never only the provider's label. Another machine's session hit opens as `#/s/pc:a` (its `data.session`
 already carries the machine).
 
@@ -3005,9 +3007,11 @@ grants decide per provider exactly as for a direct call, and one they refuse (or
 hit whose open action the caller isn't *allowed* (deny or ask: the snippet would already show it) is left out; its
 other actions the grants refuse are taken off. You pass (everything). An action with a `machine` (every action of
 another machine's hits, and a local provider's that names one) is decided **here too**, as `peercmds.forward` would
-decide that call before sending it (`peercmds.route`'s resources, `pc:a` / `pc`, then `registry.decide`; user-only,
-`NEVER`, `NOT_FORWARDED` refused): this machine's grants for the caller bind what search shows of other machines,
-besides theirs. A `machine` that isn't a machine's name drops the action. The call of another machine's
+decide that call before sending it (`peercmds.refusal`, shared with forward: a forwarded caller, user-only, `NEVER`,
+`NOT_FORWARDED`, `full_power`, a `user_only_args` argument given; then `peercmds.route`'s resources, `pc:a` / `pc`,
+and `registry.decide`): this machine's grants for the caller bind what search shows of other machines, besides
+theirs. A local action giving a `user_only_args` argument is refused for anyone but you. A `machine` that isn't a
+machine's name drops the action; this machine's own name is dropped from it (a call here). The call of another machine's
 `search.find` is itself a forwarded call, decided here (`search.find(pc)`) before it is sent.
 `session.history.find` (recent prompts and replies, the in-memory `HISTORY` events) shows only the sessions whose
 conversation the caller may see (yours all; a session its own), like `session.history.get`.
@@ -3016,15 +3020,22 @@ conversation the caller may see (yours all; a session its own), like `session.hi
 the call's `DEADLINE`, 25 s, or of the caller's own wait). `Caller.deadline` carries the budget into a plugin's
 `call.deadline`, so `files.find` ends its page in time instead of walking for 25 s. A provider that raises, is
 refused, finds its plugin slots taken, or doesn't answer in time is a state in `providers` (`failed`, `denied`,
-`unavailable`, `timeout`; `skipped`: it had nothing to ask, e.g. files with no folder for a caller without one), with
-its error: never a guess, never silently dropped. Its thread is left to finish (its answer is ignored). Plugin
+`unavailable`, `timeout`; `skipped`: it had nothing to ask, e.g. files with no folder for a caller without one;
+`busy`: a plugin provider still running from an earlier search of the same caller, not started again), with its
+error: never a guess, never silently dropped. Its thread is left to finish (its answer is ignored); its search slot
+is given back when its budget ends (`Run.give_slot`), not when it returns (a plugin may ignore `call.deadline`: the
+plugin host's own caps, `ROUTES_RUNNING` and `OTHER_PER_CALLER`, bound that thread), and until it returns the same
+provider is `busy` for that caller (`search.RUNNING`), so a hung provider costs one thread, never every slot. Plugin
 providers take `search.SLOTS`, per caller and across all of that caller's searches: `USER_AT_ONCE` (3) for you (of
 `plugins.ROUTES_RUNNING`, 8: one search, or one per keystroke, never takes every slot from the phone and the
 sessions), `OTHERS_AT_ONCE` (2) for anyone else (of `plugins.OTHER_PER_CALLER`, 3: one is left for whatever else it
 does). A provider waits for a slot within its budget, and a free one goes to the waiter whose time ends first
 (threads also start shortest budget first), so long walks (`files.find`, `files.line.find`) can't make quick
 providers time out. When the plugin host is full anyway (`plugins.BUSY`), the call is tried again every 0.1 s until
-its time is up. A hit that isn't one (no title, a bad kind) is counted (`bad_hits`), not shown.
+its time is up. A hit that isn't one (no title, a bad kind) is counted (`bad_hits`), not shown. Limitation: the
+slot key is `plugins._slot_key`, so every caller outside grovy with no session (your terminal's CLI and REPL, any
+script: principal `local`) shares one key with the others of its kind: a runaway script's searches can make your
+terminal's wait for slots (the phone's are yours, a separate key).
 
 **Ranking and paging.** Scores are each provider's (clamped) or `q.match`; ties order by kind, title, machine,
 source, id. A page is a merge of the providers' streams: a complete answer is sorted here, a partial one (`more`)

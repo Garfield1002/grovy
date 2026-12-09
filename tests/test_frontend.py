@@ -311,7 +311,9 @@ console.log(JSON.stringify({during, queries: searches.map(s => s.q), most, hash,
 const CMD_NAME = /^[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31}){1,3}$/;
 let cmdOn = null, listFails = false;
 const cmds = {"taskmgr.process.get": {name: "taskmgr.process.get", read: true, args: {}},
-              "taskmgr.process.stop": {name: "taskmgr.process.stop", destructive: true, args: {}}};
+              "taskmgr.process.stop": {name: "taskmgr.process.stop", destructive: true, args: {}},
+              "exec.new": {name: "exec.new", full_power: true, args: {}},
+              "transfer.new": {name: "transfer.new", args: {}}};
 const loadCmdList = async m => { if (listFails) throw new Error("offline"); cmdOn = m; };
 const daemonCmd = n => cmds[n] || null;
 const asked = [], calls = []; let answer = false;
@@ -324,6 +326,9 @@ const refresh = () => {}, refreshSide = () => {};
   const out = {};
   out.read = await runCallable({cmd: "taskmgr.process.get", args: {pid: 1}, label: "open"});
   out.no = await runCallable({cmd: "taskmgr.process.stop", args: {pid: 1}, label: "details"});
+  out.fp = await runCallable({cmd: "exec.new", args: {argv: ["sh"]}, label: "open"});
+  out.acts = await runCallable({cmd: "transfer.new", args: {}, label: "open"});
+  out.must = mustConfirm(cmds["exec.new"]);
   listFails = true;
   out.far = await runCallable({cmd: "taskmgr.process.get", args: {}, machine: "pc", label: "open"});
   let bad = null; try { await runCallable({cmd: "not a command"}); } catch (e) { bad = e.message; }
@@ -337,9 +342,14 @@ const refresh = () => {}, refreshSide = () => {};
         self.assertEqual(r["out"]["no"], {"ran": False})
         self.assertEqual(r["out"]["far"], {"ran": False})
         self.assertEqual(r["calls"], [["taskmgr.process.get", None]])
-        self.assertEqual(len(r["asked"]), 2)
+        # anything that isn't a read is asked about: its arguments are a hit's data (exec.new: full power too)
+        self.assertEqual(r["out"]["fp"], {"ran": False})
+        self.assertEqual(r["out"]["acts"], {"ran": False})
+        self.assertTrue(r["out"]["must"])
+        self.assertEqual(len(r["asked"]), 4)
         self.assertIn("taskmgr.process.stop", r["asked"][0])
-        self.assertIn("taskmgr.process.get on pc", r["asked"][1])
+        self.assertIn("exec.new", r["asked"][1])
+        self.assertIn("taskmgr.process.get on pc", r["asked"][3])
         self.assertTrue(r["bad"])
 
 

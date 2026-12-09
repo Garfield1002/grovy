@@ -44,7 +44,7 @@ TITLE = 200
 ACTIONS_MAX = 8
 DATA_MAX = 2048           # bytes of a hit's data (JSON)
 QUERY_MAX = 200
-STATES = ("ok", "failed", "denied", "unavailable", "timeout", "skipped")
+STATES = ("ok", "failed", "denied", "unavailable", "timeout", "skipped", "busy")
 
 
 class Query:
@@ -171,10 +171,11 @@ def _hit(raw, source, kinds, machine, q, want_kinds):
             c["label"] = a["label"][:40]
         m = a.get("machine")   # (a peer's hits get theirs in _remote)
         if m is not None and m != "":
-            from . import peers
+            from . import peercmds, peers
             if not peers.valid_peer(m):
                 continue   # not a machine's name: an action nobody could run
-            c["machine"] = m
+            if m != peercmds.hub_name():   # (this machine by its own name: a call here, as if it named none)
+                c["machine"] = m
         actions.append(c)
     data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
     try:
@@ -234,6 +235,29 @@ class Slots:
 SLOTS = Slots()
 
 
+class Running:
+    """The plugin providers still running for a caller (its key in SLOTS), its earlier searches' included: one that
+    hasn't returned yet (hung past its budget) isn't started again, it is `busy`, so it can't pile up threads."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.now = set()
+
+    def start(self, key):
+        with self.lock:
+            if key in self.now:
+                return False
+            self.now.add(key)
+            return True
+
+    def done(self, key):
+        with self.lock:
+            self.now.discard(key)
+
+
+RUNNING = Running()
+
+
 def _slot_of(caller):
     """(whose share, how many at once) of SLOTS a caller's plugin providers take."""
     if caller.is_user:
@@ -250,6 +274,19 @@ class Run:
         self.budget, self.live, self.fn = budget, live, fn
         self.state, self.error, self.hits, self.more, self.bad, self.ms = None, None, [], False, 0, None
         self.thread = self.out = None
+        self.slot, self.slot_lock = None, threading.Lock()   # the SLOTS key it holds, until its end or its answer
+
+    def take_slot(self, key):
+        with self.slot_lock:
+            self.slot = key
+
+    def give_slot(self):
+        """Give its SLOTS slot back (once): when it answers, or when its time is up (find() reports it `timeout`
+        then; a plugin that ignores call.deadline runs on in the plugin host, bounded by that host's own caps)."""
+        with self.slot_lock:
+            key, self.slot = self.slot, None
+        if key is not None:
+            SLOTS.release(key)
 
 
 def _state_of(e):
@@ -308,6 +345,7 @@ def find(call):
         r.thread.join(max(0.0, r.end - time.monotonic()))
         out = r.out   # (once: a late answer can't change it under the merge)
         if out is None:
+            r.give_slot()   # its time is up: the slot is for the next provider (its thread runs on: RUNNING)
             r.state, r.error, r.ms = "timeout", f"no answer in {r.end - t0:.1f}s (its budget)", int((r.end - t0) * 1000)
         else:
             r.hits, r.more, r.bad, r.state, r.error, r.ms = out
@@ -361,17 +399,27 @@ def _local(st, reg, name, cmd, q, caller, kinds, here):
             return [], False, 0, "skipped", "nothing to ask it for this query"
         c = copy.copy(caller)
         c.deadline = r.end   # a plugin's call.deadline: its walk ends in time
-        key = None
+        mark = None
         if cmd.owner.startswith("plugin:"):
             key, cap = _slot_of(caller)
-            if not SLOTS.acquire(key, cap, r.end):
-                raise CmdError("unavailable", f"no plugin slot was free in its budget (at most {cap} of your "
-                                              "providers run at once, all your searches together)")
+            mark = (key, name)
+            if not RUNNING.start(mark):
+                return [], False, 0, "busy", ("still running from an earlier search of yours (it didn't answer in "
+                                              "its budget): not started again until it returns")
+            try:
+                if not SLOTS.acquire(key, cap, r.end):
+                    raise CmdError("unavailable", f"no plugin slot was free in its budget (at most {cap} of your "
+                                                  "providers run at once, all your searches together)")
+                r.take_slot(key)
+            except BaseException:
+                RUNNING.done(mark)
+                raise
         try:
             result = _call_waiting(st, reg, name, args, c, r.end, ask=False, no_ask=NO_ASK)
         finally:
-            if key is not None:
-                SLOTS.release(key)
+            r.give_slot()
+            if mark is not None:
+                RUNNING.done(mark)
         raw, more = _hits_of(cmd, result, q)
         return _checked(raw, name, cmd.search["kinds"], here, q, kinds, more)
     return fn
@@ -529,7 +577,7 @@ class Checker:
             else:
                 try:
                     c, resources = self.reg._prepare(self.st, cmd, dict(act["args"]), self.caller)
-                    if cmd.user_only:
+                    if cmd.user_only or any(act["args"].get(k) not in (None, False) for k in cmd.user_only_args):
                         self.memo[k] = "deny"
                     else:
                         self.memo[k] = self.reg.decide(self.st, self.caller, act["cmd"], resources, c)[0]
@@ -538,13 +586,10 @@ class Checker:
         return self.memo[k]
 
     def _there(self, act):
-        from . import grants, peercmds
+        from . import peercmds
         name, args = act["cmd"], dict(act["args"])
-        cmd = self.reg.get(name)
-        if (cmd is not None and cmd.user_only) or name in grants.NEVER or name in grants.NOT_FORWARDED \
-                or peercmds.forwarded(self.caller):
-            return "deny"
         try:
+            peercmds.refusal(self.reg, name, args, self.caller)   # what forward refuses before any grant
             r = peercmds.route(self.st, name, args, act["machine"])
             if r is None:
                 return "deny"
@@ -736,6 +781,6 @@ def define(reg):
                    "processes, transfers, HTTP servers, pages, machines, and whatever plugins add. Ranked, typed hits "
                    "{kind, title, snippet, source, location, score, data, actions} (actions[0] opens it), a page at a "
                    "time (next: pass it as after), and each provider's state (ok, failed, denied, unavailable, "
-                   "timeout, skipped): one that fails is said, never left out silently. Every provider runs as you, "
+                   "timeout, skipped, busy): one that fails is said, never left out silently. Every provider runs as you, "
                    "under your grants.")
     reg.get("search.find").cwd_dependent = True   # a watch is per folder too (objects.watch_command)

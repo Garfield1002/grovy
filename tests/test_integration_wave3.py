@@ -29,7 +29,9 @@ class TestHubSide(StoreCase):
         src = open(os.path.join(ROOT, "grovylib", "peercmds.py")).read()
         i = src.index("def forward(")
         j = src.index("typed_deny(reg, store, caller, name, args, resources)", i)
-        self.assertIn("grants.NOT_FORWARDED", src[i:j])   # checked before any grant decision or ask
+        self.assertIn("refusal(reg, name, args, caller)", src[i:j])   # checked before any grant decision or ask
+        k = src.index("def refusal(")
+        self.assertIn("grants.NOT_FORWARDED", src[k:src.index("\ndef ", k + 1)])
 
     def test_the_hint_names_only_nouns_claude_can_use(self):
         with open(os.path.join(ROOT, "grovyd.py")) as f:

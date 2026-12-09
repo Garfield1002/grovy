@@ -796,14 +796,16 @@ class Repl:
             if d.get("user_only"):
                 raise ReplError("denied", f"{c['cmd']} is yours alone: it runs only from the phone (nothing ran)")
             descs.append(d)
-        risky = [c["cmd"] for c, d in zip(calls, descs) if d.get("destructive")]
+        # asked first: destructive, or with your full power (exec.new: a hit's argv is data, not what you typed)
+        risky = [c["cmd"] for c, d in zip(calls, descs) if d.get("destructive") or d.get("full_power")]
         for i, (c, m) in enumerate(zip(calls, where), 1):
-            flag = " (destructive)" if c["cmd"] in risky else ""
+            flag = (" (full power)" if descs[i - 1].get("full_power") else " (destructive)") if c["cmd"] in risky \
+                else ""
             shown = (tui.safe(json.dumps(c.get("args", {}), ensure_ascii=False)) if c["cmd"] in risky
                      else compact(c.get("args", {}), 200))   # what you confirm is shown whole
             self.say(f"  {i}. {tui.safe(c['cmd'])} {shown}{flag}" + (f" @{tui.safe(m)}" if m else ""))
         if risky and not yes and not self.confirm(f"run {len(calls)} call{'s' if len(calls) > 1 else ''}, "
-                                                  f"{len(risky)} destructive?"):
+                                                  f"{len(risky)} destructive or with full power?"):
             raise ReplError("denied", "not confirmed: nothing ran" + ("" if self.interactive else
                                                                        " (run --yes to run without asking)"))
         out = []

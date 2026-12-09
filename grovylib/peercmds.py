@@ -401,6 +401,17 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
     if r is None:
         return False, None
     p, new, resources, used = r
+    cmd = refusal(reg, name, args, caller)
+    for px in used:
+        check_origin(store, px)
+    typed_deny(reg, store, caller, name, args, resources)
+    return _forward(reg, store, name, args, caller, p, new, resources, cmd, end, ask, no_ask)
+
+
+def refusal(reg, name, args, caller):
+    """What forward refuses before any grant is read (raises CmdError): a caller forwarded here, a command only you
+    may run (or one of its arguments), one never forwarded, one with your full power. search.Checker decides
+    another machine's hits with it too. Returns the command here of that name (None: this machine has none)."""
     _not_again(caller)
     cmd = reg.get(name) if isinstance(name, str) else None
     if not isinstance(name, str) or not registry.NAME_RE.fullmatch(name):
@@ -418,9 +429,10 @@ def forward(reg, store, name, args, caller, machine=None, ask=True, no_ask=None)
         given = [k for k in cmd.user_only_args if args.get(k) not in (None, False)]
         if given:
             raise CmdError("denied", f"{name} {given[0]} is yours alone: it can only be given on the phone")
-    for px in used:
-        check_origin(store, px)
-    typed_deny(reg, store, caller, name, args, resources)
+    return cmd
+
+
+def _forward(reg, store, name, args, caller, p, new, resources, cmd, end, ask, no_ask):
     info = {}
     # A command that asks before acting on another session's things (other_session), or one this machine doesn't
     # know (it might): ask the peer what the call names there, so the session it belongs to (pc:a) is one of the
