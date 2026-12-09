@@ -65,6 +65,23 @@ class TestVersion(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "False", out.stderr)
 
 
+class TestCleanEnv(unittest.TestCase):
+    def _run(self, code, **env):
+        return subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import _base, os; %s"
+                               % (os.path.dirname(os.path.abspath(__file__)), code)],
+                              capture_output=True, text=True, env={**os.environ, **env})
+
+    def test_bootstrap_drops_the_runners_grovy_and_ccs_variables(self):
+        # run from a grovy session, GROVY_TLS=off etc. leaked into the suite and failed every TestHttps test
+        out = self._run("print(sorted(k for k in os.environ if k.startswith(('GROVY_', 'CCS_'))))",
+                        GROVY_TLS="off", GROVY_SESSION="x", CCS_PORT="1", GROVY_FAST="1")
+        self.assertEqual(out.stdout.strip(), "['GROVY_FAST', 'GROVY_STATE_DIR']", out.stderr)
+
+    def test_fast_zero_is_not_fast(self):
+        self.assertEqual(self._run("print(_base.FAST)", GROVY_FAST="0").stdout.strip(), "False")
+        self.assertEqual(self._run("print(_base.FAST)", GROVY_FAST="1").stdout.strip(), "True")
+
+
 class TestAttachmentsDir(unittest.TestCase):
     def test_sessions_may_read_attachments(self):
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": os.path.join(TMP, "sd1"), "TMPDIR": "/tmp"}):

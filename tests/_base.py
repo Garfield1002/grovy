@@ -35,10 +35,14 @@ TMP = tempfile.mkdtemp(prefix="grovy-test-", dir="/tmp")  # short path: AF_UNIX 
 # Removed when the run ends, pass or fail: each run leaves thousands of files, and /tmp is a tmpfs with few inodes
 # (189 leftover runs once filled it, and every test that writes a file failed). A kill -9 still leaves it behind.
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)
+# Run inside a grovy session or its service, the environment carries GROVY_TLS=off, GROVY_PORT, ... that change what the
+# code does (GROVY_TLS=off alone failed every TestHttps test). Start from none of them (the same goes for GROVY_DEBUG and any
+# other knob under the prefix); GROVY_FAST is the runner's, and is read below.
+for _k in [k for k in os.environ if k.startswith(("GROVY_", "CCS_")) and k != "GROVY_FAST"]:
+    del os.environ[_k]
 os.environ["GROVY_STATE_DIR"] = os.path.join(TMP, "state")
 # Never let a test reach the real ~/.local/state (default_state_dir() migrates ~/.local/state/ccs on first use).
 os.environ["XDG_STATE_HOME"] = os.path.join(TMP, "xdg")
-os.environ.pop("CCS_STATE_DIR", None)
 # Nor the user's own custom.css / custom.js / instructions.md.
 os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "xdg-config")
 # Nor ~/.local/share (setup's bash completion).
@@ -50,8 +54,7 @@ os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
 os.environ["GIT_CONFIG_SYSTEM"] = os.devnull
 for _k in ("AUTHOR", "COMMITTER"):                      # an identity for the code's own `git rebase`/`commit`
     os.environ[f"GIT_{_k}_NAME"], os.environ[f"GIT_{_k}_EMAIL"] = "Tester", "t@example.org"
-for _k in ("GROVY_HOME", "CCS_HOME", "GROVY_CONFIG_DIR", "CCS_CONFIG_DIR", "BASH_COMPLETION_USER_DIR"):
-    os.environ.pop(_k, None)
+os.environ.pop("BASH_COMPLETION_USER_DIR", None)
 import grovy  # noqa: E402
 import grovyd  # noqa: E402
 from grovylib import appearance, peers, plugins, claude, cleanup, client, cli, completion, remote, graft, setupflow, tui, tunnel, update, commands, core, hook, install, issues, live, manage, newproject, notify, oom, pages, perms, projects, prompts, scriptlib, sessions, sidequery, states, steps, store, tls, tmuxctl, uploads  # noqa: E402
@@ -62,7 +65,7 @@ setupflow.UNIT = os.path.join(TMP, "home-units", "grovy.service")
 
 # Fast inner loop: GROVY_FAST=1 skips the heavy classes that spawn real subprocesses (tmux, a TLS server, a
 # headless browser) or peer daemons, leaving the in-memory Store/unit tests. The full suite still runs by default.
-FAST = bool(os.environ.get("GROVY_FAST"))
+FAST = os.environ.get("GROVY_FAST", "") not in ("", "0")
 slow = unittest.skipIf(FAST, "slow integration test (GROVY_FAST set)")
 
 
