@@ -4,14 +4,15 @@ A helper for plugins, built only from the plugin Api's objects (`grovy.jobs(noun
 primitive: a job is a **record** (persisted in the plugin's data_dir), a **cell** with its state, a **stream** of log
 records, a **promise** of its result and a **Callable** that cancels it:
 
-    jobs = grovy.jobs("transfer", run, cleanup=None)
+    jobs = grovy.jobs("transfer", run, cleanup=None, running=2, prefix=None, cancel_verb="cancel", present=None)
     jobs.new(call, args, progress={...})   -> {transfer: ID, state: its cell, log, result: its promise, cancel, watch}
     jobs.get(call, ID) / jobs.list(call) / jobs.cancel(call, ID) / jobs.remove(call, ID)
 
 `run(ctx)` runs on a thread of the helper's own (never the caller's connection, never a plugin slot: a caller that
 disconnects leaves it running), at most `running` jobs at once, the rest `queued`. ctx.args, ctx.id; ctx.progress(**f)
-(merged into the record; watchers hear at most every PUBLISH s, and at once at the end); ctx.log(record) (one JSON
-line on the log stream); ctx.cancelled() / ctx.check() (raises Cancelled once cancel was asked); ctx.partial_name(name) / ctx.partial(path) /
+(merged into the record; watchers hear at most every PUBLISH s, the last of a burst at the end of that interval,
+and at once at the end); ctx.log(record) (one JSON line on the log stream); ctx.cancelled() / ctx.check() (raises
+Cancelled once cancel was asked, or the plugin was unloaded); ctx.partial_name(name) / ctx.partial(path) /
 ctx.settled(path) (a path, named by partial_name, the job has just created and that is a partial output until it is
 settled: removed if grovyd restarts before; nothing else is ever removed). It returns the result (the job is `done`, the promise resolved with its final view), or raises
 JobFailed(message, data) (`failed`, data merged into the record), Cancelled (`cancelled`); anything else is `failed`.
@@ -20,6 +21,12 @@ States: queued -> running -> done | failed | cancelled, or interrupted. **At mos
 grovyd stopped is `interrupted` at the next start, never resumed or re-run; the paths it gave ctx.partial() that still
 exist are removed (cleanup(record, paths) instead, if given). Its pending promise is rejected and its open log stream
 failed by grovy's own restart rules (objects.py); its cell is gone (the record has no `state` handle after that).
+
+Options: prefix, the commands' prefix when it isn't the noun (http's servers: noun "server", commands
+http.server.get / .stop; also the invalidation keys PREFIX and PREFIX:ID); cancel_verb (its Callable's verb);
+present(view, record), the view as the plugin shows it (its own state names, say), for every reader alike.
+A job that ends after its plugin was unloaded (grovyd going) leaves its record as it was: the next start says
+interrupted, as if it had stopped with grovyd.
 
 Who: a job is owned by its caller's principal (Api.principal: a session of this machine by its stable id, a rule by
 its creator; a caller another machine forwards, as its hub attests it: a hub's session by its name). Only the owner and you see, cancel or remove it; for anyone else it doesn't exist (not_found), as with rules.
@@ -72,7 +79,9 @@ class Ctx:
         self.id, self.args, self.owner = job["id"], job["args"], job["owner"]
 
     def cancelled(self):
-        return self._job["id"] in self._jobs.cancelling
+        """Cancel was asked, or the plugin was unloaded (its grovyd is going: stop; the record is left as it was,
+        so the next start says interrupted)."""
+        return self._job["id"] in self._jobs.cancelling or self._jobs.api._dead
 
     def check(self):
         if self.cancelled():
@@ -100,9 +109,14 @@ class Ctx:
 
 
 class Jobs:
-    def __init__(self, api, noun, run, cleanup=None, running=RUNNING, keep=KEEP):
+    def __init__(self, api, noun, run, cleanup=None, running=RUNNING, keep=KEEP, prefix=None, cancel_verb="cancel",
+                 present=None):
         self.api, self.noun, self.run, self.cleanup_fn = api, noun, run, cleanup
         self.running_max, self.keep = running, keep
+        # prefix: the commands' (and invalidation keys') prefix, PREFIX.get / PREFIX.CANCEL_VERB (default: noun);
+        # present(view, record): the view as the plugin shows it (every reader: commands, the cell, the promise)
+        self.prefix, self.cancel_verb, self.present = prefix or noun, cancel_verb, present
+        self.trailing = set()   # ids with a publish to watchers scheduled (the last progress is always told)
         self.dir = api.data_dir()
         self.path = os.path.join(self.dir, "jobs.json")
         self.lock = threading.RLock()   # (re-entered: _expire forgets a job's files under it)
@@ -243,7 +257,7 @@ class Jobs:
         with self.lock:
             j = self.jobs.get(jid) if isinstance(jid, str) else None
         if j is None or not self._visible(call, j):
-            raise CmdError("not_found", f"no {self.noun} {jid!r} (`{self.noun} list` lists yours)")
+            raise CmdError("not_found", f"no {self.noun} {jid!r} (`{self.prefix.replace('.', ' ')} list` lists yours)")
         return j
 
     def resolve(self, value, call):
@@ -263,16 +277,23 @@ class Jobs:
                "started": j.get("started"), "ended": j.get("ended"), **(j.get("args") or {}),
                **(j.get("progress") or {}),
                "error": j.get("error"),
-               "watch": {"cmd": f"{self.noun}.get", "args": {self.noun: j["id"]}},
-               "cancel": {"cmd": f"{self.noun}.cancel", "args": {self.noun: j["id"]}},
+               "watch": {"cmd": f"{self.prefix}.get", "args": {self.noun: j["id"]}},
+               "cancel": {"cmd": f"{self.prefix}.{self.cancel_verb}", "args": {self.noun: j["id"]}},
                "log": h.get("log"), "result": h.get("result")}
-        return out
+        return self.present(out, j) if self.present is not None else out
 
     def _tell(self, j, final=False):
         """Watchers hear: the read commands' keys, and the job's cell (rate-limited unless final)."""
         now = time.monotonic()
         with self.lock:
             if not final and now - self.published.get(j["id"], 0) < PUBLISH:
+                # too soon: told at the end of the interval instead (never left untold: the last progress of a job
+                # that then goes quiet, a server's last request, reaches its watchers)
+                if j["id"] not in self.trailing:
+                    self.trailing.add(j["id"])
+                    t = threading.Timer(PUBLISH - (now - self.published.get(j["id"], 0)), self._trail, args=(j,))
+                    t.daemon = True
+                    t.start()
                 return
             self.published[j["id"]] = now
             v = self.view(j)
@@ -283,15 +304,22 @@ class Jobs:
         except Exception:   # (removed or expired: the record is still told through the read commands)
             pass
         try:
-            self.api.invalidate(self.noun, f"{self.noun}:{j['id']}")
+            self.api.invalidate(self.prefix, f"{self.prefix}:{j['id']}")
         except RuntimeError:   # the plugin was unloaded meanwhile
             pass
+
+    def _trail(self, j):
+        with self.lock:
+            self.trailing.discard(j["id"])
+            if j["id"] not in self.jobs:
+                return
+        self._tell(j, final=True)
 
     # ------------------------------------------------------------ commands
     def new(self, call, args, progress=None):
         owner = self.api.principal(call.caller)
         if owner is None:
-            raise CmdError("unavailable", f"{self.noun}.new: who you are can't be told for sure now (a session needs "
+            raise CmdError("unavailable", f"{self.prefix}.new: who you are can't be told for sure now (a session needs "
                                           "its stable id): try again in a moment")
         now = time.time()
         with self.lock:
@@ -301,7 +329,7 @@ class Jobs:
             if owner != "user":
                 if len(mine) + held >= OWNED_MAX:
                     raise CmdError("unavailable", f"you have {len(mine)} {self.noun}s kept: remove finished ones "
-                                                  f"({self.noun}.remove)")
+                                                  f"({self.prefix}.remove)")
                 if sum(j["state"] not in ENDED for j in mine) + held >= ACTIVE_MAX:
                     raise CmdError("unavailable", f"you have {ACTIVE_MAX} {self.noun}s queued or running already")
             self.reserved[owner] = held + 1
@@ -341,8 +369,8 @@ class Jobs:
         self._tell(j, final=True)
         self._pump()
         return {self.noun: jid, "state": cell.handle, "log": stream.handle, "result": promise.handle,
-                "cancel": {"cmd": f"{self.noun}.cancel", "args": {self.noun: jid}},
-                "watch": {"cmd": f"{self.noun}.get", "args": {self.noun: jid}}}
+                "cancel": {"cmd": f"{self.prefix}.{self.cancel_verb}", "args": {self.noun: jid}},
+                "watch": {"cmd": f"{self.prefix}.get", "args": {self.noun: jid}}}
 
     def get(self, call, jid):
         j = self._find(call, jid)
@@ -374,7 +402,7 @@ class Jobs:
         j = self._find(call, jid)
         with self.lock:
             if j["state"] not in ENDED:
-                raise CmdError("conflict", f"{self.noun} {jid} is {j['state']}: cancel it first", {"state": j["state"]})
+                raise CmdError("conflict", f"{self.noun} {jid} is {j['state']}: {self.cancel_verb} it first", {"state": j["state"]})
             self.jobs.pop(jid, None)
             live = self.live.pop(jid, None) or {}
             self.published.pop(jid, None)
@@ -386,7 +414,7 @@ class Jobs:
                     pass
         self._forget_files(jid)
         self._save()
-        self.api.invalidate(self.noun, f"{self.noun}:{jid}")
+        self.api.invalidate(self.prefix, f"{self.prefix}:{jid}")
         return {self.noun: jid, "status": "removed"}
 
     def _expire(self, now):
@@ -426,6 +454,8 @@ class Jobs:
             self.api.log(f"{self.noun} {j['id']}: {type(e).__name__}: {e}")
         with self.lock:
             self.running -= 1
+            if self.api._dead:   # unloaded meanwhile (grovyd is going): as if it had stopped with it
+                return
             if isinstance(data, dict):
                 j["progress"] = dict(j.get("progress") or {}, **data)
         self._end(j, state, error, result)
