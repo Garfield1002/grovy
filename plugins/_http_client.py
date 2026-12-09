@@ -32,7 +32,8 @@ Limits (everything else is refused, never guessed):
   A body is capped at max_bytes (a request's at most the stream limit, 100 MB; a download's 1 TB); a request body
   (text, json or a stream) at SEND_MAX. A body slower than SLOW_BYTES per SLOW_WINDOW, or longer than
   PUMP_TIME_MAX (a download's: DOWNLOAD_TIME_MAX), is cut. Bodies being received at once: PUMPS_OWNER per caller
-  other than you, PUMPS_MAX in all; name lookups at once: RESOLVING_MAX.
+  other than you, PUMPS_MAX in all; name lookups at once: RESOLVING_OWNER per
+  caller other than you, RESOLVING_MAX in all. A whole answer head within HEAD_TIME_MAX (and a request's deadline).
 """
 import codecs
 import errno
@@ -69,7 +70,9 @@ SLOW_BYTES = 1024            # a body must bring at least this many bytes ...
 SLOW_WINDOW = 60.0           # ... every this many seconds (or `timeout`, if longer), or it is cut (a dripping server)
 PUMP_TIME_MAX = 3600         # seconds a request's body may take in all (its stream lives TTL anyway)
 DOWNLOAD_TIME_MAX = 86400    # ... a download's
-RESOLVING_MAX = 16           # name lookups at once (each on a thread, which a timeout can't stop): more fail
+RESOLVING_MAX = 16           # name lookups at once (each on a thread, which a timeout can't stop): more fail ...
+RESOLVING_OWNER = 4          # ... and of one caller's (yours aren't counted)
+HEAD_TIME_MAX = 60           # seconds from the lookup to a whole answer head (or 3 x timeout, if longer)
 LOCAL_TTL = 10.0             # seconds an answer of is_local() is kept
 TTL = 3600                   # seconds a response's stream and promise live
 REDIRECT = (301, 302, 303, 307, 308)
@@ -95,7 +98,7 @@ cafile = None                      # (tests: a CA trusted besides the system's)
 
 _lock = threading.Lock()
 _pumps = {}                        # owner other than you -> bodies being received now
-_resolving = threading.BoundedSemaphore(RESOLVING_MAX)
+_resolving = {}                    # owner other than you -> name lookups under way (their threads alive)
 _local = {}                        # ip -> (whether it is this machine's, monotonic when told)
 
 
@@ -169,8 +172,10 @@ def canon(url):
         if "/" in dec or "\\" in dec:
             raise ValueError("an encoded / or \\ (%2F, %5C) in the path is read differently by different servers: "
                              "write the path without it")
-        if ";" in seg and seg.split(";", 1)[0] in (".", ".."):
-            raise ValueError(f"a path segment {seg[:40]!r} is read as {seg.split(';', 1)[0]!r} by some servers: "
+        # (`..;` is `..` to Tomcat-style servers, `.%00` to Jetty, `..%3B` to those that decode before `;`)
+        read = dec.replace("\0", "").split(";", 1)[0]
+        if seg not in (".", "..") and read in (".", ".."):
+            raise ValueError(f"a path segment {seg[:40]!r} is read as {read!r} by some servers: "
                              "write the path without it")
     path = dot_free(path)
     query = normal(p.query, SAFE + "?")
@@ -275,16 +280,43 @@ def address_value(ip, port):
     return f"{classify(ip)}/{shown}:{port}"
 
 
+def _lookup_reserve(owner):
+    """A lookup slot for `owner` (guard.owner): RESOLVING_OWNER of one caller's, RESOLVING_MAX in all; yours
+    uncounted, so a caller's lookups stuck on a silent DNS server never block yours. Returns its release."""
+    if owner == "user":
+        return lambda: None
+    table = _resolving
+    with _lock:
+        if table.get(owner, 0) >= RESOLVING_OWNER:
+            raise BlockingIOError(errno.EAGAIN, f"{RESOLVING_OWNER} of your name lookups are under way already: "
+                                                "try again later")
+        if sum(table.values()) >= RESOLVING_MAX:
+            raise BlockingIOError(errno.EAGAIN, f"{RESOLVING_MAX} name lookups are under way already: try again "
+                                                "later")
+        table[owner] = table.get(owner, 0) + 1
+    done = []
+
+    def release():
+        with _lock:
+            if done:
+                return
+            done.append(1)
+            n = table.get(owner, 0) - 1
+            if n > 0:
+                table[owner] = n
+            else:
+                table.pop(owner, None)
+    return release
+
+
 def addresses(host, port, timeout, guard=None):
-    """The addresses `host` resolves to (once: the connection uses one of these, never a later answer). At most
-    RESOLVING_MAX lookups at once (a lookup that outlives its timeout keeps its thread until it ends): more fail."""
+    """The addresses `host` resolves to (once: the connection uses one of these, never a later answer). Lookups
+    at once are capped (_lookup_reserve: a lookup that outlives its timeout keeps its thread until it ends)."""
     try:
         return [ipaddress.ip_address(host)]
     except ValueError:
         pass
-    sem = _resolving
-    if not sem.acquire(blocking=False):
-        raise BlockingIOError(errno.EAGAIN, f"{RESOLVING_MAX} name lookups are under way already: try again later")
+    release = _lookup_reserve(getattr(guard, "owner", None))
     out = {}
 
     def run():
@@ -293,12 +325,12 @@ def addresses(host, port, timeout, guard=None):
         except OSError as e:
             out["e"] = e
         finally:
-            sem.release()
+            release()
     try:
         t = threading.Thread(target=run, name="grovy-http-resolve", daemon=True)
         t.start()
     except BaseException:
-        sem.release()
+        release()
         raise
     until = time.monotonic() + max(0.1, timeout)
     while t.is_alive() and time.monotonic() < until and not (guard is not None and guard.reason):
@@ -389,8 +421,8 @@ class Guard:
     timeout. `reason` says why it was cut (None: it wasn't). `conn`: the connection now (each hop attaches its own)."""
     TICK = 0.25
 
-    def __init__(self, why):
-        self.why, self.reason, self.conn = why, None, None
+    def __init__(self, why, owner=None):
+        self.why, self.reason, self.conn, self.owner = why, None, None, owner
         self.lock = threading.Lock()
         self.done = threading.Event()
         threading.Thread(target=self._run, name="grovy-http-guard", daemon=True).start()
@@ -622,6 +654,8 @@ def hop(grovy, call, u, first, method, headers, body, timeout, deadline, tls, gu
             conn.endheaders(body)
             conn.wait(limit())
             resp = conn.resp = conn.getresponse()
+            if guard is not None and guard.reason:   # (a head cut short by the guard can still parse: never it)
+                raise Stopped(guard.reason)
         except BaseException as e:
             conn.close()
             cut()
@@ -859,11 +893,13 @@ def setup(grovy):
         """What a Guard watches: the bytes received so far (`got`, set by the reader), what the last hop was
         authorized on (`held`, re-checked with the call's own resources), when it started."""
 
-        def __init__(self, timeout, total):
+        def __init__(self, timeout, total, deadline=None):
             self.got, self.held = 0, []
             self.start = self.mark_at = time.monotonic()
             self.mark_got, self.body = 0, False   # body: the head is in, the body is being received
             self.timeout, self.total = timeout, total
+            self.head_max = max(HEAD_TIME_MAX, 3 * timeout)   # (a head dripped a byte per read is cut)
+            self.deadline = deadline   # (a request's: past it nobody waits for the head)
 
         def receiving(self):
             self.body, self.mark_at, self.mark_got = True, time.monotonic(), self.got
@@ -883,7 +919,12 @@ def setup(grovy):
                 last[0] = now
                 if not still(call, list(meter.held)):
                     return "revoked"
-            if meter.body:
+            if not meter.body:
+                if meter.deadline is not None and now > meter.deadline:
+                    return "no answer head before the call's deadline (a big or slow one: http download new)"
+                if now - meter.start > meter.head_max:
+                    return f"no whole answer head within {meter.head_max:g} s"
+            else:
                 if now - meter.start > meter.total:
                     return f"it took over {meter.total:g} s in all"
                 window = max(SLOW_WINDOW, meter.timeout)
@@ -907,12 +948,12 @@ def setup(grovy):
             raise grovy.Error("unavailable", "who you are can't be told for sure now: try again in a moment")
         _reserve(grovy, owner)
         handed = False
-        conn = None
-        timeout, limit = float(a["timeout"]), a["max_bytes"]
-        meter = Meter(timeout, PUMP_TIME_MAX)
-        guard = Guard(watcher(call, meter))
-        try:
+        conn = guard = None
+        try:   # (from right after _reserve: whatever fails releases it)
+            timeout, limit = float(a["timeout"]), a["max_bytes"]
             deadline = call.deadline - 1.5
+            meter = Meter(timeout, PUMP_TIME_MAX, deadline)
+            guard = Guard(watcher(call, meter), owner)
             conn, resp, u, hops, method = fetch(grovy, call, a["url"], method, headers, body, a["redirects"], timeout,
                                                 deadline, a.get("insecure", False), guard=guard)
             meter.held = held(hops)
@@ -989,7 +1030,8 @@ def setup(grovy):
             return out
         finally:
             if not handed:
-                guard.stop()
+                if guard is not None:
+                    guard.stop()
                 if conn is not None:
                     conn.close()
                 _release(owner)
@@ -1077,7 +1119,8 @@ def setup(grovy):
             timeout, limit = float(a["timeout"]), a["max_bytes"]
             ctx.progress(phase="connecting")
             meter = Meter(timeout, DOWNLOAD_TIME_MAX)
-            guard = Guard(watcher(call, meter, ctx.cancelled))   # (from the lookup on: a cancel is heard at once)
+            # (from the lookup on: a cancel is heard at once)
+            guard = Guard(watcher(call, meter, ctx.cancelled), grovy.principal(call))
             try:
                 conn, resp, u, hops, _ = fetch(grovy, call, a["url"], "GET", headers, None, a["redirects"], timeout,
                                                None, a.get("insecure", False), log=ctx.log, guard=guard)

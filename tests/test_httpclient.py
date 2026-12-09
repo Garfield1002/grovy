@@ -650,21 +650,95 @@ class TestHardening(ClientCase):
         r = self.call("http.get", {"url": self.url(self.priv, "/redirect?to=/echo"), "headers": {"X-Api-Key": "k"}})
         self.assertEqual(r["json"]["headers"]["X-Api-Key"], "k")   # the same origin: kept
 
-    def test_lookups_at_once_are_capped(self):
+    def test_lookups_at_once_are_capped_per_caller_and_never_block_yours(self):
         go = threading.Event()
         self.addCleanup(go.set)
+        port = self.pub.server_address[1]
 
-        def slow(host, port, **k):
-            go.wait(20)
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", port))]
-        with mock.patch.object(self.mod, "getaddrinfo", slow), \
-                mock.patch.object(self.mod, "_resolving", threading.BoundedSemaphore(1)):
-            e = self.err("http.get", {"url": "http://slow.test/", "timeout": 0.3}, S("a"))
-            self.assertEqual(e.code, "unavailable")
-            e = self.err("http.get", {"url": "http://slow.test/", "timeout": 0.3}, S("a"))
+        def slow(host, p, **k):
+            if host.startswith("slow"):
+                go.wait(30)   # a DNS server that never answers: the lookup outlives its timeout
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", p))]
+        with mock.patch.object(self.mod, "getaddrinfo", slow), mock.patch.object(self.mod, "_resolving", {}):
+            for i in range(self.mod.RESOLVING_OWNER):
+                self.assertEqual(self.err("http.get", {"url": f"http://slow{i}.test/", "timeout": 0.2},
+                                          S("a")).code, "unavailable")
+            e = self.err("http.get", {"url": f"http://fine.test:{port}/hello"}, S("a"))
             self.assertEqual(e.code, "unavailable")
             self.assertIn("lookups", e.message)
+            # another session and you still look names up
+            self.assertEqual(self.call("http.get", {"url": f"http://fine.test:{port}/hello"}, S("b"))["text"], "hello")
+            self.assertEqual(self.call("http.get", {"url": f"http://fine.test:{port}/hello"}, U)["text"], "hello")
+            with mock.patch.object(self.mod, "RESOLVING_MAX", self.mod.RESOLVING_OWNER):
+                self.assertEqual(self.err("http.get", {"url": f"http://fine.test:{port}/hello"}, S("b")).code,
+                                 "unavailable")
+                self.assertEqual(self.call("http.get", {"url": f"http://fine.test:{port}/hello"}, U)["text"],
+                                 "hello")
             go.set()
+
+    def drip_head(self):
+        """A server that sends its answer's head a byte every 0.2 s, for ever (a read's timeout never comes)."""
+        ls = socket.socket()
+        ls.bind(("127.0.0.2", 0))
+        ls.listen(8)
+        stop = threading.Event()
+        self.addCleanup(ls.close)
+        self.addCleanup(stop.set)
+
+        def conn(c):
+            try:
+                c.recv(65536)
+                c.sendall(b"HTTP/1.0 200 OK\r\nX-Pad: ")
+                while not stop.is_set():
+                    c.sendall(b"a")
+                    time.sleep(0.2)
+            except OSError:
+                pass
+            finally:
+                c.close()
+
+        def acc():
+            while not stop.is_set():
+                try:
+                    c, _ = ls.accept()
+                except OSError:
+                    return
+                threading.Thread(target=conn, args=(c,), daemon=True).start()
+        threading.Thread(target=acc, daemon=True).start()
+        return f"http://127.0.0.2:{ls.getsockname()[1]}/x"
+
+    def test_a_dripping_head_is_cut(self):
+        url = self.drip_head()
+        with mock.patch.object(self.mod, "HEAD_TIME_MAX", 2):
+            t = self.call("http.download.new", {"url": url, "timeout": 0.5, "to": os.path.join(self.d, "d")}, S("a"))
+            g = self.wait_state(t["download"], ("failed", "done", "cancelled"), wait=10)
+            self.assertEqual((g["state"], (g["error"] or {}).get("code")), ("failed", "unavailable"), g)
+            self.assertIn("head", g["error"]["message"])
+        # a request: cut at its call's deadline, not left reading after the call gave up
+        t0 = time.monotonic()
+        with mock.patch.object(self.mod, "HEAD_TIME_MAX", 1000), mock.patch.object(self.mod, "PUMPS_OWNER", 1):
+            e = self.err("http.get", {"url": url, "timeout": 0.5}, S("a"))
+            self.assertEqual(e.code, "unavailable")
+            self.assertLess(time.monotonic() - t0, 40)
+            # its pump slot was given back: the next one isn't refused for it
+            self.assertEqual(self.call("http.get", {"url": self.url(self.pub, "/hello")}, S("a"))["text"], "hello")
+
+    def test_segments_some_servers_read_as_dots_are_refused(self):
+        for bad in ("http://h/a/..%00/b", "http://h/a/.%00/b", "http://h/a/..%3B/b", "http://h/a/..%3bx/b",
+                    "http://h/a/%2e%2e%00;/b"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.mod.canon(bad)
+        self.assertEqual(self.mod.canon("http://h/a/../b").text, "http://h/b")
+        self.assertEqual(self.mod.canon("http://h/a/..x%00/b").text, "http://h/a/..x%00/b")
+
+    def test_a_failure_right_after_reserving_gives_the_slot_back(self):
+        def boom(*a, **k):
+            raise RuntimeError("can't start new thread")
+        with mock.patch.object(self.mod, "Guard", boom), mock.patch.object(self.mod, "PUMPS_OWNER", 1):
+            for _ in range(2):
+                with self.assertRaises(Exception):
+                    self.call("http.get", {"url": self.url(self.pub, "/hello")}, S("a"))
+            self.assertEqual(self.mod._pumps, {})
 
     def test_accept_encoding_is_sent_once(self):
         self.call("http.get", {"url": self.url(self.priv, "/hello"), "headers": {"Accept-Encoding": "identity, x"}})
