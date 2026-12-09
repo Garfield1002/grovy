@@ -2165,7 +2165,7 @@ binds it). It is added only when no other argument names that machine already (`
   socket `cmd`'s timeout, less a second), else 20 s. The resolve, an ask on the phone and the call itself each get
   what is left of it (the call plus a `wait` the command was given); with nothing left before the call is sent it is
   `unavailable` (nothing ran). A peer that can't be reached is `unavailable` (nothing ran); one that took the
-  call but didn't answer in time is `failed`, "it may have run on pc; check before trying again" (never a retry).
+  call but didn't answer in time is `failed`, "it may have run on pc; check before trying again" (never a retry). A call whose arguments are over the 256 KB a peer reads (`peercmds.BODY_MAX`, `grovyd.MAX_BODY`) is refused on the hub as `invalid`, never sent (it would read as "it may have run").
 * **Watches.** A watch on another machine (its arguments, `machine`, or a hub handle of a peer's) is a
   `peercmds.RemoteSub`: the hub checks it like a call (a read command, no `wait`, grants allowing it: a watch never
   asks), counts it against the caller's caps here (`objects.count_part`, the same keys as a local watch: 32 per

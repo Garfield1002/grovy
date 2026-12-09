@@ -1508,6 +1508,16 @@ class TestPeerCommands(PeerLink):
         self.assertNotIsInstance(out.get("r"), registry.CmdError, out.get("r"))
         self.assertIn("pc:a", json.dumps(out["r"]))
 
+    def test_a_call_too_big_for_the_peer_is_refused_here(self):
+        """Shell phase 7: a forwarded body over the peer's 256 KB limit read as "sent, but no answer came: it may have
+        run" although nothing ran there. The hub refuses it before sending, saying the limit."""
+        seen = self.sent()
+        e = self.err("page.list", {"x": "y" * (300 * 1024)}, machine="pc")
+        self.assertEqual(e.code, "invalid")
+        self.assertIn("256 KB", e.message)
+        self.assertEqual(seen, [])
+        self.assertEqual(grovyd.MAX_BODY, peercmds.BODY_MAX)
+
     def test_user_only_arguments_are_checked_before_forwarding(self):
         self.hub.registry.define("test.forceful", lambda c: c.args, {"type": "object", "properties": {
             "force": {"type": "boolean"}}}, user_only_args=["force"])
