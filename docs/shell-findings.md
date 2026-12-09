@@ -979,6 +979,24 @@ From the hands-on review (`grovy twig`, `grovy NOUN VERB`, `grovy watch` used fo
     HTTP/2; a CA bundle argument; streaming a request body that doesn't fit in memory; moving http.server's
     hand-over table to `context=`.
 
+### Review round 2 fixes (branch `fix2-http`)
+
+| # | finding | status |
+|---|---|---|
+| R2H.1 | revoking an address grant (or a redirect target's URL) didn't stop a body in flight | fixed: the guard re-checks the last hop's `grovy:address`/`http:url` with the call's |
+| R2H.2 | `%61`, `%xx` case, `//`, `..%2f`, `..;/` stepped around deny rules | fixed: one percent-encoding, `//` collapsed, ambiguous paths refused; allow-lists documented as the reliable form |
+| R2H.3 | `local` (any process outside a pane) is open for non-public addresses | kept (the terminal needs it); DESIGN says the default doesn't bind a session that can run programs |
+| R2H.4 | this machine's own public addresses were `public` | fixed: an address a socket can bind to is `loopback` |
+| R2H.5 | cancel unheard before the head; sessions' downloads queued yours; a dripping body never ended | fixed: guard from the lookup; `user_free`, `running_owner=2`; a speed floor and a total time |
+| R2H.6 | deeply nested JSON failed the call | fixed: text only |
+| R2H.7 | `::127.0.0.1`, `::ffff:0:127.0.0.1`, `fec0::/10` were public | fixed |
+| R2H.8 | custom credential headers followed cross-origin redirects | fixed: a safe list only |
+| R2H.9 | lookup threads piled up after timeouts | fixed: 16 at once |
+| R2H.10 | Accept-Encoding sent twice; a long multibyte name over NAME_MAX; `jobs-NOUN` depended on creation order | fixed (`jobs.kind` remembers the kind in `data_dir()`) |
+
+Not changed: an encoded slash (`%2F`) is refused outright, so an API naming things with it (GitLab's
+`group%2Fproject`) needs its other form (a numeric id).
+
 ## Round 2: exec (branch `exec`)
 
 `exec.new/get/list/stop/remove` (plugins/exec.py): a program as a job; the REPL's `!PROG`, the CLI's `--wait`.

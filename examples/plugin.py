@@ -115,7 +115,9 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              only). Option on_interrupted(record): once per job grovyd stopped under (exec.py).
                              jobs.new(call, args, progress, context=obj): ctx.context is obj (in memory only: the
                              call, say, to re-check its authority as it goes). Several kinds per plugin: one
-                             grovy.jobs per noun (the first keeps data_dir()/jobs.json, others data_dir()/jobs-NOUN/).
+                             grovy.jobs per noun (the first ever made keeps data_dir()/jobs.json, remembered in
+                             data_dir()/jobs.kind; others data_dir()/jobs-NOUN/). Options running_owner=N (at most N
+                             of one owner's running at once), user_free=True (yours never queued).
     grovy.contained(caller)  None, or why the caller may run inside a container of its own (a launcher's session,
                              one grovy can't tell about, another machine's session): refuse what would escape it
     grovy.environ(caller)    the environment for a program started for a caller (a session's: its GROVY_SESSION and

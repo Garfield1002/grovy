@@ -447,8 +447,10 @@ class Api:
         """The shared job helper (grovylib/jobs.py; not a primitive: a record, a cell, a stream and a promise of
         yours): work that outlives the call that started it, owned by its caller, persisted in data_dir(), marked
         `interrupted` (never resumed) when grovyd restarts. plugins/transfer.py uses it; see grovylib/jobs.py.
-        A plugin may run several kinds (nouns): the first keeps its records in data_dir(), each other one in a folder
-        of its own there (jobs-NOUN)."""
+        A plugin may run several kinds (nouns): one keeps its records in data_dir(), each other one in a folder of its
+        own there (jobs-NOUN). Which one is decided once and remembered (data_dir()/jobs.kind: the first kind ever
+        made, as before that file existed), so a kind's records stay in the same place whatever order the plugin
+        makes its kinds in later."""
         self._alive("jobs")
         from . import jobs
         kinds = self.__dict__.setdefault("_job_kinds", [])
@@ -456,9 +458,31 @@ class Api:
             raise ValueError("grovy.jobs: a noun such as 'transfer' (lowercase)")
         if noun in kinds:
             raise ValueError(f"grovy.jobs: {noun!r} is made already (one helper per kind of job)")
-        folder = os.path.join(self.data_dir(), f"jobs-{noun}") if kinds else None
+        first = self._jobs_first(noun, not kinds)
+        folder = None if first == noun else os.path.join(self.data_dir(), f"jobs-{noun}")
         kinds.append(noun)
         return jobs.Jobs(self, noun, run, folder=folder, **options)
+
+    def _jobs_first(self, noun, first_now):
+        """The kind of job whose records live in data_dir() itself: the one data_dir()/jobs.kind names, else (written
+        now) the first made in this run, which is the one that had data_dir() before that file existed."""
+        mark = os.path.join(self.data_dir(), "jobs.kind")
+        try:
+            with open(mark) as f:
+                got = json.loads(f.read())
+            if isinstance(got, str) and got:
+                return got
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            return noun if first_now else None
+        if not first_now:
+            return None
+        try:
+            core.atomic_write_json(mark, noun)
+        except Exception:
+            pass
+        return noun
 
     def authorize(self, call, resources):
         """What the grants say about the caller of `call` (a call this plugin was given) running that same command on

@@ -22,14 +22,17 @@ Limits (everything else is refused, never guessed):
   address it resolved to (pinned: a DNS answer that changes in between can't move the connection), and that
   address is authorized first as a grovy:address resource `CLASS/IP:PORT` (CLASS: public, loopback, private,
   linklocal): the built-in grants don't allow a non-public one to anyone but you and `local` (grants.py,
-  restricted). A redirect's URL is authorized again too (http:url); credentials (Authorization, Cookie) are dropped
-  when a redirect leaves the origin; 303 (and 301/302 after a POST) turn into a GET without a body.
+  restricted; an address of this machine's own interfaces is loopback). A redirect's URL is authorized again too
+  (http:url); every caller header but a few safe ones (CROSS_ORIGIN_KEPT) is dropped when a redirect leaves the
+  origin; 303 (and 301/302 after a POST) turn into a GET without a body. While the body comes, the call's
+  authority and the last hop's (its address, its URL) are re-checked: revoked, it stops.
 - Nothing of grovy's is sent: no cookie jar, no token, a generic User-Agent ("grovy", unless you give one). You
   can't set Host, Content-Length, Transfer-Encoding, Connection and the other hop-by-hop headers.
 - timeout: seconds for the address, the connection and any one read; the head must come within the call (30 s).
   A body is capped at max_bytes (a request's at most the stream limit, 100 MB; a download's 1 TB); a request body
-  (text, json or a stream) at SEND_MAX. Bodies being received at once: PUMPS_OWNER per caller other than you,
-  PUMPS_MAX in all.
+  (text, json or a stream) at SEND_MAX. A body slower than SLOW_BYTES per SLOW_WINDOW, or longer than
+  PUMP_TIME_MAX (a download's: DOWNLOAD_TIME_MAX), is cut. Bodies being received at once: PUMPS_OWNER per caller
+  other than you, PUMPS_MAX in all; name lookups at once: RESOLVING_MAX.
 """
 import codecs
 import errno
@@ -62,17 +65,29 @@ ADDRS_TRIED = 8              # addresses of one name tried in turn
 PUMPS_OWNER = 8              # bodies received at once for one caller other than you
 PUMPS_MAX = 32               # ... for all of them (yours aren't counted)
 GRANT_EVERY = 2.0            # seconds between two re-checks of the caller's authority while receiving
+SLOW_BYTES = 1024            # a body must bring at least this many bytes ...
+SLOW_WINDOW = 60.0           # ... every this many seconds (or `timeout`, if longer), or it is cut (a dripping server)
+PUMP_TIME_MAX = 3600         # seconds a request's body may take in all (its stream lives TTL anyway)
+DOWNLOAD_TIME_MAX = 86400    # ... a download's
+RESOLVING_MAX = 16           # name lookups at once (each on a thread, which a timeout can't stop): more fail
+LOCAL_TTL = 10.0             # seconds an answer of is_local() is kept
 TTL = 3600                   # seconds a response's stream and promise live
 REDIRECT = (301, 302, 303, 307, 308)
 HOP_BY_HOP = {"host", "content-length", "transfer-encoding", "connection", "te", "upgrade", "keep-alive",
               "proxy-connection", "trailer", "expect"}
-SENSITIVE = {"authorization", "cookie", "proxy-authorization"}
+# the caller's headers that follow a redirect to another origin (all others, credentials of any name, are dropped)
+CROSS_ORIGIN_KEPT = {"accept", "accept-language", "accept-encoding", "user-agent", "content-type", "content-language",
+                     "cache-control", "pragma"}
+UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,100}")
 METHOD = re.compile(r"[A-Z][A-Z0-9_-]{0,31}")
 HOSTNAME = re.compile(r"[a-z0-9_]([a-z0-9_-]{0,62})(\.[a-z0-9_]([a-z0-9_-]{0,62}))*")
 SAFE = "/%:@!$&'()*+,;=-._~"
 ADDRESS = "grovy:address"
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
+NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")    # (RFC 8215: the IPv4 address is the last 32 bits)
+V4_COMPAT = ipaddress.ip_network("::/96")              # (IPv4-compatible, deprecated: ::127.0.0.1)
+SIIT = ipaddress.ip_network("::ffff:0:0:0/96")         # (IPv4-translated: ::ffff:0:127.0.0.1)
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 getaddrinfo = socket.getaddrinfo   # (tests replace it: a name that resolves to what they say)
@@ -80,6 +95,8 @@ cafile = None                      # (tests: a CA trusted besides the system's)
 
 _lock = threading.Lock()
 _pumps = {}                        # owner other than you -> bodies being received now
+_resolving = threading.BoundedSemaphore(RESOLVING_MAX)
+_local = {}                        # ip -> (whether it is this machine's, monotonic when told)
 
 
 class Url:
@@ -143,14 +160,44 @@ def canon(url):
     port = default if port is None else port
     if not 0 < port < 65536:
         raise ValueError("its port isn't a number from 1 to 65535")
-    path = urllib.parse.quote(p.path or "/", safe=SAFE)
+    path = normal(p.path or "/", SAFE)
     if not path.startswith("/"):
         path = "/" + path
+    path = re.sub("/{2,}", "/", path)   # (an empty segment: most servers read // as /)
+    for seg in path.split("/"):
+        dec = urllib.parse.unquote(seg)
+        if "/" in dec or "\\" in dec:
+            raise ValueError("an encoded / or \\ (%2F, %5C) in the path is read differently by different servers: "
+                             "write the path without it")
+        if ";" in seg and seg.split(";", 1)[0] in (".", ".."):
+            raise ValueError(f"a path segment {seg[:40]!r} is read as {seg.split(';', 1)[0]!r} by some servers: "
+                             "write the path without it")
     path = dot_free(path)
-    query = urllib.parse.quote(p.query, safe=SAFE + "?")
+    query = normal(p.query, SAFE + "?")
     target = path + ("?" + query if query else "")
     netloc = shown + ("" if port == default else f":{port}")
     return Url(f"{scheme}://{netloc}{target}", scheme, host, port, target)
+
+
+def normal(text, safe):
+    """Percent-encoded the one way: an unreserved character (letters, digits, -._~) never encoded (%61 is a), every
+    other %XX upper-cased, a % that starts no %XX encoded (%25), anything else outside `safe` encoded (UTF-8)."""
+    out, i, n = [], 0, len(text)
+    plain = safe.replace("%", "")
+    while i < n:
+        c = text[i]
+        if c == "%":
+            hx = text[i + 1:i + 3]
+            if len(hx) == 2 and all(h in "0123456789abcdefABCDEF" for h in hx):
+                ch = chr(int(hx, 16))
+                out.append(ch if ch in UNRESERVED else "%" + hx.upper())
+                i += 3
+                continue
+            out.append("%25")
+        else:
+            out.append(urllib.parse.quote(c, safe=plain))
+        i += 1
+    return "".join(out)
 
 
 def dot_free(path):
@@ -177,9 +224,9 @@ def dot_free(path):
 def classify(ip):
     """public | loopback | private | linklocal: what an address reaches. An IPv6 form of an IPv4 address (mapped,
     6to4, NAT64, Teredo) is the IPv4 address's."""
-    if ip.version == 6:
+    if ip.version == 6 and not (ip.is_loopback or ip.is_unspecified):
         v4 = ip.ipv4_mapped or ip.sixtofour or (ip.teredo[1] if ip.teredo else None)
-        if v4 is None and ip in NAT64:
+        if v4 is None and (ip in NAT64 or ip in NAT64_LOCAL or ip in V4_COMPAT or ip in SIIT):
             v4 = ipaddress.IPv4Address(int(ip) & 0xffffffff)
         if v4 is not None:
             return classify(v4)
@@ -187,9 +234,39 @@ def classify(ip):
         return "loopback"
     if ip.is_link_local:                      # (cloud metadata: 169.254.169.254, fd00:ec2::254 is private)
         return "linklocal"
+    if ip.version == 6 and ip.is_site_local:  # (fec0::/10: deprecated, still routed inside some sites)
+        return "private"
     if ip.is_global and not ip.is_multicast:
-        return "public"
+        return "loopback" if is_local(ip) else "public"   # (this machine's own public address reaches it)
     return "private"
+
+
+def is_local(ip):
+    """Whether `ip` is an address of one of this machine's interfaces (a socket can be bound to it): a connection to
+    it reaches this machine's services as loopback does (one listening on 0.0.0.0, say). Told again after LOCAL_TTL
+    s (interfaces change). When it can't be told (a bind fails some other way): True, never a guess that it's
+    elsewhere. (A machine set to bind any address, net.ipv4.ip_nonlocal_bind, says True for all.)"""
+    now = time.monotonic()
+    with _lock:
+        got = _local.get(ip)
+        if got is not None and now - got[1] < LOCAL_TTL:
+            return got[0]
+    try:
+        s = socket.socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return True
+    try:
+        s.bind((str(ip), 0))
+        local = True
+    except OSError as e:
+        local = e.errno != errno.EADDRNOTAVAIL
+    finally:
+        s.close()
+    with _lock:
+        if len(_local) > 1024:
+            _local.clear()
+        _local[ip] = (local, now)
+    return local
 
 
 def address_value(ip, port):
@@ -198,12 +275,16 @@ def address_value(ip, port):
     return f"{classify(ip)}/{shown}:{port}"
 
 
-def addresses(host, port, timeout):
-    """The addresses `host` resolves to (once: the connection uses one of these, never a later answer)."""
+def addresses(host, port, timeout, guard=None):
+    """The addresses `host` resolves to (once: the connection uses one of these, never a later answer). At most
+    RESOLVING_MAX lookups at once (a lookup that outlives its timeout keeps its thread until it ends): more fail."""
     try:
         return [ipaddress.ip_address(host)]
     except ValueError:
         pass
+    sem = _resolving
+    if not sem.acquire(blocking=False):
+        raise BlockingIOError(errno.EAGAIN, f"{RESOLVING_MAX} name lookups are under way already: try again later")
     out = {}
 
     def run():
@@ -211,9 +292,19 @@ def addresses(host, port, timeout):
             out["r"] = getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as e:
             out["e"] = e
-    t = threading.Thread(target=run, name="grovy-http-resolve", daemon=True)
-    t.start()
-    t.join(max(0.1, timeout))
+        finally:
+            sem.release()
+    try:
+        t = threading.Thread(target=run, name="grovy-http-resolve", daemon=True)
+        t.start()
+    except BaseException:
+        sem.release()
+        raise
+    until = time.monotonic() + max(0.1, timeout)
+    while t.is_alive() and time.monotonic() < until and not (guard is not None and guard.reason):
+        t.join(min(Guard.TICK, max(0.01, until - time.monotonic())))
+    if guard is not None and guard.reason:
+        raise Stopped(guard.reason)
     if t.is_alive():
         raise TimeoutError(f"looking up {host} took over {timeout:g} s")
     if "e" in out:
@@ -246,22 +337,27 @@ class Pinned(http.client.HTTPConnection):
     """An HTTP(S) connection to `host` made to one address chosen (and authorized) beforehand: Host, SNI and the
     certificate's name are the host's; the socket goes to `ip` and nowhere else."""
 
-    def __init__(self, url, ip, timeout, tls=None):
+    def __init__(self, url, ip, timeout, tls=None, guard=None):
         super().__init__(url.host, url.port, timeout=timeout)
-        self.ip, self.tls = ip, tls
+        self.ip, self.tls, self.guard = ip, tls, guard
         self.raw_sock = None   # (kept: http.client drops conn.sock once the answer's head is read)
         self.default_port = 443 if url.scheme == "https" else 80   # (Host: without the default port)
 
     def connect(self):
-        sock = socket.create_connection((str(self.ip), self.port), self.timeout)
+        sock = socket.socket(socket.AF_INET6 if self.ip.version == 6 else socket.AF_INET, socket.SOCK_STREAM)
+        self.raw_sock = sock   # (before connecting: a guard's cut ends a connect that hangs, too)
         try:
+            if self.guard is not None and self.guard.reason:
+                raise Stopped(self.guard.reason)
+            sock.settimeout(self.timeout)
+            sock.connect((str(self.ip), self.port))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if self.tls is not None:
-                sock = self.tls.wrap_socket(sock, server_hostname=self.host)
+                sock = self.raw_sock = self.tls.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
             sock.close()
             raise
-        self.sock = self.raw_sock = sock
+        self.sock = sock
 
     def wait(self, seconds):
         """The timeout of each later read of the answer."""
@@ -282,16 +378,26 @@ class Pinned(http.client.HTTPConnection):
                 pass
 
 
+class Stopped(Exception):
+    """A Guard cut the work: its reason."""
+
+
 class Guard:
-    """While a body is received: every TICK s, `why()` (a reason to stop: cancelled, the grant revoked, grovyd going,
-    or None); once it gives one, the connection's socket is shut down, so a read blocked on a silent server returns
-    at once instead of after its timeout. `reason` says why it was cut (None: it wasn't)."""
+    """From the lookup to the body's end: every TICK s, `why()` (a reason to stop: "cancelled", "revoked" (grovyd
+    going counts), a body too slow, or None); once it gives one, the connection's socket is shut down, so a
+    connect, a wait for the head or a read blocked on a silent server returns at once instead of after its
+    timeout. `reason` says why it was cut (None: it wasn't). `conn`: the connection now (each hop attaches its own)."""
     TICK = 0.25
 
-    def __init__(self, conn, why):
-        self.conn, self.why, self.reason = conn, why, None
+    def __init__(self, why):
+        self.why, self.reason, self.conn = why, None, None
+        self.lock = threading.Lock()
         self.done = threading.Event()
         threading.Thread(target=self._run, name="grovy-http-guard", daemon=True).start()
+
+    def attach(self, conn):
+        with self.lock:
+            self.conn = conn
 
     def _run(self):
         while not self.done.wait(self.TICK):
@@ -300,8 +406,10 @@ class Guard:
             except Exception as e:
                 r = f"{type(e).__name__}: {e}"
             if r:
-                self.reason = r
-                s = self.conn.raw_sock
+                with self.lock:
+                    self.reason = r
+                    conn = self.conn
+                s = conn.raw_sock if conn is not None else None
                 try:
                     if s is not None:
                         s.shutdown(socket.SHUT_RDWR)
@@ -313,10 +421,23 @@ class Guard:
         self.done.set()
 
 
+def stopped(grovy, reason, what):
+    """The error a Guard's reason is (a job's "cancelled" is the job helper's own, never this)."""
+    if reason == "revoked":
+        return grovy.Error("denied", f"{what}: no longer allowed (the grant was revoked)")
+    if reason == "cancelled":
+        return grovy.Error("failed", f"{what}: cancelled")
+    return grovy.Error("unavailable", f"{what}: {reason}")
+
+
 def net_error(grovy, e, what, timeout):
     """An exception met talking to a server, as the error a command gives."""
     if isinstance(e, grovy.Error):
         return e
+    if isinstance(e, Stopped):
+        return stopped(grovy, str(e), what)
+    if isinstance(e, BlockingIOError):
+        return grovy.Error("unavailable", f"{what}: {e.strerror or e}")
     if isinstance(e, ssl.SSLCertVerificationError):
         return grovy.Error("failed", f"{what}: TLS: its certificate isn't trusted ({e.verify_message or e})",
                            {"tls": str(e.verify_message or e)[:300]})
@@ -394,10 +515,12 @@ def unknown(reason):
     return {"$unknown": {"reason": reason}}
 
 
-def fetch(grovy, call, url, method, headers, body, redirects, timeout, deadline=None, insecure=False, log=None):
+def fetch(grovy, call, url, method, headers, body, redirects, timeout, deadline=None, insecure=False, log=None,
+          guard=None):
     """Send the request, following up to `redirects` redirects: (connection, response, final Url, hops, method).
     Each hop's address is authorized before it is connected to (the first hop's URL was already, by the
-    dispatcher; every later one's is too). Raises grovy.Error."""
+    dispatcher; every later one's is too). `guard`: each hop's connection is attached to it (its cut ends a
+    lookup, a connect or a wait for the head too). Raises grovy.Error."""
     u = canon(url)
     hops = []
     tls = None
@@ -405,7 +528,7 @@ def fetch(grovy, call, url, method, headers, body, redirects, timeout, deadline=
         if u.scheme == "https" and tls is None:
             tls = tls_context(insecure)
         conn, resp, addr = hop(grovy, call, u, n == 0, method, headers, body, timeout, deadline,
-                               tls if u.scheme == "https" else None)
+                               tls if u.scheme == "https" else None, guard)
         hops.append({"url": u.text, "status": resp.status, "address": addr})
         if log is not None:
             log({"hop": n, "method": method, "url": u.text, "address": addr, "status": resp.status})
@@ -430,13 +553,20 @@ def fetch(grovy, call, url, method, headers, body, redirects, timeout, deadline=
         if (resp.status == 303 and method != "HEAD") or (resp.status in (301, 302) and method == "POST"):
             method, body = "GET", None
             headers = [(k, v) for k, v in headers if k.lower() not in ("content-type", "content-encoding")]
-        if nu.origin() != u.origin():
-            headers = [(k, v) for k, v in headers if k.lower() not in SENSITIVE]
+        if nu.origin() != u.origin():   # (a credential can have any name: X-Api-Key, PRIVATE-TOKEN...)
+            headers = [(k, v) for k, v in headers if k.lower() in CROSS_ORIGIN_KEPT]
         u = nu
     raise AssertionError("unreachable")
 
 
-def hop(grovy, call, u, first, method, headers, body, timeout, deadline, tls):
+def held(hops):
+    """What the last hop was authorized on besides the call's own resources (its URL when it was a redirect's, and
+    the address connected to): re-checked while its body is received, as the call's are."""
+    last = hops[-1]
+    return ([] if len(hops) == 1 else [("http:url", last["url"])]) + [(ADDRESS, last["address"])]
+
+
+def hop(grovy, call, u, first, method, headers, body, timeout, deadline, tls, guard=None):
     """One request to one URL: resolved once, each address authorized before it is connected to."""
     def limit():
         if deadline is None:
@@ -446,8 +576,11 @@ def hop(grovy, call, u, first, method, headers, body, timeout, deadline, tls):
             raise grovy.Error("unavailable", f"{u.text}: no answer before the call's deadline (a big or slow one: "
                                              "http download new)")
         return min(timeout, left)
+    def cut():
+        if guard is not None and guard.reason:
+            raise stopped(grovy, guard.reason, u.text)
     try:
-        ips = addresses(u.host, u.port, limit())
+        ips = addresses(u.host, u.port, limit(), guard)
     except grovy.Error:
         raise
     except Exception as e:
@@ -456,24 +589,30 @@ def hop(grovy, call, u, first, method, headers, body, timeout, deadline, tls):
         raise grovy.Error("not_found", f"{u.host}: no address")
     refused, failed = [], []
     for ip in ips[:ADDRS_TRIED]:
+        cut()
         addr = address_value(ip, u.port)
         res = [(ADDRESS, addr)] if first else [("http:url", u.text), (ADDRESS, addr)]
         d, why = grovy.authorize(call, res)
         if d != "allow":
             refused.append((addr, d, why))
             continue
-        conn = Pinned(u, ip, limit(), tls)
+        conn = Pinned(u, ip, limit(), tls, guard)
+        if guard is not None:
+            guard.attach(conn)
         try:
             conn.connect()
         except ssl.SSLError as e:   # (a certificate is the host's: another address won't do better)
             conn.close()
+            cut()
             raise net_error(grovy, e, u.host, timeout)
-        except OSError as e:
+        except (OSError, Stopped) as e:
             conn.close()
+            cut()
             failed.append((addr, e))
             continue
         try:
-            conn.putrequest(method, u.target)
+            # (http.client adds Accept-Encoding: identity unless told not to: never twice)
+            conn.putrequest(method, u.target, skip_accept_encoding=has(headers, "accept-encoding"))
             if not has(headers, "user-agent"):
                 conn.putheader("User-Agent", UA)
             for k, v in headers:
@@ -485,6 +624,7 @@ def hop(grovy, call, u, first, method, headers, body, timeout, deadline, tls):
             resp = conn.resp = conn.getresponse()
         except BaseException as e:
             conn.close()
+            cut()
             if isinstance(e, Exception):
                 raise net_error(grovy, e, u.text, timeout)
             raise
@@ -581,7 +721,8 @@ def open_dir(path):
 def url_name(u):
     """The last name of a URL's path, decoded, if it is a plain file name (else None)."""
     last = urllib.parse.unquote(u.target.split("?", 1)[0].rsplit("/", 1)[-1])
-    if not last or last in (".", "..") or last.startswith(".") or "/" in last or "\0" in last or len(last) > 255 \
+    if not last or last in (".", "..") or last.startswith(".") or "/" in last or "\0" in last \
+            or len(os.fsencode(last)) > 255 \
             or any(ord(c) < 0x20 for c in last):
         return None
     return last
@@ -706,24 +847,50 @@ def setup(grovy):
             if got.get("eof"):
                 return bytes(out)
 
-    def still(call):
+    def still(call, more):
         try:
-            return grovy.authorized(call)
+            if not grovy.authorized(call):
+                return False
+            return not more or grovy.authorize(call, more)[0] == "allow"
         except RuntimeError:   # unloaded: grovyd is going
             return False
 
-    def revoked(call, cancelled=None):
-        """A Guard's why: "cancelled" (`cancelled()`: a job's), "revoked" once the call's authority no longer holds
-        (checked every GRANT_EVERY s; grovyd going counts)."""
+    class Meter:
+        """What a Guard watches: the bytes received so far (`got`, set by the reader), what the last hop was
+        authorized on (`held`, re-checked with the call's own resources), when it started."""
+
+        def __init__(self, timeout, total):
+            self.got, self.held = 0, []
+            self.start = self.mark_at = time.monotonic()
+            self.mark_got, self.body = 0, False   # body: the head is in, the body is being received
+            self.timeout, self.total = timeout, total
+
+        def receiving(self):
+            self.body, self.mark_at, self.mark_got = True, time.monotonic(), self.got
+
+    def watcher(call, meter, cancelled=None):
+        """A Guard's why: "cancelled" (`cancelled()`: a job's); "revoked" once the call's authority no longer holds,
+        on its own resources or on the last hop's (its address, a redirect's URL), checked every GRANT_EVERY s,
+        grovyd going counts; a body that brings fewer than SLOW_BYTES in SLOW_WINDOW s (or `timeout`), or takes
+        over its total time."""
         last = [time.monotonic()]
 
         def why():
             if cancelled is not None and cancelled():
                 return "cancelled"
-            if time.monotonic() - last[0] >= GRANT_EVERY:
-                last[0] = time.monotonic()
-                if not still(call):
+            now = time.monotonic()
+            if now - last[0] >= GRANT_EVERY:
+                last[0] = now
+                if not still(call, list(meter.held)):
                     return "revoked"
+            if meter.body:
+                if now - meter.start > meter.total:
+                    return f"it took over {meter.total:g} s in all"
+                window = max(SLOW_WINDOW, meter.timeout)
+                if meter.got - meter.mark_got >= SLOW_BYTES:
+                    meter.mark_at, meter.mark_got = now, meter.got
+                elif now - meter.mark_at > window:
+                    return f"too slow: under {SLOW_BYTES} bytes in {window:g} s"
             return None
         return why
 
@@ -741,17 +908,21 @@ def setup(grovy):
         _reserve(grovy, owner)
         handed = False
         conn = None
+        timeout, limit = float(a["timeout"]), a["max_bytes"]
+        meter = Meter(timeout, PUMP_TIME_MAX)
+        guard = Guard(watcher(call, meter))
         try:
-            timeout, limit = float(a["timeout"]), a["max_bytes"]
             deadline = call.deadline - 1.5
             conn, resp, u, hops, method = fetch(grovy, call, a["url"], method, headers, body, a["redirects"], timeout,
-                                                deadline, a.get("insecure", False))
+                                                deadline, a.get("insecure", False), guard=guard)
+            meter.held = held(hops)
             ctype = resp.getheader("Content-Type")
             declared = resp.length
             if declared is not None and declared > limit:
                 raise grovy.Error("invalid", f"{u.text}: its body is {declared} bytes, over max_bytes ({limit})",
                                   {"length": declared, "max": limit})
             # what comes within a few seconds (a small body: all of it), here; the rest on a thread of its own
+            meter.receiving()
             data, complete, err = bytearray(), False, None
             until = min(deadline, time.monotonic() + INLINE_WAIT)
             while len(data) <= INLINE_MAX:
@@ -762,11 +933,17 @@ def setup(grovy):
                     conn.wait(min(timeout, left))
                     b = resp.read1(CHUNK)
                 except TimeoutError:
-                    if left >= timeout:   # the read's own timeout, not the call's: it failed
+                    if guard.reason:
+                        err = stopped(grovy, guard.reason, u.text)
+                    elif left >= timeout:   # the read's own timeout, not the call's: it failed
                         err = net_error(grovy, TimeoutError(), u.text, timeout)
                     break
                 except Exception as e:
-                    err = net_error(grovy, e, u.text, timeout)
+                    err = stopped(grovy, guard.reason, u.text) if guard.reason else net_error(grovy, e, u.text,
+                                                                                              timeout)
+                    break
+                if guard.reason:
+                    err = stopped(grovy, guard.reason, u.text)
                     break
                 if not b:
                     complete = True
@@ -775,6 +952,7 @@ def setup(grovy):
                                                     f"({len(data)} of {declared} bytes)")
                     break
                 data += b
+                meter.got = len(data)
                 if len(data) > limit:
                     err = grovy.Error("invalid", f"{u.text}: its body is over max_bytes ({limit})", {"max": limit})
                     del data[limit:]
@@ -800,26 +978,26 @@ def setup(grovy):
                     if is_json(ctype):
                         try:
                             out["json"] = json.loads(t)
-                        except ValueError:
+                        except (ValueError, RecursionError):   # (nested too deep: text only, as if not JSON)
                             pass
             else:
-                th = threading.Thread(target=pump, args=(call, conn, resp, stream, promise, len(data), limit,
-                                                         timeout, owner, u.text), name="grovy-http-body",
-                                      daemon=True)
+                th = threading.Thread(target=pump, args=(conn, resp, stream, promise, len(data), limit,
+                                                         timeout, owner, u.text, guard, meter),
+                                      name="grovy-http-body", daemon=True)
                 th.start()
                 handed = True
             return out
         finally:
             if not handed:
+                guard.stop()
                 if conn is not None:
                     conn.close()
                 _release(owner)
 
-    def pump(call, conn, resp, stream, promise, got, limit, timeout, owner, url):
-        """The rest of a body into its stream, until it ends, fails, is too big, the stream is removed, or the
-        caller's authority goes."""
+    def pump(conn, resp, stream, promise, got, limit, timeout, owner, url, guard, meter):
+        """The rest of a body into its stream, until it ends, fails, is too big or too slow, the stream is removed,
+        or the caller's authority goes (on the call's resources or the last hop's)."""
         err = None
-        guard = Guard(conn, revoked(call))
         try:
             conn.wait(timeout)
             while True:
@@ -828,7 +1006,7 @@ def setup(grovy):
                 except Exception as e:
                     b, err = b"", None if guard.reason else net_error(grovy, e, url, timeout)
                 if guard.reason:
-                    err = grovy.Error("denied", f"{url}: no longer allowed (the grant was revoked)")
+                    err = stopped(grovy, guard.reason, url)
                     break
                 if err is not None:
                     break
@@ -842,6 +1020,7 @@ def setup(grovy):
                     break
                 stream.write(b)   # (raises once the stream is removed or its origin revoked: then it stops)
                 got += len(b)
+                meter.got = got
         except Exception as e:
             err = e if isinstance(e, grovy.Error) else grovy.Error("failed", f"{url}: {type(e).__name__}: {e}")
         finally:
@@ -897,11 +1076,16 @@ def setup(grovy):
             headers = headers_given(grovy, a.get("headers"))
             timeout, limit = float(a["timeout"]), a["max_bytes"]
             ctx.progress(phase="connecting")
+            meter = Meter(timeout, DOWNLOAD_TIME_MAX)
+            guard = Guard(watcher(call, meter, ctx.cancelled))   # (from the lookup on: a cancel is heard at once)
             try:
                 conn, resp, u, hops, _ = fetch(grovy, call, a["url"], "GET", headers, None, a["redirects"], timeout,
-                                               None, a.get("insecure", False), log=ctx.log)
+                                               None, a.get("insecure", False), log=ctx.log, guard=guard)
             except grovy.Error as e:
+                if guard.reason == "cancelled":
+                    raise ctx.Cancelled()
                 raise ctx.Failed(e.message, e.data if isinstance(e.data, dict) else None, code=e.code)
+            meter.held = held(hops)
             ctype = resp.getheader("Content-Type")
             declared = resp.length
             ctx.progress(status=resp.status, final_url=u.text, address=hops[-1]["address"], type=ctype,
@@ -923,7 +1107,7 @@ def setup(grovy):
             ctx.partial(os.path.join(folder, tname))
             got = 0
             conn.wait(timeout)
-            guard = Guard(conn, revoked(call, ctx.cancelled))
+            meter.receiving()
             while True:
                 try:
                     b = resp.read1(CHUNK)
@@ -934,7 +1118,8 @@ def setup(grovy):
                 if guard.reason == "cancelled":
                     raise ctx.Cancelled()
                 if guard.reason:
-                    raise ctx.Failed("no longer allowed: the grant was revoked", code="denied")
+                    err = stopped(grovy, guard.reason, u.text)
+                    raise ctx.Failed(err.message, code=err.code)
                 if not b:
                     if resp.length:
                         raise ctx.Failed(f"{u.text}: the answer was cut short ({got} of {declared} bytes)")
@@ -945,6 +1130,7 @@ def setup(grovy):
                 while view:
                     view = view[os.write(fd, view):]
                 got += len(b)
+                meter.got = got
                 ctx.progress(bytes=got)
             ctx.progress(phase="placing", bytes=got)
             os.fsync(fd)
@@ -998,7 +1184,9 @@ def setup(grovy):
             view["bytes"] = unknown("grovyd stopped while it was receiving: the partial file was removed")
         return view
 
-    jobs = grovy.jobs("download", run, running=4, prefix="http.download", present=present)
+    # (4 at once, at most 2 of them one owner's; yours never wait behind others')
+    jobs = grovy.jobs("download", run, running=4, running_owner=2, user_free=True, prefix="http.download",
+                      present=present)
     JOB = {"$ref": "http:download"}
     grovy.type("download", {"type": "string", "maxLength": 32}, resolve=jobs.resolve, complete=jobs.complete,
                listed_by="download.list", doc="a download's id (http download list)")

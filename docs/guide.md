@@ -352,7 +352,10 @@ grovy watch http download get ID                                      # bytes so
 Certificates are always checked, nothing of grovy's (its login, its cookie) is ever sent, and a download appears only
 once whole, never replacing a file unless you say `--no-if-absent`. Sessions can't reach this computer or your
 local network (localhost, 192.168..., cloud metadata) unless your grants allow it, e.g.
-`{"allow": ["http.*(loopback/127.0.0.1:8080)"]}` (see Grants); you and your terminal can.
+`{"allow": ["http.*(loopback/127.0.0.1:8080)"]}` (see Grants); you and your terminal can. This only limits what
+sessions reach through grovy: a session that can run programs (its own shell, or grovy's `exec`) reaches whatever
+you can. For URLs, an allow-list (`http.get(https://api.example.com/**)`) is reliable; a deny on one
+path is best effort.
 
 An app that only speaks MCP can use the same commands as tools: `claude mcp add grovy -- grovy mcp` (off unless you
 add it; grovy's own sessions don't need it).
