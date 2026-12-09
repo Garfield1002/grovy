@@ -46,7 +46,7 @@ CORE_NOUNS = frozenset({"session", "page", "permission", "prompt", "issue", "pro
 STATUS_ERROR = {**registry.STATUS_CODE, 410: "gone", 504: "unavailable"}
 GROVY_KEY = json.dumps(["grovy", None])   # the slot key of grovy itself (a shared watch's recompute)
 DEFINE_META = {"doc", "returns", "read", "destructive", "user_only", "handles", "depends", "caller_independent",
-               "columns", "positional", "files", "volatile", "every"}
+               "columns", "positional", "files", "volatile", "every", "other_session"}
 
 
 def log(msg):
@@ -169,7 +169,9 @@ class Api:
         args: an object schema ({"type": "object", "properties": ..., "required": [...]}), or just its properties (then
         every one without a "default" is required). meta: doc, returns (a schema the result is checked against),
         read, depends (a list of invalidation keys, "git:{session}"), caller_independent, volatile, destructive,
-        user_only (only the user may run it: what is the user's own decision), handles, columns, positional, files.
+        user_only (only the user may run it: what is the user's own decision), handles, columns, positional, files,
+        other_session ("ask" or "ask_sessions": the built-in defaults ask you before it acts on what belongs to another
+        session, as for typing into one, or stopping one; see grovy.type's in_session).
         A verb outside grovy's list (registry.VERBS) loads with a warning (grovy plugin list). Only inside setup()."""
         bad = set(meta) - DEFINE_META
         if bad:
@@ -200,12 +202,13 @@ class Api:
         self._register("define", add)
         return fn
 
-    def type(self, name, schema=None, resolve=None, complete=None, doc=""):
+    def type(self, name, schema=None, resolve=None, complete=None, doc="", in_session=False):
         """grovy.type("pr", schema={...}, resolve=fn, complete=fn, doc=...): a domain type PLUGIN:NAME, for arguments
         written {"$ref": "github:pr"}. resolve(value, call) returns the canonical value or raises grovy.Error
         (not_found for one that doesn't exist); grants name the resource by that value. complete(prefix, call) lists
         candidates for pickers and tab completion. Both run like a command's function (a thread, the deadline).
-        Only inside setup()."""
+        in_session=True: canonical values are SESSION/...; a call naming one names that grovy:session too, so grants
+        on the session, a command's other_session ask and an ask's consent see it. Only inside setup()."""
         if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
             raise ValueError("grovy.type: a name such as 'pr' (lowercase)")
         full = f"{self.name}:{name}"
@@ -220,9 +223,13 @@ class Api:
 
         def complete_(prefix, call):
             return host.run_complete(plugin, complete, prefix, call)
-        self._register("type", lambda: host.store.registry.type(full, schema, resolve_ if resolve else None,
-                                                                 complete_ if complete else None, doc,
-                                                                 owner=f"plugin:{plugin}"))
+        def add():
+            reg = host.store.registry
+            reg.type(full, schema, resolve_ if resolve else None, complete_ if complete else None, doc,
+                     owner=f"plugin:{plugin}")
+            if in_session:
+                reg.types[full].also = _session_of
+        self._register("type", add)
         return full
 
     def call(self, name, args=None, caller=None):
@@ -277,6 +284,46 @@ class Api:
         self._alive("invalidate")
         if keys:
             self._host.store.objects.invalidate(*[str(k) for k in keys])
+
+    # ---- twig at the boundary (grovylib/fns.py): what grovy's own list commands do with where/sort_by
+    @staticmethod
+    def fn(input=None, doc=""):   # noqa: A002
+        """The schema of a twig function argument, Fn<input, _>: grovy.fn(input=ITEM_SCHEMA, doc="..."). The caller
+        gives source text or a core; the dispatcher compiles and type-checks it against `input` (a misspelt field is
+        invalid before your command runs), and your command gets the core in call.args."""
+        from . import fns
+        return fns.fn_schema(input, doc=doc)
+
+    def where(self, call, items, label=None):
+        """`items` through the call's own `where` (keep those it gives true for) and `sort_by` (order by its value)
+        arguments, as grovy's list commands do (session.list --where): evaluated here, outside every lock, on the
+        caller's twig budget. A condition that isn't true or false for some item is `invalid` for the whole call
+        (never a guess); a spent budget `unavailable`. label(item): a name for an item in that error."""
+        self._alive("where")
+        from . import fns
+        a = call.args if isinstance(call.args, dict) else {}
+        if a.get("where") is None and a.get("sort_by") is None:
+            return items
+        try:
+            return fns.apply_list(items, a.get("where"), a.get("sort_by"), label,
+                                  who=fns.budget_key(call.caller))
+        except fns.BudgetError as e:
+            raise CmdError("unavailable", f"{call.name}: {e}")
+        except ValueError as e:
+            raise CmdError("invalid", f"{call.name}: {e}")
+
+    def watched(self, key):
+        """Whether someone follows a watch that depends on invalidation key `key` now: a plugin that has to look for
+        changes itself (a sampler) looks only then. Cheap; usable from any thread."""
+        self._alive("watched")
+        return self._host.store.objects.watched(str(key))
+
+    def panes(self, fresh=False):
+        """{pid of each pane's process: session name} for this grovyd's sessions (every pane, every window): where
+        each session's process tree starts. Cached a couple of seconds; fresh=True asks tmux now. Raises RuntimeError
+        when tmux can't answer (never read that as "no sessions")."""
+        self._alive("panes")
+        return dict(self._host.store.panes.get(bool(fresh)))
 
     # Copies are made under Store's lock: the originals change under other threads, and a plugin must never hold
     # (or change) grovy's own objects.
@@ -368,6 +415,12 @@ def _scripts(folder):
         return {f: os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".py") and not f.startswith("_")}
     except OSError:
         return {}
+
+
+def _session_of(value, call):
+    """A grovy.type(..., in_session=True) value's session (SESSION/...), as one more resource the call names."""
+    head = value.split("/", 1)[0] if isinstance(value, str) and "/" in value else None
+    return [("grovy:session", head)] if head and core.valid_name(head) else []
 
 
 class Request:

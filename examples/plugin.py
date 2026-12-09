@@ -44,9 +44,14 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              under grovy's lock (2 of the 8 slots are kept for the phone; any other caller gets 3 at
                              most). Who else may call it is up to the user's grants; call.caller says who it is (from
                              your own terminal you are "local", not the user: user_only commands are the phone's).
+                             other_session="ask" or "ask_sessions": by default, acting on another session's things
+                             asks the user first (as typing into one, or as stopping one: then only a session acting
+                             on another's asks), except on a session the caller started (needs an in_session type).
     grovy.type(name, schema, resolve, complete)   a domain type PLUGIN:NAME for {"$ref": "PLUGIN:NAME"} arguments:
                              resolve(value, call) gives the canonical value or raises grovy.Error("not_found", ...);
-                             complete(prefix, call) lists candidates for pickers and tab completion.
+                             complete(prefix, call) lists candidates for pickers and tab completion. in_session=True:
+                             canonical values are SESSION/...; a call naming one names that session too (its grants,
+                             other_session). plugins/taskmgr.py uses both.
     grovy.call(name, args, caller=None)   run any command: as this plugin (never the user: grants decide, user_only
                              ones are refused), or on behalf of `caller`, a call.caller you were given. Raises grovy.Error.
                              Passing on the phone's call.caller (call.caller.is_user) acts as the user: everything
@@ -54,6 +59,14 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              what the user just asked your command to do, never later or for another caller.
     grovy.invalidate(key, ...)   what `key` names changed: watches over read commands depending on it are recomputed
                              (watchers hear only if the result really changed).
+    grovy.fn(input=SCHEMA, doc="")   the schema of a twig function argument (where, sort_by): the caller gives
+                             source or a core, checked against `input` before your command runs.
+    grovy.where(call, items, label=None)   items through the call's own `where` / `sort_by` arguments, as grovy's
+                             list commands do: run on the caller's twig budget, never a guess (a condition that isn't
+                             true or false is invalid for the whole call). plugins/files.py uses both.
+    grovy.watched(key)       whether a live watch depends on `key` now: sample something only while someone looks.
+    grovy.panes(fresh=False)   {pid of each session pane's process: session name}, where each session's process
+                             tree starts (raises RuntimeError when tmux can't answer).
     grovy.cell(value)        a value others can watch (`grovy watch`): .handle to hand out, .set(value), .remove().
     grovy.stream(name=None, type=None, path=None)   bytes others can read: open (.write, .close) or, with path, a file
                              as it is now (its original bytes or nothing; never copied). .handle, .url (a download).

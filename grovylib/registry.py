@@ -133,8 +133,13 @@ class Call:
 class Command:
     def __init__(self, name, fn, args=None, doc="", returns=None, read=False, destructive=False, user_only=False,
                  columns=None, positional=None, files=None, owner="grovy", handles=False, depends=None, caller_independent=False,
-                 volatile=None, every=0, user_only_args=None):
+                 volatile=None, every=0, user_only_args=None, other_session=None):
         self.name, self.fn, self.doc, self.owner = name, fn, doc, owner
+        # what it names of another session asks you first by default (grants.OTHER_SESSION_ASKS): "ask" (anyone outside
+        # that session, like typing into it) or "ask_sessions" (only another session, like stopping it); None: no ask
+        if other_session not in (None, *grants.OTHER_SESSION_ASKS):
+            raise ValueError(f"{name}: other_session is one of {', '.join(grants.OTHER_SESSION_ASKS)}")
+        self.other_session = other_session
         # arguments only the user may give (prompt.send's force: "type anyway"): anyone else giving one is refused
         # before any grant is looked at or any ask is made
         self.user_only_args = list(user_only_args or [])
@@ -174,6 +179,8 @@ class Command:
             d["files"] = self.files
         if self.user_only_args:
             d["user_only_args"] = self.user_only_args
+        if self.other_session:
+            d["other_session"] = self.other_session
         return d
 
 
@@ -348,7 +355,8 @@ class Registry:
         if names and store is not None:
             own, names = _own_grants(caller.session)
         try:
-            sets = grants.sources(caller, own, names)
+            sets = grants.sources(caller, own, names, also=grants.declared(name, cmd.other_session)
+                                  if cmd is not None and cmd.other_session else None)
         except grants.GrantsError as e:
             return "deny", grants.unreadable(e)
         named = []

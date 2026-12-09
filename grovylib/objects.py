@@ -486,6 +486,12 @@ class Objects:
             if targets:
                 self.cond.notify_all()
 
+    def watched(self, key):
+        """Whether a derived watch someone follows depends on `key` now: a sampler (machine.get's) measures only
+        then. ("*" doesn't count: every watch depends on it.)"""
+        with self.cond:
+            return any(d.subs for d in self.by_dep.get(key, ()))
+
     def grants_changed(self):
         """Grants changed (phase 2 calls this): every live subscription re-checks its authorization at once; one no
         longer allowed gets a last "changed" whose reading is `denied`. Derived values are recomputed too."""
