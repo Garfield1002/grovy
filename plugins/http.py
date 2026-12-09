@@ -28,7 +28,10 @@ How a request is served (everything else is refused, never guessed):
   a time with O_NOFOLLOW: **a symlink is never followed** (403), wherever it points, so nothing outside the root is
   ever reached, whatever changes on disk meanwhile. Only folders and regular files are served (a fifo, a device: 403).
 - grovy's own folders (its state and config folders: the token, grants, keys) are never served, even under the root:
-  each folder on the way is compared with them by device and inode (404); a root inside one is refused.
+  each folder on the way is compared with them by device and inode (404); a root inside one is refused (for anyone
+  but the user, one holding them too: the dispatcher, grovylib/protect.py).
+- The root is a tree: a deny or ask rule on anything inside it refuses serving it (Api.authorize, grovy:tree), at
+  start and at every re-check below.
 - A folder: `/name` redirects to `/name/`; then its index.html if there is one, else a listing if listing=true
   (HTML, every name escaped; no dotfiles, no links), else 404.
 - Content-Type from the name (mimetypes; else application/octet-stream), `X-Content-Type-Options: nosniff`,
@@ -38,7 +41,7 @@ How a request is served (everything else is refused, never guessed):
   headers of 64 KB, HEAD_TIME s to send the request head, IO_TIME s for any one read or write after that
   (files are sent CHUNK bytes at a time: a reader slower than CHUNK per IO_TIME is cut).
 - Authority is re-checked: before each request and every GRANT_EVERY s, the caller who started it must still be
-  allowed http.server.new on the root (grovy.authorized); when that no longer holds, the server stops (failed:
+  allowed http.server.new on the root and its tree (grovy.authorized, grovy.authorize); when that no longer holds, the server stops (failed:
   "no longer allowed"), as its handles stop working.
 A daemon restart ends every server (its record says interrupted; never restarted on its own).
 """
@@ -134,16 +137,9 @@ def _opened_as(fd, path):
 
 
 def own_folders(grovy):
-    """(device, inode) of grovy's own folders (state: data_dir's grandparent, $STATE/plugins/http; config): never
-    served, wherever they appear."""
-    out = set()
-    for d in (os.path.dirname(os.path.dirname(grovy.data_dir())), grovy.config_dir()):
-        try:
-            st = os.stat(d)
-            out.add((st.st_dev, st.st_ino))
-        except OSError:
-            pass
-    return out
+    """(device, inode) of grovy's own folders (grovy.own_folders(): its settings, its state, its sockets' folder):
+    never served, wherever they appear, whoever started the server."""
+    return set(grovy.own_folders())
 
 
 class Refused(Exception):
@@ -641,7 +637,7 @@ def setup(grovy):
 
             def allowed():
                 try:
-                    ok = grovy.authorized(call)
+                    ok = still(call)
                 except RuntimeError:   # unloaded: grovyd is going
                     ok = False
                 if not ok:
@@ -653,7 +649,7 @@ def setup(grovy):
             while not ctx.cancelled():
                 if time.monotonic() - checked >= GRANT_EVERY:
                     checked = time.monotonic()
-                    if not grovy.authorized(call):
+                    if not still(call):
                         raise ctx.Failed(f"no longer allowed: the grant to serve {ctx.args['root']} was revoked")
                 if srv.revoked:
                     raise ctx.Failed(f"no longer allowed: the grant to serve {ctx.args['root']} was revoked")
@@ -663,6 +659,15 @@ def setup(grovy):
             srv.close()
             srv.show()
             _release(srv.owner)
+
+    def tree(call):
+        """What the grants say about everything below the root (a deny or ask on a folder inside it can't be bypassed
+        by serving the folder above it; grovy's own folders: never, but for you): (decision, why)."""
+        return grovy.authorize(call, [("grovy:tree", call.args["root"])])
+
+    def still(call):
+        """The caller may still serve the root: http.server.new on it, and on everything below it."""
+        return grovy.authorized(call) and tree(call)[0] == "allow"
 
     def unclaimed(sid):
         """A socket no job took (it was stopped before it ran): closed, its slot given back."""
@@ -698,6 +703,12 @@ def setup(grovy):
         if family is None:
             raise grovy.Error("invalid", f"bind: {bind!r} isn't an IP address (127.0.0.1, ::1, 0.0.0.0, ...)")
         bind = str(ipaddress.ip_address(bind))
+        d, why = tree(call)
+        if d != "allow":
+            raise grovy.Error("denied", f"http.server.new: {root} is a folder, and the grants "
+                                        f"{'ask about' if d == 'ask' else 'refuse'} something inside it ({why})"
+                                        + (": serve that on its own, where you can be asked" if d == "ask" else ""),
+                              {"decision": d})
         forbidden = own_folders(grovy)
         try:
             rootfd = os.open(root, DIR_FLAGS)

@@ -12,7 +12,10 @@ Commands:
     transfer.cancel {transfer}   stop it: what is placed stays, the file being written is removed
     transfer.remove {transfer}   forget a finished one
 
-Both paths are `grovy:path` (canonical before grants see them): a grant on transfer.new is checked on each. Only
+Both paths are `grovy:path` (canonical before grants see them): a grant on transfer.new is checked on each, and for
+a folder on everything below each (grovy:tree: a deny or ask on something inside refuses it). grovy's own folders
+are never read or written for anyone but the user (the dispatcher refuses the paths; a bind mount of one met in the
+walk, by device and inode, is a failed entry). Only
 the transfer's owner (its caller's stable principal) and you see it or act on it; for anyone else it doesn't exist.
 
 How a file is copied: into a temporary name beside its destination (`.NAME.grovy-ID.part`), fsynced, its mode and
@@ -99,8 +102,9 @@ def lstat_at(dfd, name):
 class Copy:
     """One transfer's work, on the job's thread."""
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, forbidden=frozenset()):
         self.ctx = ctx
+        self.forbidden = forbidden   # (dev, ino) of grovy's own folders: never read or written below (not for you)
         a = ctx.args
         self.src, self.dst, self.mode = a["from"], a["to"], a["on_conflict"]
         self.bytes = self.done = self.failed = self.skipped = self.conflicts = 0
@@ -152,6 +156,9 @@ class Copy:
                 n += 1
                 continue
             there = lstat_at_path(os.path.join(self.dst, r)) if dst_dir else None
+            if stat.S_ISDIR(s.st_mode) and (s.st_dev, s.st_ino) in self.forbidden:
+                n += 1   # (copying it fails, saying why)
+                continue
             if stat.S_ISDIR(s.st_mode):
                 sub_dir = there is not None and stat.S_ISDIR(there.st_mode)
                 if there is not None and not sub_dir:
@@ -249,6 +256,10 @@ class Copy:
         except OSError as e:   # a file or a link is in the way: never followed
             return self.entry_failed(rel or ".", f"not a folder at the destination ({e.strerror})",
                                      max(1, self.subtree.get(rel, 1)))
+        dst = os.fstat(dfd)
+        if (dst.st_dev, dst.st_ino) in self.forbidden:   # (a bind mount of one, in the destination)
+            os.close(dfd)
+            return self.entry_failed(rel or ".", OWN, max(1, self.subtree.get(rel, 1)))
         try:
             try:
                 with os.scandir(sfd) as it:
@@ -261,6 +272,9 @@ class Copy:
                     s = os.stat(n, dir_fd=sfd, follow_symlinks=False)
                 except OSError as e:
                     self.entry_failed(r, e.strerror or str(e))
+                    continue
+                if stat.S_ISDIR(s.st_mode) and (s.st_dev, s.st_ino) in self.forbidden:
+                    self.entry_failed(r, OWN)
                     continue
                 if stat.S_ISDIR(s.st_mode):
                     try:
@@ -423,6 +437,9 @@ class Copy:
             os.close(fi)
 
 
+OWN = "grovy's own folder (a bind mount of its settings or state?): not read or written"
+
+
 class _Changed(Exception):
     pass
 
@@ -440,7 +457,9 @@ def lstat_at_path(p):
 
 
 def setup(grovy):
-    jobs = grovy.jobs("transfer", lambda ctx: Copy(ctx).run())
+    def run(ctx):   # grovy's own folders are never walked into for anyone but you (a bind mount of one in the tree)
+        return Copy(ctx, frozenset() if ctx.owner == "user" else frozenset(grovy.own_folders())).run()
+    jobs = grovy.jobs("transfer", run)
     PATH = {"$ref": "grovy:path"}
     JOB = {"$ref": "transfer:job"}
 
@@ -469,6 +488,16 @@ def setup(grovy):
             raise grovy.Error("invalid", f"{src}: not a file or a folder")
         if src == dst or dst.startswith(src.rstrip("/") + "/") or src.startswith(dst.rstrip("/") + "/"):
             raise grovy.Error("invalid", "from and to overlap: one is inside the other")
+        # Folders: what the grants say about everything below `from` (read) and `to` (written): a deny or ask on
+        # something inside can't be bypassed by copying the folder above it (grovy's own folders: never, but for you)
+        trees = [p for p in (src, dst) if t == "dir"]
+        if trees:
+            d, why = grovy.authorize(call, [("grovy:tree", p) for p in trees])
+            if d != "allow":
+                raise grovy.Error("denied", f"transfer.new: a folder, and the grants "
+                                            f"{'ask about' if d == 'ask' else 'refuse'} something inside it ({why})"
+                                  + (": copy that on its own, where you can be asked" if d == "ask" else ""),
+                                  {"decision": d})
         parent = os.path.dirname(dst)
         if not os.path.isdir(parent):
             raise grovy.Error("not_found", f"{parent}: no such folder (the copy goes in an existing folder)")

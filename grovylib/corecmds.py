@@ -425,8 +425,10 @@ def notification_list(call):
     return got
 
 
-# notification.new, for each caller other than you (each rule on its own, a local program per connection): a burst of
-# NOTE_BURST, then one every NOTE_EVERY seconds, and at most NOTE_HOUR an hour ("failed" buzzes the phone)
+# notification.new, for each caller other than you: a burst of NOTE_BURST, then one every NOTE_EVERY seconds, and at
+# most NOTE_HOUR an hour ("failed" buzzes the phone). Shared per principal: every local program is one caller (a new
+# connection is no fresh allowance), and a rule is charged both on its own and on its creator's (a session's own
+# calls and all its rules share that one; your rules share one of theirs): making more rules buys no more.
 NOTE_BURST, NOTE_EVERY, NOTE_HOUR = 3, 60.0, 30
 _notes, _notes_lock = {}, threading.Lock()   # key -> [tokens, last refill, deque of send times this hour]
 # Out of a notification's text: control characters (new lines too: one line, so it can't fake another) and the
@@ -438,23 +440,43 @@ def _note_key(caller):
     if caller.rule is not None:
         return ("rule", caller.rule)
     if caller.principal == "local":
-        return ("local", id(caller.conn) if caller.conn is not None else None)
+        return ("local",)
     return (caller.principal, caller.session)
 
 
+def _note_keys(caller):
+    """The buckets a call is charged to: its own, and for a rule its creator's (a rule of a rule: theirs)."""
+    keys, c = [_note_key(caller)], caller
+    while c.rule is not None:
+        c = c.creator
+        if c is None:
+            break
+        keys.append(("rules-of", "user") if c.is_user else _note_key(c))
+    return keys
+
+
 def _note_room(caller):
-    now, key = time.monotonic(), _note_key(caller)
+    now, keys = time.monotonic(), _note_keys(caller)
     with _notes_lock:
-        b = _notes.setdefault(key, [float(NOTE_BURST), now, collections.deque()])
-        b[0] = min(float(NOTE_BURST), b[0] + (now - b[1]) / NOTE_EVERY)
-        b[1] = now
-        while b[2] and now - b[2][0] > 3600:
-            b[2].popleft()
-        if b[0] < 1 or len(b[2]) >= NOTE_HOUR:
+        for k in [k for k, b in _notes.items() if not b[2] or now - b[2][-1] > 3600]:   # idle: as good as new
+            if k not in keys:
+                del _notes[k]
+        bs = []
+        for key in keys:
+            b = _notes.setdefault(key, [float(NOTE_BURST), now, collections.deque()])
+            b[0] = min(float(NOTE_BURST), b[0] + (now - b[1]) / NOTE_EVERY)
+            b[1] = now
+            while b[2] and now - b[2][0] > 3600:
+                b[2].popleft()
+            bs.append(b)
+        if any(b[0] < 1 or len(b[2]) >= NOTE_HOUR for b in bs):
             raise CmdError("unavailable", f"notification.new: {caller.describe()} may send {NOTE_BURST} at once, then one "
-                                          f"a minute, at most {NOTE_HOUR} an hour: try again later")
-        b[0] -= 1
-        b[2].append(now)
+                                          f"a minute, at most {NOTE_HOUR} an hour"
+                                          + (" (with every other rule its creator made)" if len(bs) > 1 else "")
+                                          + ": try again later")
+        for b in bs:
+            b[0] -= 1
+            b[2].append(now)
 
 
 def notification_new(call):

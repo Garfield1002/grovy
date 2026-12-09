@@ -5,7 +5,7 @@ from _base import StoreCase, slow  # noqa: F401
 import errno  # noqa: E402
 import stat  # noqa: E402
 
-from grovylib import cmdclient, grants, registry, repl  # noqa: E402
+from grovylib import cmdclient, core, grants, registry, repl  # noqa: E402
 
 U = registry.Caller.user()
 L = registry.Caller("local", cwd="/")
@@ -755,6 +755,73 @@ class TestFilesWriteAuthority(FilesCase):
             self.call("files.remove", {"path": self.d + "/sub", "recursive": True})
             self.assertEqual(inner.next(3)["error"]["code"], "not_found")
             self.assertNotIn("sub", [e["name"] for e in sub.next(3)["result"]])
+
+
+class TestOwnFolders(FilesCase):
+    """grovy's own folders (its settings, its state) are the user's alone: a session, a local program, a rule (yours
+    too) or another machine's caller can't read or change them through any command taking a path (review finding:
+    files.new wrote grants.json and a plugin, files.rename moved a file into them, files.get read the login token)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = os.path.realpath(core.config_dir())
+        os.makedirs(self.cfg + "/plugins", exist_ok=True)
+        self.state = os.path.realpath(core.state_dir())
+        self.secret = os.path.join(self.state, "secret-for-test")
+        with open(self.secret, "w") as f:
+            f.write("TOKEN")
+        self.addCleanup(os.unlink, self.secret)
+        for p in (self.cfg + "/plugins/evil.py", self.cfg + "/custom.js"):
+            self.addCleanup(lambda p=p: os.path.exists(p) and os.unlink(p))
+        self.others = [L, registry.Caller("session", "a"), registry.Caller.for_rule("r1", registry.Caller("session", "a")),
+                       registry.Caller.for_rule("r2", U), registry.Caller("peer:hub/session:a")]
+        self.store.rules = mock.Mock(authority_ok=lambda rid: True)
+
+    def test_nobody_but_you_reads_or_writes_them(self):
+        os.symlink(self.state, self.d + "/alias")   # a symlink to them is them (paths are canonical)
+        with open(self.d + "/g.json", "w") as f:
+            f.write('{"allow": ["*"]}')
+        attempts = [("files.new", {"path": grants.path(), "text": '{"allow": ["*"]}', "if_absent": False}),
+                    ("files.new", {"path": self.cfg + "/plugins/evil.py", "text": "def setup(g): pass"}),
+                    ("files.new", {"path": self.cfg + "/custom.js", "text": "x"}),
+                    ("files.rename", {"path": self.d + "/g.json", "to": grants.path(), "if_absent": False}),
+                    ("files.rename", {"path": self.secret, "to": self.d + "/stolen"}),
+                    ("files.get", {"path": self.secret}),
+                    ("files.get", {"path": self.d + "/alias/secret-for-test"}),
+                    ("files.list", {"path": self.state}),
+                    ("files.list", {"path": self.cfg + "/plugins"}),
+                    ("files.remove", {"path": self.secret}),
+                    ("stream.new", {"path": self.secret})]
+        for caller in self.others:
+            for cmd, args in attempts:
+                e = self.err(cmd, args, caller)
+                self.assertEqual(e.code, "denied", (caller.principal, cmd, args))
+                self.assertIn("grovy's", e.message)
+        self.assertFalse(os.path.exists(self.cfg + "/plugins/evil.py"))
+        self.assertFalse(os.path.exists(grants.path()))
+        self.assertTrue(os.path.exists(self.d + "/g.json"))
+        self.assertEqual(read(self.secret), b"TOKEN")
+        # grants can't open them up: they aren't the grants' to give
+        write_grants({"allow": ["*", f"files.get({self.state}/**)"]})
+        self.assertEqual(self.err("files.get", {"path": self.secret}, registry.Caller("session", "a")).code, "denied")
+        # the folders above them are still listable, and you keep every access
+        self.assertIn("grovy", [e["name"] for e in self.call("files.list", {"path": os.path.dirname(self.cfg)})])
+        self.assertEqual(self.call("files.get", {"path": self.secret}, U)["type"], "file")
+        self.call("files.new", {"path": self.cfg + "/custom.js", "text": "mine"}, U)
+        self.assertEqual(read(self.cfg + "/custom.js"), b"mine")
+
+    def test_the_helper(self):
+        from grovylib import protect
+        self.assertIsNotNone(protect.why(self.secret))
+        self.assertIsNotNone(protect.why(self.cfg))
+        self.assertIsNone(protect.why(os.path.dirname(self.cfg)))   # a folder above: listing it shows a name
+        self.assertIsNotNone(protect.why(os.path.dirname(self.cfg), tree=True))   # ... but not all that is in it
+        self.assertIsNone(protect.why(self.d, tree=True))
+        roots = [p for p, _ in protect.roots()]
+        self.assertIn(self.cfg, roots)
+        self.assertIn(self.state, roots)
+        st = os.stat(self.state)
+        self.assertIn((st.st_dev, st.st_ino), protect.ids())
 
 
 class TestFilesWriteRepl(SockCase):

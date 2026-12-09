@@ -143,7 +143,8 @@ covers everything that is persisted or shared: schemas, plugin contracts, persis
   opt-in: for a contained session (tups, an untrusted repo) or a rule the user writes.
 * **Never-grantable** (no grant file can express them): answering permissions, prompt force, `plugin.enable`,
   editing grants, the login link, plus commands a plugin marks `user_only` (e.g. GitHub merge: "Claude drafts, the
-  user posts"). With Promise/Resolver (below) most of this becomes structural: a session can't answer its own
+  user posts"), and any path in **grovy's own folders** (its settings and state: grants.json, plugins, the login
+  token; `grovylib/protect.py`), or a folder holding them as a tree, for every command. With Promise/Resolver (below) most of this becomes structural: a session can't answer its own
   permission request because it **never holds the Resolver**.
 * **A call naming several resources** checks every domain-type argument: any deny → deny; any ask → **one** ask
   listing them all; otherwise allow.

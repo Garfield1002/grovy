@@ -65,6 +65,9 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              (watchers hear only if the result really changed).
     grovy.watched(key)       whether someone watches a read command depending on `key` now (poll only then)
     grovy.authorize(call, [(type, value)])   the grants' answer for this call's caller on more resources: (allow|ask|deny, why)
+    grovy.protected(path, tree=False)   why anyone but the user may not act on `path` (grovy's own folders: settings,
+                             state, the login token...; tree: a folder holding them counts), or None
+    grovy.own_folders()      {(device, inode)} of grovy's own folders: compare folders a walk enters with them
 
     grovy.fn(input=SCHEMA, doc="")   the schema of a twig function argument (where, sort_by): the caller gives
                              source or a core, checked against `input` before your command runs.
