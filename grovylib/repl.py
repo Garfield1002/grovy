@@ -35,6 +35,9 @@ HELP = __doc__.split("A line is one of:\n", 1)[1]
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")   # all but \t and \n
+
+
 class ReplError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -76,6 +79,42 @@ def split_pipes(line):
     return [s.strip() for s in out]
 
 
+def shell_words(text):
+    """The line's words as typed, quotes kept: split at whitespace outside quotes ('...' takes no escapes, "..." and
+    a bare backslash do, as in a shell). Raises ValueError for an unclosed quote."""
+    out, cur, q, i, started = [], [], None, 0, False
+    while i < len(text):
+        c = text[i]
+        if q == "'":
+            cur.append(c)
+            q = None if c == "'" else q
+        elif q == '"':
+            cur.append(c)
+            if c == "\\" and i + 1 < len(text):
+                cur.append(text[i + 1])
+                i += 1
+            elif c == '"':
+                q = None
+        elif c.isspace():
+            if started:
+                out.append("".join(cur))
+                cur, started = [], False
+        else:
+            started = True
+            cur.append(c)
+            if c in "'\"":
+                q = c
+            elif c == "\\" and i + 1 < len(text):
+                cur.append(text[i + 1])
+                i += 1
+        i += 1
+    if q:
+        raise ValueError("no closing quotation")
+    if started:
+        out.append("".join(cur))
+    return out
+
+
 def rewrite_refs(src):
     """`$N` → the history variable `__N`, `$name` → `name` (outside quotes): twig has no `$` names of its own."""
     out, i, quoted_at = [], 0, set(j for j, _, q in _scan(src) if q)
@@ -102,6 +141,13 @@ def _unrefs(msg):
 
 
 # ---------------------------------------------------------------------------------------------------- rendering
+def err_parts(e):
+    """(code, message) of an error value from anywhere (a command, twig, a peer): made safe to print, whatever shape."""
+    if isinstance(e, dict):
+        return tui.safe(e.get("code") or "failed"), tui.safe(e.get("message") or "")
+    return "failed", tui.safe(e)
+
+
 def is_handle(v):
     return isinstance(v, dict) and len(v) == 1 and next(iter(v)) in ("$stream", "$watch", "$promise", "$ref", "$call")
 
@@ -112,7 +158,7 @@ def compact(v, width=60):
         k, hid = next(iter(v.items()))
         return f"‹{k[1:]} {str(hid)[:8]}›"
     if isinstance(v, dict) and set(v) == {"$err"}:
-        return f"‹err {v['$err'].get('code')}›"
+        return f"‹err {err_parts(v['$err'])[0]}›"
     if isinstance(v, dict) and set(v) == {"$unknown"}:
         return "‹unknown›"
     if v is None:
@@ -174,10 +220,11 @@ def render(v, desc=None):
     """Lines for a person: a list of records with the same fields as a table, a record of short fields as aligned
     `key  value` lines, a list of scalars one a line, anything else as indented JSON-like text."""
     if isinstance(v, dict) and set(v) == {"$err"}:
-        e = v["$err"]
-        return [f"error {e.get('code')}: {_unrefs(e.get('message'))}"]
+        code, msg = err_parts(v["$err"])
+        return [f"error {code}: {_unrefs(msg)}"]
     if isinstance(v, dict) and set(v) == {"$unknown"}:
-        return [f"unknown: {tui.safe(v['$unknown'].get('reason'))}"]
+        u = v["$unknown"]
+        return [f"unknown: {tui.safe(u.get('reason') if isinstance(u, dict) else u)}"]
     if isinstance(v, list) and not v:
         return ["(none)"]
     if isinstance(v, list) and all(isinstance(r, dict) and not is_handle(r) for r in v):
@@ -212,6 +259,7 @@ class Repl:
         self._cmds = {}        # machine -> {name: summary}
         self._desc = {}        # (machine, name) -> command.get
         self.confirm = confirm or self._ask_tty
+        self._explicit = None  # the machine a line names with @ (vs the REPL's default)
 
     # ---- output
     def say(self, text, style=None):
@@ -228,12 +276,19 @@ class Repl:
         self.out.flush()
 
     def error(self, code, message):
+        code, message = tui.safe(code), tui.safe(message)
         self.failed = CommandError.EXIT.get(code, 1)
         if self.as_json:
             print(json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=False), file=self.out,
                   flush=True)
         else:
             print(tui.paint(f"error {code}: ", "red", stream=self.err) + tui.safe(message), file=self.err, flush=True)
+
+    def _tty(self):
+        try:
+            return self.out.isatty()
+        except (AttributeError, ValueError):
+            return False
 
     def _ask_tty(self, question):
         if not self.interactive:
@@ -290,8 +345,8 @@ class Repl:
                                        "_.filter(_.size > 10)), or a built-in's name (len)")
         got = twig.run(c, **kw)
         if isinstance(got, dict) and set(got) == {"$err"}:
-            e = got["$err"]
-            raise ReplError("failed", _unrefs(f"twig: {e.get('code')}: {e.get('message')}"))
+            code, msg = err_parts(got["$err"])
+            raise ReplError("failed", _unrefs(f"twig: {code}: {msg}"))
         return got
 
     def stage(self, src, value):
@@ -323,7 +378,7 @@ class Repl:
         try:
             names = self.commands(machine)
         except CommandError:
-            if machine is not None:
+            if machine is not None and len(words) > 1 and WORD.fullmatch(words[0]) and WORD.fullmatch(words[1]):
                 raise   # that machine's commands can't be listed: say why, not "not twig"
             names = {}
         for attempt in (0, 1):
@@ -341,30 +396,49 @@ class Repl:
                 return None
         return None
 
-    def expand(self, w):
-        """A command word: `$...` is a REPL value (text as is, anything else as JSON)."""
-        if not w.startswith("$") or w == "$":
-            return w
-        v = self._value(w)
+    def expand(self, raw):
+        """A command word as typed (quotes included): unquoted, `$...` is a REPL value (text as is, anything else
+        JSON), and so is the value of `--field=$...`; a quoted word is its text, `$` and all. An expanded value is
+        always a value, never an option: one starting with - must be given as --field=$x."""
+        quoted = any(c in raw for c in "'\"\\")
+        try:
+            word = shlex.split(raw)[0] if quoted else raw
+        except (ValueError, IndexError):
+            raise ReplError("invalid", f"can't read {raw!r}")
+        if quoted:
+            return word
+        if word.startswith("--") and "=$" in word:
+            k, _, v = word.partition("=")
+            return k + "=" + self._text(self._value(v))
+        if not word.startswith("$") or word == "$":
+            return word
+        v = self._text(self._value(word))
+        if v.startswith("-"):
+            raise ReplError("invalid", f"{word} is {v[:40]!r}, which would read as an option: give it as --FIELD={word}")
+        return v
+
+    @staticmethod
+    def _text(v):
         return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
 
     def _value(self, src):
         c = self.compile(src)
         got = twig.run(c, env=self.env_for(c), fuel=FUEL)
         if isinstance(got, dict) and set(got) == {"$err"}:
-            raise ReplError("failed", _unrefs(f"{src}: {got['$err'].get('message')}"))
+            raise ReplError("failed", _unrefs(f"{src}: {err_parts(got['$err'])[1]}"))
         return got
 
     def parse_command(self, text, machine):
         try:
-            words = shlex.split(text)
-        except ValueError as e:
+            raw = shell_words(text)   # quotes kept, so expand knows what was quoted
+            words = [(shlex.split(w) or [""])[0] for w in raw]
+        except (ValueError, IndexError) as e:
             raise ReplError("invalid", f"can't read the line: {e}")
         found = self.find_command(words, machine)
         if found is None:
             return None
         name, rest = found
-        words = list(rest)
+        words = raw[len(raw) - len(rest):]
         try:
             m = cmdcli._opt(words, "machine", str)
         except CommandError as e:
@@ -375,7 +449,10 @@ class Repl:
             machine = m
         desc = self.describe(name, machine)
         words = [self.expand(w) for w in words]
-        args, opts = cmdcli.parse_args(desc, words)
+        try:
+            args, opts = cmdcli.parse_args(desc, words)
+        except CommandError as e:
+            raise ReplError(e.code, e.message)
         props = (desc.get("args") or {}).get("properties") or {}
         for k, v in list(args.items()):   # a twig argument using REPL names gets them as literals
             if isinstance(props.get(k), dict) and "fn" in props[k] and isinstance(v, str):
@@ -399,8 +476,8 @@ class Repl:
             name, args, opts, desc, machine = got
             value = self.call(name, args, machine, opts["timeout"])
         else:
-            if machine is not None:
-                raise ReplError("invalid", f"@{machine} goes before a command (twig runs here)")
+            if self._explicit is not None:   # (a default --machine applies to commands only)
+                raise ReplError("invalid", f"@{self._explicit} goes before a command (twig runs here)")
             try:
                 value = self.eval_twig(stages[0])
             except ReplError as e:
@@ -431,16 +508,21 @@ class Repl:
         except CommandError as e:
             self.error(e.code, _unrefs(e.message))
         except KeyboardInterrupt:
+            if not self.interactive:
+                raise   # a script stops (130): the next line may be a run --yes
             self.say("(interrupted)", "dim")
+        except Exception as e:   # a bug here never ends the shell
+            self.error("failed", f"internal error: {type(e).__name__}: {e}")
         return True
 
     def _line(self, text):
-        machine = self.machine
+        machine, self._explicit = self.machine, None
         if text.startswith("@"):
             m = re.match(r"@([A-Za-z0-9_.-]+)\s*(.*)$", text, re.S)
             if not m or not m.group(2):
                 raise ReplError("invalid", "@MACHINE COMMAND ...")
             machine, text = m.group(1), m.group(2)
+            self._explicit = machine
         word = text.split(None, 1)[0]
         rest = text[len(word):].strip()
         if word in ("exit", "quit") and not rest:
@@ -505,7 +587,9 @@ class Repl:
         risky = [c["cmd"] for c, d in zip(calls, descs) if d.get("destructive")]
         for i, c in enumerate(calls, 1):
             flag = " (destructive)" if c["cmd"] in risky else ""
-            self.say(f"  {i}. {c['cmd']} {compact(c.get('args', {}), 200)}{flag}" + (f" @{machine}" if machine else ""))
+            shown = (tui.safe(json.dumps(c.get("args", {}), ensure_ascii=False)) if c["cmd"] in risky
+                     else compact(c.get("args", {}), 200))   # what you confirm is shown whole
+            self.say(f"  {i}. {c['cmd']} {shown}{flag}" + (f" @{machine}" if machine else ""))
         if risky and not yes and not self.confirm(f"run {len(calls)} call{'s' if len(calls) > 1 else ''}, "
                                                   f"{len(risky)} destructive?"):
             raise ReplError("denied", "not confirmed: nothing ran" + ("" if self.interactive else
@@ -569,8 +653,7 @@ class Repl:
             for m in it:
                 n += 1
                 if "error" in m:
-                    e = m["error"] if isinstance(m["error"], dict) else {}
-                    self.error(e.get("code") or "failed", e.get("message") or "")
+                    self.error(*err_parts(m["error"]))
                 else:
                     last = m.get("result")
                     if self.interactive:
@@ -607,12 +690,12 @@ class Repl:
                 if b"\0" in chunk and self.interactive:
                     self.say(f"(binary: write it to a file with grovy stream get {sid} > FILE)", "dim")
                     return True
-                if out is not None:
+                if out is not None and not self._tty():   # piped: the bytes as they are
                     self.out.flush()
                     out.write(chunk)
                     out.flush()
-                else:
-                    self.out.write(chunk.decode("utf-8", "replace"))
+                else:   # a terminal: escape sequences and other control characters shown, never obeyed
+                    self.out.write(CONTROL.sub("?", chunk.decode("utf-8", "replace")))
                     self.out.flush()
         except KeyboardInterrupt:
             pass
@@ -749,7 +832,10 @@ def interactive(machine=None, as_json=False):
 def from_stdin(stream=None, machine=None, as_json=False, out=None, err=None):
     """`grovy twig -`: each line of stdin, in order. The exit code is the last failing line's (0 if none failed)."""
     repl = Repl(out=out, err=err, interactive=False, as_json=as_json, machine=machine)
-    for text in (stream or sys.stdin):
-        if not repl.line(text):
-            break
+    try:
+        for text in (stream or sys.stdin):
+            if not repl.line(text):
+                break
+    except KeyboardInterrupt:   # Ctrl-C ends a script: the lines after it don't run
+        return 130
     return repl.failed

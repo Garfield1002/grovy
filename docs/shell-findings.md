@@ -32,11 +32,9 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
    name the twig uses as `let NAME = <literal>; …` around the core. Cost: values travel inside the core, capped by
    `fns.CORE_MAX` (256 KB, `fns.py:23`), and are re-checked as code. Suggest an `env` beside `map`/`filter` (and a
    function argument form `{core, env}`), checked against size like input.
-6. **A plugin can't tell whether a key is watched.** `files.list` needs to poll only folders someone watches; the
-   Api has `invalidate` but no "is `files:/x` subscribed" nor a subscribe/unsubscribe hook. The poller tracks
-   folders listed in the last 10 minutes and invalidates quiet ones every 5 minutes so a live watch's recompute
-   keeps them tracked (`plugins/files.py` `poll`). Cost: a recompute per watched quiet folder every 5 minutes, and an
-   unwatched folder polled up to 10 minutes. Suggest `grovy.watched(key)` or `grovy.on("watch", fn(keys, live))`.
+6. **A plugin can't tell whether a key is watched.** *Fixed after review:* `grovy.watched(key)` in the plugin Api
+   (over `Objects.watched`, from shell-p2); the files poller follows only watched folders (never evicting one, and
+   following a missing one so its return is noticed) instead of probing with invalidations.
 7. **A read command can't make a handle.** `files.get` returns the stat *and* the content's stream; a stream made
    per recompute would change the result's hash every time (and fill the caller's stream quota), so `files.get` is
    `handles=True`, not `read`, and not watchable. Watching one file means `files.list PARENT` with a `where` on the
@@ -87,6 +85,22 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
     `{"ask": ["files.get"]}` makes `files get` simply `denied` ("needs a grant that allows it"), while
     `{"ask": ["files.list"]}` asks on the phone. Consistent with the design, surprising at the prompt: a user who
     wants "ask before reading my files" can't express it for content. Lazy content handles (7) would remove this.
+
+### From the adversarial review of phase 1
+
+21. **A caller-independent watch could show what its watchers were never allowed to see** (core, `objects.py`
+    `_recompute`): it recomputes as `grovy` and resolves its arguments again (a `grovy:path` realpath), while each
+    watcher had been authorized on the first call's resources. Swap a watched folder for a symlink to a denied one,
+    and the watch delivered the denied folder's entries. *Fixed generally:* a recompute whose resources differ from
+    the watch's first ones reads `conflict` (until they name the same again), for every read command. And
+    `files.list` lists from one descriptor checked to be the canonical path (`/proc/self/fd`), so the one-off
+    call's resolve-then-open race is a `conflict` too. The lesson for v2: *resolved* resources are part of what a
+    watch's authorization covers; anything re-resolved later must be compared, not trusted.
+22. **REPL robustness** (fixed): error values of any shape (`{"$err": "x"}`, escape sequences in code/message) are
+    printed safely and can't crash the shell; Ctrl-C ends a `grovy twig -` script (130) instead of running the next
+    line; a default `--machine` no longer breaks twig lines; quoted words are never expanded and an expanded `$x`
+    can never become an option; a destructive `run` shows its arguments whole; `follow` on a terminal shows
+    control characters instead of obeying them.
 
 ## Phase 2: machine.list / machine.get
 

@@ -110,7 +110,7 @@ class TestFilesList(FilesCase):
             self.assertEqual(next(e["size"] for e in m["result"] if e["name"] == "new"), 5)
 
     def test_quiet_folders_drop_out_of_the_poller(self):
-        with mock.patch.object(self.mod, "POLL", 0.05), mock.patch.object(self.mod, "KEEP", 0.3):
+        with mock.patch.object(self.mod, "POLL", 0.05), mock.patch.object(self.mod, "GRACE", 0.3):
             other = os.path.realpath(tempfile.mkdtemp(dir=TMP))
             self.call("files.list", {"path": other})
             self.assertIn(other, self.mod._tracked)
@@ -149,6 +149,119 @@ class TestFilesGet(FilesCase):
         g = self.call("files.get", {"path": self.d + "/ln"})
         self.assertEqual((g["name"], g["type"]), ("a.txt", "file"))   # grovy:path is canonical: the target
         self.assertEqual(self.err("files.get", {"path": self.d + "/zz"}).code, "not_found")
+
+
+class TestReviewFixes(FilesCase):
+    """Adversarial review of shell-p1: each fails on the code before the fix."""
+
+    def test_a_watch_never_follows_a_symlink_swapped_in_later(self):
+        secret = os.path.join(self.d, "secret")
+        os.mkdir(secret)
+        open(os.path.join(secret, "id_rsa"), "w").close()
+        pub = os.path.join(self.d, "pub")
+        os.mkdir(pub)
+        write_grants({"deny": [f"files.list({secret})", f"files.list({secret}/**)"]})
+        with mock.patch.object(self.mod, "POLL", 0.05):
+            sub = self.store.objects.subscribe(L, "files.list", {"path": pub})
+            self.addCleanup(sub.close)
+            self.assertEqual(sub.next(5)["result"], [])
+            os.rmdir(pub)
+            os.symlink(secret, pub)
+            self.store.objects.invalidate("files:" + pub)
+            m = sub.next(5)
+            self.assertNotIn("result", m)
+            self.assertEqual(m["error"]["code"], "conflict")
+            self.assertNotIn("id_rsa", json.dumps(m))
+
+    def test_core_recompute_checks_what_the_arguments_name_now(self):
+        """Any caller-independent read with a path argument (objects._recompute), not only files.list."""
+        seen = []
+        self.store.registry.define("test.where.get", lambda c: seen.append(c.args["path"]) or c.args["path"],
+                                   {"type": "object", "properties": {"path": {"$ref": "grovy:path"}}},
+                                   read=True, caller_independent=True, depends=["tw"])
+        real = os.path.join(self.d, "flip")   # a real folder when watched (its canonical path is itself)
+        os.mkdir(real)
+        sub = self.store.objects.subscribe(L, "test.where.get", {"path": real})
+        self.addCleanup(sub.close)
+        self.assertEqual(sub.next(5)["result"], real)
+        os.rmdir(real)
+        os.symlink(os.path.join(self.d, "sub"), real)   # swapped for a link: the same argument names another folder
+        self.store.objects.invalidate("tw")
+        m = sub.next(5)
+        self.assertEqual(m["error"]["code"], "conflict")
+        self.assertNotIn("result", m)
+        os.unlink(real)
+        os.mkdir(real)   # back to what it named: the watch reads it again
+        self.store.objects.invalidate("tw")
+        self.assertEqual(sub.next(5)["result"], real)
+
+    def test_a_listing_refuses_a_path_that_isnt_what_it_opened(self):
+        api = self.host.apis["files"]
+        os.mkdir(os.path.join(self.d, "sub", "inner"))
+        os.symlink(os.path.join(self.d, "sub"), os.path.join(self.d, "lsub"))
+        # what a canonical path turns into when a folder in it is swapped for a link after it was resolved
+        for p in (os.path.join(self.d, "lsub"), os.path.join(self.d, "lsub", "inner")):
+            with self.assertRaises(registry.CmdError) as c:
+                self.mod.listing(api, p)
+            self.assertEqual(c.exception.code, "conflict", p)
+        self.assertEqual(len(self.mod.listing(api, os.path.join(self.d, "sub"))), 1)
+
+    def test_a_watched_folder_is_never_evicted(self):
+        with mock.patch.object(self.mod, "POLL", 0.05), mock.patch.object(self.mod, "UNWATCHED_MAX", 2):
+            sub = self.store.objects.subscribe(L, "files.list", {"path": self.d})
+            self.addCleanup(sub.close)
+            sub.next(5)
+            for _ in range(5):
+                self.call("files.list", {"path": os.path.realpath(tempfile.mkdtemp(dir=TMP))})
+            time.sleep(0.3)
+            open(os.path.join(self.d, "new"), "w").close()
+            m = sub.next(5)
+            self.assertIsNotNone(m)
+            self.assertIn("new", [e["name"] for e in m["result"]])
+
+    def test_a_watched_folder_that_comes_back_is_noticed(self):
+        import shutil
+        with mock.patch.object(self.mod, "POLL", 0.05), mock.patch.object(self.mod, "GRACE", 0.2):
+            sub = self.store.objects.subscribe(L, "files.list", {"path": self.d})
+            self.addCleanup(sub.close)
+            sub.next(5)
+            shutil.rmtree(self.d)
+            self.assertEqual(sub.next(5)["error"]["code"], "not_found")
+            time.sleep(0.8)   # well past the grace: still followed, since it is watched
+            os.mkdir(self.d)
+            open(os.path.join(self.d, "back"), "w").close()
+            m = sub.next(5)
+            self.assertEqual([e["name"] for e in m["result"]], ["back"])
+
+    def test_unwatched_and_huge_folders_cost_no_lstats(self):
+        big = os.path.realpath(tempfile.mkdtemp(dir=TMP))
+        for i in range(30):
+            open(os.path.join(big, str(i)), "w").close()
+        calls = []
+        real = os.lstat
+
+        def counting(p, *a, **k):
+            calls.append(p)
+            return real(p, *a, **k)
+        with mock.patch.object(self.mod, "FULL_MAX", 10), mock.patch.object(self.mod.os, "lstat", counting):
+            self.mod.fingerprint(big)
+        self.assertEqual(calls, [])   # over FULL_MAX: counted from the names, nothing lstat'ed
+        with mock.patch.object(self.mod, "POLL", 0.05), mock.patch.object(self.mod, "GRACE", 0.1):
+            self.call("files.list", {"path": big})   # a one-off listing: nobody watches
+            self.assertTrue(PluginWait(lambda: big not in self.mod._tracked))
+            self.assertTrue(PluginWait(lambda: self.mod._poller["thread"] is None))   # and the thread ends
+
+    def test_the_poller_stops_when_the_plugin_is_unloaded(self):
+        with mock.patch.object(self.mod, "POLL", 0.05):
+            sub = self.store.objects.subscribe(L, "files.list", {"path": self.d})
+            self.addCleanup(sub.close)
+            sub.next(5)
+            t = self.mod._poller["thread"]
+            self.assertTrue(t.is_alive())
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.host.unload("files")
+            t.join(3)
+            self.assertFalse(t.is_alive())
 
 
 class SockCase(FilesCase):
@@ -255,6 +368,77 @@ class TestRepl(SockCase):
         code, out, err = self.repl(f"files list {self.d} | len\n")
         self.assertIn("waiting on your phone: files.list", out)
         self.assertEqual(out.strip().splitlines()[-1], "4")
+
+
+class TestReplReviewFixes(SockCase):
+    def test_error_values_are_printed_safely_and_never_crash(self):
+        out, err = io.StringIO(), io.StringIO()
+        r = repl.Repl(out=out, err=err)
+        for v in ({"$err": "boom"}, {"$unknown": "r"}, {"$err": {"code": "c\x1b[31m", "message": "\x1b]0;x\x07m"}},
+                  [{"$err": "nested"}], {"a": {"$unknown": 3}}):
+            text = "\n".join(repl.render(v)) + repl.compact(v)
+            self.assertNotIn("\x1b", text)
+        r.error("c\x1b[2J", "\x1b]0;owned\x07")
+        self.assertNotIn("\x1b", err.getvalue().replace("\x1b[31m", "").replace("\x1b[0m", ""))
+        with mock.patch.object(repl.Repl, "_line", side_effect=AttributeError("x")):
+            self.assertTrue(r.line("anything"))   # a bug is an error line, never the end of the shell
+
+    def test_ctrl_c_ends_a_script(self):
+        ran = []
+        lines = iter(["files list /\n", "run --yes [{cmd: \"files.list\", args: {path: \"/\"}}]\n"])
+
+        class Interrupting:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                line = next(lines)
+                if ran:
+                    raise KeyboardInterrupt
+                ran.append(line)
+                return line
+        code = repl.from_stdin(Interrupting(), out=io.StringIO(), err=io.StringIO())
+        self.assertEqual((code, len(ran)), (130, 1))
+        with mock.patch.object(repl.Repl, "_line", side_effect=KeyboardInterrupt):
+            self.assertEqual(repl.from_stdin(io.StringIO("a\nb\n"), out=io.StringIO(), err=io.StringIO()), 130)
+
+    def test_a_default_machine_leaves_twig_alone(self):
+        out, err = io.StringIO(), io.StringIO()
+        code = repl.from_stdin(io.StringIO("1 + 1\nlet a = 2\n@pc 1 + 1\n"), machine="pc", out=out, err=err)
+        self.assertEqual(out.getvalue().splitlines()[0], "2")
+        self.assertIn("a = 2", out.getvalue())
+        self.assertIn("@pc goes before a command", err.getvalue())   # only an explicit @pc says so
+
+    def test_quoted_words_stay_text_and_values_never_become_options(self):
+        code, out, err = self.repl('let v = "--where=_.size > 0"\n'
+                                   f"files list {self.d} $v\n"
+                                   'let n = 1000\n'
+                                   f"files list {self.d} --where '$n < _.size' | len\n"
+                                   f"files list '{self.d}/$x'\n")
+        self.assertIn("would read as an option", err)
+        self.assertIn("2", out.splitlines())   # big.bin, sub: $n inside the quoted twig is the binding
+        self.assertIn("$x: No such file", err)   # quoted: the literal text, not a REPL value
+
+    def test_a_destructive_confirm_shows_the_arguments_whole(self):
+        long = "x" * 400
+        out, err = io.StringIO(), io.StringIO()
+        r = repl.Repl(out=out, err=err, confirm=lambda q: False)
+        r.line('[{cmd: "stream.remove", args: {writer: "%s"}}]' % long)
+        r.line("run $1")
+        self.assertIn(long, out.getvalue())
+
+    def test_follow_on_a_terminal_shows_control_characters(self):
+        with open(os.path.join(self.d, "esc"), "w") as f:
+            f.write("a\x1b]0;owned\x07b\nnext\tline")
+
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+        out = Tty()
+        r = repl.Repl(out=out, err=io.StringIO())
+        r.line(f"files get {self.d}/esc")
+        r.line("follow $1")
+        self.assertTrue(out.getvalue().endswith("a?]0;owned?b\nnext\tline"), repr(out.getvalue()))
 
 
 @slow

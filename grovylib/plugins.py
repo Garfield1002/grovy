@@ -278,6 +278,12 @@ class Api:
         if keys:
             self._host.store.objects.invalidate(*[str(k) for k in keys])
 
+    def watched(self, key):
+        """Whether someone follows a watch that depends on invalidation key `key` now (a watch over one of your read
+        commands with depends=[...]): a poller or sampler can work only for what is watched. Cheap."""
+        self._alive("watched")
+        return self._host.store.objects.watched(str(key))
+
     # ---- twig at the boundary (grovylib/fns.py): what grovy's own list commands do with where/sort_by
     @staticmethod
     def fn(input=None, doc=""):   # noqa: A002

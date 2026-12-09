@@ -13,24 +13,30 @@ them; so a symlink given as the path itself is followed (`files list` shows the 
 Errors: a path that doesn't exist is not_found; one that isn't what the command takes (a file to list) invalid; the
 system refusing grovyd (permissions) failed, with data.errno: never a guess at what is there.
 
-Watching. files.list depends on the key `files:PATH`. Nothing in grovy tells a plugin whether a key is watched, so
-a poller (one thread, stdlib only: no inotify) keeps the folders listed in the last KEEP seconds and, every POLL
-seconds, re-reads each one's fingerprint (the folder's own stat, plus each entry's lstat while it has at most
-FULL_MAX entries); a change invalidates the key, and the watch machinery recomputes and tells watchers only if the
-listing really changed. A watch keeps its folder tracked because every recompute lists it again; a quiet folder is
-re-checked (invalidated, at no cost to watchers: the hash is unchanged) every KEEP/2 seconds so a live watch keeps
-it, and one nobody lists any more drops out. Folders over FULL_MAX entries: only entries added, removed or renamed
-are noticed, not a file inside growing.
+Watching. files.list depends on the key `files:PATH`. A poller (one thread, stdlib only: no inotify) follows only
+folders someone watches (`grovy.watched`): every POLL seconds it re-reads each one's fingerprint (the folder's own
+stat, plus each entry's lstat while it has at most FULL_MAX entries, ENTRY_BUDGET lstats a round in all) and
+invalidates the key on a change; the watch machinery recomputes and tells watchers only if the listing really
+changed. A folder that is missing or refused is followed too (its fingerprint is None), so recreating it is noticed.
+A listed folder nobody watches is kept GRACE seconds (the watch that listed it subscribes just after) and then
+dropped; watched folders are never dropped. The thread ends when nothing is followed (or the plugin is unloaded)
+and starts again with the next listing. Folders over FULL_MAX entries: only entries added, removed or renamed are
+noticed, not a file inside growing.
+
+The folder is opened once (O_DIRECTORY | O_NOFOLLOW) and listed from that descriptor, after checking that the
+descriptor is the canonical path the grants saw (Linux /proc/self/fd, macOS F_GETPATH; elsewhere its device and
+inode against the path's): a symlink swapped in after the path was resolved is a conflict, never its contents.
 """
 import os
 import stat
 import threading
 import time
 
-POLL = 1.0            # seconds between two checks of the tracked folders
-KEEP = 600            # seconds a listed folder stays tracked without being listed again
-TRACK_MAX = 64        # folders tracked at once (the least recently listed go first)
+POLL = 1.0            # seconds between two checks of the followed folders
+GRACE = 10            # seconds a listed folder nobody watches is still followed (its watch subscribes just after)
+UNWATCHED_MAX = 64    # listed-but-unwatched folders kept in that grace at once (the oldest go first; never a watched one)
 FULL_MAX = 2000       # entries a folder may have for its files' own changes to be noticed (lstat each, each poll)
+ENTRY_BUDGET = 20000  # entries lstat'ed per poll round, all folders together; past it, folders' own stat only
 ENTRIES_MAX = 10000   # entries one listing returns (after where): more is an error saying so, never a silent cut
 STREAM_TTL = 3600     # seconds a file's content handle lasts after files.get (its stream is a path, not a copy)
 
@@ -46,9 +52,8 @@ GOT = dict(ENTRY, required=ENTRY["required"] + ["content"], properties=dict(
     ENTRY["properties"], content={"type": ["object", "null"],
                                   "description": "a regular file's bytes: a stream handle ({\"$stream\": id})"}))
 
-_tracked = {}   # folder -> {"at": monotonic of its last listing, "fp": fingerprint, "probe": monotonic}
+_tracked = {}   # folder -> {"at": monotonic of its last listing, "fp": fingerprint}
 _lock = threading.Lock()
-_wake = threading.Event()
 _poller = {"thread": None, "grovy": None}
 
 
@@ -57,10 +62,9 @@ def kind(mode):
             else "other")
 
 
-def entry(path, st):
+def entry(path, st, target=None):
     t = kind(st.st_mode)
-    target = None
-    if t == "link":
+    if t == "link" and target is None:
         try:
             target = os.readlink(path)
         except OSError:
@@ -80,75 +84,135 @@ def os_error(grovy, path, e):
     return grovy.Error("failed", why, {"errno": errno.errorcode.get(e.errno, str(e.errno))})
 
 
-def fingerprint(folder):
-    """What changes when the folder's listing does: its own stat, and its entries' lstat while there are few enough.
+def fingerprint(folder, budget=None):
+    """What changes when the folder's listing does: its own stat, and its entries' lstat while there are at most
+    FULL_MAX (counted from the names first, which costs no lstat) and `budget` (a one-item list, decremented) allows.
     None when it can't be read (gone, or refused): a change too, so its watchers re-read and get the error."""
     try:
         st = os.stat(folder)
-        fp = [st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_mode]
-        with os.scandir(folder) as it:
-            names = []
-            for n, e in enumerate(it):
-                if n >= FULL_MAX:
-                    return tuple(fp)
-                try:
-                    s = e.stat(follow_symlinks=False)
-                    names.append((e.name, s.st_ino, s.st_size, s.st_mtime_ns, s.st_mode))
-                except OSError:
-                    names.append((e.name,))
-        return tuple(fp) + tuple(sorted(names))
+        fp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
+        names = os.listdir(folder)
+        if len(names) > FULL_MAX or (budget is not None and budget[0] < len(names)):
+            return fp + (len(names),)
+        if budget is not None:
+            budget[0] -= len(names)
+        out = []
+        for n in names:
+            try:
+                s = os.lstat(os.path.join(folder, n))
+                out.append((n, s.st_ino, s.st_size, s.st_mtime_ns, s.st_mode))
+            except OSError:
+                out.append((n,))
+        return fp + tuple(sorted(out))
     except OSError:
         return None
 
 
-def track(folder, fp=None):
+def track(folder, fp):
+    """Follow `folder` (just listed, or failed to be: fp None)."""
     now = time.monotonic()
     with _lock:
-        t = _tracked.get(folder)
-        if t is None:
-            t = _tracked[folder] = {"fp": fp if fp is not None else fingerprint(folder), "probe": now}
+        t = _tracked.setdefault(folder, {"fp": fp})
         t["at"] = now
-        while len(_tracked) > TRACK_MAX:
-            oldest = min(_tracked, key=lambda k: _tracked[k]["at"])
-            _tracked.pop(oldest)
-        if _poller["thread"] is None:   # started by the first listing: a grovyd nobody lists files on runs none
+        if _poller["thread"] is None:   # started by a listing: a grovyd nobody watches files on runs none
             _poller["thread"] = threading.Thread(target=poll, args=(_poller["grovy"],), name="grovy-files-poll",
                                                  daemon=True)
             _poller["thread"].start()
-    _wake.set()
 
 
 def poll(grovy):
-    """The poller's loop (a daemon thread): ends when the plugin is unloaded (its Api stops working)."""
-    while True:
-        with _lock:
-            idle = not _tracked
-            if idle:
-                _wake.clear()
-        if idle:
-            _wake.wait()   # nothing tracked: wait for a listing
-        time.sleep(POLL)
-        now = time.monotonic()
-        with _lock:
-            folders = [(f, dict(t)) for f, t in _tracked.items()]
-        for folder, t in folders:
-            if now - t["at"] > KEEP:
+    """The poller's loop (a daemon thread): ends when nothing is followed, or the plugin was unloaded."""
+    try:
+        while True:
+            time.sleep(POLL)
+            now = time.monotonic()
+            with _lock:
+                folders = [(f, dict(t)) for f, t in _tracked.items()]
+            if not folders:
                 with _lock:
-                    if _tracked.get(folder, {}).get("at") == t["at"]:
-                        _tracked.pop(folder, None)
+                    if not _tracked:
+                        _poller["thread"] = None
+                        return
                 continue
-            fp = fingerprint(folder)
-            changed = fp != t["fp"]
-            probe = now - t["probe"] > KEEP / 2 and now - t["at"] > KEEP / 2
-            if changed or probe:
+            unwatched, budget = [], [ENTRY_BUDGET]
+            for folder, t in folders:
+                key = "files:" + folder
+                if not grovy.watched(key):   # (raises RuntimeError once unloaded)
+                    if now - t["at"] > GRACE:
+                        with _lock:
+                            if _tracked.get(folder, {}).get("at") == t["at"]:
+                                _tracked.pop(folder, None)
+                        continue
+                    unwatched.append((t["at"], folder))
+                fp = fingerprint(folder, budget)
+                if fp != t["fp"]:
+                    with _lock:
+                        if folder in _tracked:
+                            _tracked[folder]["fp"] = fp
+                    grovy.invalidate(key)
+            if len(unwatched) > UNWATCHED_MAX:   # bounded: only folders nobody watches are ever dropped early
                 with _lock:
-                    cur = _tracked.get(folder)
-                    if cur is not None:
-                        cur["fp"], cur["probe"] = fp, now
+                    for _, f in sorted(unwatched)[:len(unwatched) - UNWATCHED_MAX]:
+                        _tracked.pop(f, None)
+    except RuntimeError:   # the plugin was unloaded: its Api is dead
+        with _lock:
+            _tracked.clear()
+            _poller["thread"] = None
+
+
+def _opened_as(fd, path):
+    """Is open descriptor `fd` the canonical `path` itself (no symlink swapped in since it was resolved)?"""
+    try:
+        link = f"/proc/self/fd/{fd}"
+        if os.path.exists("/proc/self/fd"):
+            return os.readlink(link) == path
+        import fcntl
+        if hasattr(fcntl, "F_GETPATH"):   # macOS
+            got = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            return got.rstrip(b"\0").decode("utf-8", "surrogateescape") == path
+        st, ft = os.stat(path), os.fstat(fd)   # weaker: what the path names now is what we opened
+        return (st.st_dev, st.st_ino) == (ft.st_dev, ft.st_ino) and os.path.realpath(path) == path
+    except OSError:
+        return False
+
+
+def listing(grovy, folder):
+    """The entries of canonical `folder`, read from one descriptor checked to be that path."""
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError as e:
+        import errno
+        if e.errno == errno.ELOOP or (e.errno == errno.ENOTDIR and os.path.islink(folder)):
+            # its last part became a symlink since it was resolved (O_NOFOLLOW: ELOOP, or ENOTDIR with O_DIRECTORY)
+            raise grovy.Error("conflict", f"{folder}: changed while being opened (a symlink?): call it again")
+        if e.errno == errno.ENOTDIR:
+            raise grovy.Error("invalid", f"{folder}: not a folder (files get {folder})")
+        raise os_error(grovy, folder, e)
+    try:
+        if not _opened_as(fd, folder):
+            raise grovy.Error("conflict", f"{folder}: changed while being opened (a symlink?): call it again")
+        out = []
+        with os.scandir(fd) as it:
+            for e in it:
+                p = os.path.join(folder, e.name)
                 try:
-                    grovy.invalidate("files:" + folder)
-                except RuntimeError:   # unloaded
-                    return
+                    s = os.stat(e.name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue   # removed since it was listed: it isn't there
+                except OSError as err:
+                    raise os_error(grovy, p, err)
+                target = None
+                if stat.S_ISLNK(s.st_mode):
+                    try:
+                        target = os.readlink(e.name, dir_fd=fd)
+                    except OSError:
+                        target = None   # (gone or unreadable since the lstat: the entry is still a link)
+                out.append(entry(p, s, target))
+        return out
+    except OSError as e:
+        raise os_error(grovy, folder, e)
+    finally:
+        os.close(fd)
 
 
 def setup(grovy):
@@ -156,28 +220,11 @@ def setup(grovy):
 
     def list_(call):
         folder = call.args["path"]
-        try:
-            st = os.stat(folder)
-        except OSError as e:
-            raise os_error(grovy, folder, e)
-        if not stat.S_ISDIR(st.st_mode):
-            raise grovy.Error("invalid", f"{folder}: not a folder (files get {folder})")
         fp = fingerprint(folder)   # before listing: a change between the two is seen by the next poll, never lost
-        out = []
         try:
-            with os.scandir(folder) as it:
-                for e in it:
-                    p = os.path.join(folder, e.name)
-                    try:
-                        s = e.stat(follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue   # removed since it was listed: it isn't there
-                    except OSError as err:
-                        raise os_error(grovy, p, err)
-                    out.append(entry(p, s))
-        except OSError as e:
-            raise os_error(grovy, folder, e)
-        track(folder, fp)
+            out = listing(grovy, folder)
+        finally:
+            track(folder, fp)   # missing or refused too: a watch on it hears when it comes back
         out.sort(key=lambda x: x["name"])
         out = grovy.where(call, out, label=lambda x: x["name"])
         if len(out) > ENTRIES_MAX:
