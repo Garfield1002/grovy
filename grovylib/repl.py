@@ -391,10 +391,8 @@ class Repl:
                         return ".".join(words[:n]), words[n:]
             if attempt or not (len(words) > 1 and WORD.fullmatch(words[0]) and WORD.fullmatch(words[1])):
                 return None
-            try:
-                names = self.commands(machine, fresh=True)   # NOUN VERB unknown: maybe a plugin loaded since
-            except CommandError:
-                return None
+            names = self.commands(machine, fresh=True)   # NOUN VERB unknown: maybe a plugin loaded since (an error
+            # listing them is said as it is, never as "no such command")
         return None
 
     def expand(self, raw):

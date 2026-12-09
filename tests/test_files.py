@@ -5,7 +5,7 @@ from _base import StoreCase, slow  # noqa: F401
 import errno  # noqa: E402
 import stat  # noqa: E402
 
-from grovylib import grants, registry, repl  # noqa: E402
+from grovylib import cmdclient, grants, registry, repl  # noqa: E402
 
 U = registry.Caller.user()
 L = registry.Caller("local", cwd="/")
@@ -870,3 +870,18 @@ class TestFilesWriteReview(FilesCase):
         self.assertEqual(e.code, "denied")
         self.assertEqual(len(answered), 2)   # asked again about the new one, which you refused
         self.assertEqual(read(self.d + "/a.txt"), b"another")
+
+
+class TestReplCommandListError(SockCase):
+    def test_a_failing_command_list_is_said_not_taken_for_no_command(self):
+        r = repl.Repl(out=io.StringIO(), err=io.StringIO())
+        real = cmdclient.call
+
+        def busy(name, *a, **k):
+            if name == "command.list":
+                raise cmdclient.CommandError("unavailable", "grovyd is busy")
+            return real(name, *a, **k)
+        with mock.patch.object(cmdclient, "call", busy):
+            r.line(f"watch --count 1 files list {self.d}")
+            r.line(f"files list {self.d}")
+        self.assertEqual(r.err.getvalue().count("grovyd is busy"), 2, r.err.getvalue())

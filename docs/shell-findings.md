@@ -222,5 +222,6 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
 13. **Recursive remove doesn't tell a bind mount apart** (same device): it crosses it. Telling would need
     `/proc/self/mountinfo` (mount IDs); a mount point given as the path itself is refused (`conflict`).
 14. **Not reproduced:** once, a REPL `watch … | _.map(_.name)` said "a read command" for a known command; the same
-    line then worked every time. `Repl.find_command` turns a failing `command.list` into "no such command" for this
-    machine, so a transient error there would read like that: the real error should be shown.
+    line then worked every time. `Repl.find_command` turned a failing `command.list` into "no such command" for this
+    machine, so a transient error there read like that. *Fixed:* a NOUN VERB line whose command list can't be had
+    says why (tested); the transient error itself is unexplained.
