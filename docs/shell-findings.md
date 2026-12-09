@@ -245,3 +245,61 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
     transfer. Transfers show them with `\xNN` escapes (documented); grovy has no common convention (files.list on
     phase 1 has the same exposure). **Open:** one rule for every command returning paths.
 
+
+## Phase 6 (http.server.*)
+
+### Fixed in grovy
+
+1. **A job's last progress could be lost.** `Jobs._tell` dropped a progress message inside the 0.25 s interval with
+   nothing scheduled after it: a burst of requests (or a transfer that stalls) left watchers and the job's cell on a
+   stale value until the next event, maybe never. *Fixed:* the last change of a burst is told at the end of the
+   interval (a timer per job). Regression: the server's cell must reach `served == 7` after 7 quick requests.
+2. **Authority was fixed at start** (phase 4 finding 8: "`grovy.authorized(call)` if a second user comes"). A server
+   is that user. *Added* `grovy.authorized(call)`: one `registry.authorize` of the call's caller, command and
+   resources (only `allow` counts; never raises). The server checks it before every request and every 2 s, and
+   stops `failed` when it no longer holds. Transfers could adopt it between files.
+3. **The job helper assumed its commands were NOUN.\*.** A plugin named `http` with noun `server` would have had
+   Callables `server.cancel` and keys `server:ID` (shared across plugins). *Added* `prefix`, `cancel_verb` and
+   `present(view, record)` options (the server shows `starting|serving|stopped|...` instead of the job's states,
+   `requests` for `log`, `stop` for `cancel`, to every reader alike).
+4. **No way for a job to notice its plugin going** (phase 4 finding 10). `ctx.cancelled()` is now also true once the
+   plugin is unloaded, and a job ending after that leaves its record as it was (the next start says
+   `interrupted`), as a process exit would. That is how a server releases its port in the restart test. Still no
+   general `grovy.on("unload")`.
+5. **A plugin couldn't declare `user_only_args`.** `DEFINE_META` lacked it; added (registry already had it).
+
+### Worked around (cost named)
+
+6. **`user_only_args` is presence-based.** "A non-loopback bind is yours" can't be said: the dispatcher refuses any
+   value given by anyone but you, before defaults are filled. So a session can't even ask for `::1`; it gets the
+   default 127.0.0.1. **Proposed:** `user_only_args` entries with the values others may give
+   (`{"bind": ["127.0.0.1", "::1"]}`), checked in `registry.call` and `peercmds.forward` alike.
+7. **A plugin can't hand a live object to its own job.** The bound socket must be made in the call (so a port
+   conflict is the call's `conflict`) and used by the job's thread; `jobs.new` takes JSON args only. Done with a
+   module-level hand-over table and a condition the job waits on (10 s), plus a timer closing a socket no job took.
+   A `jobs.new(..., context=obj)` (in memory only, handed to `run` as `ctx.context`) would remove that.
+8. **"Port" isn't a resource.** Grants see `grovy:path` (the root) only: a rule can't say "this session may serve
+   ~/site, but only on 8000". No `grovy:port` type was added (no second user).
+9. **The record is persisted though the server can't survive a restart.** Fine (it says `interrupted`), but each
+   request's progress rewrites `jobs.json` at most every 2 s while serving: a busy server costs a small write every
+   2 s. A per-field "don't persist" for progress would avoid it.
+
+### Open (decisions)
+
+10. **HTTP client: not implemented.** An `http.request.send {url, method, headers, body: stream?}` fits the
+    abstractions: the response a record `{status, headers}` plus a body `$stream`; a long download a job (a
+    `transfer` whose source is a URL). The problem is authority, not shape: it is grovyd reaching the network on a
+    caller's behalf. A contained session (tups, a sandbox with no network) or a rule would get the daemon's
+    network: the LAN, localhost services (grovy's own port included, minus the cookie), cloud metadata endpoints;
+    a peer's forwarded caller would reach the network *from the peer*. It needs a grant resource for URLs (a
+    `grovy:url` type with host/scheme matching, canonical: lower-cased host, resolved IP checked against
+    private ranges at connect time, redirects re-checked), and a default (deny for every caller but you, probably).
+    Decide that before writing the command.
+11. **Symlinks inside the root are refused, even ones that stay inside.** The simplest rule that can't be raced
+    (checking where a link points then opening it is a TOCTOU). Following links that stay under root would need
+    `openat2(RESOLVE_BENEATH)` (Linux 5.6+, not in Python's os module) or a userspace resolver walking each link's
+    target with the same descriptors. A site using links (`current -> v2`) gets 403s.
+12. **Same-site with grovy.** Cookies are per host, not per port: a served page on `localhost:PORT` is same-site
+    with grovy on `localhost:7333`. Grovy's cookie is HttpOnly and its API refuses cross-origin calls, so this is any
+    local dev server's exposure; a `CSP: sandbox` header would isolate served pages but break ordinary sites
+    (storage, same-origin fetches). Not added; documented.

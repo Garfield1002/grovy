@@ -2061,9 +2061,14 @@ are the caller's (revoking the caller's grant for that command on those resource
 * `run(ctx)` runs on a thread of the helper's own: not the caller's connection, not a plugin slot, no 30 s deadline.
   A frontend that disconnects (a CLI killed, a phone that closes the tab) leaves it running. At most `RUNNING` (2)
   of one kind run at once; the rest are `queued`. ctx: `args`, `id`, `progress(**fields)` (merged into the record;
-  watchers hear at most every 0.25 s, and the end at once; jobs.json is rewritten on every state change and at most
+  watchers hear at most every 0.25 s, the last change of a burst at the end of that interval even if nothing
+  follows, and the end at once; jobs.json is rewritten on every state change and at most
   every 2 s for progress), `log(record)` (at most 8 MB of records per job: past it they are dropped and `log_full` says so; the counts stay
-  whole), `check()`/`cancelled()`, `partial_name(name)`/`partial(path)`/`settled(path)`, `Failed(message, data)`.
+  whole), `check()`/`cancelled()` (cancel asked, or the plugin unloaded), `partial_name(name)`/`partial(path)`/
+  `settled(path)`, `Failed(message, data)`. Options: `running` (how many at once), `prefix` (the commands' and
+  invalidation keys' prefix when it isn't the noun: `http.server`), `cancel_verb` (`stop`), `present(view, record)`
+  (the view as the plugin shows it, for every reader: commands, cell, promise). A job that ends after its plugin
+  was unloaded leaves its record untouched (grovyd is going: the next start says `interrupted`).
 * The promise is settled and the log ended **on the Resolver's and Writer's authority alone**
   (`promise_settle`/`stream_finish` with `check=False`, from `PluginPromise`/`PluginStream`): a grant revoked while
   the job ran (or its session gone) must not leave the promise pending and the log open for ever. Whoever reads them
@@ -2137,6 +2142,72 @@ cancel, watch}`. `transfer.get` (read, watchable, on `transfer:ID`), `transfer.l
 error}` after its origin is checked; with `wait` (seconds, at most 3600) once it settles or the wait is over (still
 `pending` then: never a guess). A watch may not pass `wait`. The domain type `grovy:promise` takes a hub handle
 standing for a peer's promise and routes the call there, as `grovy:stream` does.
+
+### HTTP servers (shell phase 6)
+
+**`plugins/http.py`** (built-in, through the plugin Api only): a static file server as a job (the helper above,
+noun `server`, prefix `http.server`, cancel verb `stop`, `present` mapping the job's states).
+`http.server.new {root: grovy:path, bind = "127.0.0.1", port = 0, listing = false}` (`handles`: needs a grant that
+allows) binds the port **in the call** (so a port in use is `conflict` with `data {address, port}`, an address not
+of this machine `invalid`, another bind error `failed` with `data.errno`, a `bind` that isn't an IP literal
+`invalid`), then starts the job, hands it the bound socket, and answers `{server, url, address, port, state
+($watch), requests ($stream: the log), result ($promise), stop, watch}`. `http.server.get` (read, on
+`http.server:ID`), `.list` (`where`/`sort_by`, on `http.server`), `.stop` (waits until the port is closed, at most
+5 s), `.remove` (stopped ones). Domain type `http:server`, owner-only as every job.
+* **States** `starting` (queued, or running before it serves) → `serving` → `stopped` (stop; its promise resolves
+  with the final record) | `failed` (the grant revoked, an unexpected error) | `interrupted` (grovyd restarted: never
+  restarted on its own; the port was released with the process). Record: `root`, `bind`/`address`, `port` (the
+  real one), `url` (loopback for `0.0.0.0`/`::`), `listing`, `served`, `bytes`, `connections`, `last_request`,
+  `last_error` (the last 5xx, why). The request log is one JSON line per answered request: `{time, method, path,
+  status, bytes, remote}` (the job log's 8 MB cap applies; counts stay whole).
+* **Exposure is yours.** `bind` is a `user_only_args` argument (now passable to `grovy.define`): anyone but you
+  (a session, your terminal, a rule, another machine's caller) gets 127.0.0.1 and can't name an address at all,
+  not even a loopback one (the check is on presence, before defaults; docs/shell-findings.md). You can bind
+  `::1`, `0.0.0.0`, a LAN address from the phone.
+* **Serving.** A `Server(ThreadingMixIn, HTTPServer)` loop on the job's thread (`handle_request` with a 0.25 s
+  timeout, so stop and unload are noticed), a thread per connection, HTTP/1.0 one request per connection.
+  GET/HEAD only (others 405, `Allow`); no Range (`Accept-Ranges: none`); no body read. The path (query and fragment
+  dropped) is percent-decoded once to bytes; a backslash (raw or encoded), a control byte (NUL included), a `.` or
+  `..` part are `400`; a part starting with `.` is `404` (dotfiles never served: `.git`, `.env`, `~/.ssh`); a
+  target that isn't origin-form (`http://...`, `*`) is `400`. The root is opened once at start (`O_DIRECTORY |
+  O_NOFOLLOW`, checked to be the canonical root, `/proc/self/fd`) and kept; each request walks from a dup of it,
+  one part at a time with `O_NOFOLLOW` relative to the folder's descriptor. **A symlink is never followed (403)**,
+  wherever it points (inside the root too: the simplest rule that holds whatever changes on disk meanwhile; a link
+  swapped in after start is refused the same). Only folders and regular files (opened `O_NONBLOCK`, so a fifo
+  can't hang a thread) are served. A folder URL without `/` redirects (Location built from the decoded parts, so
+  `//evil.com` stays a path); a folder serves its `index.html` (a regular file, not a link), else a listing if
+  `listing` (HTML, names escaped and percent-encoded, no dotfiles, no links, at most 5,000), else 404.
+  Content-Type from `mimetypes` (else `application/octet-stream`), `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, Content-Length from `fstat` (bytes past it are never sent; a file that shrank
+  ends short).
+* **grovy's own folders** (the state folder, `data_dir()`'s grandparent, and `config_dir()`) are never served: each
+  folder walked (and each folder a listing shows) is compared with them by device and inode (404); a root inside one
+  is `invalid`.
+* **Limits.** 16 servers per machine (`unavailable`), 32 connections per server (the 33rd gets a 503 at once), a
+  request line of 8 KB (414), the stdlib's 100 headers of 64 KB, 10 s to send the request head (a timer shuts the
+  socket: a client trickling bytes can't keep a thread), 30 s for any read or write after that (a client that stops
+  reading is cut; a slow one that keeps reading holds its thread, within the connection cap). Stop closes the
+  listening socket and shuts down open connections; the root's descriptor is closed when the last handler leaves
+  (never while one could still use its number).
+* **Authority while serving.** The starting call is kept in memory; before each request and every 2 s,
+  `grovy.authorized(call)` (new in the Api: one `registry.authorize` of the call's caller, command and resources)
+  must still allow: when it doesn't, that request is 403 and the server stops `failed` ("no longer allowed"). So
+  revoking a session's grant on `http.server.new(ROOT)` takes a server down within a request, as it already did
+  its handles.
+* Grovy's cookie is per host, not per port: a page served on `localhost:PORT` is same-site with grovy's page on
+  `localhost:7333`. It can't read the cookie (HttpOnly) and grovy refuses cross-origin API calls (Origin check,
+  JSON preflight), so this is the same exposure as any local dev server; served pages are your files, run in your
+  browser as they are.
+* Unload (tests' "grovyd stops"): the loop sees `ctx.cancelled()`, closes the port, and the record is left
+  `running`; the next start marks it `interrupted`. A socket no job took (stopped while queued) is closed after 11 s.
+* On another machine: `--machine pc` serves on pc (its folder, its port); handles come back proxied; `bind` from
+  the phone through the hub is still yours (`user` is attested as such).
+* **No HTTP client.** An `http.request.send` would fit the abstractions (a command whose response body is a
+  stream, the status and headers a record; a long download a job like a transfer), but it is the daemon reaching
+  the network on a caller's behalf: a session (or a peer's forwarded caller, or a rule) could reach hosts the
+  session itself can't (a container's, a sandbox's network policy), the LAN, or cloud metadata endpoints, with the
+  daemon's address. It needs a grant resource for URLs/hosts (none exists: `grovy:path` has no network sibling)
+  and a decision on defaults; deferred (docs/shell-findings.md).
 
 ### The rest (phase 7c)
 
