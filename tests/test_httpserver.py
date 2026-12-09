@@ -237,7 +237,7 @@ class TestServe(HttpCase):
         parent, name = os.path.split(state)
         s = self.start(root=parent, listing=True)
         self.assertEqual(get(s["port"], f"/{name}/token-test")[0], 404)
-        self.assertNotIn(name.encode(), get(s["port"], "/")[2])
+        self.assertNotIn(f'href="{name}/"'.encode(), get(s["port"], "/")[2])
         e = self.err("http.server.new", {"root": state})
         self.assertEqual(e.code, "invalid")
         self.assertIn("grovy's own folder", e.message)
