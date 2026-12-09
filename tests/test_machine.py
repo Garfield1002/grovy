@@ -107,6 +107,12 @@ class TestMachineGet(Case):
     def test_this_host_matches_the_schema(self):
         got = self.call("machine.get")
         schema.validate(machinecmds.GET_RETURNS, got, "")
+        for _ in range(20):   # the first reading may be "measuring" (documented); on a loaded host, ask again
+            if isinstance(got["cpu"], int):
+                break
+            self.assertIn("measuring", got["cpu"]["$unknown"]["reason"])
+            time.sleep(0.5)
+            got = self.call("machine.get")
         self.assertIsInstance(got["cpu"], int)
         self.assertTrue(0 <= got["cpu"] <= 100)
         self.assertEqual(len(got["load"]), 3)

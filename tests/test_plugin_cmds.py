@@ -434,7 +434,7 @@ class TestGitCommands(BuiltinCase):
                                        "url": d["push_url"]})
             self.assertEqual((r["remote"], r["dest"]), ("origin", "main"))
             self.assertEqual(git("rev-parse", "main", cwd=bare), self.first)
-            m = sub.next(5)   # the push invalidated the repository's watches: the graph now has an upstream
+            m = sub.next(20)   # the push invalidated the repository's watches: the graph now has an upstream (git.graph.get recomputes at most every 5 s: under load the wait needs more)
             self.assertEqual(m["result"]["upstream"], "origin/main")
             sub.close()
             other = tempfile.mkdtemp(dir=TMP)
@@ -682,7 +682,10 @@ class TestBuiltinCommandSet(BuiltinCase):
     def test_every_builtin_command_and_what_the_extensions_call(self):
         names = set(self.store.registry.names())
         mine = {n for n in names if self.store.registry.get(n).owner.startswith("plugin:")}
-        self.assertEqual(mine, {
+        taskmgr = {"taskmgr.process.list", "taskmgr.process.get", "taskmgr.process.stop"}
+        self.assertLessEqual(taskmgr, mine)
+
+        self.assertEqual(mine - taskmgr, {
             "git.link.get", "git.file.get", "git.graph.get", "git.ahead.get", "git.commit.get", "git.push", "git.fetch",
             "git.pull", "github.inbox.get", "github.pr.list", "github.pr.get", "github.pr.diff.get", "github.pr.merge",
             "github.draft.set", "github.draft.send", "github.review.start", "github.review.get", "github.review.stop",

@@ -274,6 +274,26 @@ grovy rule new --name disk --watch '{"cmd": "machine.get", "machine": "pc",
   --fn 's => s == "low" ? [{cmd: "notification.new", args: {text: "pc: disk almost full", kind: "error"}}] : []'
 ```
 
+### Processes
+
+What runs inside your sessions (each session's terminal and everything started from it), with how busy each is:
+
+```sh
+grovy taskmgr process list                                  # every session's processes
+grovy taskmgr process list --session api --sort_by '-(_.cpu ?? 0)'
+grovy watch taskmgr process list --map '_.filter(p => (p.cpu ?? 0) > 50).map(p => p.name)'   # busy ones only
+grovy taskmgr process stop api/4242@1234567                 # SIGTERM; --force: SIGKILL if it's still there after 5 s
+```
+
+A process is named `SESSION/PID@START` (a bare pid works too), so a pid reused by another program is never mistaken
+for the old one. Only processes in grovy's sessions are reachable, never grovy itself or the rest of the computer;
+the process a session's terminal started (normally its Claude) is stopped with `grovy session stop`. A session
+stopping another session's process asks you on the phone first, unless it started that session (from another
+machine's session too). A command line (it may hold a password) is shown only on the phone, to its own session and
+to the session that started it. CPU (percent of one core) and memory move in steps, so a watch only speaks up on a
+real change; what the system doesn't say shows as unknown. Another machine's: `--machine pc`. Claude's own
+background tasks are on the session's page as before.
+
 ### Grants
 
 Sessions may run any of these commands except the ones only you may do: answering permissions, "type anyway", the
