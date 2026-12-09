@@ -2430,8 +2430,10 @@ multiplexer.
   values as typed (a deny there refuses at once), then on what they really name there: for anyone but the user the
   hub first asks the peer (`POST /api/peer/resolve/NAME`, `Registry.resolve`: nothing runs) for each argument's
   canonical value and the names a grant may match it by, so `page.remove(pc:a/*)` also covers `pc:<page id>` and
-  `session.get(pc:a)` an old name `pc:old` a renamed session still answers to (`Call.grant_names`). A `machine` call
-  names `("grovy:machine", "pc")`, so `*(pc)` matches. An ask goes to this phone (a command that makes a handle needs
+  `session.get(pc:a)` an old name `pc:old` a renamed session still answers to (`Call.grant_names`). Every call routed to
+  pc names `("grovy:machine", "pc")` among its resources, so `*(pc)` matches it: one given `--machine`, one naming
+  `pc:x`, and one routed by a hub proxy of pc's stream or promise (before shell phase 7 that last kind named only the
+  handle, so `deny files.new(pc)` didn't bind `files.new --from HANDLE`). An ask goes to this phone (a command that makes a handle needs
   allow). (Between the resolve and the call the name could move: the peer resolves again when it runs.) Then it sends
   `X-Grovy-Principal`: `user`, or `HUB/PRINCIPAL` (`peercmds.header_for`: HUB is the hub's short host name;
   `session:abc`, `local`, `plugin:git`, and a rule as `rule:ID@CREATOR`, its creator's id, so it can't hide who made
@@ -3075,7 +3077,8 @@ it, swapped for a symlink after the path was resolved is `conflict`, and nothing
   type and change time, or none): a file put in its place, or changed, before the OK is asked about again.
   Another machine's: `--machine pc` like any command (the hub's grants see the machine, the peer's the entry); a
   `from` stream that is a hub proxy of a peer's stream routes the whole call to that peer (peer routing), so it writes
-  there: cross-machine copy is the REPL's to compose (open).
+  there: cross-machine copy is composed by the caller ("Copying between machines" below; the routing change is
+  `docs/routing-proposal.md`, not decided).
 
 **The REPL** (`grovylib/repl.py`): `grovy twig` with no expression (a terminal), or `grovy twig -` (lines from stdin;
 `--json`: one JSON line per result or error; the exit code is the last failing line's, 130 on Ctrl-C, which ends the script). `--machine pc` is the default machine for commands; twig still runs here (only an explicit `@pc` before twig is an error). Error values of any shape are printed through `tui.safe`, and an unexpected exception is an error line, never the end of the shell; `follow` writes the bytes as they are when piped, and on a terminal shows control characters as `?`; a destructive `run` shows its arguments whole. A frontend only: commands go
@@ -3101,6 +3104,34 @@ else indented JSON-like text; handles as `‹stream 1a2b3c4d›`; every string t
 "waiting on your phone" (the socket's `progress` lines). History in `$STATE/twig_history` (0600); tab completion of
 command words, options, enum values, domain values (`cmdclient.complete`) and, on this machine, paths (the daemon
 completes `grovy:path` for nobody: it is the terminal's own file system).
+
+**Copying between machines** (`grovylib/xcopy.py`, the REPL's `copy [--on-conflict fail|skip|replace] SRC DST`,
+`xcopy.copy(src, dst, on_conflict, on_progress)` for scripts). A place is a path on the line's machine or
+`pc:/path` / `pc:~/path` on a peer (no name for "here" when the REPL's default is another machine). One command runs
+on one machine, so a copy between two is composed by the caller, on its own authority, from public commands only:
+`files.list` walks the source (folders first); for each file `stream.new {path}` there (its writer kept, so it can
+be removed: `files.get`'s content can't be), `stream.get` here in 1 MB chunks (through the hub's proxy for a peer's
+handle), `stream.new {open}` on the destination, `stream.send` in 128 KB pieces (a forwarded call's body is at most
+256 KB), `stream.finish`, while `files.new {path, from, if_absent}` runs there on a thread of its own, reading the
+relay stream as it comes. Folders are `files.new {dir, if_absent: false}` (one already there is merged into).
+* Conflicts as `transfer.new`: `fail` lists the destination first and writes nothing if anything is in the way
+  (`conflict`, `data.conflicted`), and stops if something appears meanwhile; `skip` counts it skipped; `replace`
+  replaces files, never folders. A file where the copy of a folder goes (or the reverse) is `conflict`; a missing
+  destination folder `not_found`.
+* Each file is all there or not there (`files.new` writes aside, then renames). A source read failing, or Ctrl-C,
+  fails the relay stream, so `files.new` writes nothing; the files already placed stay (as a cancelled transfer).
+  Both streams are removed after each file (else they expire in an hour). Partial failure is `failed` with the
+  report as `data` (`files {done, failed, skipped, total}`, `bytes`, `total`, `failures` [{path, error}]); the REPL
+  keeps it as `$N`.
+* Content only: no links or special files (each reported as failed, never dropped), the mode is what the
+  destination's umask gives, the mtime is now. At most 100 MB a file, and a file must land within `files.new`'s
+  30 s (about 3 MB/s for the largest).
+* It is not a job: it runs in the caller's process and stops with it (no watch, log or promise; every byte passes
+  through the caller's machine, pc→pc2 through the hub). The daemon-side form waits for the routing decision
+  (`docs/routing-proposal.md`).
+* One machine on both ends is `transfer.new` there (a real job), followed with a watch of `transfer.get` until it
+  ends; Ctrl-C stops following, not the transfer (the REPL says how to cancel it). A fail-mode transfer that found
+  conflicts is reported as `conflict`.
 
 ## Other machines (peers)
 
@@ -3393,6 +3424,9 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   `MACHINE:` prefix (`peercmds.ROUTED`); a plugin type (`taskmgr:process`) is reached on another machine with
   `--machine` beside the arguments, and its ids in a forwarded result stay the peer's own (only `session` and the
   other known fields get the prefix back). So a process listed from `pc` is stopped with `--machine pc` again.
+* **A copy between two machines is composed by the caller** (the REPL's `copy`, `grovylib/xcopy.py`): it stops with
+  the caller, copies content only (no links, mode or mtime), at most 100 MB a file within 30 s. A daemon-side copy
+  needs a routing change (`docs/routing-proposal.md`).
 * **The task manager sees pane trees only**: a process that left its session's tree (double fork, `setsid`) is out
   of reach, and process ids are Linux's (`/proc`; elsewhere `unavailable`).
 

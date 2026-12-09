@@ -1,8 +1,140 @@
 # Shell stress test: findings
 
 Gaps, awkwardness and bugs in grovy's v2 primitives that building the shell exposed (`grovy twig` REPL, the
-`files` plugin). Each says what was hit, where, and what was done: **fixed** (in grovy, on this branch), **worked
+`files` plugin, then every phase's utilities). Each says what was hit, where, and what was done: **fixed** (in grovy, on this branch), **worked
 around** (in the shell or plugin, with the cost named), or **open** (a decision for the user).
+
+## Summary
+
+Status: **fixed** (in grovy), **worked around** (cost named below), **open** (a gap, no decision needed yet),
+**decide** (needs the user), **noted** (decided or documented, nothing to do). `P3.12` = phase 3, item 12 below.
+
+| # | finding | status | where |
+|---|---|---|---|
+| P1.1 | a held (ask) call couldn't say it was held | fixed | socket `progress`, `cmdclient.call(on_ask=)` |
+| P1.2 | plugins couldn't filter with twig | fixed | `grovy.fn`, `grovy.where` |
+| P1.3 | twig can't name REPL history (`$1`) | worked around | `repl.rewrite_refs` |
+| P1.4 | no public free-variable query on a core | worked around | `twig._free_in` |
+| P1.5 | a watch's map/filter has no env | worked around | `repl.literal_core` |
+| P1.6 | a plugin can't tell whether a key is watched | fixed | `grovy.watched` |
+| P1.7 | a read command can't make a handle (`files.get` not watchable) | open | `files.get` |
+| P1.8 | every `files.get` leaves a stream (no writer) | open (bit P7.3) | `files.get`, `objects.py` |
+| P1.9 | no "who am I" | open | — |
+| P1.10 | schemas carry no display hints (time, bytes) | open | `cmdcli`/`repl` renderers |
+| P1.11 | lists have no paging convention | open | `files.list` |
+| P1.12 | no error code for "the OS refused"; `stream.new {path}` says not_found for EACCES | decide | `objects.py` |
+| P1.13 | twig has no bitwise ops / time formatting | noted | twig |
+| P1.14 | `grovy:path` can't name a link | fixed (P3.1) | `grovy:entry` |
+| P1.15 | forwarded calls carry no cwd | noted | `peercmds` |
+| P1.16 | no path completion from the daemon | worked around | `repl._paths` |
+| P1.17 | `cmdclient.watch` always uses the shared socket | open | `cmdclient.watch` |
+| P1.18 | Callables carry no machine | decide (P4.6) | Callables, `run` |
+| P1.19 | the REPL's command list is cached | worked around | `repl.commands` |
+| P1.20 | an ask grant on a handle-making command refuses | open | `registry` handles |
+| P1.21 | a caller-independent watch could show what watchers may not see | fixed | `objects._recompute` |
+| P1.22 | REPL robustness (errors, Ctrl-C, quoting, escapes) | fixed | `repl.py` |
+| P2.1 | no command makes a notification | fixed (confirm) | `notification.new` |
+| P2.2 | no schema form for `Known<T>` | decide | schema subset |
+| P2.3 | core `returns` schemas never validated | worked around | tests |
+| P2.4 | no "is this key watched" in core | fixed | `Objects.watched` |
+| P2.5 | `volatile` is top-level only | worked around | `machine.list` |
+| P2.6 | `machine` can't be an argument | open | registry |
+| P2.7 | a peer's version is unknown to the hub | open | peer hello |
+| P2.8 | a graft can't see its trunk | noted | peers |
+| P2.9 | no canonical machine identity | open | `machine.get` |
+| P2.10 | a peer's state change invalidates everything | open | `peers` |
+| P2.11 | offline at subscription vs later look different to a rule | open | watches, rules |
+| P2.12 | twig `any` over Unknowns | noted | guide |
+| P2.13 | a program can't read what its own rule notified | open | `notification.list` |
+| P2.14 | a call could hide a change from a watch | fixed | machine sampler |
+| P2.15 | notifications of no session | fixed | push, peers |
+| P2.16 | mount points aren't text | fixed | `machine` |
+| P2.17 | notification text was free-form | fixed | `notification.new` |
+| P3.1 | no path type naming a link itself | fixed (confirm) | `grovy:entry` |
+| P3.2 | an ask's OK named the path, not the file | fixed for entry; decide for `grovy:path` | `corecmds` |
+| P3.3 | a destructive REPL line ran without asking | fixed | `repl` |
+| P3.4 | a plugin command goes on after its caller gave up | fixed for files; open in general | `plugins` |
+| P3.5 | a handle isn't accepted where its id is | worked around | `repl.parse_command` |
+| P3.6 | a plugin reads a stream only through the dispatcher | worked around | `files._pump` |
+| P3.7 | no one convention for "only if absent" | decide | files, transfer, `if_version` |
+| P3.8 | errors can't be acted on in the REPL | open | `repl` |
+| P3.9 | `destructive` is per command, not per argument | worked around | `repl` |
+| P3.10 | move/copy aren't verbs | noted | registry |
+| P3.11 | should `files.remove` by others ask by default? | decide | `grants.DEFAULTS` |
+| P3.12 | a peer stream as `from` writes on the peer | decide | `peercmds.route`, routing-proposal.md |
+| P3.13 | recursive remove crossed a bind mount | fixed | `files.remove` |
+| P3.14 | "a read command" once for a known command | fixed (message) | `repl.find_command` |
+| P3.15 | grants inside a folder bypassed via the folder | fixed | `grovy:tree`, `grovy.authorize` |
+| P3.16 | a deep tree exhausted descriptors | fixed | `files._rmtree` |
+| P3.17 | a replacing write was readable meanwhile | fixed | `files._new_file` |
+| P3.18 | `files remove ..` | fixed | `grovy:entry` |
+| P3.19 | cross-device rename of a link offered to copy its target | fixed | `files.rename` |
+| P3.20 | temporaries left by a crash | fixed | `files._clean_stale` |
+| P4.1 | a promise could only be followed | fixed | `promise.get` |
+| P4.2 | a plugin's objects were always its own | fixed | `Api.cell/stream/promise(caller=)` |
+| P4.3 | no stable "who" for plugins | fixed (two implementations) | `grovy.principal`, `rules._ident` |
+| P4.5 | plugins can't declare a default ask | fixed in P5.1 | `other_session` |
+| P4.6 | Callables from another machine name no machine | decide | `rewrite_result`, `run`, rules |
+| P4.7 | the hub's grants can't see a forwarded call's paths | decide | `peercmds.ROUTED` |
+| P4.8 | grants checked when a job starts only | fixed (P6.2); transfers could adopt | `grovy.authorized` |
+| P4.9 | a rejected promise carries no data | open | `promise_settle` |
+| P4.10 | no unload hook for a plugin's threads | partly fixed (P6.4) | `ctx.cancelled()` |
+| P4.11 | `data_dir()` is the process's, not the Store's | open | `plugins` |
+| P4.12 | `Known<T>` isn't a schema type | decide (= P2.2) | schema subset |
+| P4.13–14 | rules → notification works; copy has no verb | noted | |
+| P4.15 | a forwarded session's identity is its name | decide | peer protocol |
+| P4.16 | settling re-checked the origin | fixed | `objects` `check=False` |
+| P4.17 | no byte-safe path in JSON | decide | every path-returning command |
+| P5.1 | a plugin couldn't declare a default ask | fixed (confirm name) | `other_session` |
+| P5.2 | a plugin type couldn't name its session | fixed | `grovy.type(in_session=)` |
+| P5.3 | a plugin type can't route by machine | decide | DESIGN "Known limitations" |
+| P5.4–5 | watched; pane pids for plugins | fixed | `grovy.watched`, `grovy.panes` |
+| P5.6 | sampler bugs aren't shared | open | machine, taskmgr |
+| P5.7 | the CLI prints an Unknown raw in tables | open | `cmdcli` |
+| P5.8 | `where` on a Known field needs `??` | noted | error message |
+| P5.9–10 | consent identity for plugin types; no process start | noted | |
+| P5.11 | forwarded callers skipped `ask_sessions` | fixed | `peercmds.forward` |
+| P5.12 | scratch tmux lands on the user's server while `$TMUX` is set | open | CLAUDE.md recipe |
+| P5.13 | read commands leak by default | fixed for taskmgr; decide (private fields) | `grovy.mine` |
+| P5.14 | smaller review fixes | fixed | taskmgr |
+| P6.1–5 | job progress lost; authority at start; job prefixes; unload; plugin `user_only_args` | fixed | `jobs.py`, `plugins.py` |
+| P6.6 | `user_only_args` is presence-based | decide | registry |
+| P6.7 | a plugin can't hand a live object to its job | worked around | `http` hand-over table |
+| P6.8 | "port" isn't a resource | worked around | — |
+| P6.9 | a server's record is persisted though it can't survive | worked around | `jobs.json` |
+| P6.10 | HTTP client: authority (`grovy:url`, default) | decide | not implemented |
+| P6.11 | symlinks inside a served root are refused | open | `http` |
+| P6.12 | served pages are same-site with grovy | noted | DESIGN |
+| P6.13 | no "ask before" for a command that leaves authority running | decide | grants |
+| P6.14–21 | review fixes (capability URL, rebinding, caps, ...) | fixed | `plugins/http.py` |
+| P7.1 | a rule on a machine didn't bind a call routed there by a handle | fixed | `peercmds.route` |
+| P7.2 | a forwarded call over 256 KB fails as "sent, no answer: it may have run" | open | `peercmds._send`, `grovyd.MAX_BODY` |
+| P7.3 | `files.get`'s content can't be removed: a tree copy would hit the 500-stream cap | worked around | `xcopy` uses `stream.new {path}` |
+| P7.4 | `files.new` makes no links, sets no mode/mtime | worked around (said) | `xcopy` |
+| P7.5 | a relayed file must land within `files.new`'s 30 s | open | `plugins.ROUTE_TIMEOUT` |
+| P7.6 | the cross-machine copy isn't a job | decide (= P3.12) | routing-proposal.md |
+| P7.7 | a transfer's conflict rejects as `failed` | worked around | `xcopy.same_machine` |
+| P7.8 | no name for "this machine" in `pc:/path` | open (= P2.9) | `xcopy.place` |
+
+## Decisions for the user
+
+1. **Cross-machine routing** (P3.12, P7.6): the v2 rule "a stream argument from another machine is read here", an
+   explicit `stream.relay`, or keep the frontend pump. See `docs/routing-proposal.md`.
+2. **Location in data** (P1.18, P4.6, P4.7, P5.3): Callables carrying `machine`; a `MACHINE:/path` form for hub-side
+   path grants; `routed=True` plugin types.
+3. **Confirm new core pieces**: `notification.new` and its caps (P2.1), `grovy:entry` (P3.1), `grovy:tree`
+   (P3.15), the `other_session` option's name (P5.1).
+4. **Default asks**: `files.remove` by a caller other than you (P3.11); lasting consent for calls that leave
+   authority running, and a plugin-declarable "ask others" (P6.13); `user_only_args` with allowed values (P6.6).
+5. **Consent binding for `grovy:path`** (P3.2): bind an OK to the file's identity, as `grovy:entry` does.
+6. **Schema additions**: a `Known<T>` keyword (P2.2/P4.12), display hints (P1.10), private fields the dispatcher
+   masks (P5.13), one byte-safe path convention (P4.17).
+7. **One conflict convention** (P3.7): `if_absent`, `on_conflict`, `if_version`.
+8. **Content handles** (P1.7, P1.8, P1.20): lazy or writer-less handles for `files.get`.
+9. **Error codes** (P1.12): `stream.new {path}` mapping EACCES to `not_found` (changes an existing command).
+10. **Peer protocol**: a forwarded session's stable id (P4.15), a version in the hello (P2.7), a size check on the
+    hub before forwarding (P7.2).
+11. **HTTP client** (P6.10): a `grovy:url` resource and its default before any `http.request`.
 
 ## Phase 1 (REPL, files.list / files.get)
 
@@ -494,3 +626,33 @@ around** (in the shell or plugin, with the cost named), or **open** (a decision 
     process costs one reading of its own instead of re-baselining everything (and known processes are measured over
     the whole interval between samples); "never a session's Claude" is only true when Claude is the pane's process
     (a non-exec `GROVY_CLAUDE` wrapper makes Claude an ordinary child): documented as such.
+
+## Phase 7: copying between machines (xcopy, the REPL's `copy`)
+
+1. **A rule on a machine didn't bind a call routed there by a handle** (fixed). `peercmds.route` gave the hub's
+   grants only the handle (`("grovy:stream", HID)`) when a hub proxy of a peer's stream routed the call, even with
+   `--machine pc`: `deny files.new(pc)` was bypassed by `files.new --machine pc --from H`, and `deny stream.get(pc)`
+   by any proxied read. Now `("grovy:machine", m)` is always among the resources of a routed call. Regression:
+   `test_peers.TestPeerCommands.test_a_rule_on_the_machine_binds_a_call_routed_by_a_handle`.
+2. **A forwarded call's body is at most 256 KB** (`grovyd.MAX_BODY`), and going over it reads as "sent, but no answer
+   came (Broken pipe): it may have run on pc": the peer refused before reading, so nothing ran, but the caller is
+   told to check. *Worked around:* xcopy sends 128 KB at a time. **Proposed:** the hub checks the size before
+   sending (`invalid`, saying the limit).
+3. **`files.get`'s content can't be removed** (P1.8 bites): a tree copy reading each file through `files.get` would
+   leave one stream per file and hit the 500-stream cap for `local` on the source. *Worked around:* xcopy reads with
+   `stream.new {path}` (which gives the writer) and removes both streams after each file. Cost: the source read is
+   governed by grants on `stream.new`, not `files.get`.
+4. **`files.new` makes files and folders only**: no links, no mode, no mtime. A relayed copy copies content; links
+   and special files are reported as failed (`data.failures`), never silently dropped. **Proposed:** `files.new`
+   `mode`/`mtime` and a `link` target, or `transfer.new` taking a stream source.
+5. **A relayed file must land within `files.new`'s 30 s** (the plugin deadline), since `files.new` on the
+   destination reads the relay stream as it is written: about 3.3 MB/s for a 100 MB file (also `NEW_MAX`). A
+   daemon-side job (routing decision) removes both limits.
+6. **The relayed copy is not a job** (decide, = P3.12): it runs in the caller, dies with it, and has no watch, log or
+   promise; every byte passes through the caller's machine (pc→pc2: through the hub) as base64. Ctrl-C stops it
+   cleanly: the file being written is never placed (the relay stream fails, so `files.new` writes nothing), the
+   files already placed stay (as a cancelled transfer). Proposal: `docs/routing-proposal.md`.
+7. **A transfer's conflict rejects as `failed`** (with `conflicted` in the record), while files.\* say `conflict`.
+   xcopy maps a fail-mode transfer with conflicts to `conflict`. **Proposed:** the job's rejection carries the code.
+8. **No name for "this machine"** in `pc:/path`: a REPL started with `--machine pc` can't name a local path in
+   `copy` (a bare path is the line's machine). Same root as P2.9 (no canonical machine identity).

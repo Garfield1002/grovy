@@ -230,6 +230,11 @@ grovy rule new --watch '{"cmd": "transfer.get", "args": {"transfer": "ID"}, "map
   --fn 's => s == "done" ? [{cmd: "notification.new", args: {text: "copy done"}}] : []'
 ```
 
+Between two machines, use `copy` in `grovy twig`: `copy ~/report.pdf pc:~/report.pdf`, `copy pc:/data/run3 ~/run3`
+(a folder and everything in it), `--on-conflict skip` or `replace` as above. It shows its progress and passes the
+files through your terminal, so it stops if you close it or press Ctrl-C: the file being copied then isn't left half
+written, and the ones already copied stay. It copies files and folders (not links), at most 100 MB a file.
+
 ### Serving a folder
 
 `grovy http server new FOLDER` serves a folder's files over HTTP (to preview a site Claude built, say). It answers
