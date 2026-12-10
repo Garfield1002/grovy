@@ -77,7 +77,8 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
 
 When Claude wants to run a command or edit a file, you see the full command or diff and tap Allow or Deny.
 Questions Claude asks you show up as cards you answer with a tap. In a Terminal session, if you don't answer on the
-phone, Claude's normal question in the terminal is still there; in an SDK session the card simply waits for you, as long as it takes.
+phone, Claude's normal question in the terminal is still there; in an SDK session the card simply waits for you, as long as it takes,
+and a "Why:" line says why Claude is asking, when it says.
 
 When Claude finishes a plan (plan mode), you get a "Claude's plan" card with the plan to read. Tap Approve (auto mode, or
 review each edit) to let it go ahead, or Reject, add what should change, and Claude revises the plan. Select part of the

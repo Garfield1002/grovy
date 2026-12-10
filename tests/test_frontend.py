@@ -932,7 +932,7 @@ const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "s
 const all = (n, out = []) => { if (n instanceof El) { out.push(n); n.kids.forEach(k => all(k, out)); } return out; };
 const PERM_RENDER = Object.create(null), errors = [];
 const waitingNote = () => {}, api = async () => ({}), refresh = () => {}, copyQuiet = () => {}, press = () => ({}),
-  toolBody = () => [], questionNode = () => { throw new Error("not a question"); },
+  toolBody = () => [], vis = s => "VIS[" + s + "]", questionNode = () => { throw new Error("not a question"); },
   showError = e => errors.push(e.message);
 """
 
@@ -960,6 +960,13 @@ console.log(JSON.stringify({buttons: Object.fromEntries(Object.entries(cards).ma
         self.assertTrue(r["note"])                                              # truncated: the refusal note shows
         self.assertEqual(r["custom"], "custom")                                 # a working renderer still wins
         self.assertEqual(len(r["errors"]), 1)                                   # only the throwing one is reported
+
+    def test_the_why_line_goes_through_vis_and_is_absent_without_one(self):
+        r = self.run_perm(r"""
+const base = {id: "a", tool_name: "Bash", status: "pending", tool_input: {command: "ls"}};
+console.log(JSON.stringify({with: text(permNode({...base, why: "Path: /etc/x"})), without: text(permNode(base))}));""")
+        self.assertIn("VIS[Why: Path: /etc/x]", r["with"])   # an invisible/bidi character in a path can't hide in it
+        self.assertNotIn("Why", r["without"])
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

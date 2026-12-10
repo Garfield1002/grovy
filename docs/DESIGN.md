@@ -1717,8 +1717,10 @@ terminal to fall back to, so the daemon gives an SDK session's request no expiry
 `sdk: true`) and no `PERM_TIMEOUT` park/terminal fallback (`wait_permission`, `decide` and `choose_plan` skip the
 expiry checks): it stays until the user answers, interrupts, or the session ends, and nothing is ever auto-approved or
 auto-declined. The card says why claude asks: `perms._why` turns the request's `decision_reason` (text, or an object with a
-`reason`) and `blocked_path` into `why`, shown as a "Why:" line (nothing when claude gave neither; TUI cards have none, the
-terminal dialog says it). The runner's own wait has no timeout either (`ask_permission` ignores the hook's). TUI behaviour is unchanged.
+`reason`) and `blocked_path` into `why` (each part clipped on its own, so a long reason can't push the path out), shown as a
+"Why:" line on the generic Allow/Deny card, through `vis()` like the rest of it (the path comes from the tool's input);
+nothing when claude gave neither. TUI cards have none (the terminal dialog says it), nor do question cards or a plan card
+an extension draws. The runner's own wait has no timeout either (`ask_permission` ignores the hook's). TUI behaviour is unchanged.
 What ends a card early, each with a note that does not say "terminal": claude withdraws it (`control_cancel_request`: the
 runner closes the daemon's connection, the card expires; the session is then `working` until the turn's result frame ends
 it, never `unknown`, because claude is no longer blocked and the result frame is coming); the turn ends
