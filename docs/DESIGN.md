@@ -804,7 +804,9 @@ and reloads.
 * **Session page.** The ⋯ menu is grouped under headers: *Conversation* (*Search this conversation*, *Pages* when
   Claude has published any, and extensions such as *Git* and *Document notes*) and *Session* (*Pin session* / *Unpin session*, *Rename*,
   *Update session*, *Stop session*
-  — or *Resume session* and *Remove from list* once it has ended; ended sessions also get a *Remove* button in the
+  — or *Resume session* once it has ended — and *Remove from list* always (on a running session it asks, then
+  stops and forgets it: `forget` with `stop: true`, refused for issues before anything is stopped, and the
+  *remove* event fires as usual so Worktrees offers its cleanup); ended sessions also get a *Remove* button in the
   list — and *Finish issue* for an issue). Items from `grovy.menu` fall under their `section`, or a trailing *More*
   if they name none, and ends with *Search commands* (the command palette). *Login link* is on the session-list menu
   only. Tapping the title switches between sessions. *Load earlier* pages back through the event log. Yes / No /

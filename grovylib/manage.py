@@ -211,14 +211,22 @@ class SessionLifecycle:
                 self._record(name, "Idle stop", {"why": why})
         return code, msg
 
-    def forget(self, name):
-        """Remove an ended session from the list (its conversation stays resumable from ＋)."""
-        if name in self.tmux_live():
+    def forget(self, name, stop=False):
+        """Remove an ended session from the list (its conversation stays resumable from ＋). With `stop`, a running
+        one is stopped first (after the issue check, so a refused session is left running)."""
+        running = name in self.tmux_live()
+        if running and not stop:
             return 409, f"{name} is still running; stop it first"
         if name in self.issues:   # its worktree and branch would be left with no way to finish or discard them
             if self.issues[name].get("tag"):
                 return 409, f"{name} belongs to the {self.issues[name]['tag']} plugin: close it from there"
             return 409, f"{name} is an issue: open it and use ⋯ → Finish issue (or Discard) instead"
+        if running:
+            code, msg = self.kill(name)
+            if code != 200:
+                return code, msg
+            if name in self.tmux_live():
+                return 409, f"{name} is still running; stop it first"
         with sessions.registry_locked() as reg:
             entry = reg.pop(name, None)
             if entry is None and name not in self.sessions:

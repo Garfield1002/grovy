@@ -1094,7 +1094,10 @@ class Http(http.server.BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/sessions/([^/]+)/restart", path)
         if m and core.valid_name(m.group(1)):
             return wrap(*store.restart(m.group(1), force=body.get("force") is True))
-        m = re.fullmatch(r"/api/sessions/([^/]+)/(resume|kill|forget|interrupt)", path)
+        m = re.fullmatch(r"/api/sessions/([^/]+)/forget", path)
+        if m and core.valid_name(m.group(1)):
+            return wrap(*store.forget(m.group(1), stop=body.get("stop") is True))
+        m = re.fullmatch(r"/api/sessions/([^/]+)/(resume|kill|interrupt)", path)
         if m and core.valid_name(m.group(1)):
             return wrap(*getattr(store, m.group(2))(m.group(1)))
         m = re.fullmatch(r"/api/pages/([^/]+)/share", path)
