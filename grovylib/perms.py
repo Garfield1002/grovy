@@ -80,6 +80,16 @@ def plan_option(screen, choice):
     return found[0]
 
 
+def _why(payload):
+    """Why claude is asking (SDK sessions: the `can_use_tool` request's `decision_reason` and `blocked_path`), as one
+    short line for the card, or None. `decision_reason` is text, or an object with a `reason`; anything else is ignored."""
+    r = payload.get("decision_reason")
+    r = r.get("reason") if isinstance(r, dict) else r
+    parts = [r.strip() if isinstance(r, str) else "", f"Path: {payload['blocked_path']}"
+             if isinstance(payload.get("blocked_path"), str) and payload["blocked_path"] else ""]
+    return " · ".join(x for x in parts if x)[:500] or None
+
+
 def _public(p):
     """A live request as the browser sees it: the full tool input (not the clipped log copy) when it
     fits, otherwise flagged so the UI refuses to let the user approve what it can't show."""
@@ -122,6 +132,8 @@ class Permissions:
             p["expires"] = None if sdk else core.now() + PERM_TIMEOUT
             if sdk:
                 p["sdk"], p["tool_use_id"] = True, payload.get("tool_use_id")
+                if _why(payload):
+                    p["why"] = _why(payload)
             p["kind"] = "question" if p["tool_name"] == QUESTION_TOOL and _questions(raw) else "permission"
             self._record(name, "PermissionRequest", {"id": pid, "tool_name": p["tool_name"], "kind": p["kind"],
                                                       "tool_input": p["tool_input"]}, p["claude_session_id"])
