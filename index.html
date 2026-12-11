@@ -1026,14 +1026,14 @@ async function renderList() {
   paint(main, ...listNodes(sessions, all, machines, problems));
 }
 
-async function removeSessions(names) {
+async function removeSessions(names, stop = false) {   // stop: they may still be running
   const what = names.length === 1 ? `"${names[0]}"` : `${names.length} ended sessions`;
-  if (!await ask(`Remove ${what} from the list? The conversation stays resumable from ＋.`, "Remove", {danger: true})) return;
+  if (!await ask(`${stop ? "Stop and remove" : "Remove"} ${what} from the list? The conversation stays resumable from ＋.`, stop ? "Stop and remove" : "Remove", {danger: true})) return;
   let gone = [];
   if (ext.on.remove.length) try { const all = (await api("/api/sessions")).sessions; gone = all.filter(s => names.includes(s.name)); } catch (e) {}
   const forgot = new Set();
   for (const n of names) {
-    try { await api(`/api/sessions/${encodeURIComponent(n)}/forget`, {}); forgot.add(n); } catch (e) { say(n + ": " + e.message); }
+    try { await api(`/api/sessions/${encodeURIComponent(n)}/forget`, stop ? {stop: true} : {}); forgot.add(n); } catch (e) { say(n + ": " + e.message); }
   }
   gone = gone.filter(s => forgot.has(s.name));
   if (gone.length) emit("remove", structuredClone(gone));   // extensions may offer to clean up after them (Worktrees)
@@ -2438,12 +2438,12 @@ function sessionCmds(name, s) {
     {label: "Rename", section: S, run: () => renameSheet(name)},
     (s.state !== "exited" && s.outdated) && {label: "Update session", section: S,
       sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
-    ...(s.state === "exited"
-      ? [{label: "Resume session", section: S, run: () => act("resume")},
-         {label: "Remove from list", section: S, danger: true, run: () => { closeSheet(); removeSessions([name]); }}]
-      : [{label: "Stop session", section: S, danger: true, run: () =>
-          ask(`Stop session "${name}"? Claude exits; the conversation can be resumed later.`, "Stop", {danger: true})
-            .then(yes => yes && act("kill"))}]),
+    s.state === "exited" && {label: "Resume session", section: S, run: () => act("resume")},
+    s.state !== "exited" && {label: "Stop session", section: S, danger: true, run: () =>
+      ask(`Stop session "${name}"? Claude exits; the conversation can be resumed later.`, "Stop", {danger: true})
+        .then(yes => yes && act("kill"))},
+    {label: "Remove from list", section: S, danger: true,
+      sub: s.state === "exited" ? "" : "Stops it first", run: () => { closeSheet(); removeSessions([name], s.state !== "exited"); }},
     // extensions' items act on grovy.session (the open one): on another session's card they'd hit the wrong one
     ...(open ? extCmds("session") : []),
   ].filter(Boolean);

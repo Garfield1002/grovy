@@ -435,6 +435,24 @@ class TestForget(StoreCase):
             self.assertNotIn("b", self.store.sessions)
             self.assertEqual(self.store.forget("zz")[0], 404)
 
+    def test_forget_with_stop_stops_a_running_session_first(self):
+        import contextlib
+        regs = {"a": {"cwd": "/a"}}
+        @contextlib.contextmanager
+        def locked():
+            yield regs
+        with mock.patch.object(sessions, "registry_locked", locked):
+            self.assertEqual(self.store.forget("a")[0], 409)
+            self.assertIn("a", self.live)
+            with mock.patch.object(sessions, "kill_session", lambda n: self.live.pop(n)):
+                self.assertEqual(self.store.forget("a", stop=True), (200, "removed"))
+            self.assertNotIn("a", regs)
+
+    def test_forget_with_stop_leaves_an_issue_session_running(self):
+        self.store.issues["a"] = {}
+        with mock.patch.object(sessions, "kill_session", side_effect=AssertionError("stopped")):
+            self.assertEqual(self.store.forget("a", stop=True)[0], 409)
+
     def test_forgotten_history_is_not_inherited_by_the_next_session_of_that_name(self):
         import contextlib
         regs = {"b": {"cwd": "/b"}}
