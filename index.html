@@ -1485,8 +1485,9 @@ function permNode(p) {
   const input = p.tool_input || {}, what = typeof input.command === "string" ? ["Copy command", input.command]
     : typeof input.file_path === "string" ? ["Copy path", input.file_path] : ["Copy input", JSON.stringify(input, null, 2)];
   return h("div", {class: "perm", ctx: () => [{label: what[0], run: () => copyQuiet(what[1])}, press(deny, "Deny", null, true),
-      press(allow, "Allow once")]}, h("div", {class: "h"}, "🔐 Claude wants to use " + p.tool_name), ...toolBody(p), note,
-    h("div", {class: "row"}, deny, allow));
+      press(allow, "Allow once")]}, h("div", {class: "h"}, "🔐 Claude wants to use " + p.tool_name),
+    ...(p.why ? [h("div", {class: "note why"}, vis("Why: " + p.why))] : []),   // (the path comes from the tool's input: vis() like the rest of the card)
+    ...toolBody(p), note, h("div", {class: "row"}, deny, allow));
 }
 // WhatsApp-style receipts: ✓ grovy has it, ✓✓ typed into Claude Code, blue ✓✓ Claude read it (its hook fired).
 // [ticks, label, class]

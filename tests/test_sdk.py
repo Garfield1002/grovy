@@ -267,6 +267,35 @@ class TestLifecycleKind(StoreCase):
         self.assertEqual(self.store.sessions["a"]["state"], "idle")
 
 
+class TestWhy(StoreCase):
+    """An SDK card says why claude asks (decision_reason, blocked_path); a TUI one has no such data."""
+
+    def test_the_card_carries_the_reason(self):
+        self.store.sessions["a"]["kind"] = "sdk"
+        ask = lambda **kw: self.store.open_permission(
+            "a", ev("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}, tool_use_id="t", **kw))
+        self.assertEqual(ask(decision_reason="Contains shell expansion", blocked_path="/etc/x")["why"],
+                         "Contains shell expansion · Path: /etc/x")
+        self.assertEqual(ask(decision_reason={"type": "rule", "reason": "Matched ask rule Bash(git push:*)"})["why"],
+                         "Matched ask rule Bash(git push:*)")
+        self.assertNotIn("why", ask(decision_reason={"type": "other"}))
+        self.assertNotIn("why", ask(decision_reason="  ", blocked_path="  "))
+        self.assertNotIn("why", ask(decision_reason=7, blocked_path=["/x"]))
+
+    def test_the_path_alone_and_a_long_reason_that_leaves_the_path_in(self):
+        self.store.sessions["a"]["kind"] = "sdk"
+        ask = lambda **kw: self.store.open_permission(
+            "a", ev("PermissionRequest", tool_name="Read", tool_input={}, tool_use_id="t", **kw))
+        self.assertEqual(ask(blocked_path=" /etc/x ")["why"], "Path: /etc/x")
+        why = ask(decision_reason="r" * 5000, blocked_path="/etc/x")["why"]
+        self.assertLess(len(why), 600)
+        self.assertTrue(why.endswith(" · Path: /etc/x"), why[-40:])   # clipped, and the path still there
+
+    def test_a_tui_card_has_none(self):
+        p = self.store.open_permission("b", ev("PermissionRequest", tool_name="Bash", tool_input={}, decision_reason="x"))
+        self.assertNotIn("why", p)
+
+
 class TestNoTimeout(StoreCase):
     """An SDK request waits as long as it takes; a TUI one still parks at the timeout."""
 
