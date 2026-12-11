@@ -437,6 +437,9 @@ def setup(grovy):
         if not isinstance(path, str) or not os.path.isabs(path):
             raise Fail(400, "path: the worktree's folder")
         path = os.path.realpath(path)
+        top = git(path, "rev-parse", "--show-toplevel", ok=(0, 128)).strip()   # a folder inside a worktree names the worktree
+        if top:
+            path = os.path.realpath(top)
         common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", ok=(0, 128)).strip()
         if not common:
             raise Fail(400, "that folder isn't a git worktree")

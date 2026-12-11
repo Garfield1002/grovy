@@ -49,6 +49,73 @@ console.log(JSON.stringify(box.childNodes.map(x => x.n)));""")
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestStickToBottom(unittest.TestCase):
+    """index.html's `stuck` (the conversation stays at the bottom as it grows), run in node with a fake window."""
+    FAKE = r"""
+const L = {}, jumps = []; let ro = null, view = "a";
+const doc = {scrollHeight: 2000};
+globalThis.innerHeight = 800; globalThis.scrollY = 1200;   // at the bottom of a 2000px page
+globalThis.document = {documentElement: doc};
+globalThis.addEventListener = (n, f) => { L[n] = f; };
+globalThis.ResizeObserver = function (f) { ro = f; this.observe = () => {}; };
+globalThis.scrollTo = (x, y) => { jumps.push(y); scrollY = Math.min(y, doc.scrollHeight - innerHeight); };
+const main = {addEventListener: (n, f) => { L["main." + n] = f; }};
+"""
+
+    def run_stuck(self, body):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        block = re.search(r"^let stuck = .*?^new ResizeObserver\(.*?$", src, re.S | re.M).group(0)
+        out = subprocess.run(["node", "-e", self.FAKE + block + "\n" + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_follows_growth_until_scrolled_up_and_again_once_back(self):
+        r = self.run_stuck("""
+const out = {};
+doc.scrollHeight = 2600; ro(); out.followed = jumps.splice(0);                  // grew while at the bottom: follows
+scrollY = 1800 - 100; L.scroll(); doc.scrollHeight = 3000; ro(); out.small = jumps.splice(0);   // 100px up: still stuck
+scrollY = 1000; L.scroll(); doc.scrollHeight = 3400; ro(); out.up = jumps.splice(0);          // read up: left alone
+scrollY = 3400 - 800 - 50; L.scroll(); doc.scrollHeight = 3800; ro(); out.back = jumps.splice(0);  // back near the bottom
+console.log(JSON.stringify(out));""")
+        self.assertEqual(r, {"followed": [2600], "small": [3000], "up": [], "back": [3800]})
+
+    def test_growth_right_after_a_tap_is_not_followed(self):
+        """Tapping 'show all N lines' near the bottom must not throw the page to the end of the expanded text."""
+        r = self.run_stuck("""
+L["main.click"](); doc.scrollHeight = 2600; ro();    // a tap expanded something: stay put
+console.log(JSON.stringify(jumps));""")
+        self.assertEqual(r, [])
+
+    def test_growth_between_our_own_scroll_and_its_event_does_not_unstick(self):
+        """A late-laid-out widget or picture landing after scrollTo(bottom) but before its scroll event made the page
+        look "not at the bottom" (more than 160px away), so the event unstuck it and the page stopped following."""
+        r = self.run_stuck("""
+doc.scrollHeight = 2600; ro();                       // we scrolled to the bottom (1800) ...
+doc.scrollHeight = 3200;                             // ... a picture then lays out, 600px taller, before the scroll event
+L.scroll(); ro();                                    // the event arrives: not "at the bottom", but it was not the reader
+console.log(JSON.stringify(jumps));""")
+        self.assertEqual(r, [2600, 3200])
+
+    def test_opening_a_session_sticks_again(self):
+        """Scrolling up the session list (or a conversation) left `stuck` off; the next session opened short, with no scroll
+        event to turn it back on, then never followed its own growth."""
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        route = re.search(r"^function route\(\) \{.*?^\}", src, re.S | re.M).group(0)
+        self.assertRegex(route, r"first = true; stuck = true;")
+
+
+class TestDialogCloseButton(unittest.TestCase):
+    """On a wide screen the ✕ sits over the dialog's top-right corner: a message (ask, say) must keep clear of it, as
+    the heading does (found in a real browser: a long confirm question ran under the ✕)."""
+    def test_messages_keep_clear_of_the_close_button(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertEqual(src.count('h("p", {class: "sm", style: "margin:4px 0 16px;white-space:pre-line"}, msg)'), 2)   # ask and say
+        wide = src[src.index("@media (min-width: 1000px)"):]
+        self.assertRegex(wide[:wide.index("\n}\n")], r"#sheet \.sm \{ margin-right:\d+px !important;")
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestInlineMarkdown(unittest.TestCase):
     """index.html's inline(), run in node with h() making plain [tag, ...children] lists."""
     def inline(self, *texts):
@@ -72,6 +139,121 @@ class TestInlineMarkdown(unittest.TestCase):
             [["strong", "b"], " ", ["em", "i"]],
             [["code", "*no*"]]])
 
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestTaskNotification(unittest.TestCase):
+    """index.html's taskFields() and taskNotes(): a task notice's tags become fields (shown as a card, not raw XML)."""
+    HEAD = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent done</summary>\n"
+
+    def run_js(self, call, text):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fns = "".join(re.search(rf"^function {n}\(text\) \{{.*?^\}}", src, re.S | re.M).group(0) + "\n"
+                      for n in ("taskNotes", "taskFields"))
+        out = subprocess.run(["node", "-e", fns + f"console.log(JSON.stringify({call}({json.dumps(text)})));"],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_fields(self):
+        text = ("<task-notification>\n<task-id>b1</task-id>\n<output-file>/tmp/x.output</output-file>\n"
+                "<status>completed</status>\n<summary>Background command \"suite\" completed</summary>\n</task-notification>")
+        self.assertEqual(self.run_js("taskFields", text), {"task-id": "b1", "output-file": "/tmp/x.output", "status": "completed",
+                                                            "summary": 'Background command "suite" completed'})
+
+    def test_the_report_may_hold_tags_of_its_own(self):
+        """A subagent's report that quotes <status>/<summary>/</result> must not replace the notice's own."""
+        f = self.run_js("taskFields", self.HEAD + "<result>see <status>failed</status> <summary>x</summary> and </result> here</result>\n"
+                        "<usage><total_tokens>9</total_tokens></usage>\n</task-notification>")
+        self.assertEqual((f["status"], f["summary"]), ("completed", "Agent done"))
+        self.assertEqual(f["result"], "see <status>failed</status> <summary>x</summary> and </result> here")
+        self.assertEqual(f["usage"], "<total_tokens>9</total_tokens>")
+
+    def test_a_report_cut_off_by_the_event_clip_keeps_what_was_kept(self):
+        """core.clip cuts a prompt over 20000 chars, so its <result> never closes: the report must still show."""
+        f = self.run_js("taskFields", self.HEAD + "<result>long <status>failed</status> report\n… [5 chars truncated]")
+        self.assertEqual((f["status"], f["summary"]), ("completed", "Agent done"))
+        self.assertEqual(f["result"], "long <status>failed</status> report\n… [5 chars truncated]")
+
+    def test_several_notices_in_one_prompt_are_split(self):
+        two = self.HEAD + "</task-notification>\n" + self.HEAD.replace("a1", "a2") + "</task-notification>\nRead the output file."
+        notes = self.run_js("taskNotes", two)
+        self.assertEqual([self.run_js("taskFields", n)["task-id"] for n in notes], ["a1", "a2"])
+        self.assertEqual(len(self.run_js("taskNotes", self.HEAD + "</task-notification>")), 1)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestMachineAddressing(unittest.TestCase):
+    """index.html api() names a machine for a plugin route in an X-Grovy-Machine header (a plugin's own `peer` stays
+    theirs) and for grovy's own routes with peer=; isNoPlugin() also reads a bare "not found" from an api-0 graft."""
+
+    def run_js(self, body):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        fns = (re.search(r"^async function api\(.*?^\}", src, re.S | re.M).group(0) + "\n"
+               + re.search(r"^const isNoPlugin = .*?;\n", src, re.S | re.M).group(0))
+        js = ("const reqId=()=>'r';let machineList=[{name:'old',api:0},{name:'new',api:2}],seen=[];"
+              "const fetch=async(p,o)=>{seen.push([p,o.headers['X-Grovy-Machine']||null,o.body||null]);return {ok:true,json:async()=>({})};};"
+              + fns + "(async()=>{" + body + "console.log(JSON.stringify(seen));})();")
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_plugin_routes_use_the_header_and_leave_peer_alone(self):
+        seen = self.run_js("""
+await api('/api/x/git/log?peer=alice', undefined, {machine: 'pc'});
+await api('/api/x/git/do', {peer: 'alice'}, {machine: 'pc'});
+await api('/api/projects', undefined, {machine: 'pc'});
+await api('/api/model', {a: 1}, {machine: 'pc'});
+await api('/api/x/git/log');""")
+        self.assertEqual(seen, [["/api/x/git/log?peer=alice", "pc", None],
+                                ["/api/x/git/do", "pc", '{"peer":"alice"}'],
+                                ["/api/projects?peer=pc", None, None],
+                                ["/api/model", None, '{"a":1,"peer":"pc"}'],
+                                ["/api/x/git/log", None, None]])
+
+    def test_not_found_means_no_plugin_only_from_an_api_0_graft(self):
+        r = self.run_js("""
+const nf = new Error('old: not found'), code = Object.assign(new Error('x'), {code: 'no-plugin'});
+seen = [isNoPlugin(nf, 'old'), isNoPlugin(nf, 'new'), isNoPlugin(nf, null), isNoPlugin(nf), isNoPlugin(code, 'new'), isNoPlugin(code, null)];""")
+        self.assertEqual(r, [True, False, False, False, True, True])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestCrossSessionMessage(unittest.TestCase):
+    """index.html machineNode(): another session's <cross-session-message> is a card headed by who sent it, not raw XML."""
+
+    def card(self, text):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        fns = re.search(r"^function machineNode.*?^\}", src, re.S | re.M).group(0) + "\n" + re.search(r"^const MACHINE = .*$", src, re.M).group(0)
+        js = ("const h=(t,a,...c)=>({t,a,c,append(...x){this.c.push(...x)}}),md=x=>x,press=()=>({}),copyQuiet=()=>0,quoteInto=()=>0;" + fns +
+              f"const t={json.dumps(text)};console.log(JSON.stringify([MACHINE.test(t), machineNode('cross-session-message', t)]));")
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        ok, node = json.loads(out.stdout)
+        self.assertTrue(ok)
+        return node
+
+    def test_card(self):
+        node = self.card('<cross-session-message from="uds:/x.sock" from-name="trunk-only-3e" from-mode="prompting">\nHello <b>there</b>\n</cross-session-message>')
+        self.assertEqual(node["c"][0]["c"], ["\u2709 Message from trunk-only-3e"])
+        self.assertEqual(node["c"][1]["c"], ["Hello <b>there</b>"])
+        self.assertEqual(node["c"][2]["c"], ["Show message"])
+
+    def test_sender_falls_back_and_only_whole_attribute_names_count(self):
+        self.assertEqual(self.card('<cross-session-message from="uds:/x.sock">\nhi\n</cross-session-message>')["c"][0]["c"],
+                         ["\u2709 Message from uds:/x.sock"])
+        self.assertEqual(self.card("<cross-session-message>\nhi\n</cross-session-message>")["c"][0]["c"],
+                         ["\u2709 Message from another session"])
+        self.assertEqual(self.card('<cross-session-message reply-from="x" from-name="b">\nhi\n</cross-session-message>')["c"][0]["c"],
+                         ["\u2709 Message from b"])
+        self.assertEqual(self.card('<cross-session-message reply-from="x">\nhi\n</cross-session-message>')["c"][0]["c"],
+                         ["\u2709 Message from another session"])
+
+    def test_text_before_a_report_marker_is_kept(self):
+        node = self.card('<cross-session-message from-name="b">\nsee: The report follows: later\n</cross-session-message>')
+        self.assertEqual(node["c"][1]["c"], ["see: The report follows: later"])
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
@@ -481,8 +663,9 @@ const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.appen
 globalThis.location = {hash: ""};
 globalThis.addEventListener = () => {};
 globalThis.matchMedia = q => ({matches: wideScreen});   // a test flips wideScreen to put New issue on one sheet
-let wideScreen = false;
-globalThis.fetch = () => Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})});
+let wideScreen = false, defMachine = null;
+const fetched = [];
+globalThis.fetch = url => { fetched.push(url); return Promise.resolve({ok: true, json: () => Promise.resolve({path: "/tmp/at/z.txt", size: 5})}); };
 let newIssue = null, pbOpts = null, pb = null, pickOpts = null;
 const keys = [];   // every grovy.key(combo, fn, opts) the extension registers
 const slotEl = new El("div");   // grovy.slot("composer"): where the finish/review bar is appended
@@ -497,9 +680,10 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
   // grovy.menu's key: index.html binds it to the item (browser-tested in palette_check.js); grovy.key for any other
   menu(label, fn, opts = {}) { if (label === "New issue") newIssue = fn; if (opts.key) keys.push({combo: opts.key, fn, opts: {label}}); },
   key(combo, fn, opts) { keys.push({combo, fn, opts}); },
+  trunkOnly: false, machines: () => [{name: null, local: true}], defaultMachine: () => defMachine, machineBar: () => null,
   picker(opts) { pickOpts = opts; return new El("div"); },   // main's searchable project list
   sheet(...kids) { sheets.push(kids.flat().filter(k => k != null)); },
-  api(path, body) { apiCalls.push([path, body]);
+  api(path, body, opts) { apiCalls.push([path, body, opts]);
     return Promise.resolve(path === "/api/issues/projects"
       ? {projects: [{path: "/repo", base: "main"}]} : {queued: true, name: "issue-x"}); },
   promptBox(opts) {   // the real component (index.html) is browser-tested; this stub honours the same contract
@@ -517,6 +701,34 @@ const grovy = {h, css() {}, say() {}, closeSheet() {}, draft(t) { drafts.push(t)
         out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
+
+    def test_new_issue_runs_on_the_chosen_machine(self):
+        """On a gateway (or a trunk with a machine picked) the project list, the attachment upload and the issue itself
+        all name that machine, and the staged file's thumbnail is read from it."""
+        r = self.run_issues(r"""
+(async () => {
+  defMachine = "pc";
+  await newIssue();
+  pb.input.value = "fix it"; pbOpts.onInput();
+  await pbOpts.upload({name: "a b.png"});
+  const thumb = pbOpts.thumb("/x/issue-ab12/20240101-0000-aa-a.png");
+  pbOpts.onSubmit();
+  await new Promise(r => setTimeout(r, 0));
+  console.log(JSON.stringify({calls: apiCalls.map(c => [c[0], c[2]]), fetched, thumb}));
+})();""")
+        self.assertEqual(r["calls"], [["/api/issues/projects", {"machine": "pc"}], ["/api/issues", {"machine": "pc"}]])
+        self.assertEqual(r["fetched"], ["/api/issues/attachments?peer=pc"])
+        self.assertEqual(r["thumb"], "/api/attachments/pc%3Aissue-ab12/20240101-0000-aa-a.png")
+
+    def test_a_local_issue_reads_its_thumbnail_here_even_while_a_peers_session_is_open(self):
+        """The thumbnail follows the issue's machine, not the viewed session's (attUrl would prefix the viewed pc:)."""
+        r = self.run_issues(r"""
+(async () => {
+  defMachine = null;
+  await newIssue();
+  console.log(JSON.stringify({thumb: pbOpts.thumb ? pbOpts.thumb("/x/issue-ab12/a.png") : null}));
+})();""")
+        self.assertEqual(r["thumb"], "/api/attachments/issue-ab12/a.png")
 
     def test_new_issue_starts_from_the_prompt_box(self):
         """The form uses grovy.promptBox, Start is gated on it, Ctrl/Cmd+Enter (the box's onSubmit) starts the issue,
@@ -708,6 +920,164 @@ console.log(JSON.stringify({
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestPermNode(unittest.TestCase):
+    """index.html's permNode(), run in node with stubs. Regression: `note` was declared only inside the PERM_RENDER branch,
+    so the generic Allow/Deny card (no renderer, a truncated input, or a renderer that throws) threw ReferenceError and
+    took the whole session page down ("offline")."""
+    HARNESS = r"""
+class El { constructor(tag, attrs, kids) { this.tag = tag; this.attrs = attrs || {}; this.kids = kids; this.disabled = false; }
+  set textContent(t) { this.kids = [t]; } }
+const h = (tag, attrs, ...kids) => new El(tag, attrs, kids.flat());
+const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "string" ? n : "");
+const all = (n, out = []) => { if (n instanceof El) { out.push(n); n.kids.forEach(k => all(k, out)); } return out; };
+const PERM_RENDER = Object.create(null), errors = [];
+const waitingNote = () => {}, api = async () => ({}), refresh = () => {}, copyQuiet = () => {}, press = () => ({}),
+  toolBody = () => [], questionNode = () => { throw new Error("not a question"); },
+  showError = e => errors.push(e.message);
+"""
+
+    def run_perm(self, body):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fn = re.search(r"^function permNode\(p\) \{.*?^\}", src, re.S | re.M).group(0)
+        out = subprocess.run(["node", "-e", self.HARNESS + fn + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_generic_card_when_no_renderer_the_input_is_truncated_or_the_renderer_throws(self):
+        r = self.run_perm(r"""
+const labels = n => all(n).filter(x => x.tag === "button").map(text);
+const cards = {};
+cards.none = permNode({id: "a", tool_name: "Bash", status: "pending", tool_input: {command: "ls"}});
+PERM_RENDER.Plan = () => h("div", {}, "custom");
+cards.truncated = permNode({id: "b", tool_name: "Plan", status: "pending", truncated: true, tool_input: {}});
+PERM_RENDER.Boom = () => { throw new Error("bad plan"); };
+cards.threw = permNode({id: "c", tool_name: "Boom", status: "pending", tool_input: {}});
+cards.custom = permNode({id: "d", tool_name: "Plan", status: "pending", tool_input: {}});
+console.log(JSON.stringify({buttons: Object.fromEntries(Object.entries(cards).map(([k, v]) => [k, labels(v)])),
+  note: text(cards.truncated).includes("Too large"), custom: text(cards.custom), errors}));""")
+        for k in ("none", "truncated", "threw"):
+            self.assertEqual(r["buttons"][k], ["Deny", "Allow once"], k)       # the generic card, drawn
+        self.assertTrue(r["note"])                                              # truncated: the refusal note shows
+        self.assertEqual(r["custom"], "custom")                                 # a working renderer still wins
+        self.assertEqual(len(r["errors"]), 1)                                   # only the throwing one is reported
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestQuoteHook(unittest.TestCase):
+    """index.html's quoteInto(): an extension's grovy.on("quote") may take a quote (then the message box is left alone)."""
+
+    def run_quote(self, body):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fn = re.search(r"^function quoteInto\(.*?^\}", src, re.S | re.M).group(0)
+        harness = r"""
+const QUOTE_MAX = 1000, calls = [];
+const input = {value: "", setSelectionRange() {}, focus() {}, classList: {remove() {}, add() {}}, offsetWidth: 0};
+const draftKey = () => "k", autosize = () => {}, picker = () => {};
+const getSelection = () => ({removeAllRanges() {}});
+const ext = {on: {quote: []}};
+const runExt = (what, fn, ...a) => fn(...a);
+"""
+        out = subprocess.run(["node", "-e", harness + fn + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_an_extension_can_take_a_selection_quote(self):
+        r = self.run_quote(r"""
+quoteInto("a\nb", "Claude");                                    // nobody takes it: the message box
+const plain = input.value;
+input.value = "";
+ext.on.quote.push((q, info) => { calls.push([q, info.text, info.who, info.from]); return info.from === "card"; });
+quoteInto("use a queue", "Claude", "card");                     // taken
+const taken = input.value;
+quoteInto("whole reply", "Claude");                             // not from the card: the message box again
+console.log(JSON.stringify({plain, taken, after: input.value, calls}));""")
+        self.assertEqual(r["plain"], "> Claude:\n> a\n> b\n\n")
+        self.assertEqual(r["taken"], "")                                   # the draft was left alone
+        self.assertEqual(r["after"], "> Claude:\n> whole reply\n\n")
+        self.assertEqual(r["calls"][0], ["> Claude:\n> use a queue\n\n", "use a queue", "Claude", "card"])
+        self.assertIn("quote: []", open(os.path.join(ROOT, "index.html"), encoding="utf-8").read())   # grovy.on knows it
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestPlanMode(unittest.TestCase):
+    """extensions/plan-mode.js, run in node on a minimal DOM: the ExitPlanMode card."""
+    HARNESS = r"""
+class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.hidden = attrs.hidden !== undefined; this.value = ""; }
+  append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); } focus() {}
+  set textContent(t) { this.kids = [t]; } }
+const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
+const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "string" ? n : "");
+const click = n => (n.onclick || n.attrs.onclick)();
+const find = (n, tag, label) => { if (!(n instanceof El)) return null; if (n.tag === tag && text(n).includes(label)) return n;
+  for (const k of n.kids) { const r = find(k, tag, label); if (r) return r; } return null; };
+let render = null, quoteHook = null;
+El.prototype.setSelectionRange = function () {};
+const grovy = {h, css() {}, md: s => h("div", {}, s), permission(t, fn) { grovy.tool = t; render = fn; },
+  on(name, fn) { if (name === "quote") quoteHook = fn; },
+  extension(name, setup) { setup(grovy); }};
+"""
+    def run_js(self, body):
+        with open(os.path.join(ROOT, "extensions", "plan-mode.js"), encoding="utf-8") as f:
+            src = f.read()
+        out = subprocess.run(["node", "-e", self.HARNESS + src + body], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_a_quote_selected_in_the_plan_goes_into_its_reject_box(self):
+        """Just the selected text, quoted (no "Claude:" line), in the plan card's reject box, which it opens."""
+        r = self.run_js(r"""
+const nodes = render({tool_input: {plan: "# Do it"}}, {decide() {}, choose() {}, deciding: false});
+const card = h("div", {}, ...nodes);
+card.querySelector = sel => find(card, "textarea", "");
+card.closest = () => card;
+const fb = find(card, "textarea", "");
+const q = (text, from = card) => quoteHook("> Claude:\n> " + text + "\n\n", {text, who: "Claude", from});
+const hiddenAtFirst = fb.hidden;
+const took = q("use a queue");
+const first = fb.value;
+q("and a retry\ntwice");
+const both = fb.value;
+const other = q("x", {querySelector: () => null});          // some other message
+fb.value = "x".repeat(1990);
+q("y".repeat(500));
+const len = fb.value.length;
+fb.disabled = true;                                          // a decision is on its way
+const busy = q("z");
+console.log(JSON.stringify({hiddenAtFirst, hiddenNow: fb.hidden, took, first, both, other, busy, len,
+  label: text(find(card, "button", "feedback"))}));""")
+        self.assertTrue(r["hiddenAtFirst"])
+        self.assertFalse(r["hiddenNow"])                                  # quoting opened the reject box
+        self.assertTrue(r["took"])
+        self.assertEqual(r["first"], "> use a queue\n\n")                 # no "Claude:" line
+        self.assertEqual(r["both"], "> use a queue\n\n> and a retry\n> twice\n\n")
+        self.assertFalse(r["other"])                                      # not the plan: left to the message box
+        self.assertFalse(r["busy"])                                       # being sent: left to the message box
+        self.assertLessEqual(r["len"], 2000)                              # never more than the daemon keeps
+        self.assertIn("feedback", r["label"])
+
+    def test_plan_card_approves_and_rejects_with_feedback(self):
+        r = self.run_js(r"""
+const calls = [];
+const chose = [];
+const nodes = render({tool_input: {plan: "# Do it"}}, {decide: (...a) => calls.push(a), choose: c => chose.push(c), deciding: false});
+const card = h("div", {}, ...nodes);
+click(find(card, "button", "auto mode")); click(find(card, "button", "review edits"));
+const rej = find(card, "button", "Reject");
+click(rej);                                // first tap opens the feedback box, sends nothing
+const sent = calls.length;
+find(card, "textarea", "").value = "use a queue";
+click(find(card, "button", "feedback"));
+let err = null; try { render({tool_input: {}}, {}); } catch (e) { err = e.message; }
+console.log(JSON.stringify({tool: grovy.tool, plan: text(card).includes("# Do it"), calls, chose, sent, err}));""")
+        self.assertEqual(r["tool"], "ExitPlanMode")
+        self.assertTrue(r["plan"])
+        self.assertEqual(r["sent"], 0)                                   # the first Reject tap only opens the feedback box
+        self.assertEqual(r["calls"], [["deny", "use a queue"]])
+        self.assertEqual(r["chose"], ["auto", "manual"])
+        self.assertTrue(r["err"])                                        # no plan: throws, the generic card shows
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestMath(unittest.TestCase):
     """LaTeX in replies: index.html's inline() finds it, extensions/math.js draws it as MathML (run in node, fake DOM)."""
     HARNESS = r"""
@@ -889,23 +1259,23 @@ const M = (session, kind, text) => ({session, kind, text});
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
 
-    def test_sessions_stack_in_one_notification(self):
-        """Each session had a notification of its own, so a busy afternoon filled the shade, buzzing every time."""
+    def test_each_session_has_its_own_notification(self):
+        """They stack in the tray; one session's later news replaces only its own."""
         r = self.run_sw("""
 await push(M("a", "done", "finished: tests pass"));
 await push(M("b", "done", "finished: refactor"));
+await push(M("a", "done", "finished: again"));
 await push(M("a", "input", "permission: Bash"));""")
-        self.assertEqual([x["alert"] for x in r["log"]], [True, False, True])   # a finished turn only updates it
-        self.assertEqual(len(r["shown"]), 1)
-        self.assertEqual(r["shown"][0]["title"], "2 sessions: 1 needs you, 1 finished")
-        self.assertEqual(r["shown"][0]["body"], "a: permission: Bash\nb: refactor")
+        self.assertEqual([x["alert"] for x in r["log"]], [True, True, False, True])
+        self.assertEqual(sorted((n["tag"], n["body"]) for n in r["shown"]),
+                         [("grovy:a", "permission: Bash"), ("grovy:b", "refactor")])
 
     def test_nothing_shows_while_grovy_is_in_front(self):
         r = self.run_sw("""
 await push(M("a", "done", "finished: x"));
 wins = [{focused: true, visibilityState: "visible", url: "https://h/#/"}];
 await push(M("b", "input", "permission: Bash"));""")
-        self.assertEqual([n["body"] for n in r["shown"]], ["a: x"])   # the stack stays; nothing new shown
+        self.assertEqual([n["body"] for n in r["shown"]], ["x"])   # what was there stays; nothing new shown
 
     def test_a_push_without_news_redraws_quietly(self):
         r = self.run_sw("""
@@ -957,8 +1327,8 @@ console.log(opened);"""), 0)
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestGithubReviewSession(unittest.TestCase):
-    """extensions/github.js in a review session: a PR button in the top bar, and Post review / Merge above the message
-    box (once Claude is idle), each opening that PR's pane. Run in node on a minimal DOM."""
+    """extensions/github.js in a review session: Post review / Merge above the message box (once Claude is idle), each
+    opening that PR's pane. Run in node on a minimal DOM. (The session's PR badge is tested in test_github_badge.py.)"""
     HARNESS = r"""
 class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs}; this.kids = []; this.hidden = "hidden" in attrs; }
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
@@ -967,19 +1337,23 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   set textContent(t) { this.kids = [String(t)]; }
   click() { this.attrs.onclick(); }
   get text() { return this.kids.map(k => typeof k === "string" ? k : k instanceof El ? k.text : "").join(""); } }
-const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t)};
+const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t), addEventListener() {}};
+globalThis.setInterval = () => 0; globalThis.clearInterval = () => {};   // the badge's timer must not keep node alive
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
 const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [];
 let session = null, cur = null, reply = {review_of: {repo: "github.com/acme/widget", number: "4"}};
 let gate = null;   // a promise the next review_of answer waits on, so a test can change things mid-lookup
-const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); },
+const grovy = {h, md: t => t, css() {}, menu() {}, tip: n => n, sheet(...k) { sheets.push(k); }, machineOf: () => null,
+  isNoPlugin: e => !!e && e.code === "no-plugin",
   get session() { return session; }, get state() { return cur; }, slot: n => slots[n], on(n, fn) { (on[n] ||= []).push(fn); },
-  api(path) { calls.push(path);
+  api(path) {
+    if (path.startsWith("/api/x/github/current")) return Promise.reject(new Error("no"));   // the badge: not under test here
+    calls.push(path);
     if (!path.startsWith("/api/x/github/review_of")) return Promise.reject(new Error("no"));
     const r = reply, g = gate; gate = null;
     return (g || Promise.resolve()).then(() => r instanceof Error ? Promise.reject(r) : r); },
   extension(name, setup) { setup(grovy); }};
-const top = () => slots.header.kids[0], quick = () => slots.composer.kids[0];
+const quick = () => slots.composer.kids[0];
 const go = name => { session = name; on.route.forEach(f => f(name)); };
 const update = s => { cur = s; return Promise.all(on.update.map(f => f(s))); };
 const tick = () => new Promise(r => setTimeout(r, 0));
@@ -994,48 +1368,48 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
 
-    def test_pr_button_and_quick_actions(self):
+    def test_quick_actions(self):
         r = self.run_gh(r"""
   const out = {};
   // a plain session: nothing asked, nothing shown
   go("plain"); await update({name: "plain", accepts_input: true, issue: null});
-  out.plain = [top().hidden, quick().hidden, calls.length];
-  // a review session, Claude working: the PR button, no quick actions yet; asked once only
+  out.plain = [quick().hidden, calls.length];
+  // a review session, Claude working: no quick actions yet; asked once only
   go("review-widget-4");
   const rv = {name: "review-widget-4", accepts_input: false, issue: {tag: "github"}};
   await update(rv); await update(rv);
-  out.busy = [top().hidden, top().text, quick().hidden, calls.length];
+  out.busy = [quick().hidden, calls.length];
   // Claude idle: Post review and Merge show
   await update(Object.assign({}, rv, {accepts_input: true}));
   out.idle = [quick().hidden, quick().kids.map(b => b.text)];
   // each opens the PR of this session
   calls.length = 0;
-  top().click(); quick().kids[1].click();
+  quick().kids[1].click();
   await new Promise(r => setTimeout(r, 0));
   out.opened = calls.slice();
   // leaving hides them; a tagged session that isn't a review shows nothing
   go("other"); reply = {review_of: null};
   await update({name: "other", accepts_input: true, issue: {tag: "github"}});
-  out.other = [top().hidden, quick().hidden];
+  out.other = [quick().hidden];
   console.log(JSON.stringify(out));""")
-        self.assertEqual(r["plain"], [True, True, 0])
-        self.assertEqual(r["busy"], [False, "#4", True, 1])
+        self.assertEqual(r["plain"], [True, 0])
+        self.assertEqual(r["busy"], [True, 1])
         self.assertEqual(r["idle"], [False, ["Post review", "Merge"]])
-        self.assertEqual(len(r["opened"]), 2, r["opened"])
+        self.assertEqual(len(r["opened"]), 1, r["opened"])
         for path in r["opened"]:
             self.assertIn("/api/x/github/pr?", path)
             self.assertIn("number=4", path)
             self.assertIn("session=review-widget-4", path)
-        self.assertEqual(r["other"], [True, True])
+        self.assertEqual(r["other"], [True])
 
     def test_lookup_races_and_failures(self):
         """Review: the buttons took Claude's state from before the lookup; a failed lookup was never retried; and an
         older plugin's "not found" for review_of switched the whole GitHub extension off for a minute."""
         r = self.run_gh(r"""
-  const out = {}, rv = name => ({name, accepts_input: false, issue: {tag: "github"}});
+  const out = {}, rv = name => ({name, accepts_input: true, issue: {tag: "github"}});
   // Claude stops while the lookup is on its way: the buttons follow the state now
   let open; gate = new Promise(r => { open = r; });
-  go("review-a"); const pending = update(rv("review-a"));
+  go("review-a"); const pending = update(Object.assign(rv("review-a"), {accepts_input: false}));
   await update(Object.assign(rv("review-a"), {accepts_input: true}));
   open(); await pending;
   out.idleDuringLookup = quick().hidden;
@@ -1043,25 +1417,25 @@ let clock = 1e12; Date.now = () => clock;   // the retry pause is timed with Dat
   gate = new Promise(r => { open = r; });
   go("review-b"); const late = update(rv("review-b"));
   go("plain"); cur = {name: "plain", issue: null}; open(); await late;
-  out.lateShown = !top().hidden;
+  out.lateShown = !quick().hidden;
   // an older plugin: "not found". Nothing shown, and the extension still works: the next PR opens through the plugin
   reply = new Error("not found");
   go("review-c"); await update(rv("review-c"));
-  out.afterFailure = top().hidden;
+  out.afterFailure = quick().hidden;
   reply = {review_of: {repo: "github.com/acme/widget", number: "9"}};
   await update(rv("review-c"));   // asked again only after a pause
-  out.retriedAtOnce = !top().hidden;
+  out.retriedAtOnce = !quick().hidden;
   clock += 30001; await update(rv("review-c"));
-  out.retriedLater = !top().hidden;
+  out.retriedLater = !quick().hidden;
   // a failure that comes back after you've moved on doesn't hold back the next session's lookup
   reply = new Error("busy"); gate = new Promise(r => { open = r; });
   go("review-e"); const failing = update(rv("review-e"));
   reply = {review_of: {repo: "github.com/acme/widget", number: "5"}};
   go("review-f"); open(); await failing;
   await update(rv("review-f"));
-  out.nextSessionAsked = !top().hidden && top().text === "#5";
+  out.nextSessionAsked = !quick().hidden;
   go("review-d"); await update(rv("review-d"));
-  calls.length = 0; top().click(); await tick();
+  calls.length = 0; quick().kids[0].click(); await tick();
   out.prCalled = calls.some(c => c.startsWith("/api/x/github/pr?"));
   console.log(JSON.stringify(out));""")
         self.assertFalse(r["idleDuringLookup"])
@@ -1100,3 +1474,41 @@ class TestGithubNumbers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMachineMenus(unittest.TestCase):
+    """With other machines, ⚙ shows one Machines entry, not Idle timeout and Model opening the same sheet; and a
+    machine offline for long (or never seen) is no longer a warning on the home screen for good."""
+
+    def node(self, js):
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_idle_entry_only_where_it_has_a_sheet_of_its_own(self):
+        src = open(os.path.join(ROOT, "extensions", "idle.js"), encoding="utf-8").read()
+        r = self.node("""
+let opts, machines, trunkOnly, canOpen;
+const grovy = {h: () => null, machines: () => machines, canOpenMachine: () => canOpen,
+  menu: (l, fn, o) => { opts = o; }, extension: (n, fn) => fn(grovy)};
+Object.defineProperty(grovy, "trunkOnly", {get: () => trunkOnly});
+""" + src + """
+const at = (ms, t, c) => { machines = ms; trunkOnly = t; canOpen = c; return opts.when(); };
+const pc = {name: "pc", local: false}, me = {name: null, local: true};
+console.log(JSON.stringify([at([me], false, true), at([me, pc], false, true), at([pc], true, true),
+                            at([me, pc], false, false)]));""")
+        self.assertEqual(r, [True, False, False, True])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_long_offline_machines_leave_the_home_screen(self):
+        html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        m = re.search(r"const OFFLINE_WARN = \d+;", html)
+        w = re.search(r"const warnMachines = [\s\S]*?\)\);", html)
+        self.assertTrue(m and w)
+        r = self.node(m.group(0) + w.group(0) + """
+const now = 100000, ms = [{name: "a", state: "online"}, {name: "b", state: "offline", last_seen: now - 60},
+  {name: "c", state: "offline", last_seen: now - 7200}, {name: "d", state: "offline", last_seen: null},
+  {name: "e", state: "stale"}, {name: "f", state: "connecting"}];
+console.log(JSON.stringify(warnMachines(ms, now).map(m => m.name)));""")
+        self.assertEqual(r, ["b", "e", "f"])

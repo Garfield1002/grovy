@@ -7,7 +7,24 @@
 
      grovy.h(tag, attrs, ...children)   build DOM safely (text is never parsed as HTML)
      grovy.md(text)                     markdown -> DOM, the way replies are drawn
-     grovy.api(path, body?)             call grovy's API (GET, or POST with a JSON body), plugins' routes included
+     grovy.api(path, body?, {machine}?) call grovy's API (GET, or POST with a JSON body), plugins' routes included.
+                                        {machine: "pc"} runs it on that machine (plugin routes: an X-Grovy-Machine header; others peer= /
+                                        body.peer; a plugin's own `peer` param is untouched), for a route with no session; a "pc:NAME" session already goes to its machine. A failed call's
+                                        Error has .code when the daemon sent one (e.g. "no-plugin")
+     grovy.machines()                   [{name, state, local, version, api, plugins, features, skew}]: the machines this page can
+                                        address. The hub itself is {name: null, local: true} (pass no machine for it),
+                                        absent on a gateway. version/api/plugins are null until read; api 0 is an older
+                                        grovy; skew: it runs another release than this trunk; features: short names of
+                                        what its grovy supports beyond the API number ("sdk-settings"), empty if unread
+     grovy.isNoPlugin(err, machine?)    does this error from grovy.api mean the plugin isn't on that machine? true for code "no-plugin",
+                                        and for "not found" from a graft too old to send that code (api 0)
+     grovy.machineHas(machine, plugin)  true/false: does that graft have the plugin? null when unknown (always for this machine): try the route
+     grovy.machineSettings(fn)          add a section to ⚙ → Machines → NAME: fn(machine, info) returns a node or null
+     grovy.openMachine(name?)           open ⚙ → Machines → NAME (null: this computer; no argument: the only machine's sheet, or the list)
+     grovy.canOpenMachine() (whether a Machines sheet can open), grovy.onOpenMachine(fn)            what openMachine runs (the Machines extension sets it; a later call replaces it)
+     grovy.machineOf(session)           "pc:NAME" -> "pc"; a session of this machine -> null
+     grovy.defaultMachine()             where a one-machine flow starts: null (this computer), on a gateway the first online graft
+     grovy.machineBar(cur, pick)        a "Machine" chooser for a sheet (pick(name), null: this computer), or null with one machine
      grovy.ask(msg, ok) / grovy.say(msg)    a yes/no dialog (-> Promise<boolean>) / a message
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the
@@ -35,6 +52,11 @@
      grovy.widget(type, render)         a ```widget type Claude can draw: render(spec) returns nodes, and throws an
                                         Error with a readable message for bad input. Tell Claude about it in
                                         ~/.config/grovy/instructions.md (added to every session's instructions).
+     grovy.permission(tool, render)     your own card for a tool's permission request: render(p, {decide, choose, deciding})
+                                        returns nodes; p is {tool_name, tool_input, status}; decide("allow"|"deny",
+                                        message?) sends the decision (a deny message goes to Claude); choose("auto"|"manual") answers
+                                        Claude Code's plan dialog in the terminal (plan requests only: it presses that option of Claude Code's dialog). Too-large
+                                        requests keep the generic card. plan-mode.js uses it for ExitPlanMode.
      grovy.math(render)                 draw the LaTeX in replies yourself: render(tex, display) returns a node,
                                         or throws (the TeX then shows as written)
      grovy.menu(label, run, {where})    a menu item: where "session" (default, the open session's ⋯ menu), "home"
@@ -46,7 +68,8 @@
                                         for a shortcut (as for grovy.key), shown at the right of the item on a
                                         keyboard; it runs the item only where the menu would offer it
      grovy.contextMenu(node, items)     right-click items (a mouse only) for a node you drew, e.g. in render:
-                                        items() returns [{label, run, sub, danger, disabled}]
+                                        items() returns [{label, run, sub, danger, disabled}];
+                                        a third argument {append: true} keeps the node's own items (Copy, Quote)
      grovy.tip(node, label, {combo})    a button's hover tooltip and accessible name; with a combo (written as for
                                         grovy.key) the tooltip shows it too, "Send (Ctrl+Enter)", on a keyboard.
                                         Returns the node, so wrap a button you build. grovy's own buttons get one free.
@@ -58,16 +81,22 @@
      grovy.on("render", (node, event))  a message was drawn: add to it
      grovy.on("update", (state, detail)) the open session changed (a copy of its state); detail.lastEventId
                                         is its newest event's id, detail.events its
-                                        recent hook events (a reply is a "Stop" event: data.last_assistant_message)
+                                        recent hook events (a reply is a "Stop" event: data.last_assistant_message; a
+                                        built-in command's output in a web session is "CommandResult": data.text)
                                         and detail.permissions the requests waiting on you
      grovy.on("route", session)         another session (or the home screen) was opened
      grovy.on("send", text)             return new text to send instead, or false to keep it from being sent
                                         (answer at once: an async hook stops the send)
+     grovy.on("quote", (block, {text, who, from})) a selection is being quoted: block is the "> Claude:\n> …" text, from the
+                                        message or card it was selected in; return true to put it somewhere of your own
+                                        (the message box is then left alone). plan-mode.js: the plan's reject box.
+     grovy.on("remove", sessions)       sessions were removed from the list (copies of their last state): offer to clean up
      grovy.extension(name, setup, {about})   a named extension: setup(grovy) runs at start-up; about is its
                                         line in ⚙ → Extensions, where it can be switched off
      grovy.disable(name)                turn off a built-in extension, e.g. grovy.disable("context-bar") (or switch
                                         it off in ⚙ → Extensions, which needs no code)
      grovy.extensions                   the named extensions, whether each is on, and their about lines
+     grovy.trunkOnly                    true on a gateway (no sessions of its own): don't offer what needs them
      grovy.newSessionStep(fn)           ＋ → New session, after a folder is picked: fn(folder, {machine, done, back})
                                         returns the nodes of a step to show instead (or nothing to carry on); done(path)
                                         carries on with that folder, back() returns to New session. May be async.

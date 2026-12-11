@@ -22,6 +22,18 @@ def main(argv=None):
     if len(argv) == 2 and argv[0] in ("hook", "statusline") and not argv[1].startswith("-"):
         from grovylib import hook
         return (hook.cmd_hook if argv[0] == "hook" else hook.cmd_statusline)(argv[1])
+    if len(argv) >= 2 and argv[0] == "sdk-run" and not argv[1].startswith("-"):   # an SDK session's pane (sdkrun.py)
+        from grovylib import sdkrun
+        return sdkrun.main(argv[1], argv[3:] if argv[2:3] == ["--"] else argv[2:])
+    if argv[:1] == ["serve"] and not {"-h", "--help"} & set(argv):   # straight to the daemon: cli imports every session module
+        import argparse
+        from grovylib import core
+        p = argparse.ArgumentParser(prog="grovy serve")
+        p.add_argument("--bind", default=core.env("BIND", "127.0.0.1"))
+        p.add_argument("--port", type=int, default=core.env_int("PORT", 7333))
+        a = p.parse_args(argv[1:])
+        import grovyd
+        return grovyd.serve(a.bind, a.port)
     from grovylib import cli
     return cli.main(argv)
 

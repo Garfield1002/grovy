@@ -29,10 +29,13 @@ grovy.extension("projects", grovy => {
     location.hash = "#/s/" + encodeURIComponent(r.name);
   }
 
-  grovy.menu("New project", async () => {
-    let dir = "~/dev";
-    try { dir = (await grovy.api("/api/projects/new")).dir; } catch (e) { /* shown as ~/dev */ }
-    let kind = "blank", busy = false;
+  // machine: the one it is made on (null: this computer); keep: what was typed, carried over when the machine changes
+  async function newProject(machine = grovy.defaultMachine(), keep = {}) {
+    if (grovy.trunkOnly && !grovy.machines().length) return grovy.say("No machine is connected to this trunk yet.");
+    const opts = machine ? {machine} : undefined;
+    let dir = "~/dev", off = null;
+    try { dir = (await grovy.api("/api/projects/new", undefined, opts)).dir; } catch (e) { off = machine ? e.message : null; /* this computer: shown as ~/dev */ }
+    let kind = keep.kind || "blank", busy = false;
     const name = h("input", {class: "field", placeholder: "Name", autocapitalize: "off", autocorrect: "off",
                              spellcheck: "false", style: "margin-bottom:12px"});
     const url = h("input", {class: "field", placeholder: "https://github.com/owner/repo.git or git@host:owner/repo",
@@ -40,6 +43,7 @@ grovy.extension("projects", grovy => {
                             style: "margin-bottom:12px"});
     const text = h("textarea", {class: "field", rows: 3, placeholder: "First message for Claude (optional)"});
     const ask = h("input", {type: "checkbox"});
+    name.value = keep.name || ""; url.value = keep.url || ""; text.value = keep.text || ""; ask.checked = !!keep.ask;
     const note = h("div", {class: "note np-note"});
     const where = h("p", {class: "note", style: "margin:-6px 0 12px"});
     const go = h("button", {class: "btn allow"});
@@ -48,9 +52,9 @@ grovy.extension("projects", grovy => {
     const valid = () => {
       const n = name.value.trim() || (kind === "clone" ? url.value.trim().replace(/\/+$/, "").split(/[\/:]/).pop()
                                                          .replace(/\.git$/, "") : "");
-      where.textContent = n ? `In ${dir}/${n}` : `In ${dir}`;
+      where.textContent = `In ${machine ? machine + ":" : ""}${n ? dir + "/" + n : dir}`;
       go.textContent = kind === "clone" ? "Clone" : "Create";
-      go.disabled = busy || (kind === "clone" ? !url.value.trim() : !name.value.trim());
+      go.disabled = busy || off !== null || (kind === "clone" ? !url.value.trim() : !name.value.trim());
     };
     const draw = () => {
       kinds.replaceChildren(...[["blank", "Blank"], ["clone", "From a remote"]].map(([k, label]) =>
@@ -69,20 +73,23 @@ grovy.extension("projects", grovy => {
       note.textContent = kind === "clone" ? "Cloning…" : "Creating, starting Claude…";
       const words = text.value.trim(), asking = ask.checked;
       try {
-        const made = await grovy.api("/api/projects/new", {kind, name: name.value.trim(), url: url.value.trim()});
-        if (made.kind === "clone") return review(made, words, asking);
-        open(await grovy.api("/api/projects/start", {path: made.path, token: made.token, text: words, ask: asking}),
+        const made = await grovy.api("/api/projects/new", {kind, name: name.value.trim(), url: url.value.trim()}, opts);
+        if (made.kind === "clone") return review(made, words, asking, machine);
+        open(await grovy.api("/api/projects/start", {path: made.path, token: made.token, text: words, ask: asking}, opts),
              words);
       } catch (e) { fail(e); } finally { busy = false; valid(); }
     };
     draw();
-    grovy.sheet(h("h2", {}, "New project"), kinds, urlBox, name, where,
+    const bar = grovy.machineBar(machine, m => newProject(m, {kind, name: name.value, url: url.value, text: text.value, ask: ask.checked}));
+    grovy.sheet(h("h2", {}, "New project"), bar, off ? h("div", {class: "errline"}, off) : null, kinds, urlBox, name, where,
       text, h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go));
     name.focus();
-  }, {where: "new", sub: "A blank repository, or a clone", key: "Alt+P"});
+  }
+  grovy.menu("New project", () => newProject(), {where: "new", sub: "A blank repository, or a clone", key: "Alt+P"});
 
   // A clone is only trusted once you've seen what Claude would load from it; closing this sheet deletes the clone.
-  function review(made, words, asking) {
+  function review(made, words, asking, machine) {
+    const opts = machine ? {machine} : undefined;
     let decided = false;
     const files = made.review.length
       ? h("div", {class: "np-files"}, ...made.review.map(f =>
@@ -98,7 +105,7 @@ grovy.extension("projects", grovy => {
       note.className = "note np-note"; note.textContent = "Starting Claude, answering its trust question…";
       try {
         open(await grovy.api("/api/projects/start", {path: made.path, token: made.token, text: words, ask: asking,
-                                                     trust: true}), words);
+                                                     trust: true}, opts), words);
       } catch (e) {
         if (!note.isConnected) { grovy.say("Claude didn't start, so the clone is deleted: " + e.message); return discard(); }
         decided = false; all.forEach(b => { b.disabled = false; });
@@ -107,15 +114,15 @@ grovy.extension("projects", grovy => {
     };
     const discard = async () => {
       try {
-        const r = await grovy.api("/api/projects/discard", {path: made.path, token: made.token});
+        const r = await grovy.api("/api/projects/discard", {path: made.path, token: made.token}, opts);
         if (r.message !== "deleted") grovy.say(r.message);
       } catch (e) { grovy.say("The clone wasn't deleted: " + e.message); }
     };
     drop.onclick = () => { decided = true; grovy.closeSheet(); discard(); };
     grovy.sheet(h("h2", {}, "Trust this repository?"),
       h("p", {style: "margin:0 0 10px;color:var(--mut);font-size:13px;overflow-wrap:anywhere"},
-        `Cloned into ${made.path}. Once trusted, Claude loads these files from it; settings and MCP servers can ` +
-        "run commands on this computer (the ones they name are shown)."),
+        `Cloned into ${machine ? machine + ":" : ""}${made.path}. Once trusted, Claude loads these files from it; settings and MCP servers can ` +
+        `run commands on ${machine ? machine : "this computer"} (the ones they name are shown).`),
       files, note, h("div", {style: "display:flex;gap:10px;flex-wrap:wrap"}, trust, drop));
     // Closed another way (Cancel, a tap outside, another page): the clone goes, untrusted.
     const t = setInterval(() => {

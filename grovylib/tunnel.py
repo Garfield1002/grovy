@@ -42,16 +42,18 @@ def cmd_ls(_):
     rows = []
     for name, e in sorted(conf.items()):
         st = live.get(name)
+        ver = "" if not st or st.get("api") is None else (st.get("version") or ("older grovy" if st.get("api") == 0 else "untagged")) + (" (differs from this trunk)" if st.get("skew") else "")
         why = "" if st is None or st["state"] == "online" else (
             f"last seen {peers.ago(st.get('last_seen'))}" + (f": {st['error']}" if st.get("error") else ""))
         if not fancy:
-            print(f"{name}\t{e['socket']}\t" + ("not loaded yet" if st is None else st["state"] + (", " + why if why else "")))
+            print(f"{name}\t{e['socket']}\t" + ("not loaded yet" if st is None else st["state"] + (", " + why if why else "")
+                                                   + (", " + ver if ver else "")))
             continue
         look = PEER_LOOK.get(st["state"] if st else None, ("?", "dim"))
         rows.append([name, tui.short(e["socket"]), (f"{look[0]} {st['state'] if st else 'not loaded yet'}", *look[1:]),
-                     (why, "dim")])
+                     (ver, "yellow" if st and st.get("skew") else "dim"), (why, "dim")])
     if rows:
-        print("\n".join(tui.table(rows, header=["NAME", "SOCKET", "STATE", ""], shrink=(1, 3),
+        print("\n".join(tui.table(rows, header=["NAME", "SOCKET", "STATE", "VERSION", ""], shrink=(1, 4),
                                     cut_start=(1,))[0]))
     for p in problems:
         tui.caution("problem: " + p)

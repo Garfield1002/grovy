@@ -595,6 +595,71 @@ class TestSetupFlow(unittest.TestCase):
             again = setupflow.plan_trunk("127.0.0.1", 7390, False, True, install.read_record())
         self.assertEqual(again, [])                                  # same answers: nothing to change
 
+    def test_a_graft_gets_the_headless_marker_and_no_page_templates(self):
+        marker = os.path.join(core.config_dir(), "graft")
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {}, role="graft")
+        self.assertIn("managed from the trunk", " | ".join(l for l, _ in steps if l))
+        self.apply(steps)
+        self.assertTrue(os.path.exists(marker))
+        self.assertFalse(os.path.exists(os.path.join(core.config_dir(), "custom.css")))   # no page, no templates
+        self.assertTrue(install.read_record()["headless"])
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT": ""}):
+            self.assertTrue(core.graft())
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT": "0"}):
+            self.assertFalse(core.graft())
+        with mock.patch.object(client, "sock_request", mock.Mock(side_effect=OSError)), \
+                mock.patch.object(cleanup, "_unit_path", lambda n: os.path.join(TMP, n + ".service")):
+            csteps, _ = cleanup.plan(install.read_record(), False, state_existed=False)
+        self.assertTrue(any("graft marker" in (l or "") for l, _ in csteps))
+        for l, act in csteps:
+            if l and "graft marker" in l:
+                act()
+        self.assertFalse(os.path.exists(marker))
+
+    def test_setup_as_another_role_removes_the_graft_marker(self):
+        marker = os.path.join(core.config_dir(), "graft")
+        os.makedirs(core.config_dir())
+        open(marker, "w").close()
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {"role": "graft"})
+        self.assertIn("no longer a graft", " | ".join(l for l, _ in steps if l))
+        self.apply(steps)
+        self.assertFalse(os.path.exists(marker))
+        steps = setupflow.plan_trunk("127.0.0.1", 7390, False, True, {}, trunk_only=True)   # never both markers
+        self.apply(steps)
+        self.assertTrue(os.path.exists(os.path.join(core.config_dir(), "trunk-only")))
+        self.assertFalse(os.path.exists(marker))
+
+    def test_no_phone_link_on_a_headless_graft(self):
+        os.makedirs(core.config_dir())
+        open(os.path.join(core.config_dir(), "graft"), "w").close()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.assertRaises(SystemExit):
+            install.cmd_url(None)
+        self.assertIn("managed from its trunk", err.getvalue())
+        with mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):
+            self.assertIsNone(install.headless_note())
+
+    def test_a_machines_malformed_choices_never_crash_grovy_config(self):
+        entry = {"key": "model.default", "type": "text", "label": "m"}
+        for bad in (None, "opus", 5, {"value": "x"}, [None, "x", 3], [[1]]):
+            self.assertEqual(remote.allowed(dict(entry, choices=bad)), "text")
+        self.assertEqual(remote.allowed(dict(entry, choices=["junk", {"value": "a"}, {"value": "b"}])), "a|b")
+
+    def test_headless_is_what_the_running_daemon_says_not_this_shells_env(self):
+        """The daemon read its unit's GROVY_GRAFT_UI, this shell may not have it: the status reply decides, and only with
+        no daemon is it the markers and this environment."""
+        os.makedirs(core.config_dir())
+        open(os.path.join(core.config_dir(), "graft"), "w").close()
+        with mock.patch.object(client, "sock_request", return_value={"headless": False}):   # the unit has GROVY_GRAFT_UI=1
+            self.assertIsNone(install.headless_note())
+        with mock.patch.object(client, "sock_request", return_value={"headless": True}), \
+                mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):   # this shell has it, the unit doesn't
+            self.assertIn("managed from its trunk", install.headless_note())
+        with mock.patch.object(client, "sock_request", side_effect=OSError):   # no daemon: the env and the marker
+            self.assertIn("managed from its trunk", install.headless_note())
+            with mock.patch.dict(os.environ, {"GROVY_GRAFT_UI": "1"}):
+                self.assertIsNone(install.headless_note())
+
     real_addresses = staticmethod(setupflow.addresses)   # setUp stubs it; this test checks the real one
 
     def test_addresses_without_a_hostname_command(self):
@@ -732,7 +797,10 @@ class TestGraft(unittest.TestCase):
 
     def setUp(self):
         self.home = tempfile.mkdtemp(dir=TMP)
-        for p in (mock.patch.object(graft, "KEY", os.path.join(self.home, ".ssh", "grovy_tunnel")),
+        # HOME for every test here: graft.leave() and cleanup reach ~/.config/systemd/user/... by expanduser, and
+        # patching KEY/UNIT alone left the user's real tunnel link in their way
+        for p in (mock.patch.dict(os.environ, {"HOME": self.home}),
+                  mock.patch.object(graft, "KEY", os.path.join(self.home, ".ssh", "grovy_tunnel")),
                   mock.patch.object(graft, "UNIT", os.path.join(self.home, "grovy-tunnel.service"))):
             p.start()
             self.addCleanup(p.stop)
@@ -858,12 +926,18 @@ class TestGraft(unittest.TestCase):
         with open(graft.UNIT, "w") as f:
             f.write(graft.tunnel_unit("me@hub", "pc", 7334, path="/bin"))
         self.assertEqual(graft.from_unit(), {"trunk": "me@hub", "name": "pc"})
+        # leave() unlinks ~/.config/systemd/user/default.target.wants/grovy-tunnel.service: it used to be the real one
+        # (the suite removed the user's tunnel link at every run), so the link in the fake HOME (setUp) must go instead
+        wants = os.path.join(self.home, ".config", "systemd", "user", "default.target.wants", "grovy-tunnel.service")
+        os.makedirs(os.path.dirname(wants))
+        os.symlink(graft.UNIT, wants)
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": os.path.join(self.home, "st-grovy")}), \
                 mock.patch.object(shutil, "which", lambda x: None), mock.patch.object(graft, "remove_on_trunk") as rm, \
                 redirect_stdout(io.StringIO()):
             graft.leave({"trunk": "me@hub", "name": "pc"}, "now a trunk")
         rm.assert_called_once()
         self.assertFalse(os.path.exists(graft.UNIT))
+        self.assertFalse(os.path.lexists(wants))
 
     def test_add_script_refuses_an_empty_key(self):
         """An empty pattern would make `grep -v` drop every line of authorized_keys."""
@@ -1167,6 +1241,14 @@ class TestSetupAndCustomCss(unittest.TestCase):
             self.assertEqual(claude.session_fingerprint("fp"), old)
         self.assertEqual(claude.session_fingerprint("fp"), base)
 
+    def test_instructions_change_an_sdk_fingerprint_only(self):
+        """An SDK session gets instructions.md as --append-system-prompt at start: editing it makes the session outdated.
+        (A TUI session reads it at each SessionStart.)"""
+        sdk, tui_ = claude.session_fingerprint("fp", "sdk"), claude.session_fingerprint("fp")
+        with mock.patch.object(claude, "user_instructions", lambda: "be brief"):
+            self.assertNotEqual(claude.session_fingerprint("fp", "sdk"), sdk)
+            self.assertEqual(claude.session_fingerprint("fp"), tui_)
+
     def test_grovy_home_names_the_config_folder(self):
         with mock.patch.dict(os.environ, {"GROVY_HOME": "/h", "GROVY_CONFIG_DIR": "/c"}):
             self.assertEqual(core.config_dir(), "/h")        # the new name wins
@@ -1249,6 +1331,21 @@ class TestSetupAndCustomCss(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(ROOT, "extensions", "context-bar.js")))
         self.assertIn(b'grovy.extension("context-bar"', grovyd.load_index()[0])   # the real one ships and loads
 
+    def test_every_built_in_extension_is_inlined(self):
+        """The page loader drops an extension whose source holds text that could end its <script> early (an HTML comment
+        opener, a closing script tag) and only logs it: the whole feature silently vanishes. Each file must load."""
+        names = [os.path.basename(p) for p in grovyd.builtin_extensions()]
+        self.assertGreater(len(names), 10)
+        for path in grovyd.builtin_extensions():
+            self.assertTrue(appearance.page_file(path, appearance.CUSTOM["custom.js"]), f"{os.path.basename(path)} is refused by the page loader")
+        page = grovyd.load_index()[0]
+        for path in grovyd.builtin_extensions():
+            with open(path, encoding="utf-8") as f:
+                src = f.read()
+            m = re.search(r'grovy\.extension\("([\w.-]+)"', src)
+            if m:
+                self.assertIn(b'grovy.extension("' + m.group(1).encode() + b'"', page, f"{m.group(1)} missing from the page")
+
     def test_custom_js_is_served_hashed_and_reloaded(self):
         import base64
         import hashlib
@@ -1310,11 +1407,12 @@ class TestSetupAndCustomCss(unittest.TestCase):
     def test_extensions_menu_switches_are_kept_and_sent_with_the_page(self):
         """⋯ → Extensions: one list for every device, in the state dir, handed to the page before extensions start."""
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)}):
-            self.assertIn(b'<meta name="grovy-off" content="[]">', grovyd.load_index()[0])
-            self.assertEqual(appearance.set_extension("math", False), (200, {"off": ["math"]}))
-            self.assertEqual(appearance.set_extension("git", False), (200, {"off": ["git", "math"]}))
-            self.assertEqual(appearance.set_extension("git", True), (200, {"off": ["math"]}))
-            self.assertEqual(appearance.set_extension("math", False), (200, {"off": ["math"]}))   # twice is once
+            self.assertIn(b'<meta name="grovy-off" content="[&quot;idle&quot;]">', grovyd.load_index()[0])   # Idle starts off
+            self.assertEqual(appearance.set_extension("math", False), (200, {"off": ["idle", "math"]}))
+            self.assertEqual(appearance.set_extension("git", False), (200, {"off": ["git", "idle", "math"]}))
+            self.assertEqual(appearance.set_extension("git", True), (200, {"off": ["idle", "math"]}))
+            self.assertEqual(appearance.set_extension("math", False), (200, {"off": ["idle", "math"]}))   # twice is once
+            self.assertEqual(appearance.set_extension("idle", True), (200, {"off": ["math"]}))
             html = grovyd.load_index()[0]
             self.assertIn(b'<meta name="grovy-off" content="[&quot;math&quot;]">', html)
             self.assertLess(html.index(b"grovy-off"), html.index(b"<script>"))
@@ -1323,7 +1421,7 @@ class TestSetupAndCustomCss(unittest.TestCase):
             self.assertEqual(appearance.set_extension("math", "no")[0], 400)
             with open(appearance.extensions_off_path(), "w") as f:   # a hand-edited file can't put markup in the page
                 json.dump(["ok", '"><script>alert(1)</script>', 5], f)
-            self.assertEqual(appearance.extensions_off(), ["ok"])
+            self.assertEqual(appearance.extensions_off(), ["ok"])   # idle was switched on above
             with open(appearance.extensions_off_path(), "w") as f:
                 f.write("not json")
             self.assertEqual(appearance.extensions_off(), [])
@@ -1564,3 +1662,185 @@ class TestModel(unittest.TestCase):
         self.assertEqual(sessions.registry()["m1"]["args"], ["--permission-mode", "default"])
         for own in (["--model", "sonnet"], ["--model=sonnet"]):
             self.assertEqual(self.argv(own), [sys.executable, "--settings", settings, *own])
+
+
+class TestConfigCommand(unittest.TestCase):
+    """`grovy config [MACHINE:] [KEY [VALUE]]`: parsing, printing, errors; the daemon end is the real SockHandler."""
+
+    def setUp(self):
+        self.sdir = tempfile.mkdtemp(dir=TMP)
+        p = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": self.sdir, "GROVY_TRUNK_ONLY": "0",
+                                         "XDG_CONFIG_HOME": os.path.join(self.sdir, "cfg")})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def serve(self, trunk=False):
+        self.sock = grovyd.SockServer(core.sock_path(), grovyd.SockHandler)
+        self.sock.store = mock.Mock()
+        threading.Thread(target=self.sock.serve_forever, daemon=True).start()
+        self.addCleanup(self.sock.server_close)
+        self.addCleanup(self.sock.shutdown)
+        m = mock.patch.object(grovyd, "TRUNK_ONLY", trunk)
+        m.start()
+        self.addCleanup(m.stop)
+
+    def run_cmd(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            try:
+                code = cli.main(["config", *args])
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_list_get_and_set(self):
+        self.serve()
+        code, out, _ = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"idle\.on +off +on\|off")
+        self.assertRegex(out, r"idle\.minutes +30 +1-1440")
+        self.assertIn("model.default", out)
+        self.assertIn("read-only", out)
+        self.assertIn("terminal: no", out)
+        self.assertEqual(self.run_cmd("idle.minutes")[:2], (0, "30\n"))
+        code, out, _ = self.run_cmd("idle.minutes", "45")
+        self.assertEqual(code, 0)
+        self.assertIn("idle.minutes = 45", out)
+        self.assertEqual(self.run_cmd("idle.minutes")[1], "45\n")
+        self.assertEqual(self.run_cmd("idle.on", "On")[0], 0)   # the type decides how it is read
+        self.assertEqual(self.run_cmd("idle.on")[1], "on\n")
+        self.assertEqual(self.run_cmd("idle.on", "off")[0], 0)
+
+    def test_errors(self):
+        self.serve()
+        for args, text in ((("nope",), "not a setting"), (("terminal",), "read-only"), (("idle.minutes", "0"), "1 to 1440"),
+                           (("idle.minutes", "x"), "whole number"), (("idle.minutes", "4_5"), "whole number"),
+                           (("idle.on", "maybe"), "on or off"),
+                           (("a", "b", "c"), "usage")):
+            code, out, err = self.run_cmd(*args)
+            self.assertEqual((code, out), (1, ""), args)
+            self.assertIn(text, err, args)
+        self.assertEqual(self.run_cmd("idle.minutes")[1], "30\n")   # nothing was changed
+
+    def test_a_gateway_answers_too_with_nothing_of_its_own(self):
+        self.serve(trunk=True)
+        code, out, _ = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertIn("no settings", out)
+        self.assertEqual(self.run_cmd("idle.on", "on")[0], 1)
+
+    def test_no_daemon(self):
+        code, out, err = self.run_cmd()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("daemon isn't running", err)
+
+    def test_an_unknown_machine(self):
+        for args in (("nope:",), ("nope:idle.minutes",), ("nope:idle.minutes", "45")):   # MACHINE:KEY as MACHINE:NAME
+            code, _, err = self.run_cmd(*args)
+            self.assertEqual(code, 1, args)
+            self.assertIn("no machine named 'nope'", err, args)
+
+    def test_it_is_in_the_completion(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch.dict(os.environ, {"GROVY_WORDBREAKS": ":"}):
+            cli.main(["__complete", "grovy conf"])
+        self.assertEqual(out.getvalue().split(), ["config"])
+
+
+class TestNewBackend(unittest.TestCase):
+    """`grovy new`: an SDK session unless --tui; an SDK session in an untrusted folder only with the user's say-so."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(dir=TMP)
+        self.proj = os.path.join(self.home, "proj")
+        os.makedirs(os.path.join(self.proj, ".git"))
+        env = mock.patch.dict(os.environ, {"HOME": self.home})
+        env.start()
+        self.addCleanup(env.stop)
+        self.started = []
+        for p in (mock.patch.object(sessions, "start_session", lambda *a, **k: self.started.append(("start", a[0], a[3] if len(a) > 3 else k.get("kind")))),
+                  mock.patch.object(sessions, "check_started", lambda *a, **k: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def trust(self, on=True):
+        with open(os.path.join(self.home, ".claude.json"), "w") as f:
+            json.dump({"other": 1, "projects": {os.path.realpath(self.proj): {"hasTrustDialogAccepted": on}}}, f)
+
+    def run_new(self, *argv, tty=False, answer="n"):
+        with mock.patch.object(cli, "_stdin_tty", lambda: tty), mock.patch.object(tui, "confirm", lambda *a, **k: answer == "y"), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            try:
+                return cli.main(["new", *argv]), None
+            except SystemExit as e:
+                return e.code, None
+
+    def test_default_is_sdk_and_tui_is_a_flag_before_or_after_the_folder(self):
+        self.trust()
+        for argv, want in ((["a", self.proj], "sdk"), (["--tui", "a", self.proj], "tui"), (["a", self.proj, "--tui"], "tui"),
+                           (["--sdk", "a", self.proj], "sdk"), (["a", self.proj, "--", "--model", "haiku"], "sdk")):
+            self.started.clear()
+            self.assertEqual(self.run_new(*argv)[0], 0, argv)
+            self.assertEqual(self.started, [("start", "a", want)], argv)
+        self.assertEqual(self.run_new("--tui", "--sdk", "a", self.proj)[0], 1)
+
+    def test_flags_are_not_handed_to_claude(self):
+        self.trust()
+        with mock.patch.object(sessions, "start_session") as start:
+            self.run_new("a", self.proj, "--tui", "--", "--model", "haiku")
+        self.assertEqual(start.call_args.args[2], ["--model", "haiku"])
+
+    def test_an_untrusted_folder_needs_a_yes_for_an_sdk_session(self):
+        """Regression-by-design: headless claude has no trust dialog, so without this an SDK session would run the
+        folder's hooks and MCP servers unasked. Consent applies to that one start only."""
+        self.assertEqual(self.run_new("a", self.proj)[0], 1)                   # no terminal, no --trust: refused
+        self.assertEqual(self.run_new("a", self.proj, tty=True, answer="n")[0], 1)   # asked, said no
+        self.assertEqual(self.started, [])
+        self.assertFalse(projects.folder_trusted(self.proj))
+        self.assertEqual(self.run_new("a", self.proj, tty=True, answer="y")[0], 0)
+        self.assertEqual(self.started, [("start", "a", "sdk")])
+        self.assertTrue(projects.folder_trusted(self.proj))                    # recorded, as accepting the dialog does
+
+    def test_a_quoted_tilde_path_is_checked_for_trust_as_started(self):
+        """`grovy new a '~/proj'` (no shell expansion): the check looked at the literal path, found no folder, and let an
+        untrusted one start; start_session resolves it. One normalised path is used for the check, the trust and the start."""
+        self.assertEqual(self.run_new("a", "~/proj")[0], 1)    # untrusted, no terminal, no --trust: refused
+        self.assertEqual(self.started, [])
+        self.assertFalse(projects.folder_trusted(self.proj))
+        paths = []
+        with mock.patch.object(sessions, "start_session", lambda name, path, *a, **k: paths.append(path)):
+            self.assertEqual(self.run_new("--trust", "a", "~/proj")[0], 0)
+        self.assertEqual(paths, [os.path.realpath(self.proj)])
+        self.assertTrue(projects.folder_trusted(self.proj))
+
+    def test_trust_is_recorded_before_the_runner_starts(self):
+        """claude rewrites ~/.claude.json at start-up: the write must not race it. (A refused start leaves the trust.)"""
+        seen = []
+        with mock.patch.object(sessions, "start_session", lambda *a, **k: seen.append(projects.folder_trusted(self.proj))):
+            self.assertEqual(self.run_new("--trust", "a", self.proj)[0], 0)
+        self.assertEqual(seen, [True])
+
+    def test_trust_flag_and_the_terminal_dialog(self):
+        self.assertEqual(self.run_new("--trust", "a", self.proj)[0], 0)
+        self.assertTrue(projects.folder_trusted(self.proj))
+        self.trust(False)
+        self.started.clear()
+        self.assertEqual(self.run_new("--tui", "a", self.proj)[0], 0)           # a terminal session shows its own dialog
+        self.assertEqual(self.started, [("start", "a", "tui")])
+        self.assertFalse(projects.folder_trusted(self.proj))
+
+    def test_trust_folder_keeps_the_rest_of_the_file_and_trusts_the_repo_root(self):
+        self.trust(False)
+        sub = os.path.join(self.proj, "src")
+        os.makedirs(sub)
+        projects.trust_folder(sub)
+        with open(os.path.join(self.home, ".claude.json")) as f:
+            data = json.load(f)
+        self.assertEqual(data["other"], 1)
+        self.assertEqual(list(data["projects"]), [os.path.realpath(self.proj)])   # a repo is its own boundary
+        self.assertTrue(data["projects"][os.path.realpath(self.proj)]["hasTrustDialogAccepted"])
+        with open(os.path.join(self.home, ".claude.json"), "w") as f:
+            f.write("{broken")
+        self.assertRaises(RuntimeError, projects.trust_folder, self.proj)         # never overwrites what it can't read
+        with open(os.path.join(self.home, ".claude.json")) as f:
+            self.assertEqual(f.read(), "{broken")

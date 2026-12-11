@@ -120,10 +120,14 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
 }`);
 
   // ---- data
-  let pluginOff = 0;   // the doc plugin said it isn't there: wait a minute before asking again (it may be loading)
+  // the doc plugin said it isn't there (code no-plugin): wait a minute before asking that machine again (it may be loading)
+  const off = {};   // machine -> until when its plugin counts as missing: per machine (a graft can lack what the gateway has)
+  const sessOf = (path, body) => (body && body.session) || decodeURIComponent((String(path).match(/[?&]session=([^&]*)/) || [])[1] || "");
+  const isOff = s => Date.now() < (off[grovy.machineOf(s) || ""] || 0);   // s: a session name, or none for this machine
   async function call(path, body) {
-    try { const r = await grovy.api("/api/x/doc/" + path, body); pluginOff = 0; return r; }
-    catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
+    const m = grovy.machineOf(sessOf(path, body)) || "";
+    try { const r = await grovy.api("/api/x/doc/" + path, body); off[m] = 0; return r; }
+    catch (e) { if (grovy.isNoPlugin(e, m || null)) off[m] = Date.now() + 60000; throw e; }
   }
   // list and read are GET routes: their arguments go in the query string (a body would make it a POST, which 404s)
   const get = (path, args) => call(path + "?" + new URLSearchParams(args));
@@ -603,11 +607,11 @@ pre.doc-body.doc-tex { flex:none; margin:0; padding:10px 12px; font:13px/1.5 ui-
   async function open() {
     const s = grovy.session;
     if (!s) return;
-    if (Date.now() < pluginOff) return grovy.sheet(h("h2", {}, "Document notes"), note("The doc plugin isn't available."));
+    if (isOff(s)) return grovy.sheet(h("h2", {}, "Document notes"), note("The doc plugin isn't available."));
     grovy.sheet(h("h2", {}, "Document notes"), note("Loading…"));
     let r;
     try { r = await get("list", {session: s}); }
-    catch (e) { return grovy.sheet(h("h2", {}, "Document notes"), note(/not found/i.test(e.message) ? "The doc plugin isn't loaded." : e.message, "doc-warn")); }
+    catch (e) { return grovy.sheet(h("h2", {}, "Document notes"), note(grovy.isNoPlugin(e, grovy.machineOf(grovy.session)) ? "The doc plugin isn't loaded." : e.message, "doc-warn")); }
     if (r.dir === null) return grovy.sheet(h("h2", {}, "Document notes"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
     if (!r.files.length) return grovy.sheet(h("h2", {}, "Document notes"), note("No Markdown or LaTeX files (.md, .tex) under this session's folder."));
     const picker = grovy.picker({items: r.files, title: f => f.path, search: f => f.path,

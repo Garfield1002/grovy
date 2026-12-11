@@ -14,6 +14,8 @@ Setup asks a few questions (use arrow keys and enter), then shows everything it 
 
 * **Trunk or graft.** A *trunk* is a grovy of its own: pick it unless you already have grovy on another machine. A
   *graft* (worker) joins this computer to that trunk instead (see [Another computer](#another-computer)).
+* **Gateway.** A trunk that runs no sessions itself, for a tiny always-on server: no tmux and no Claude Code needed. It
+  only shows the grafts' sessions (see [A gateway](#a-gateway)).
 * **Who can reach it.** "This computer only" is the default; to use grovy from your phone, pick your VPN or local
   network. The port is checked, and a free one suggested if 7333 is taken.
 * **HTTPS**, if other devices can reach it: off by default (it means installing a certificate on each device;
@@ -26,9 +28,10 @@ Run it again to change your answers, show the login link, or remove grovy. On ma
 prints a command to start grovy yourself instead. `--dry-run` shows what it would do; `-y` takes the recommended
 answers without asking.
 
-**One-time per project:** Claude asks whether you trust a folder the first time it runs there, and grovy can't see a
-session until that's answered. So run `claude` once in a new project on the computer (or `grovy attach` the session
-and answer it). The phone only offers folders that are already trusted.
+**Trusted folders:** grovy only starts sessions in folders you've already trusted with Claude Code. The phone offers
+just those; `grovy new` on another folder asks whether to trust it (or take `--trust`). Terminal sessions
+(`grovy new --tui`) also need Claude's own trust question answered once: run `claude` in the folder, or `grovy attach`
+the session and answer it.
 
 ## Updating
 
@@ -51,13 +54,19 @@ Each new `grovy tls init` needs installing again.
 One grovy (the *trunk*, or hub, say your server) can also show the sessions of another computer (a *graft*, or
 worker, say your PC, even one with no public address), next to its own. Each computer runs its own grovy and keeps
 working on its own; the PC connects to the trunk over SSH, so it needs no open port. Its sessions show as `pc:NAME`
-with a small "pc" label, and ＋ asks which machine to start on.
+with a small "pc" label, and ＋ asks which machine to start on. ⚙ → Machines lists them with their grovy version, and
+warns when one runs a different version than the trunk (update it on that machine with `grovy update`).
 
 1. Set up the trunk first (`grovy setup` there, "Trunk").
 2. On the PC, run `grovy setup` and pick **Graft**. It asks which machine is the trunk (from your `~/.ssh/config`, or
    an address), checks it, and asks this computer's name there. It then makes a key just for the connection, adds it
    on the trunk (your usual ssh login, once; a password is fine), and runs the connection as a service that
    reconnects by itself. It ends by checking that the trunk sees the PC.
+
+A graft has **no phone page of its own**: you use it from the trunk's page (⚙ → Machines for its settings), and
+`grovy url` and setup print no login link there. Setting up again on a PC that was grafted before this change turns
+its page off too. To get the page back for debugging, put `Environment=GROVY_GRAFT_UI=1` in the PC's grovy service and
+restart it; to change its settings without any page, run `grovy config` on it over ssh.
 
 **Mind the key:** the trunk only lets that key keep the connection (no shell, no other commands), but treat the PC as
 trusted all the same: details in [`DESIGN.md`](DESIGN.md) ("Other machines").
@@ -69,12 +78,22 @@ On the trunk, grovy's commands work on the PC's sessions too: `grovy ls` lists t
 
 `grovy shell pc` (or `grovy shell trunk` on the PC) opens a shell on the other machine, in tmux: Ctrl-b d leaves it
 running, and the next `grovy shell` picks it up. Setup asks whether the trunk may open a terminal on the PC
-(`attach` and `shell`); without it, the rest still works.
+(`attach` and `shell`; the default is no); without it, the rest still works. Idle and the default model of a PC
+are set from the trunk, in ⚙ → Machines → PC.
 
 `grovy peer ls` on the trunk says whether the PC is online. While the PC is off, its sessions show as "unknown" and
-the page says so. What works on the trunk only (new issues, new projects) and other limits are in
+the page says so. New issues, new projects and reports can be started on the PC from the trunk (they ask which machine). Other limits are in
 [`DESIGN.md`](DESIGN.md) ("Other machines"). By hand, without setup:
 `grovy peer token | ssh HUB '~/.local/bin/grovy peer add pc'`, then `grovy peer tunnel HUB --name pc` on the PC.
+
+### A gateway
+
+Pick **Gateway** (or `grovy setup --trunk-only`) on a small server that only needs to be the one place your phone opens:
+it needs just Python 3.11 (and `openssl`, for notifications), no tmux and no Claude Code, and it can never start a
+session of its own (every route that would answers "trunk-only"). Add your runners as grafts, as above; "New session"
+then starts on one of them. Notifications still come from it. Serve HTTPS with your own certificate (`GROVY_TLS_CERT`,
+`GROVY_TLS_KEY`, e.g. from `tailscale cert`). Run it on a computer without running sessions: a gateway doesn't list them.
+Running `grovy setup` again and picking Trunk turns it back into a normal one.
 
 ## Uninstalling
 

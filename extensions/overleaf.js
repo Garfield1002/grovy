@@ -52,10 +52,14 @@ grovy.extension("overleaf", grovy => {
   font-family:ui-monospace,monospace; }
 .ol-file .cnt { flex:none; font-size:11.5px; color:var(--acc); }`);
 
-  let pluginOff = 0;   // the plugin said it isn't there: wait a minute before asking again (it may be loading)
+  // the plugin said it isn't there (code no-plugin): wait a minute before asking that machine again (it may be loading)
+  const off = {};   // machine -> until when its plugin counts as missing: per machine (a graft can lack what the gateway has)
+  const sessOf = (path, body) => (body && body.session) || decodeURIComponent((String(path).match(/[?&]session=([^&]*)/) || [])[1] || "");
+  const isOff = s => Date.now() < (off[grovy.machineOf(s) || ""] || 0);   // s: a session name, or none for this machine
   async function call(path, body) {
-    try { const r = await grovy.api("/api/x/overleaf/" + path, body); pluginOff = 0; return r; }
-    catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
+    const m = grovy.machineOf(sessOf(path, body)) || "";
+    try { const r = await grovy.api("/api/x/overleaf/" + path, body); off[m] = 0; return r; }
+    catch (e) { if (grovy.isNoPlugin(e, m || null)) off[m] = Date.now() + 60000; throw e; }
   }
   // status is a GET route: its args go in the query string. A body would make grovy.api send a POST, which 404s (the
   // same bug the doc extension had); pull/push are POST and keep using call() with a body.
@@ -168,11 +172,11 @@ grovy.extension("overleaf", grovy => {
   async function open() {
     const s = grovy.session;
     if (!s) return;
-    if (Date.now() < pluginOff) return grovy.sheet(h("h2", {}, "Overleaf"), note("The Overleaf plugin isn't available."));
+    if (isOff(s)) return grovy.sheet(h("h2", {}, "Overleaf"), note("The Overleaf plugin isn't available."));
     grovy.sheet(h("h2", {}, "Overleaf"), note("Loading…"));
     let r;
     try { r = await get("status", {session: s, _: Date.now()}); }
-    catch (e) { return grovy.sheet(h("h2", {}, "Overleaf"), note(/not found/i.test(e.message) ? "The Overleaf plugin isn't loaded." : e.message, "ol-warn")); }
+    catch (e) { return grovy.sheet(h("h2", {}, "Overleaf"), note(grovy.isNoPlugin(e, grovy.machineOf(grovy.session)) ? "The Overleaf plugin isn't loaded." : e.message, "ol-warn")); }
     if (r.repo === null) return grovy.sheet(h("h2", {}, "Overleaf"), note("grovy doesn't know this session's folder yet — once Claude has run, try again."));
     if (r.repo === false) return grovy.sheet(h("h2", {}, "Overleaf"),
       note("This session's folder isn't a git repository. Clone your Overleaf project into it (its git URL is under Overleaf → Menu → Git), then reopen this."));

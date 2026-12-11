@@ -17,7 +17,10 @@ Claude sessions (used by the CLI and the daemon):
   tmuxctl.py     tmux, and typing into Claude safely
   projects.py    Claude's own files: trusted folders, past conversations
   oom.py         keeping sessions out of the out-of-memory killer's way
-  hook.py        the hook adapter Claude Code runs for every event (`grovy hook NAME`, `grovy statusline NAME`)
+  hook.py        the hook adapter Claude Code runs for every event (`grovy hook NAME`, `grovy statusline NAME`);
+                 `handle` is the logic, shared with the SDK runner
+  sdkrun.py      SDK sessions: `grovy sdk-run NAME` drives headless claude over its stream protocol; `command` is how
+                 the daemon talks to a runner
 
 Command line:
   cli.py         the `grovy` subcommands
@@ -41,6 +44,7 @@ Daemon state (Store, in store.py, is assembled from one class per feature; all s
   perms.py       permission requests and questions: waiting for the user's decision, never guessing one
   prompts.py     the prompt queue: typing into idle sessions, steering busy ones, interrupting
   commands.py    the slash commands offered on the phone
+  sdkset.py      an SDK session's model, effort and permission mode from the phone
   manage.py      start/resume/rename/restart/stop from the phone; reconciling with tmux
   pages.py       HTML pages Claude publishes, their sandbox, sharing
   live.py        live widgets scripts show and update
@@ -57,5 +61,8 @@ Daemon state (Store, in store.py, is assembled from one class per feature; all s
 Other machines:
   peers.py       peers: another machine's grovyd shown here (pc:NAME) over an SSH reverse tunnel's Unix socket;
                  peers.json, proxying, the per-peer event stream (the hub side)
+  settings.py    `GET/POST /api/config`: the allowlisted settings a hub may change here (idle, default model)
+  info.py        `GET /api/info`: this daemon's version, plugins, extensions (a hub reads its peers')
+  trunk.py       the store of a trunk-only daemon (GROVY_TRUNK_ONLY=1): no sessions of its own, only peers'
   tunnel.py      the peer side: `grovy peer add/rm/ls/token/tunnel` and the SSH reverse tunnel that keeps it reachable
 """

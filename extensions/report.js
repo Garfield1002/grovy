@@ -182,10 +182,10 @@ grovy.extension("report", grovy => {
     } catch (e) { return null; }
   }
 
-  async function upload(png) {   // → the path the issue's Claude can read, or "" (the report still goes)
+  async function upload(png, machine) {   // → the path the issue's Claude can read, or "" (the report still goes)
     if (!png) return "";
     try {
-      const r = await fetch("/api/report/screenshot", {method: "POST", body: png,
+      const r = await fetch("/api/report/screenshot" + (machine ? "?peer=" + encodeURIComponent(machine) : ""), {method: "POST", body: png,
         headers: {"Content-Type": "application/octet-stream"}});
       return r.ok ? (await r.json()).path || "" : "";
     } catch (e) { return ""; }
@@ -292,9 +292,16 @@ grovy.extension("report", grovy => {
     const note = h("textarea", {class: "field", rows: 2, placeholder: "What don't you like? (e.g. “move this button, it's too close to Discard”)"});
     const err = h("div", {class: "rep-err"});   // shown IN the overlay: grovy.say() would paint behind it (higher z-index)
     const file = h("button", {class: "btn allow", disabled: ""}, "File grovy issue");
+    // Where several machines are connected, the one that runs it (its grovy repo is the one the issue is made in)
+    const ms = grovy.machines();
+    let machine = grovy.defaultMachine();
+    const pick = ms.length > 1 ? h("select", {class: "field", "aria-label": "Machine to file on", onchange: () => { machine = pick.value || null; }},
+      ...ms.map(m => h("option", {value: m.name || ""},   // no `selected` attr: h() would set "false", which still selects
+        (m.local ? "This computer" : m.name) + (m.state === "online" ? "" : " (offline)")))) : null;
+    if (pick) pick.value = machine || "";
     const bot = h("div", {class: "rep-bot"},
       h("div", {class: "rep-sub"}, "Filed as an issue in your grovy repo — a worktree and a session of its own."),
-      err, note, h("div", {class: "rep-spacer"}), file);
+      pick, err, note, h("div", {class: "rep-spacer"}), file);
 
     overlay = h("div", {id: "grovy-report"}, canvas, top, bot);
     overlay._bars = () => [top.getBoundingClientRect().bottom, innerHeight - bot.getBoundingClientRect().top];
@@ -306,12 +313,13 @@ grovy.extension("report", grovy => {
       const words = note.value.trim();
       if (!words) return;
       if (/^[/!]/.test(words)) { err.textContent = "Start the note with words: a leading / or ! would look like a command."; return; }
+      if (grovy.trunkOnly && !ms.length) { err.textContent = "No machine is connected to this trunk yet."; return; }
       busy = true; sync(); err.textContent = ""; file.textContent = "Filing…";
       try {
         const seen = capture(strokes);
-        const shot = page ? await upload(await picture(page, strokes)) : "";
+        const shot = page ? await upload(await picture(page, strokes), machine) : "";
         const ctxText = context(strokes, seen, shot);
-        const r = await grovy.api("/api/report", {note: words, context: ctxText});
+        const r = await grovy.api("/api/report", {note: words, context: ctxText}, machine ? {machine} : undefined);
         close();
         if (await grovy.ask(`Filed grovy issue ${r.name}` + (r.queued ? "." : " (open it to send your words).") +
                             " Open it now?", "Open", {cancel: "Stay here"})) {

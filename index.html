@@ -27,7 +27,7 @@ button { font:inherit; color:inherit; cursor:pointer; }
 /* tap targets aren't text: only what you'd copy or quote is selectable (long-pressing a card mustn't start a selection) */
 body { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
 .u, .a, .err, .perm pre, .diff, .path, .rc, .q .qt, .wg, .link, .hit .s, .kv2 span:last-child, input, textarea, #input, .field,
-#sheet.pane #sheetbody {
+.agent.task .ts, .agent.task .tf, #sheet.pane #sheetbody {
   -webkit-user-select:text; user-select:text; -webkit-touch-callout:default; }
 button, .u .st, .wg .lf { -webkit-user-select:none; user-select:none; }
 #quotesel { display:block; width:100%; margin:0 0 8px; min-height:42px; border-radius:12px; border:1px solid var(--busy);
@@ -47,6 +47,8 @@ header h1 { font-size:17px; margin:0; flex:1; min-width:0; overflow:hidden; text
 header h1 { flex:1 1 auto; min-width:min(4.5em, 34vw); }
 #pill { flex:0 1 auto; min-width:0; }
 #ptext { overflow:hidden; text-overflow:ellipsis; min-width:0; }
+/* phones: no status pill (the header has no room; the state shows in the conversation and the message box) */
+@media (max-width: 600px) { #pill { display:none; } }
 /* grovy.slot("header"): extensions' buttons beside the status pill */
 #slot-header { display:flex; gap:6px; align-items:center; flex:none; }
 body.home #slot-header { display:none; }
@@ -133,9 +135,14 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 .u button.link { border:0; background:none; color:var(--acc); padding:0 0 0 6px; font-size:12px; }
 .u .rdet { white-space:pre-wrap; overflow-wrap:anywhere; margin-top:4px; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color:var(--mut); }
 .a { margin:6px 0 4px; overflow-wrap:anywhere; }
+.cmdh { font:12px ui-monospace, monospace; color:var(--mut); margin:0 0 2px; }
 .a.collapsed .md { max-height:22em; overflow:hidden; -webkit-mask-image:linear-gradient(#000 70%, transparent); }
 .agent { border:1px solid var(--line); border-left:3px solid var(--mut); border-radius:10px; padding:8px 12px; margin:14px 0; }
 .agent .ah { font-size:13px; font-weight:650; color:var(--mut); margin-bottom:4px; }
+.agent.task .ts { display:flex; gap:8px; align-items:baseline; overflow-wrap:anywhere; }
+.agent.task .dot { flex:none; width:8px; height:8px; border-radius:50%; background:var(--mut); }
+.agent.task.ok .dot { background:var(--ok); } .agent.task.bad .dot { background:var(--bad); }
+.agent.task .tf { font:12px ui-monospace,monospace; color:var(--mut); word-break:break-all; margin-top:6px; }
 .agent.collapsed .a { max-height:7.5em; overflow:hidden; -webkit-mask-image:linear-gradient(#000 40%, transparent); }
 /* side question (/btw): off the record, so set apart from the thread with a dashed accent border */
 .side { border:1px dashed color-mix(in srgb, var(--busy) 50%, var(--line)); border-radius:12px; padding:10px 13px;
@@ -232,6 +239,7 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
   #sheet .grab { display:none; }
   #sheetbody { overflow-y:auto; min-height:0; padding:16px 20px 20px; }
   #sheet h2 { margin:0 40px 14px 0; font-size:18px; }
+  #sheet .sm { margin-right:40px !important; }   /* a message (ask, say) keeps clear of the close button, as the heading does */
   #sclose { display:grid; place-items:center; position:absolute; top:10px; right:10px; z-index:1; width:32px; height:32px;
     border:0; border-radius:8px; background:none; color:var(--mut); font-size:16px; }
   #sclose:hover { background:var(--code); color:var(--fg); }
@@ -381,7 +389,8 @@ textarea:focus, #input:focus { border-color:var(--mut); }
   display:grid; place-items:center; }
 #send:disabled { opacity:.35; }
 .tbox { position:relative; flex:1; display:flex; min-width:0; } .tbox #input { padding-right:46px; }
-/* in the text box: the paperclip while it's empty (files go before the words), then a cross to clear it */
+.tbox [aria-label^="Clear"] { right:46px; } .tbox:has([aria-label^="Clear"]:not(.hidden)) :is(#input, .rtbox) { padding-right:88px; }   /* :is(#input) outranks .tbox #input */
+/* in the text box: the paperclip, and a cross to clear the words beside it once there are some */
 .tbtn { position:absolute; right:3px; bottom:3px; width:40px; height:40px; border:0; border-radius:50%; background:none;
   color:var(--mut); display:grid; place-items:center; padding:0; } .tbtn svg { width:21px; height:21px; }
 .tbtn:active { background:var(--code); }
@@ -400,6 +409,7 @@ textarea:focus, #input:focus { border-color:var(--mut); }
   padding:2px 2px 72px; }
 #composer.full .tbox { padding-top:44px; }   /* the title row: the text scrolls below it, never under it */
 #composer.full #clear { top:3px; bottom:auto; right:46px; }
+#composer.full #attach { right:56px; bottom:4px; }   /* beside send, not under it */
 #fhead { display:none; } /* the full-screen box's title, on the line of its buttons */
 #composer.full #fhead { display:block; position:absolute; top:3px; left:2px; right:92px; line-height:40px; font-size:15px;
   font-weight:650; color:var(--mut); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; pointer-events:none; }
@@ -479,6 +489,11 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   header > * { pointer-events:auto; }
   #back, #title, #logo, #add, #find, #gear { display:none !important; }
   #pill { margin:6px 0 0 auto; }
+  /* a fade behind the floating cluster, so conversation text scrolling under it isn't left cluttered beside the chips.
+     Not over the goal banner (the header is above it, so the fade would hide it) nor on the home screen (no chips) */
+  header::before { content:""; position:absolute; inset:0 0 -16px; z-index:-1; pointer-events:none;
+    background:linear-gradient(var(--bg) 55%, transparent); }
+  body.home header::before, body:has(#goalbar:not(.hidden)) header::before { display:none; }
   #live, #menu, #steps { margin-top:6px; background:var(--card); border:1px solid var(--line); border-radius:99px; }
   #slot-header { margin-top:6px; }
   #live { padding:3px 10px; } #menu, #steps { min-height:32px; min-width:36px; font-size:18px; }
@@ -488,8 +503,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   /* the header here is only the floating top-right cluster (pill, the "offline" live chip when the stream drops,
      and the two 36px buttons) over the banner, so the goal banner keeps its text and Clear button clear of that
      corner — enough room for all of them even when the pill carries a background-run count */
-  #goalbar { top:0; padding-right:360px; }
-  body:has(#slot-header > :not([hidden])) #goalbar { padding-right:440px; }   /* an extension's button floats there too */
+  #goalbar { top:0; padding-right:360px; }   /* fitGoalbar() sets the real value from the cluster's width */
   #err { left:312px; }
   /* the grove stays, faint, in the margin beside every conversation */
   #backdrop { display:block; }
@@ -664,6 +678,18 @@ const serverNow = () => Date.now() / 1000 + skew;
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
+const machineSections = [];   // grovy.machineSettings()
+let machineOpener = null;   // grovy.openMachine: set by extensions/machines.js
+let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
+const machineHas = (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
+  return machine == null || !m || !m.api || !Array.isArray(m.plugins) ? null : m.plugins.includes(plugin); };   // plugins null: still loading
+// an error that says the plugin isn't on that machine: code "no-plugin", or "not found" from a graft whose api is 0 (older
+// than the code: it answers a missing plugin with a plain 404 and never says no-plugin)
+const isNoPlugin = (err, machine) => !!err && (err.code === "no-plugin" || (machine != null && /not found/i.test(err.message || "")
+  && (machineList.find(x => x.name === machine) || {}).api === 0));
+// can that machine start an SDK session (POST /api/sessions `kind`)? This one always; a peer says so in its /api/info features
+// (an older one would ignore the field and start a terminal session, so it is neither offered nor sent)
+const machineSdk = machine => machine == null || ((machineList.find(x => x.name === machine) || {}).features || []).includes("sdk-sessions");
 const machineOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(0, i) : null; };
 const localOf = n => { const i = String(n || "").indexOf(":"); return i > 0 ? n.slice(i + 1) : n; };
 const nameNode = n => machineOf(n) ? [h("span", {class: "mach"}, machineOf(n)), localOf(n)] : [n];
@@ -689,12 +715,17 @@ function paint(box, ...kids) {
   if (t) t.focus({preventScroll: true});
 }
 const reqId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
-async function api(path, body) {
+async function api(path, body, opts) {
+  // opts.machine: run the route on that machine (a graft's name), not the one the page came from: plugin routes
+  // (/api/x/...) name it in an X-Grovy-Machine header (their own `peer` param stays theirs), grovy's own with peer=.
+  const mach = opts && opts.machine, plug = path.startsWith("/api/x/");
+  if (mach && !plug) { if (body === undefined) path += (path.includes("?") ? "&" : "?") + "peer=" + encodeURIComponent(mach); else body = Object.assign({}, body, {peer: mach}); }
   // Actions carry a request id; the daemon runs each id once and replays its outcome, so a network
   // retry can never start two sessions or send a prompt twice. (crypto.randomUUID needs HTTPS.)
   // X-Grovy: a link or a navigation can't send it, so plugin GET routes answer only the page itself.
   const opt = body === undefined ? {headers: {"X-Grovy": "1"}} :
     {method: "POST", headers: {"Content-Type": "application/json", "X-Request-Id": reqId(), "X-Grovy": "1"}, body: JSON.stringify(body)};
+  if (mach && plug) opt.headers["X-Grovy-Machine"] = mach;
   let r;
   try { r = await fetch(path, opt); }
   catch (e) {   // a dropped connection (e.g. one the server had just closed): retry once, same id
@@ -703,7 +734,7 @@ async function api(path, body) {
     catch (e2) { throw new Error("Network error: couldn't reach grovy (" + e2.message + ")"); }
   }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), {status: r.status}, j.code ? {code: j.code} : {});   // code: machine-readable ("no-plugin")
   return j;
 }
 
@@ -801,6 +832,7 @@ function fillComposer(text) {   // interactive widgets only ever propose a messa
   else go();
 }
 
+const PERM_RENDER = Object.create(null);   // tool name -> render(p, {decide}), added with grovy.permission
 const WIDGETS = {};   // type -> render(spec, live), added with grovy.widget (the built-in ones: extensions/widgets.js)
 function md(src, opts = {}) {   // opts.widgets === false: ```widget stays code (the user's own messages)
   const lines = String(src).replace(/\r\n?/g, "\n").split("\n"), root = h("div", {class: "md"});
@@ -941,7 +973,7 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
         h("span", {class: "when"}, ago(s.last_event))),
-      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state,
+      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
         s.meta && s.meta.context != null && s.state !== "exited" ? ` · context ${s.meta.context}%` : ""),
       s.activity ? h("div", {class: "prev"}, s.activity) : null),
@@ -951,8 +983,16 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
 
 let showAllPages = false;
 // The session list: the home screen on a phone, the sidebar on a wide screen (the same cards in both).
-function listNodes(sessions, all, machines) {
-  const down = (machines || []).filter(m => m.state !== "online").map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
+// a problem may already name the file (its whole path): "peers.json: " only in front of one that doesn't
+const problemText = t => /peers\.json/.test(t) ? t : "peers.json: " + t;
+const OFFLINE_WARN = 3600;   // seconds an offline machine stays a warning line on the home screen
+// A machine just lost is worth a line; one offline for over an hour (or never seen) isn't: its state stays in
+// ⚙ → Machines and the new-session machine list, not as a warning on the home screen for good.
+const warnMachines = (machines, now) => (machines || []).filter(m => m.state !== "online"
+  && (m.state !== "offline" || (m.last_seen && now - m.last_seen < OFFLINE_WARN)));
+const problemNodes = problems => (problems || []).map(t => h("div", {class: "warnline"}, problemText(t)));
+function listNodes(sessions, all, machines, problems) {
+  const down = warnMachines(machines, serverNow()).map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
     m.state === "offline" ? `${m.name} is offline (last seen ${m.last_seen ? ago(m.last_seen) + (ago(m.last_seen) === "now" ? "" : " ago") : "never"})`
       + (m.error ? `: ${m.error}` : "") : m.state === "stale" ? `${m.name} isn't answering: ${m.error || "?"}`
       : `Connecting to ${m.name}…` + (m.error ? ` (${m.error})` : "")));
@@ -962,7 +1002,7 @@ function listNodes(sessions, all, machines) {
     all.length > shown.length ? h("button", {class: "earlier", onclick: () => { showAllPages = true; refresh(); refreshSide(true); }},
       `Show all ${all.length} pages`) : null] : [];
   const dead = sessions.filter(s => s.state === "exited").map(s => s.name);
-  return [...down, ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
+  return [...down, ...problemNodes(problems), ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
     : [h("div", {class: "empty"}, "No sessions yet. Tap ＋ to start one.")]),
     ...(dead.length > 1 ? [h("button", {class: "earlier", onclick: () => removeSessions(dead)}, `Remove all ${dead.length} ended sessions`)] : []),
     ...pageSection.flat().filter(Boolean)];
@@ -974,7 +1014,8 @@ async function renderList() {
     paint(main, h("div", {class: "empty pick", "data-fk": "pick"}, "Pick a session, or start one with ＋."));
     return;
   }
-  const [{sessions, now: srv, peers: machines}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  machineList = machines || [];
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   if (view !== null) return;
   pages = Object.fromEntries(all.map(p => [p.id, p]));
@@ -982,15 +1023,20 @@ async function renderList() {
   else if (viewing && (pages[viewing.id].version !== viewing.version || pages[viewing.id].share !== viewing.share))
     openPage(viewing.id);
   document.title = "grovy" + (sessions.some(s => s.pending_permissions || s.state === "needs_input") ? " (!)" : "");
-  paint(main, ...listNodes(sessions, all, machines));
+  paint(main, ...listNodes(sessions, all, machines, problems));
 }
 
-async function removeSessions(names) {
+async function removeSessions(names, stop = false) {   // stop: they may still be running
   const what = names.length === 1 ? `"${names[0]}"` : `${names.length} ended sessions`;
-  if (!await ask(`Remove ${what} from the list? The conversation stays resumable from ＋.`, "Remove", {danger: true})) return;
+  if (!await ask(`${stop ? "Stop and remove" : "Remove"} ${what} from the list? The conversation stays resumable from ＋.`, stop ? "Stop and remove" : "Remove", {danger: true})) return;
+  let gone = [];
+  if (ext.on.remove.length) try { const all = (await api("/api/sessions")).sessions; gone = all.filter(s => names.includes(s.name)); } catch (e) {}
+  const forgot = new Set();
   for (const n of names) {
-    try { await api(`/api/sessions/${encodeURIComponent(n)}/forget`, {}); } catch (e) { say(n + ": " + e.message); }
+    try { await api(`/api/sessions/${encodeURIComponent(n)}/forget`, stop ? {stop: true} : {}); forgot.add(n); } catch (e) { say(n + ": " + e.message); }
   }
+  gone = gone.filter(s => forgot.has(s.name));
+  if (gone.length) emit("remove", structuredClone(gone));   // extensions may offer to clean up after them (Worktrees)
   const p = pinnedSessions(); if (names.some(n => p.delete(n))) setPinnedSessions(p);   // drop pins for removed sessions
   if (view && names.includes(view)) go("#/"); else refresh();
 }
@@ -1021,7 +1067,8 @@ function jumpTo(quoted, from) {   // scroll to the message a quote came from, if
   const hit = needle && [...main.querySelectorAll(".a .md, .u")].reverse()
     .find(el => !el.contains(from) && !from.contains(el) && squashText(el.innerText || el.textContent).includes(needle));
   if (!hit) return say("The original isn't loaded: scroll up and tap \"Show earlier\" to load more.");
-  const box = hit.closest(".a, .u");
+  const box = hit.closest(".a, .u"), td = hit.closest(".td.hidden");
+  if (td) td.previousElementSibling.click();   // a task notice's report, folded: open it first (display:none can't scroll)
   box.scrollIntoView({block: "center", behavior: "smooth"});
   box.classList.remove("found"); void box.offsetWidth; box.classList.add("found");
 }
@@ -1087,19 +1134,61 @@ function reportNode(parts, stamp, raw) {
 const SOURCE = {startup: "session started", resume: "session resumed", clear: "conversation cleared",
                 compact: "context compacted", fork: "session forked"};
 // Prompts Claude Code injects itself (they still fire UserPromptSubmit) start with a wrapper tag.
-const MACHINE = /^\s*<(agent-message|task-notification)\b/;
+const MACHINE = /^\s*<(agent-message|task-notification|cross-session-message)\b/;
+function taskNotes(text) {   // one prompt can carry several notices: each is a card
+  return String(text).split(/(?=<task-notification>)/).filter(p => p.trim());
+}
+function taskFields(text) {   // a notice's flat <tag>value</tag> children -> {tag: value}
+  let s = String(text).replace(/^\s*<task-notification>/, ""), m;
+  const f = {}, re = /<([\w-]{1,40})>([\s\S]*?)<\/\1>/g, r = s.indexOf("<result>"), end = s.lastIndexOf("</result>");
+  if (r >= 0) {   // the report has tags of its own and may be cut off (core.clip): only the tags around it are fields
+    f.result = s.slice(r + 8, end > r ? end : s.length).trim();
+    s = s.slice(0, r) + (end > r ? s.slice(end + 9) : "");
+  }
+  while ((m = re.exec(s))) f[m[1]] = m[2].trim();
+  return f;
+}
+function taskNode(text) {   // a task notice: one summary line with its status; result and output file on tap
+  const f = taskFields(text), st = (f.status || "").toLowerCase();
+  const tone = st === "completed" ? "ok" : /fail|error|kill|stop/.test(st) ? "bad" : "";
+  const hidden = new Set(["task-id", "tool-use-id", "summary", "status", "result", "output-file"]);
+  const extra = Object.keys(f).filter(k => !hidden.has(k))   // (<usage>'s own tags read as "key=value")
+    .map(k => k + ": " + f[k].replace(/<([\w-]{1,40})>([^<]*)<\/\1>/g, "$1=$2 ").trim()).join("\n");
+  const body = [f.result, extra].filter(Boolean).join("\n\n");
+  const det = h("div", {class: "td hidden"}, ...(body ? [h("div", {class: "a"}, md(body))] : []),
+    ...(f["output-file"] ? [h("div", {class: "tf"}, f["output-file"])] : []));
+  const el = h("div", {class: "agent task " + tone}, h("div", {class: "ah"}, "⚙ Task notification"),
+    h("div", {class: "ts"}, h("span", {class: "dot"}), f.summary || st || "finished"));
+  const btn = h("button", {class: "more", "aria-expanded": "false"}, "Show details");
+  btn.onclick = () => { const open = det.classList.toggle("hidden") === false;
+    btn.setAttribute("aria-expanded", String(open)); btn.textContent = open ? "Hide" : "Show details"; };
+  if (body || f["output-file"]) el.append(btn, det);
+  el._ctx = () => [...(el.contains(btn) ? [press(btn, btn.textContent === "Hide" ? "Hide details" : "Show details")] : []),
+    {label: "Copy", run: () => copyQuiet(body || f.summary || "")}, {label: "Quote", run: () => quoteInto(body || f.summary || "", "Claude")}];
+  return el;
+}
 function machineNode(kind, text) {
-  let body = String(text).replace(/^\s*<[^>]+>\s*/, "").replace(/<\/(agent-message|task-notification)>\s*$/, "");
-  const i = body.indexOf("The report follows:");             // drop the harness preamble
+  if (kind === "task-notification" && /<(summary|status)>/.test(text)) {
+    const notes = taskNotes(text);
+    return notes.length > 1 ? h("div", {}, ...notes.map(p => taskNode(p))) : taskNode(text);
+  }
+  const msg = kind === "cross-session-message", noun = msg ? "message" : "report";
+  let who = "";
+  if (msg) {   // another session's message: who it is from, from its tag's attributes (a whole attribute name, not a suffix of one)
+    const a = String(text).match(/^\s*<cross-session-message\b([^>]*)>/), at = n => ((a && a[1].match(new RegExp("\\s" + n + '="([^"]*)"'))) || [])[1];
+    who = (at("from-name") || at("from") || "another session").slice(0, 60);
+  }
+  let body = String(text).replace(/^\s*<[^>]+>\s*/, "").replace(/<\/(agent-message|task-notification|cross-session-message)>\s*$/, "");
+  const i = msg ? -1 : body.indexOf("The report follows:");   // drop the harness preamble (a message's own text stays whole)
   if (i >= 0) body = body.slice(i + "The report follows:".length);
   const lines = body.split("\n"), ind = Math.min(...lines.filter(l => l.trim()).map(l => l.match(/^ */)[0].length));
   body = lines.map(l => l.slice(ind)).join("\n").trim();
   const el = h("div", {class: "agent collapsed"},
-    h("div", {class: "ah"}, kind === "agent-message" ? "🤖 Subagent report" : "⚙ Task notification"), h("div", {class: "a"}, md(body)));
-  const btn = h("button", {class: "more"}, "Show report");
-  btn.onclick = () => { el.classList.toggle("collapsed"); btn.textContent = el.classList.contains("collapsed") ? "Show report" : "Hide"; };
+    h("div", {class: "ah"}, kind === "agent-message" ? "🤖 Subagent report" : msg ? "✉ Message from " + who : "⚙ Task notification"), h("div", {class: "a"}, md(body)));
+  const btn = h("button", {class: "more"}, "Show " + noun);
+  btn.onclick = () => { el.classList.toggle("collapsed"); btn.textContent = el.classList.contains("collapsed") ? "Show " + noun : "Hide"; };
   el.append(btn);
-  el._ctx = () => [press(btn, btn.textContent === "Hide" ? "Hide report" : "Show report"), {label: "Copy report", run: () => copyQuiet(body)},
+  el._ctx = () => [press(btn, btn.textContent === "Hide" ? "Hide " + noun : "Show " + noun), {label: "Copy " + noun, run: () => copyQuiet(body)},
     {label: "Quote", run: () => quoteInto(body, "Claude")}];
   return el;
 }
@@ -1175,13 +1264,30 @@ function eventNode(e, isLatestReply, turn) {
     case "StopFailure": return h("div", {class: "err"}, "⚠ " + (d.error || "error") + (d.last_assistant_message ? "\n" + d.last_assistant_message : ""));
     case "SessionStart": return sysLine(SOURCE[d.source] || "session started");
     case "SessionEnd": return sysLine("Claude exited", d.reason && d.reason !== "other" ? " (" + d.reason.replace(/_/g, " ") + ")" : "");
-    case "Exited": return sysLine("terminal closed");
+    case "Exited": return sysLine(cur && cur.kind === "sdk" ? "session ended" : "terminal closed");
+    case "CommandResult": {   // a built-in command's output (an SDK session: /context, /usage, /model X ...), shown as a reply
+      const text = String(d.text || "");
+      if (d.error) return h("div", {class: "err"}, "⚠ " + (d.prompt ? d.prompt.trim() + "\n" : "") + text);
+      const copy = h("button", {onclick: () => copyText(text, copy)}, "Copy");
+      const el = h("div", {class: "a"}, d.prompt ? h("div", {class: "cmdh"}, d.prompt.trim().split("\n")[0]) : null, md(text));
+      if (text.split("\n").length > 25) {   // /context and friends are long: folded, like an old long reply
+        el.classList.add("collapsed");
+        const btn = h("button", {class: "more"}, "Show more");
+        btn.onclick = () => { el.classList.toggle("collapsed"); btn.textContent = el.classList.contains("collapsed") ? "Show more" : "Show less"; };
+        el.append(btn);
+      }
+      el.append(h("div", {class: "acts"}, h("span", {class: "ar"}, copy)));
+      return el;
+    }
+    case "Settings": return sysLine(d.model ? "model set to " + d.model + " (from the next message)" : d.effort ? "effort set to " + d.effort
+      : d.mode ? "permission mode: " + d.mode : "settings changed");
     case "Steered": return h("div", {class: "u", ctx: () => userCtx(unwrap(d.prompt))}, ...userText(unwrap(d.prompt), h("span", {class: "st in", title: "sent while Claude worked: it read it at its next step"}, sent(d.sent || e.ts), READ())));
     case "Killed": return h("div", {class: "err"}, "⚠ Killed by the system's out-of-memory killer: memory ran short on this machine, "
       + "probably because of a big job (here or elsewhere). Resume continues the conversation.");
     case "Interrupted": return sysLine("■ interrupted from the phone");
     case "Renamed": return sysLine("renamed from " + (d.from || "?") + " to " + (d.to || "?"));
     case "Updated": return sysLine("updated from the phone, cutting off: " + (d.cut_off || []).join("; "));
+    case "Idle stop": return sysLine("stopped after being idle (" + (d.why || "auto-stop") + ")");
     case "Page": return pageCard(d.page, d.title || d.name, "page · version " + d.version);
     case "Live": return liveNode(d);
     case "Step": return stepNode(d);
@@ -1191,8 +1297,9 @@ function eventNode(e, isLatestReply, turn) {
         : "⏳ no answer in time — declined so the chat isn't left waiting; send a message to continue");
       if (d.kind === "question") return sysLine(d.status === "delivered"
         ? (d.decision === "answer" ? "✓ answered from phone: " + Object.values(d.answers || {}).join(" · ") : "skipped from phone")
-        : d.status === "timeout" ? "question timed out: answer it in the terminal" : "answered in the terminal");
-      const n = d.status === "delivered" ? (d.decision === "allow" ? "✓ allowed from phone" : "✕ denied from phone")
+        : d.status === "timeout" ? "question timed out: answer it in the terminal"
+        : cur && cur.kind === "sdk" ? (d.note || d.status) : "answered in the terminal");   // (an SDK session has no terminal)
+      const n = d.status === "delivered" ? (d.decision === "allow" ? "✓ allowed from phone" : "✕ denied from phone" + (d.message ? ": " + d.message : ""))
         : d.status === "timeout" ? "permission timed out: answer it in the terminal"
         : /terminal|went away/.test(d.note || "") ? "answered in the terminal" : (d.note || d.status);
       return sysLine(n);
@@ -1341,8 +1448,26 @@ function questionNode(p) {
 function permNode(p) {
   if (p.kind === "question") return questionNode(p);
   const deciding = p.status !== "pending";
-  const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");
+  const note = h("div", {class: "note"}, deciding ? `Sent “${p.decision}”, waiting for Claude…` : "");   // both cards use it
   if (deciding) waitingNote(note, Date.now());
+  if (PERM_RENDER[p.tool_name] && !p.truncated) {   // an extension draws this tool's card
+    let card = null;
+    const send = (path, body, ok) => async () => {   // buttons stay off while a request is out; back on only if it failed
+      const btns = [...card.querySelectorAll("button")];
+      btns.forEach(b => b.disabled = true); note.textContent = "Sending…";
+      try { await api(`/api/permissions/${encodeURIComponent(p.id)}/${path}`, body); note.textContent = ok; if (path === "decision") waitingNote(note, Date.now()); }
+      catch (err) { note.textContent = "Failed: " + err.message; btns.forEach(b => b.disabled = false); }
+      refresh();
+    };
+    // decide("allow"|"deny", message?) and choose("auto"|"manual") (a numbered option of Claude Code's own dialog)
+    const decide = (d, message) => send("decision", {decision: d, message}, "Sent, waiting for Claude…")();
+    const choose = choice => send("choose", {choice}, p.sdk ? "Sent, waiting for Claude…" : "Sent to the terminal…")();
+    try {
+      card = h("div", {class: "perm"}, PERM_RENDER[p.tool_name](structuredClone(p), {decide, choose, deciding}), note);
+      return card;
+    }
+    catch (e) { showError(new Error(`extension (permission ${p.tool_name}): ${e && e.message || e}`), true); }   // falls back to the generic card
+  }
   const allow = h("button", {class: "btn allow"}, "Allow once"), deny = h("button", {class: "btn deny"}, "Deny");
   const decide = async d => {
     allow.disabled = deny.disabled = true; note.textContent = "Sending…";
@@ -1354,7 +1479,8 @@ function permNode(p) {
   allow.disabled = deny.disabled = deciding;
   if (p.truncated && !deciding) {   // never let the user approve input the page can't show in full
     allow.disabled = true;
-    note.textContent = "Too large to show completely here. Review and allow it in the terminal, or deny.";
+    note.textContent = p.sdk ? "Too large to show completely here, so it can't be allowed from here. Deny it and ask Claude to do it in smaller steps."
+      : "Too large to show completely here. Review and allow it in the terminal, or deny.";
   }
   const input = p.tool_input || {}, what = typeof input.command === "string" ? ["Copy command", input.command]
     : typeof input.file_path === "string" ? ["Copy path", input.file_path] : ["Copy input", JSON.stringify(input, null, 2)];
@@ -1373,7 +1499,8 @@ const READ = () => ticks(2, true);
 const sent = ts => typeof ts === "number" ? h("span", {class: "tm"}, clock(ts)) : "";
 function promptNode(p) {
   const [n, label, cls] = p.status === "injected" && p.typed ? [2, TYPED[p.command] || "delivered", ""]
-    : p.status === "unconfirmed" && p.typed ? [2, "typed, but Claude never confirmed it: check the terminal", "warn"]
+    : p.status === "unconfirmed" && p.typed ? [2, cur && cur.kind === "sdk" ? "sent, but Claude never confirmed it" : "typed, but Claude never confirmed it: check the terminal", "warn"]
+    : p.status === "unconfirmed" && cur && cur.kind === "sdk" ? [0, "not confirmed", "warn"]
     : PSTATUS[p.status] || [0, p.status, ""];
   const cancel = p.status === "queued" ? h("button", {class: "link", onclick: async () => {
     try { await api(`/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}); } catch (e) { say(e.message); } refresh(); }}, "cancel") : null;
@@ -1406,11 +1533,11 @@ async function renderDetail(name) {
   if (view !== name || seq !== renderSeq) return;
   const s = d.session; cur = s;
   if (typeof d.now === "number") skew = d.now - Date.now() / 1000;
-  const nearBottom = innerHeight + scrollY >= document.documentElement.scrollHeight - 160;
   const stalled = s.state === "working" && serverNow() - s.last_event > STALL;
   const bgn = s.state !== "exited" ? s.background || 0 : 0;
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
   $("ptext").replaceChildren(LABEL[s.state] || s.state, ...(bgn ? [" · ", runMark(bgn)] : []));
+  $("pill").title = $("ptext").textContent;   // the full state when a narrow header cuts the text short (the pill is hidden on a phone)
   renderTasks(s, bgn);
   renderGoal(s);
 
@@ -1470,11 +1597,13 @@ async function renderDetail(name) {
   hint.textContent = s.state === "exited" ? "Session exited. Resume continues the last conversation."
     : s.accepts_input ? ""
     : d.permissions.length ? (d.permissions.some(p => p.kind === "question") ? "Answer Claude's question above first." : "Answer the request above first.") + " Messages will queue."
-    : s.can_force ? (s.state === "unknown" ? "Claude's state is unknown (e.g. a dialog was answered in the terminal)."
-        : "No activity for a while (an Esc interrupt sends no event).") + " Sending will ask first."
-    : s.state === "needs_input" ? "Claude is waiting on a terminal dialog. Empty the box and tap ■ to dismiss it (Esc), or answer it: grovy attach " + s.name + ". Messages will queue."
-    : s.state === "starting" && serverNow() - (s.last_event || 0) > 20 ? "Still starting: Claude is probably showing "
-        + "the workspace-trust dialog for this folder. Accept it once in the terminal: grovy attach " + s.name + "."
+    : s.can_force ? (s.state === "unknown" ? "Claude's state is unknown" + (s.kind === "sdk" ? "." : " (e.g. a dialog was answered in the terminal).")
+        : "No activity for a while" + (s.kind === "sdk" ? "." : " (an Esc interrupt sends no event).")) + " Sending will ask first."
+    : s.state === "needs_input" ? (s.kind === "sdk" ? "Claude is waiting for something that isn't shown here. Tap ■ to interrupt it. Messages will queue."
+        : "Claude is waiting on a terminal dialog. Empty the box and tap ■ to dismiss it (Esc), or answer it: grovy attach " + s.name + ". Messages will queue.")
+    : s.state === "starting" && serverNow() - (s.last_event || 0) > 20 ? (s.kind === "sdk" ? "Still starting: Claude hasn't answered yet. "
+        + "If this stays, kill the session and run claude once in a terminal to check it is signed in."
+        : "Still starting: Claude is probably showing the workspace-trust dialog for this folder. Accept it once in the terminal: grovy attach " + s.name + ".")
     : "";   // working: the placeholder says it (a message reaches Claude at its next step)
   input.placeholder = s.state === "working" ? "Steer Claude…" : "Message Claude…";   // working: it gets it at its next step
   $("send").disabled = s.state === "exited";
@@ -1490,13 +1619,12 @@ async function renderDetail(name) {
   $("quick").replaceChildren(...(asks ? ["Yes", "No", "Go ahead"].map(t => h("button", {class: "chip", onclick: () => quickSend(t)}, t)) : []));
   // ■ (stop) presses Esc: to interrupt a working turn, or to dismiss a terminal dialog grovy can't
   // answer from the phone (needs_input with no phone-answerable permission above).
-  canStop = (s.state === "working" || s.state === "needs_input") && !d.permissions.length; syncSend();
+  // (an SDK session's ■ also withdraws the open request: the interrupt cancels it)
+  canStop = (s.state === "working" || s.state === "needs_input") && (!d.permissions.length || s.kind === "sdk"); syncSend();
 
-  // scrolling: new reply -> its first line; otherwise stick to the bottom if we were there
+  // scrolling: stick to the bottom if we were there (`stuck`, kept by the scroll handler and the ResizeObserver below)
   const maxId = d.events.length ? d.events[d.events.length - 1].id : 0;
-  const newReply = lastEventId && lastStop && lastStop.id > lastEventId;
-  if (newReply) cache.get("e" + lastStop.id + "L")?.scrollIntoView({block: "start", behavior: "smooth"});
-  else if (first || nearBottom) scrollTo(0, document.documentElement.scrollHeight);
+  if (first || stuck) scrollTo(0, document.documentElement.scrollHeight);
   else if (lastEventId && maxId > lastEventId) $("tobottom").classList.add("new");   // arrived while you read further up
   first = false; lastEventId = maxId;
   syncToBottom();
@@ -1592,7 +1720,23 @@ function renderGoal(s) {
   if (!g) return bar.replaceChildren();
   bar.replaceChildren(h("span", {class: "gt", title: g}, "🎯 " + g),
     h("button", {class: "gx", title: "Clear this goal", onclick: clearGoal}, "Clear"));
+  fitGoalbar();
 }
+// On a wide screen the header is a cluster floating over the banner's right end (pill, extensions' buttons, ⋯): pad the
+// banner by what the cluster actually covers, so the goal text and Clear stay clear whatever is showing.
+function fitGoalbar() {
+  const bar = $("goalbar");
+  if (bar.classList.contains("hidden") || !matchMedia("(min-width: 1000px)").matches) return void (bar.style.paddingRight = "");
+  let left = Infinity;
+  for (const el of document.querySelectorAll("header > :not(.hidden):not([hidden]), #slot-header > :not([hidden])")) {
+    const r = el.getBoundingClientRect();
+    if (r.width && r.left < left) left = r.left;
+  }
+  bar.style.paddingRight = left < Infinity ? Math.max(14, bar.getBoundingClientRect().right - left + 12) + "px" : "";
+}
+new MutationObserver(fitGoalbar).observe(document.querySelector("header"), {subtree: true, childList: true, attributes: true,
+  characterData: true, attributeFilter: ["class", "hidden"]});
+addEventListener("resize", fitGoalbar);
 async function clearGoal() {
   if (!view) return;
   try { await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text: "/goal clear"}); }
@@ -1878,8 +2022,7 @@ function promptBox(opts = {}) {
   let atts = [], gen = 0;
   const uploaded = () => atts.filter(a => a.path);
   const outgoingText = () => [input.value.trim(), uploaded().map(a => "Attached: " + a.path).join("\n")].filter(Boolean).join("\n\n");
-  const toggle = () => {   // the paperclip shows while the box is empty (files go before the words), a cross once there's text
-    attachBtn.classList.toggle("hidden", input.value !== "");
+  const toggle = () => {   // the paperclip is always there; the cross joins it once there's text
     clearBtn.classList.toggle("hidden", input.value === "");
   };
   const draw = () => {
@@ -1903,7 +2046,11 @@ function promptBox(opts = {}) {
         .finally(() => { if (g === gen) changed(); });
     }
   };
-  attachBtn.onclick = () => { if (!input.value) fileInput.click(); };   // attachments come before the message
+  attachBtn.onclick = () => fileInput.click();
+  input.addEventListener("paste", e => {   // a copied picture (not a spreadsheet or page, which carry a picture beside their text)
+    const d = e.clipboardData;
+    if (d && d.files && d.files.length && !d.getData("text/plain")) add(d.files);
+  });
   clearBtn.onclick = () => { input.value = ""; toggle(); if (opts.onInput) opts.onInput(); input.focus(); };   // the ✕ clears the words; files keep their own remove buttons
   fileInput.onchange = () => { const fs = [...fileInput.files]; fileInput.value = ""; add(fs); };
   input.addEventListener("input", () => { toggle(); if (opts.onInput) opts.onInput(); });
@@ -1967,7 +2114,7 @@ function fitFull() {
 }
 if (window.visualViewport) for (const ev of ["resize", "scroll"]) visualViewport.addEventListener(ev, fitFull);
 addEventListener("popstate", () => { if (isFull() && !fullState()) { shrunk = true; setFull(false); autosize(); } });   // as ⤡
-function autosize(grow) {   // also swaps the text box's paperclip (empty) for its clear cross (anything typed)
+function autosize(grow) {   // also shows the text box's clear cross once anything is typed
   if (!input.value) { shrunk = false; setFull(false); }
   if (!isFull()) {
     input.style.height = "auto";   // empty: one line (Chrome counts a wrapped placeholder in scrollHeight)
@@ -1977,7 +2124,7 @@ function autosize(grow) {   // also swaps the text box's paperclip (empty) for i
     if (grow && input.value && input.scrollHeight + 2 > max && !shrunk) setFull(true);
   }
   $("expand").classList.toggle("hidden", !isFull() && input.scrollHeight <= 90);   // from about three lines
-  box.sync();   // the box's own paperclip/cross swap
+  box.sync();   // the box's own clear cross
 }
 $("expand").onclick = () => {
   const on = !isFull();
@@ -1991,7 +2138,7 @@ function syncSend() {
   const mode = canStop && !typed ? "stop" : cur && cur.state === "working" ? "steer" : "send";
   const b = $("send");
   b.classList.toggle("stop", mode === "stop"); b.classList.toggle("steer", mode === "steer");
-  const stopLbl = cur && cur.state === "needs_input" ? "Dismiss the terminal dialog" : "Interrupt Claude";
+  const stopLbl = cur && cur.state === "needs_input" && cur.kind !== "sdk" ? "Dismiss the terminal dialog" : "Interrupt Claude";
   b.setAttribute("aria-label", mode === "stop" ? stopLbl : mode === "steer" ? "Steer: Claude gets this at its next step" : "Send");
   const lbl = b.getAttribute("aria-label");   // the shortcut sends (not stop/interrupt), and only a keyboard has it
   b.title = mode !== "stop" && finePointer.matches ? lbl + " (" + comboLabel("Ctrl+Enter") + ")" : lbl;
@@ -2015,8 +2162,9 @@ async function sendNow() {
     if (r === "alt") text = "/compact";
   }
   const force = !!(cur && cur.can_force) &&
-    await ask("Claude's state is uncertain. Type this into the terminal anyway?\nOr queue it until Claude reports idle.",
-              "Type anyway", {cancel: "Queue it"});
+    await ask(cur.kind === "sdk" ? "Claude's state is uncertain. Send this anyway?\nOr queue it until Claude reports idle."
+                : "Claude's state is uncertain. Type this into the terminal anyway?\nOr queue it until Claude reports idle.",
+              cur.kind === "sdk" ? "Send anyway" : "Type anyway", {cancel: "Queue it"});
   $("send").disabled = true;
   try {
     await api(`/api/sessions/${encodeURIComponent(view)}/prompts`, {text, force});
@@ -2046,9 +2194,11 @@ async function askSide(question) {
 
 async function interrupt() {
   if (!view) return;
-  const dialog = cur && cur.state === "needs_input";   // dismissing a terminal dialog, not stopping a turn
+  const sdk = cur && cur.kind === "sdk";   // no terminal: the stop is Claude's own interrupt
+  const dialog = !sdk && cur && cur.state === "needs_input";   // dismissing a terminal dialog, not stopping a turn
   const ok = await ask(dialog
       ? "Dismiss the terminal dialog? Same as pressing Esc in the terminal; Claude's state then becomes uncertain."
+      : sdk ? "Interrupt Claude? The turn stops, and a request waiting for your answer is withdrawn."
       : "Interrupt Claude? (Same as pressing Esc in the terminal.)",
     dialog ? "Dismiss" : "Interrupt", {danger: true});
   if (!ok) return;
@@ -2062,6 +2212,16 @@ function syncToBottom() {
   $("tobottom").classList.toggle("hidden", !far);
   if (!far) $("tobottom").classList.remove("new");
 }
+// `stuck`: the reader is at the bottom, so anything that makes the page taller (a render, a late-laid-out widget or
+// image, a growing live card) keeps them there. Only the reader's own scrolling changes it: reaching the bottom
+// sticks, and scrolling up away from it (by more than 160px) unsticks. Our own scrollTo moves down, so growth that
+// lands between it and its scroll event (the page then looks "not at the bottom") must not unstick; `route()` resets it.
+let stuck = true, lastY = 0;
+const atBottom = () => innerHeight + scrollY >= document.documentElement.scrollHeight - 160;
+addEventListener("scroll", () => { if (atBottom()) stuck = true; else if (scrollY < lastY) stuck = false; lastY = scrollY; }, {passive: true});
+let tapAt = 0;   // growth right after a tap in the conversation is the reader's own (an expander): leave the page where it is
+main.addEventListener("click", () => { tapAt = Date.now(); }, true);
+new ResizeObserver(() => { if (stuck && view && Date.now() - tapAt > 400) scrollTo(0, document.documentElement.scrollHeight); }).observe(main);
 addEventListener("scroll", syncToBottom, {passive: true});
 addEventListener("resize", syncToBottom);
 $("tobottom").onclick = () => scrollTo({top: document.documentElement.scrollHeight, behavior: "smooth"});
@@ -2081,22 +2241,25 @@ function loadAtts() {
 const fmtSize = n => n < 1048576 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / 1048576).toFixed(1) + " MB";
 
 // ---------------------------------------------------------------- slash commands
-// The picker offers only commands that are safe from the phone (skills, custom commands, /clear, /compact).
+// The picker offers only commands that are safe from the phone (skills, bundled skills, custom commands, /clear, /compact, /goal, /reload-*);
+// for an SDK session, every command claude lists for it (the daemon asks the session's runner).
 let commands = [];
 async function loadCommands() {
   try { commands = (await api(`/api/sessions/${encodeURIComponent(view)}/commands`)).commands; } catch (e) { commands = []; }
 }
+let cmdTry = 0;
 function picker() {
   const v = input.value, pk = $("picker");
   if (!/^\/[\w:.-]*$/.test(v)) return pk.replaceChildren();
+  if (!commands.length && cur && cur.kind === "sdk" && Date.now() - cmdTry > 5000) { cmdTry = Date.now(); loadCommands().then(picker); }   // its runner wasn't ready at the first try
   const q = v.slice(1).toLowerCase();
   const hits = commands.filter(c => c.name.toLowerCase().startsWith(q))
     .concat(commands.filter(c => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q))).slice(0, 8);
   pk.replaceChildren(...(hits.length ? hits.map((c, i) => h("button", {class: "cmd" + (i ? "" : " on"), onclick: () => {
       input.value = "/" + c.name + " "; pk.replaceChildren(); input.focus(); autosize();
       try { localStorage.setItem(draftKey(), input.value); } catch (e) {}
-    }}, h("b", {}, "/" + c.name), c.description ? h("span", {}, c.description) : null))
-    : [h("div", {class: "sys"}, "No phone-safe command matches. Menus like /model need the terminal.")]));
+    }}, h("b", {}, "/" + c.name), c.description || c.hint ? h("span", {}, [c.hint, c.description].filter(Boolean).join(" · ")) : null))
+    : [h("div", {class: "sys"}, cur && cur.kind === "sdk" ? "No command matches." : "No phone-safe command matches. Menus like /model need the terminal.")]));
 }
 // (the box's onInput runs picker() and the quick-reply hold; see `const box = promptBox` above)
 
@@ -2105,7 +2268,7 @@ function picker() {
 // own menu: a page can't hide or extend it on phones, so a floating bar of ours only stacked menus on menus.
 const quoteBtn = h("button", {id: "quotesel", class: "hidden"}, "❝ Quote selection");
 $("hint").before(quoteBtn);
-let selText = "", selWho = "Claude", selHide = null;
+let selText = "", selWho = "Claude", selHide = null, selBox = null;   // selBox: the message (or card) the selection is in
 const QUOTABLE = ".u, .a, .agent, .wg, .err, .perm";
 const paneSheetOpen = () => sheetOpen() && $("sheet").classList.contains("pane");
 // What you can quote: text inside a conversation message, or — when a file is open in the reading pane — the file's
@@ -2119,12 +2282,14 @@ function selectedText() {
   if (paneSheetOpen() && $("sheetbody").contains(a) && $("sheetbody").contains(f)) {
     const t = $("sheetbody").querySelector("[data-quote], h2");   // the pane's title names what is being quoted
     selWho = t ? (t.getAttribute("data-quote") || t.textContent.trim()) : "File";
+    selBox = null;
     return sel.toString().trim();
   }
   if (!view) return "";
   const box = a.closest(QUOTABLE);
   if (!box || !$("main").contains(a) || !$("main").contains(f) || !f.closest(QUOTABLE)) return "";
   selWho = box.closest(".u") ? "You" : "Claude";
+  selBox = box;
   return sel.toString().trim();
 }
 document.addEventListener("selectionchange", () => {
@@ -2135,10 +2300,12 @@ document.addEventListener("selectionchange", () => {
 });
 for (const ev of ["pointerdown", "mousedown"]) quoteBtn.addEventListener(ev, e => e.preventDefault());   // keep the selection
 const QUOTE_MAX = 1000;   // a whole long reply is quoted in part: Claude has the rest in its context
-function quoteInto(text, who) {   // add "> Who:" and the quoted lines to the draft
+function quoteInto(text, who, from) {   // add "> Who:" and the quoted lines to the draft (from: the message a selection is in)
   text = String(text).trim();
   if (text.length > QUOTE_MAX) text = text.slice(0, QUOTE_MAX).trimEnd() + "…";
   const q = [who + ":", ...text.split("\n")].map(l => l.trim() ? "> " + l : ">").join("\n") + "\n\n";
+  for (const fn of ext.on.quote)   // an extension may take it (e.g. the plan card's reject box); then the draft stays as it is
+    if (runExt("quote", fn, q, {text, who, from: from || null}) === true) { getSelection().removeAllRanges(); return; }
   const had = input.value;
   input.value = had + (had && !had.endsWith("\n\n") ? (had.endsWith("\n") ? "\n" : "\n\n") : "") + q;
   try { localStorage.setItem(draftKey(), input.value); } catch (e) {}
@@ -2152,12 +2319,12 @@ function closeSelbar() { $("selbar").classList.add("hidden"); $("selbar").replac
 document.addEventListener("pointerup", e => {
   if (e.pointerType !== "mouse" || e.button !== 0 || !wide.matches || (sheetOpen() && !paneSheetOpen()) || viewing) return;
   setTimeout(() => {   // after the browser has settled the selection (a click inside it clears it)
-    const text = selectedText(), who = selWho, sel = getSelection();
+    const text = selectedText(), who = selWho, from = selBox, sel = getSelection();
     if (!text || !sel.rangeCount) return closeSelbar();
     const r = sel.getRangeAt(0).getBoundingClientRect(), bar = $("selbar");
     const done = () => { closeSelbar(); };
     bar.replaceChildren(
-      h("button", {onclick: () => { done(); selText = ""; quoteBtn.classList.add("hidden"); quoteInto(text, who); }}, "❝ Quote"),
+      h("button", {onclick: () => { done(); selText = ""; quoteBtn.classList.add("hidden"); quoteInto(text, who, from); }}, "❝ Quote"),
       h("button", {onclick: e2 => { copyText(text, e2.currentTarget); setTimeout(done, 700); }}, "Copy"));
     bar.classList.remove("hidden");
     const b = bar.getBoundingClientRect();
@@ -2174,7 +2341,7 @@ quoteBtn.onclick = () => {
   if (!selText) return;
   const t = selText;
   selText = ""; quoteBtn.classList.add("hidden");
-  quoteInto(t, selWho);
+  quoteInto(t, selWho, selBox);
 };
 
 // ---------------------------------------------------------------- sheets
@@ -2199,7 +2366,7 @@ function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidde
 // Resolves true for ok, "alt" for the optional third button (alt: its label), and false when dismissed.
 function ask(msg, ok, {danger = false, cancel = "Cancel", alt = null} = {}) {
   return new Promise(res => {
-    openSheet(h("p", {style: "margin:4px 0 16px;white-space:pre-line"}, msg),
+    openSheet(h("p", {class: "sm", style: "margin:4px 0 16px;white-space:pre-line"}, msg),
       h("div", {style: "display:flex;gap:10px"},
         h("button", {class: "btn", onclick: closeSheet}, cancel),
         ...(alt ? [h("button", {class: "btn", onclick: () => { sheetDone = null; closeSheet(); res("alt"); }}, alt)] : []),
@@ -2208,7 +2375,7 @@ function ask(msg, ok, {danger = false, cancel = "Cancel", alt = null} = {}) {
   });
 }
 function say(msg) {
-  openSheet(h("p", {style: "margin:4px 0 16px;white-space:pre-line"}, msg),
+  openSheet(h("p", {class: "sm", style: "margin:4px 0 16px;white-space:pre-line"}, msg),
     h("div", {style: "display:flex"}, h("button", {class: "btn", onclick: closeSheet}, "OK")));
 }
 $("sheet").addEventListener("click", e => { if (e.target.id === "sheet") closeSheet(); });
@@ -2271,12 +2438,12 @@ function sessionCmds(name, s) {
     {label: "Rename", section: S, run: () => renameSheet(name)},
     (s.state !== "exited" && s.outdated) && {label: "Update session", section: S,
       sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
-    ...(s.state === "exited"
-      ? [{label: "Resume session", section: S, run: () => act("resume")},
-         {label: "Remove from list", section: S, danger: true, run: () => { closeSheet(); removeSessions([name]); }}]
-      : [{label: "Stop session", section: S, danger: true, run: () =>
-          ask(`Stop session "${name}"? Claude exits; the conversation can be resumed later.`, "Stop", {danger: true})
-            .then(yes => yes && act("kill"))}]),
+    s.state === "exited" && {label: "Resume session", section: S, run: () => act("resume")},
+    s.state !== "exited" && {label: "Stop session", section: S, danger: true, run: () =>
+      ask(`Stop session "${name}"? Claude exits; the conversation can be resumed later.`, "Stop", {danger: true})
+        .then(yes => yes && act("kill"))},
+    {label: "Remove from list", section: S, danger: true,
+      sub: s.state === "exited" ? "" : "Stops it first", run: () => { closeSheet(); removeSessions([name], s.state !== "exited"); }},
     // extensions' items act on grovy.session (the open one): on another session's card they'd hit the wrong one
     ...(open ? extCmds("session") : []),
   ].filter(Boolean);
@@ -2355,7 +2522,10 @@ function themeSheet() {
 }
 // ⋯ → Model: the model grovy starts sessions with on this machine (`claude --model`), or Claude Code's own choice.
 // New session can pick another for one session. Kept for every device; running sessions get it on ⋯ → Update session.
-const modelCmd = () => ({label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet});
+// With other machines (a gateway, or a trunk with grafts) it is each machine's setting, in ⚙ → Machines instead.
+// With other machines and the Machines sheet on, the model is set there (⚙ → Machines): no second entry for it.
+const modelCmd = () => machineList.some(m => !m.local) && (trunkOnly || machineOpener) ? null
+  : trunkOnly ? null : {label: "Model", section: "grovy", sub: "For new sessions", run: modelSheet};
 const modelName = (m, choices) => { const c = (choices || []).find(c => c.id === m); return c ? c.label : m; };
 async function modelSheet() {
   let info;
@@ -2599,17 +2769,24 @@ function palette() {
 }
 
 async function newSession(state = {}) {
-  let folders = [], taken = new Set(), machines = [], host = "";
+  let folders = [], taken = new Set(), machines = [], problems = [], host = "", trunkOnly = false;
   const machine = state.machine || null;   // null: this machine; else a peer's name (its sessions are "pc:NAME")
   const on = machine ? "peer=" + encodeURIComponent(machine) : "";
   try {
     const all = await api("/api/sessions");
-    machines = all.peers || []; host = all.host || "this machine";
+    machines = all.peers || []; problems = all.problems || []; host = all.host || "this machine"; trunkOnly = !!all.trunk_only;
+    machineList = machines;   // machineHas below reads it: the list may not have been drawn yet (a session opened by link)
+    if (all.trunk_only && !machine) {   // a trunk-only grovy has no sessions of its own: start one on a connected machine
+      if (!machines.length) return say("No machine is connected to this trunk yet (grovy setup on a runner)."
+        + problems.map(t => " " + problemText(t)).join(""));
+      return newSession({...state, machine: (machines.find(m => m.state === "online") || machines[0]).name});
+    }
     taken = new Set(all.sessions.filter(s => machineOf(s.name) === machine).map(s => localOf(s.name)));
     // an extension's folder step (worktrees) offers a repository's linked worktrees itself: hide them from this list,
-    // but only for this machine's, whose step runs (a peer's are listed as before)
-    const main = !machine && ext.steps.length ? "main=1" : "";
-    folders = (await api("/api/projects" + (on || main ? "?" + (on || main) : ""))).projects
+    // (the graft's own list applies it: its linked worktrees are reached through the step, which runs for any machine)
+    const main = ext.steps.length && (!machine || machineHas(machine, "worktrees") === true) ? "main=1" : "";   // a graft not known to have the plugin has no step to reach them (an older one would refuse the parameter)
+    const qs = [on, main].filter(Boolean).join("&");
+    folders = (await api("/api/projects" + (qs ? "?" + qs : ""))).projects
       .map(f => typeof f === "string" ? {path: f, recent: 0} : f);   // an older peer sends bare paths
   } catch (e) {
     if (!machine) return say(e.message);
@@ -2624,35 +2801,47 @@ async function newSession(state = {}) {
   if (picked && !name.value) name.value = unique(base(picked));   // back from an extension's step with a folder chosen
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
-  // Model: ⋯ → Model's default (this machine's; a peer's own isn't known here), or one for this session only.
+  // Backend: SDK (headless Claude, web UI only) or Terminal (Claude Code's own UI in tmux, attachable). Not offered (and not
+  // sent) for a machine that can't start an SDK session: it starts a terminal one.
+  const canSdk = machineSdk(machine);
+  let kind = canSdk ? (state.kind === "tui" ? "tui" : "sdk") : "tui";
+  // Model: ⋯ → Model's default (that machine's own), or one for this session only.
   let minfo = {model: null, choices: []};
-  if (!machine) try { minfo = await api("/api/model"); } catch (e) { /* the picker still offers the default */ }
+  try { minfo = await api("/api/model", undefined, {machine}); } catch (e) { if (machine) minfo.model = undefined; /* the picker still offers the default (an older graft has no /api/model?peer=) */ }
   const model = h("select", {class: "field", "aria-label": "Model"},
-    h("option", {value: ""}, "Default" + (machine ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
+    h("option", {value: ""}, "Default" + (machine && minfo.model === undefined ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
     ...minfo.choices.map(c => h("option", {value: c.id}, c.label)));
   model.value = state.model && [...model.options].some(o => o.value === state.model) ? state.model : "";
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
-  const keep = () => ({picked, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine});
+  let convsOpen = !!state.convsOpen;   // the conversations' fold: "‹ Back" from a preview brings it back as it was
+  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen, kind: canSdk ? kind : state.kind});
   const valid = () => { go_.disabled = !(picked && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name.value) && !taken.has(name.value)); };
+  let convsSeq = 0;   // only the latest folder's answer is drawn (a slower one for the folder picked before must not replace it)
   const loadConvs = async () => {
-    convs.replaceChildren(h("div", {class: "sub", style: "color:var(--mut);font-size:13px;margin:0 0 10px"}, "Loading conversations…"));
+    const mine = ++convsSeq;
+    convs.replaceChildren();
     let cs = [];
     try { cs = (await api("/api/conversations?path=" + encodeURIComponent(picked) + (on ? "&" + on : ""))).conversations; } catch (e) { cs = []; }
-    convs.replaceChildren(...(cs.length ? [h("div", {class: "lbl"}, "Continue a conversation"),
+    if (mine !== convsSeq) return;
+    // folded, and below the Start button: a long list never pushes it off screen, and its late arrival moves nothing above it
+    const fold = h("details", convsOpen ? {open: ""} : {}, h("summary", {class: "lbl", style: "cursor:pointer"}, `Continue a conversation (${cs.length})`),
       h("div", {class: "folders"}, cs.map(c => h("button", {class: "item", onclick: () => preview(c, keep())},
         h("div", {style: "min-width:0;flex:1"}, c.title || (c.first || "").slice(0, 80),
           h("div", {class: "sub"}, `${c.messages} message${c.messages === 1 ? "" : "s"} · ${ago(c.mtime) || "now"}`,
-            c.open_in ? " · open " + (c.open_in === "terminal" ? "in a terminal" : "in " + c.open_in.slice("grovy:".length)) : "")))))] : []));
+            c.open_in ? " · open " + (c.open_in === "terminal" ? "in a terminal" : "in " + c.open_in.slice("grovy:".length)) : ""))))));
+    fold.addEventListener("toggle", () => { convsOpen = fold.open; });
+    if (cs.length) convs.replaceChildren(fold);
   };
   const startNote = h("div", {class: "note", style: "margin-top:8px"});   // names a worktree chosen outside the list
-  const showStart = () => { startNote.textContent = picked && !folders.some(f => f.path === picked) ? "Starting in " + picked : ""; };
+  let shut = !!state.shut;   // a place was chosen already: the folder list stays folded away
+  const showStart = () => { startNote.textContent = !shut && picked && !folders.some(f => f.path === picked) ? "Starting in " + picked : ""; };
   showStart();
   const folderPick = pickList({
     items: folders, title: f => base(f.path), sub: f => f.path, recent: f => f.recent,
     selected: folders.find(f => f.path === picked) || null, placeholder: "Filter folders…",
-    empty: "No trusted folders yet. On the computer, run claude once in a project folder and accept its trust "
-      + "prompt; the folder then appears here.",
+    empty: "No trusted folders yet. On " + (machine ? machine : trunkOnly ? "the machine" : "the computer") + ", run claude once in a project "
+      + "folder and accept its trust prompt; the folder then appears here.",
     ctx: (f, el) => [press(el, "Start a session here"), {label: "Copy path", sub: f.path, run: () => copyQuiet(f.path)}],
     onPick: async f => {
       // an extension (grovy.newSessionStep) may ask something about the folder first, e.g. which worktree
@@ -2663,24 +2852,33 @@ async function newSession(state = {}) {
       picked = f.path; showStart(); if (!name.value || name.dataset.auto) { name.value = unique(base(f.path)); name.dataset.auto = "1"; }
       valid(); loadConvs();
     }});
+  const folderBox = h("div", {});
+  if (shut) {   // collapsed to the chosen place; "Change" brings the list back
+    folderBox.append(h("div", {class: "note", style: "overflow-wrap:anywhere"}, picked),
+      h("button", {class: "more", onclick: () => { shut = false; showStart(); folderBox.replaceChildren(folderPick); }}, "Change folder…"));
+  } else folderBox.append(folderPick);
   name.oninput = () => { delete name.dataset.auto; valid(); };
   go_.onclick = async () => {
     go_.disabled = true; note.textContent = "Starting Claude…";
-    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(model.value ? {model: model.value} : {})});
+    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})});
           closeSheet(); go("#/s/" + full(name.value)); }
     catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
   };
   valid(); if (picked) loadConvs();
-  const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m}); };
-  const where = machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
-    h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
+  const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m, kind: canSdk ? kind : state.kind}); };
+  const kindBtns = [["sdk", "SDK", "Headless Claude, in the web UI only"], ["tui", "Terminal", "Claude Code's terminal UI: grovy attach opens it"]].map(([k, label, tip]) =>
+    h("button", {class: "btn" + (k === kind ? " sel" : ""), title: tip, onclick: ev => { kind = k; kindBtns.forEach(b => b.classList.toggle("sel", b === ev.currentTarget)); kindNote.textContent = tip; }}, label));
+  const kindNote = h("div", {class: "note"}, kind === "sdk" ? "Headless Claude, in the web UI only" : "Claude Code's terminal UI: grovy attach opens it");
+  const where = [...problemNodes(problems), ...(machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
+    trunkOnly ? null : h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
-      m.name + (m.state === "online" ? "" : " (offline)"))))] : [];
+      m.name + (m.state === "online" ? "" : " (offline)"))))] : [])];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
-    h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderPick,
-    startNote, convs,
+    h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
+    startNote,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
-    h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_));
+    ...(canSdk ? [h("div", {class: "lbl"}, "Runs as"), h("div", {class: "machines"}, kindBtns), kindNote] : []),
+    h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_), convs);
 
   // ---- preview of one past conversation, then continue / fork / jump
   function preview(c, st) {
@@ -2693,7 +2891,7 @@ async function newSession(state = {}) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(nm.value)) return fail("Name: letters, digits, - and _ only.");
       if (taken.has(nm.value)) return fail(`A session named "${nm.value}" already exists: pick another name.`);
       msg.className = "note"; msg.textContent = fork ? "Forking…" : "Starting Claude…";
-      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
+      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
       catch (e) { fail(e.message); }
     };
     const inCcs = c.open_in && c.open_in.startsWith("grovy:"), inTerm = c.open_in === "terminal";
@@ -2708,7 +2906,7 @@ async function newSession(state = {}) {
       h("div", {class: "sub", style: "color:var(--mut);font-size:13px;margin:-6px 0 12px"},
         `${base(st.picked)} · ${c.messages} message${c.messages === 1 ? "" : "s"} · last active ${ago(c.mtime) || "now"}`),
       inCcs ? h("div", {class: "warnline"}, "Already open in grovy session " + openName + ".")
-        : inTerm ? h("div", {class: "warnline"}, "Open in another terminal right now. A fork continues from here as a copy; the original stays untouched.") : null,
+        : inTerm ? h("div", {class: "warnline"}, "Open in another Claude (a terminal, say) right now. A fork continues from here as a copy; the original stays untouched.") : null,
       c.first ? h("div", {class: "lbl"}, "First message") : null, c.first ? h("div", {class: "u", style: "margin:0 0 12px auto"}, c.first) : null,
       c.last ? h("div", {class: "lbl"}, "Claude's last reply") : null,
       c.last ? h("div", {class: "a", style: "max-height:30vh;overflow-y:auto;border:1px solid var(--line);border-radius:12px;padding:8px 12px;margin-bottom:12px"}, md(c.last)) : null,
@@ -2725,7 +2923,7 @@ async function folderStep(folder, st, machine) {
   const mine = ++stepSeq;
   for (const fn of ext.steps) {
     // a name the user already typed stays; an automatic one follows the folder
-    const done = path => newSession({...st, picked: path, name: st.auto ? "" : st.name}), back = () => newSession(st);
+    const done = path => newSession({...st, picked: path, shut: true, name: st.auto ? "" : st.name}), back = () => newSession(st);
     let r;
     try { r = await runExt("newSessionStep", fn, folder, {machine, done, back}); }   // runExt only catches a sync throw
     catch (e) { showError(new Error(`extension (newSessionStep): ${e && e.message || e}`), true); r = FAILED; }
@@ -2828,7 +3026,8 @@ function refreshSide(now = false) {
   sideTimer = setTimeout(() => { sideTimer = null; renderSide().catch(() => {}); }, now ? 0 : 400);
 }
 async function renderSide() {
-  const [{sessions, now: srv, peers: machines}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
+  machineList = machines || [];
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
   sideList = orderSessions(sessions).map(([s]) => s); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
   if (!wide.matches) return;
@@ -2837,7 +3036,7 @@ async function renderSide() {
     document.title = "grovy" + (sessions.some(s => s.pending_permissions || s.state === "needs_input") ? " (!)" : "");
   }
   syncViewer();
-  paint($("slist"), ...listNodes(sessions, all, machines));
+  paint($("slist"), ...listNodes(sessions, all, machines, problems));
 }
 function markSide() {   // highlight the open session at once, before the next fetch
   for (const r of $("slist").children) {
@@ -2917,8 +3116,8 @@ document.addEventListener("contextmenu", e => {
   if (!t || viewing || t.closest("#ctx, input, textarea, select, [contenteditable]")) return;
   const sel = getSelection();
   if (sel && !sel.isCollapsed && String(sel).trim()) {   // text selected in a message: quote or copy it; else the browser's
-    const text = !sheetOpen() && selectedText(), who = selWho;
-    if (text && openCtx(e.clientX, e.clientY, "", [{label: "Quote selection", run: () => { selText = ""; quoteBtn.classList.add("hidden"); quoteInto(text, who); }},
+    const text = !sheetOpen() && selectedText(), who = selWho, from = selBox;
+    if (text && openCtx(e.clientX, e.clientY, "", [{label: "Quote selection", run: () => { selText = ""; quoteBtn.classList.add("hidden"); quoteInto(text, who, from); }},
         {label: "Copy", run: () => copyQuiet(text)}])) e.preventDefault();
     return;
   }
@@ -3035,7 +3234,7 @@ function route() {
   let hash = location.hash;
   try { hash = decodeURIComponent(hash); } catch (e) {}   // a notification's link encodes a peer's "pc:NAME"
   const m = hash.match(/^#\/s\/((?:[a-z0-9][a-z0-9_-]{0,15}:)?[A-Za-z0-9_-]+)$/);
-  view = m ? m[1] : null; lastEventId = 0; cur = null; first = true; lastTool = ""; cache.clear();
+  view = m ? m[1] : null; lastEventId = 0; cur = null; first = true; stuck = true; lastTool = ""; cache.clear();
   older = []; noMore = false; closeSheet(); $("quick").replaceChildren(); canStop = false;
   for (const id of ["add", "find", "gear"]) $(id).classList.toggle("hidden", !!view);
   $("menu").classList.toggle("hidden", !view);
@@ -3089,7 +3288,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: []}, named: [], off: new Set(), steps: [], groups: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: []}, named: [], off: new Set(), steps: [], groups: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3098,6 +3297,8 @@ const loadedOff = (() => {
   try { return new Set(JSON.parse(document.querySelector('meta[name="grovy-off"]').content)); } catch (e) { return new Set(); }
 })();
 let savedOff = new Set(loadedOff);
+// A trunk-only grovy (a gateway) has no sessions, plugins or model setting of its own: what needs them is hidden.
+const trunkOnly = !!document.querySelector('meta[name="grovy-trunk-only"]');
 const extRuns = name => !ext.off.has(name) && !loadedOff.has(name);
 function runExt(what, fn, ...args) {
   try { return fn(...args); }
@@ -3193,6 +3394,41 @@ window.grovy = Object.freeze({
   version: 1,
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
   h, md, api,
+  machineOf,   // "pc:NAME" -> "pc"; a session of this machine -> null (what grovy.api's {machine} takes)
+  // the machines this page can address: [{name, state, local, version, api, plugins, skew}]. The hub itself (name null,
+  // local: true; its /api/info is its own) is listed unless this is a gateway with no sessions of its own. Filled by
+  // the session list: [] until it first arrives. A graft's version/api/plugins are null until the hub has read its
+  // /api/info; api 0 is a grovy too old to have one; skew: it runs another release than this trunk.
+  machines: () => [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]),
+                   ...machineList.map(m => ({name: m.name, state: m.state, local: false, version: m.version ?? null,
+                                             api: m.api ?? null, plugins: m.plugins ?? null, features: m.features ?? null,
+                                             skew: !!m.skew}))],
+  // For a flow that runs on ONE machine (New issue, New project, Report): defaultMachine() is where it starts (null: this
+  // computer; on a gateway the first graft that is online), machineBar(current, pick) the "Machine" choice to put in its
+  // sheet, or null when there is nothing to choose (one machine). pick(name) is called with null for this computer.
+  defaultMachine: () => trunkOnly ? ((machineList.find(m => m.state === "online") || machineList[0] || {}).name ?? null) : null,
+  machineBar: (cur, pick) => {
+    const ms = [...(trunkOnly ? [] : [{name: null, state: "online", local: true}]), ...machineList];
+    if (ms.length < 2) return null;
+    return h("div", {}, h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"}, ms.map(m =>
+      h("button", {class: "btn" + (m.name === cur ? " sel" : ""), onclick: () => { if (m.name !== cur) pick(m.name); }},
+        m.local ? "This computer" : m.name + (m.state === "online" ? "" : " (offline)")))));
+  },
+  // does that graft have the plugin? true/false, or null when not known (this machine: always null, never asked, or an
+  // older grovy): treat null as "try it" (the route answers code "no-plugin" when it is missing)
+  machineHas,
+  // does this error (from grovy.api on `machine`: null/none for this computer) mean the plugin isn't there? true for code
+  // "no-plugin", and for "not found" from a graft too old to send that code (api 0)
+  isNoPlugin,
+  // Sections of the ⚙ → Machines → NAME sheet: machineSettings(fn) adds one; fn(machine, info) returns a node (or null
+  // to skip this machine). `machine` is a grovy.machines() entry, `info` that machine's /api/info (null if unavailable).
+  // With no argument it returns the registered functions (what the sheet draws).
+  machineSettings: fn => fn === undefined ? machineSections.slice() : (machineSections.push(fnArg(fn, "grovy.machineSettings")), undefined),
+  // open ⚙ → Machines → NAME (null: this computer; no argument: the only machine's, or the list): the home of per-machine settings (idle, model). The
+  // machines extension supplies it with onOpenMachine(fn), fn(name | undefined)
+  openMachine: (...a) => machineOpener ? machineOpener(...a) : say("Machines is turned off (⚙ → Extensions)."),
+  canOpenMachine: () => !!machineOpener,   // false while the machines extension is turned off
+  onOpenMachine: fn => { machineOpener = fnArg(fn, "grovy.onOpenMachine"); },
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
   sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead
@@ -3238,6 +3474,14 @@ window.grovy = Object.freeze({
     refresh();
     return true;
   },
+  // a card of your own for a tool's permission request: render(p, {decide, choose, deciding}) returns a node (or an array);
+  // p is the request ({tool_name, tool_input, status}); decide("allow"|"deny", message?) sends the decision (a deny
+  // message is passed to Claude). Requests too large to show completely keep the generic card.
+  permission(tool, render) {
+    if (!/^[A-Za-z][\w-]{0,60}$/.test(tool)) throw new Error(`grovy.permission: bad tool name "${tool}"`);
+    PERM_RENDER[tool] = fnArg(render, "grovy.permission");
+    if (booted) { cache.clear(); refresh(); }
+  },
   widget(type, render) {   // a ```widget type Claude can use: render(spec, live) returns a node (or an array of them)
     if (!/^[a-z][a-z0-9-]{0,30}$/.test(type)) throw new Error(`grovy.widget: bad type name "${type}"`);
     fnArg(render, "grovy.widget");
@@ -3266,13 +3510,14 @@ window.grovy = Object.freeze({
       runExt("menu " + m.label, m.run, view);
     }});
   },
-  // right-click items for a node you drew (a mouse only): items() returns [{label, run, sub, danger, disabled}]
-  contextMenu(node, items) {
+  // right-click items for a node you drew (a mouse only): items() returns [{label, run, sub, danger, disabled}];
+  // {append: true} adds them to the items the node already has (a message's Copy, Quote) instead of replacing them
+  contextMenu(node, items, {append = false} = {}) {   // append: add to the node's own items instead of replacing them
     if (!(node instanceof Element)) throw new Error("grovy.contextMenu: node must be an element");
-    const fn = fnArg(items, "grovy.contextMenu");
-    node._ctx = () => { const r = runExt("contextMenu", fn); return Array.isArray(r) ? r.map(x => x && {
+    const fn = fnArg(items, "grovy.contextMenu"), prev = append ? node._ctx : null;
+    node._ctx = el => [...(prev ? prev(el) || [] : []), ...(() => { const r = runExt("contextMenu", fn); return Array.isArray(r) ? r.map(x => x && {
       label: String(x.label), sub: x.sub ? String(x.sub) : null, danger: !!x.danger, disabled: !!x.disabled,
-      run: () => runExt("contextMenu " + x.label, fnArg(x.run, "grovy.contextMenu item"))}) : []; };
+      run: () => runExt("contextMenu " + x.label, fnArg(x.run, "grovy.contextMenu item"))}) : []; })()];
   },
   key(combo, run, {label = ""} = {}) {   // a keyboard shortcut (see combosOf above); label names it in the shortcuts list
     ext.keys.push({combo: normCombo(combo), run: fnArg(run, "grovy.key"), label: String(label)});
@@ -3297,7 +3542,7 @@ window.grovy = Object.freeze({
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.
   sessionGroup(fn) { ext.groups.push(fnArg(fn, "grovy.sessionGroup")); },
-  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false
+  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false · remove(sessions) · quote(block, {text, who, from}) -> true if you took it
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
   },
@@ -3308,6 +3553,7 @@ window.grovy = Object.freeze({
     ext.named.push({name: String(name), setup: fnArg(setup, "grovy.extension"), about: String(about)});
   },
   disable(name) { ext.off.add(String(name)); },   // e.g. grovy.disable("context-bar"), from custom.js
+  get trunkOnly() { return trunkOnly; },   // true on a gateway (no sessions of its own): don't offer what needs them
   get extensions() { return ext.named.map(x => ({name: x.name, on: extRuns(x.name), about: x.about})); },
 });
 
@@ -3339,6 +3585,8 @@ setInterval(() => {
 document.addEventListener("DOMContentLoaded", () => {
   for (const x of ext.named) if (extRuns(x.name)) runExt("extension " + x.name, x.setup, window.grovy);
   booted = true; route(); connect();
+  // grovy.machines() for a page opened straight on a session (a phone draws no list there to fill it)
+  if (!machineList.length) api("/api/sessions").then(r => { if (!machineList.length) machineList = r.peers || []; }).catch(() => {});
 });
 </script>
 </body>

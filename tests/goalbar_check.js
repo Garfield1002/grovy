@@ -19,6 +19,7 @@ try {
         steps = document.getElementById("steps");
   pill.classList.remove("hidden"); menu.classList.remove("hidden"); steps.classList.remove("hidden");
   document.getElementById("ptext").textContent = "working · 9 running";
+  fitGoalbar();   // (a MutationObserver does this in the page, asynchronously)
   const bad = [], bar = document.getElementById("goalbar");
   const gt = bar.querySelector(".gt").getBoundingClientRect();
   const gx = bar.querySelector(".gx").getBoundingClientRect();

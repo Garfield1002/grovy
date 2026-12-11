@@ -18,7 +18,7 @@ claude ──hooks──► grovy hook NAME ──unix socket──► grovyd �
 | `sw.js` | the service worker, served at `/sw.js`: shows push notifications and opens their session; caches nothing |
 | `plugins/` | built-in daemon plugins (`git.py`, `push.py`, `github.py`, ...), written against the plugin `Api` like a user's own |
 | `themes/` | built-in themes for ⚙ → Theme (`nature.css`), CSS like a user's own (see "Making it yours") |
-| `tests/` (`test_state`/`perms`/`prompts`/`sessions`/`cli`/`plugins`/`http`/`frontend`.py, `test_peers.py`; shared bootstrap in `tests/_base.py`) | unit + tmux integration tests (`python3 -m unittest discover -s tests`) |
+| `tests/` (`test_state`/`perms`/`prompts`/`sessions`/`cli`/`plugins`/`http`/`frontend`.py, `test_peers.py`, `test_trunk.py`; shared bootstrap in `tests/_base.py`) | unit + tmux integration tests (`python3 -m unittest discover -s tests`) |
 | `examples/` | systemd unit, Telegram notify script, the generated hook config |
 | `assets/` | icon sizes and the home-screen backdrop, from [grove](https://github.com/Garfield1002/grove), served without the token from an allowlist (`ASSETS` in `grovyd.py`); `logo.png` is only for the README, not served |
 
@@ -209,6 +209,8 @@ Settings entry disappears); point it at a fork's tags with `GROVY_UPDATE_REPO=ow
 | `GROVY_AUTH` | `on` | `off` = don't require the token (enrollment only) |
 | `GROVY_STATE_DIR` | `$XDG_STATE_HOME/grovy` → `~/.local/state/grovy` | all state, mode 0700 |
 | `GROVY_TERMINAL` | `off` | `on` = another machine (this one's trunk) may open a terminal on this machine's sessions (`grovy attach pc:NAME`, see "Other machines") |
+| `GROVY_GRAFT`, `GROVY_GRAFT_UI` | unset | `GROVY_GRAFT=1` = a graft: no phone page (the file `graft` in `GROVY_HOME`, written by `grovy setup`, does the same; `0` overrides it; see "Headless graft"); `GROVY_GRAFT_UI=1` turns the page back on (debugging) |
+| `GROVY_TRUNK_ONLY` | unset | `1` = a trunk with no sessions of its own, only other machines' (the file `trunk-only` in `GROVY_HOME` does the same; `0` overrides it; see "Trunk-only (gateway)") |
 | `GROVY_HOME` | `$XDG_CONFIG_HOME/grovy` → `~/.config/grovy` | your own files: `custom.css`/`custom.js`, `themes/`, `instructions.md`, `plugins/`, `peers.json` (`GROVY_CONFIG_DIR` is the older name; `GROVY_HOME` wins). Passed on to sessions started from it |
 | `GROVY_PERMISSION_TIMEOUT` | `600` | seconds a permission waits for the phone (fixed per session at `grovy new`) |
 | `GROVY_PERMISSION_TIMEOUT_FALLBACK` | `park` | what a timed-out request does: `park` auto-declines (turn ends, session goes idle, phone stays in control); `terminal` hands it to Claude's terminal dialog (for users at a terminal) |
@@ -243,12 +245,12 @@ which so learns that something happened and when, never what. The service worker
 from grovy (`POST /api/x/push/pending`, with the login cookie, over HTTPS) and shows it; tapping it opens the session.
 Hence no payload encryption, and no crypto code in grovy: the VAPID key (P-256, in the plugin's `data_dir()`, 0600) is
 made and used with the `openssl` command (ES256 tokens, one per push service, reused for 11h).
-* All of grovy is **one notification, a stack**: a line per session (its latest news, newest first, at most 6), kept in
-  the notification's own `data`, so dismissing or tapping it starts a new stack. It alerts when it appears, and again
-  only for news that needs you (input, error); a finished turn updates it silently. Tapping it opens the session if
-  it holds one, else the list. The badge (`assets/badge-96.png`) is white on transparent: Android draws it as a mask.
+* **One notification per session** (tag `grovy:NAME`): they stack in the system tray; later news from the same session
+  replaces its own. A new one alerts; an update alerts only for news that needs you (input, error), so a finished turn
+  that replaces its own is silent. Tapping it opens the session. The badge (`assets/badge-96.png`) is white on
+  transparent: Android draws it as a mask.
 * Every push shows a notification (browsers count silent ones against the site, and Safari drops the subscription):
-  one that finds no new message (an earlier one took it) redraws the stack quietly; one that can't reach grovy says
+  one that finds no new message (an earlier one took it) redraws the newest notification quietly; one that can't reach grovy says
   "open grovy to see". While a grovy window is in front, news is shown and closed at once (the page shows it). Pushes carry a `Topic` per session and kind, so a phone that was off gets one of each, not a burst.
 * On iPhone, `subscribe()` must run inside the tap itself: the extension fetches the key and the service worker
   beforehand, and calls it first thing (it asks for permission itself). It never unsubscribes a device on its own.
@@ -273,7 +275,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   exactly an address becomes a link, `target=_blank` and `rel=noopener noreferrer` like markdown's; the address is read
   with `URL()` and only http(s) is touched), `math.js` (see "Math"), `voice.js` (see "Voice mode"), `swatch.js` (a dot of the colour in front of inline code that is exactly a hex colour,
   `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`: the only thing put in its `style`, after that check; code blocks are left
-  alone), `widgets.js` (the widget types, see "Widgets") and `help.js` (⚙ → Help: short reading-pane guides to grovy's
+  alone), `plan-mode.js` (see "Plan mode"), `widgets.js` (the widget types, see "Widgets") and `help.js` (⚙ → Help: short reading-pane guides to grovy's
   features drawn from markdown with `grovy.md`, one entry per topic, starting with the issue loop). Each registers with `grovy.extension(name, setup, {about})`; the setups run at start-up,
   after `custom.js`, so `grovy.disable(name)` there turns one off (or replace it: disable it and copy it under another
   name).
@@ -284,7 +286,45 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   start-up like `grovy.disable()`. The file is part of the page's reload check, so the next page load gets the change.
   It applies on reload only ("Reload to apply" shows while the switches differ from what's running), since an
   extension can't be undone live. One turned off in `custom.js` shows as such and can't be switched on here. Turning
-  off an extension whose daemon plugin stays on (git, push) only hides its page side.
+  off an extension whose daemon plugin stays on (git, push) only hides its page side. Some start off
+  (`appearance.DEFAULT_OFF`, now `idle`): switching one on is kept in `extensions-on.json`, and `extensions_off()` is
+  stored-off plus default-off minus switched-on. A plugin asks `grovy.extension_on(name)`.
+* **Idle** (`extensions/idle.js` + `plugins/idle.py`, off by default on a computer with sessions) auto-stops idle sessions. While the extension is
+  on, the plugin looks every 60 s and calls `Store.stop_if_quiet` for each local session (never `pc:` ones), which
+  re-checks under `Store.lock`: state `idle`/`error`, no background work, no pending request or question, no prompt in
+  flight, quiet for the timeout. It then kills the tmux session like Stop and records an "Idle stop" event. The timeout
+  (default 30, 1–1440 min) is `config.json` in the plugin's data dir (home menu → Idle timeout; `grovylib/settings.py`
+  reads and writes it too, as `idle.minutes` of `/api/config`: with other machines connected the menu entry opens
+  ⚙ → Machines instead, where each machine's switch and timeout are set); an unusable file makes
+  the sweep wait, and nothing is stopped until the extension has been on for a whole timeout. Not counted as activity
+  (no hook): work Claude scheduled for later, an open terminal. A prompt sent during the kill is cut off.
+* **Rewind** (`extensions/rewind.js` + `plugins/rewind.py`) adds a small ⟲ icon after the time and ticks of each message you typed (inside that line, so no extra height; a larger invisible tap area) and a "Rewind to here" item to its right-click menu (`grovy.contextMenu(.., {append: true})`, keeping Copy and Quote). No long press: on touch it selects text. It
+  never rewinds in place (Claude Code doesn't re-read a transcript it runs on): `POST /api/x/rewind/fork {session,
+  prompt, ts}` reads the session's transcript (`Api.conversation`), finds the record of yours with that text nearest in
+  time to `ts` and within two minutes of it (so a repeated "continue" is told apart, and a "yes" from before a `/clear`
+  is never mistaken for a later one; tool results, subagent and task prompts are not yours; a prompt
+  over 20000 characters, which the event log cuts short, matches by its start), writes the records before it (found again by the message's `uuid` on the second read of the file, since Claude may have rewritten it since the first: if the uuid is gone the answer is 409 "try again", never a cut at some other record; a record without a uuid falls back to its line number) (mode 0600,
+  ASCII-escaped, so a lone surrogate in the text can't fail the write; the answer's text is made UTF-8-safe for the same
+  reason) as a new conversation (new id in `sessionId` and `session_id`, which Claude writes on most records)
+  beside the original, and starts a session on it in the folder the session was *started* in (`start_cwd`, not where
+  Claude has `cd`'d since: that is where Claude filed the transcript and what `create` looks the copy up under)
+  (`Api.start_session(.., resume=)`, as Continue here does; name `NAME-rw`, `-rw2`... up to `-rw99` (`NAME` cut to 26
+  characters): only a "the name .. is taken" answer tries the next one; a `ts` that isn't a finite number is refused). The
+  answer is `{name, text}` (the whole message): the page opens the session and puts the text in
+  the box (one rewind at a time: a second tap meanwhile does nothing; an answer without a name is an error, not a page).
+  Any failure after the copy is written, even an exception, deletes it; the original is never opened for
+  writing. **Files are not restored.** Limits: the transcript format is undocumented (a line that isn't JSON is dropped,
+  a record of an unexpected shape is not a message of yours; a changed format, a `/command` or a skill, whose transcript
+  record is not the text you typed, makes the message "not found"; so does one typed in the terminal while Claude
+  worked, which the transcript keeps as a queued-command attachment, not a message), the first message has nothing
+  before it (nor does one that only a meta record or a `/model`-style wrapper precedes: `create` lists a conversation
+  only with a message of yours in it), over
+  200 MB is refused (it is read a line at a time, so only your messages are held in memory, but the route has 30 s),
+  the new session keeps the old one's model and "ask before tools" (`start_session(.., like=)`, from its registry
+  args) but no other permission mode: it never asks less than the old one, and a session whose folder isn't a listed
+  trusted one is refused by `create`. A session of another computer (`pc:NAME`, or any session behind a gateway) works too: `Peers._post` forwards the
+  plugin POST (its `session` rewritten to the peer's own name) to that machine's daemon, whose plugin and transcript do
+  the work (it needs a grovy with Rewind), and the page opens the answer's name as `MACHINE:NAME`. A session that has ended has none either (`SessionEnd` forgets it): resume it first.
 * **Themes** (⚙ → Theme, home menu) are CSS files: built-in ones in `themes/` in the grovy folder (`nature.css`), the
   user's in `~/.config/grovy/themes/NAME.css` (NAME `[a-z0-9][a-z0-9_-]{0,31}`; one with a built-in's name replaces
   it, unless it can't be used, e.g. a dangling link or a refused file: then the built-in shows; an empty file is used,
@@ -304,7 +344,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     keeps the last word).
   * `slot("composer")`: the place above the message box (below the reply buttons), where the context bar sits.
   * `slot("header")`: the top bar, beside the session's status pill (hidden on the home screen), where the GitHub
-    extension puts a review session's PR button and Git its HEAD-vs-`origin/HEAD` chip (wide screens only). It takes no room when every element in it has `hidden` (a `:has`
+    extension puts the session's PR badge and Git its HEAD-vs-`origin/HEAD` chip (wide screens only). It takes no room when every element in it has `hidden` (a `:has`
     rule; elements hidden another way, or bare text, count as shown).
   * The open session: `session`, and `state` as a copy.
   * `draft(text)`, and `send(text)`: the Send button's request, never forced, through the send hooks.
@@ -349,7 +389,10 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   plugins (`plugins/*.py` in the grovy folder, such as `git.py`, see "Git") load first, the same way and with the same
   `Api`. A user plugin with the same file name (or the same module name: `a-b.py` for `a_b.py`) replaces the
   built-in one. Until plugins have loaded, `/api/x/...` answers 503 "still loading" (404 only with `GROVY_PLUGINS=0`),
-  so a page asking just after a restart can tell "not yet" from "no such plugin". If loading itself fails (not one
+  so a page asking just after a restart can tell "not yet" from "no such plugin". A route of a plugin that isn't
+  loaded on that machine answers 404 `{"error": ..., "code": "no-plugin"}`, distinct from a loaded plugin's missing route
+  (404 "not found", no code): the extensions (git, github, doc, overleaf) key their "plugin unavailable" state on that
+  code, per machine (`grovy.machineOf(session)`), not on the error text. If loading itself fails (not one
   plugin: the loader), it's logged and the routes answer 404, never "still loading" for good. Each defines `setup(grovy)` and uses the `Api`
   it is given (`grovylib/plugins.py`, example in `examples/plugin.py`):
   * `on("event" | "state" | "notify", fn)`.
@@ -365,6 +408,9 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     offers live in a bounded in-memory registry on the plugins host, so they are lost on a restart.
   * `sessions()` and `session(name)`, as copies.
   * `send(session, text)`: the phone's rules, never forced, with a copy as its result.
+  * `conversation(session)` (`{id, path, cwd}` of a local session's transcript, `cwd` being the folder it was started
+    in, or `None`: nothing said yet, ended, or another computer's) and `start_session(name, folder, resume=None, like=None)`
+    (`Store.create`; `like`: a session whose model and "ask before tools" it keeps, other modes are dropped).
   * `projects()`, `start_issue(folder, text, start=, name=, note=)`, `close_issue(name, idle_only=True)`, `issues()`:
     issues owned by the plugin (see "Issues"): started from a given commit, with the plugin's own SessionStart note
     instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and
@@ -476,6 +522,54 @@ Claude to use its judgment. Verified with real Claude 2.1.325, in auto and defau
 The terminal picker stays live in parallel, and whichever is answered first wins. A question that times out is
 parked like any other request (above): it's auto-skipped rather than left blocking.
 
+**Plan mode.** Claude's `ExitPlanMode` arrives as an ordinary `PermissionRequest` whose input is `{plan}`.
+`extensions/plan-mode.js` draws it through `grovy.permission("ExitPlanMode", render)` (`PERM_RENDER` in
+`index.html`; `permNode` asks it first, and falls back to the generic card if the renderer throws or the input is
+truncated, so Approve is never offered for a plan not shown in full).
+
+* **Reject** takes optional feedback: `decide(pid, "deny", message=...)` (HTTP `{decision:"deny", message}`) passes
+  `"The user rejected this from their phone: <message>"` (capped at `perms.MESSAGE_MAX` = 2000 chars) as the deny message,
+  and Claude revises the plan (verified with Claude Code 2.1.325). The message is ignored on allow and never turns a
+  deny into an approval.
+* **Approve** can't be a hook `allow`: verified (2.1.325) that Claude Code still shows its own "ready to execute?" dialog
+  afterwards and waits there. So `decide(.., "allow")` is refused (400) for `ExitPlanMode` (the generic card's "Allow
+  once", when the extension is off, can't claim a delivered approval), and Approve is `Store.choose_plan`
+  (`POST /api/permissions/ID/choose` `{choice: "auto"|"manual"}`). It reads the visible pane (`Store.screen`, like
+  the trust dialog in `newproject.accept_trust`), and presses the number of the option whose text says what was chosen
+  (`perms.plan_option`: the "Would you like to proceed?" question must be on screen and exactly one option must say
+  "use auto mode" / "manually approve edits"; never a fixed digit, since the options differ by version and mode). On
+  anything else it presses nothing and answers 409 ("answer it in the terminal"): that also covers a dialog already
+  answered in the terminal, so no stray digit reaches Claude's input. The screen is read twice: once outside the lock
+  (to refuse early) and again under it right before the key, which must give the same number (a window of one tmux
+  call remains between that read and the press). Only for a pending `ExitPlanMode` request of that session, under the
+  lock. The press is believed only once the dialog is **seen to go away on two reads in a row**
+  (`perms.PLAN_GONE_READS`, polled every 0.2 s outside the lock for up to `perms.PLAN_SETTLE` = 3 s; a read that shows
+  the dialog again starts the count over, so a redraw in between isn't an approval): Claude Code's dialogs drop keys
+  for a moment after they open, and a dropped key leaves the request pending, the session state untouched and a 409
+  ("tap again"). Then it closes the request as no-opinion and sets the session `working` ("plan approved").
+  Limitation: "the dialog is gone" is all the screen says. If the key landed on a follow-up dialog, that is taken for
+  an approval too (the next hook event corrects the state).
+* **A plan answered in the terminal.** Verified (2.1.325): Esc/No ends the hook ("hook went away"), but *approving* the
+  dialog (in the terminal or by our key) does **not**, so the request would stay on the phone until the timeout and
+  then be "declined". So `_expire_plans` closes a pending `ExitPlanMode` request, as no-opinion, when the **main
+  agent** (events carrying `agent_id` are ignored) shows it is past the dialog: a `PostToolUse`, `Stop` or
+  `StopFailure` (`perms.PLAN_MOVED_ON`, from `_apply`; not `PreToolUse`, which grovy doesn't register), or a request
+  for another tool (`open_permission`). It never approves or denies anything; Claude has already moved on.
+  Limitation: nothing closes it until such an event follows (the first tool of an approved plan is still running, or
+  it goes straight to waiting for you), so the card can stay until then, or the timeout. Tapping Reject on it then
+  reaches a hook Claude no longer waits for. A `PlanChoice` event is logged when Approve presses an option. Limitation: Approve
+  depends on the dialog's wording; if Claude Code rewords it, Approve answers 409
+  and the plan is approved in the terminal (Reject keeps working). Entering plan mode (Shift+Tab) isn't controlled
+  from the phone: no hook reports the mode, so grovy would be guessing.
+* **Quoting the plan.** Selecting part of the plan shows the usual "❝ Quote selection" (the card is `.perm`, so it is
+  quotable like a message). `quoteInto(text, who, from)` first offers the formatted quote to the `quote` handlers
+  (`grovy.on("quote", (block, {text, who, from}) => true | false)`, `ext.on.quote`); `plan-mode.js` takes it when `from`
+  is a plan card that isn't being decided, opens that card's reject box and appends just the selected text, `> `-quoted (no "Claude:" line), there (cut to fit
+  `MESSAGE_MAX`, so the daemon never silently shortens it). Anything else goes to the message box as before.
+* The card's buttons stay disabled while a request is out (`permNode`), re-enabled only if it failed, so a double tap
+  can't show "Failed: already…" for a request that went through. The reject feedback is kept in the
+  `PermissionResult` event (`message`) and shown in the transcript line ("✕ denied from phone: use a queue").
+
 **Prompts.** Claude Code has no input API, so grovy types into the pane. Prompts up to 20,000 characters
 are **typed** in 64-character `send-keys -l` chunks with 15ms pauses, with `C-j` for newlines and every `;` sent as a
 raw byte (tmux drops a trailing `;` from an argument). Small bursts aren't detected as a paste, so Claude receives the
@@ -507,10 +601,10 @@ Longer prompts take the literal bracketed-paste path, with control characters st
 * Receipts, WhatsApp-style: ✓ `queued` (grovy has it); ✓✓ `injected` with `typed` set (Enter was pressed, so Delivered bubbles float the time and ticks right, on the last line when it fits (`.st.in`).
 * Full-screen message box: the box grows to 40% of the window, then takes the whole screen by itself while you type (not on opening a session with a long draft: the conversation shows first) (`#composer.full`, a fixed overlay; with `interactive-widget=resizes-content` the keyboard shrinks it rather than covering it). A ⤢ button in the box's top corner, shown from about three lines, toggles it by hand; shrinking a draft back keeps it small until the box is emptied. It returns to the small box when the message is sent or cleared, on switching session, and on Esc (after closing the `/` picker). While it's open the text runs edge to edge with no frame, a small "Message to NAME" title shares the top line with ⤡ and ✕ and send floats at the bottom right (the text gets bottom padding so its end can scroll clear of it); the reply chips, background-work line, hint, quote button and `composer` slot (the context bar) are hidden; the attachments and `/` picker stay. It pushes a history entry (`{full: 1}`, like the page viewer's), so the phone's back button shrinks it (and, like ⤡, keeps it small until the box empties); leaving full screen any other way pops that entry. It also shrinks when the session exits (its buttons are hidden then), sets `inert` on the header, sidebar and conversation while open, and on iOS (which ignores `interactive-widget`) follows `visualViewport` so the keyboard doesn't cover Send. The hint stays, cut to one line; attachments take at most a quarter of the height.
 * Markdown as you type: the message box (`richBox` in `index.html`) is a `contenteditable` (`plaintext-only` where the browser has it) that shows markdown the WhatsApp way, the markers kept and dimmed: bold, italic, strikethrough, `code`, code blocks, `> ` quotes, headings and list markers (`richSegs`, pure, its pieces always join back to the exact text, so a caret offset is the same before and after a re-render). It answers like the textarea it replaced (`value`, `placeholder`, `setSelectionRange`, `selectionStart/End`, `focus`, `input` events), so the composer code didn't change. It re-renders only when the styling must change (compared by signature: plain typing leaves the browser's DOM alone), never while a phone keyboard composes a word (`isComposing`; again at `compositionend`), and puts the caret back by text offset. Enter, paste (plain text only) and undo/redo are its own (`beforeinput`): a browser would insert divs or rich HTML, and its undo stack points at nodes a re-render replaced. Typing within a second is one undo step; text set by the page (a session's draft, a quote, cleared after sending) starts undo afresh, so it never brings back another session's draft. Ctrl+B and other format commands are refused: markdown is typed. A `<br>` ending the box or a browser-added line is padding, not a newline; a browser-added `<div>`/`<p>` line, even an empty one, starts a line of its own after anything before it. Undo puts the caret where that change began (the end of what the old and new text share), and the page setting the text, undo, or a blur also ends a composition that never sent `compositionend`. A pasted `text/uri-list` drops its `#` comment lines. At a boundary the caret goes outside a marker (after `**b**` you type plain text). Enter, paste and undo scroll the caret into view. Ctrl/Cmd+Z and Ctrl+Y / Ctrl+Shift+Z are handled on keydown (Chrome only sends undo's `beforeinput` when its own stack, always empty here, has something); a `compositionstart` flag also holds re-renders for keyboards that send `input` mid-word without `isComposing`. The text is read once per change (a `MutationObserver` marks it stale) and caret offsets are found by walking, not cloning: ~10 ms a key on an 18 KB draft on desktop Firefox. Tested in a real browser by `tests/richbox_check.js` (`TestRichBoxBrowser`: headless Firefox, verdict in the top-left pixel).
-* The prompt-input component: `richBox` plus its chrome — the 📎 attach button (upload + file chips), the ✕ clear button, and Ctrl/Cmd+Enter to submit — is one factory, `promptBox(opts)` in `index.html`, also exposed as `grovy.promptBox` so extensions get the same box. The message box *is* a `promptBox` (`const box = promptBox({els: …})` adopting the composer's existing `#input`/`#attach`/`#clear`/`#file`/`#atts`, so its CSS and the send/steer/stop button, `/` picker, full-screen and per-session drafts stay composer-only chrome around it); the New issue form (`extensions/issues.js`) builds a fresh one. The component owns the paperclip↔cross swap, the upload (via an `upload(file)` callback the caller points at its endpoint), the chips with their remove ✕, and `outgoingText()` (the typed text plus `Attached: <path>` lines, the one place that composition lives). An upload that finishes after the list is replaced (the composer switching session) is dropped (a generation counter), replacing the old per-upload `view===target` guard. The shared formatting styles moved from `#input` to a `.rtbox` class every `richBox` carries. The `promptBox` checks in `tests/richbox_check.js` cover it in a real browser.
-* Scroll to latest: a round ⌄⌄ button above the composer shows when you're more than 300px from the bottom; it gets a dot when a render brought new events while you were scrolled up (auto-scroll only follows when you were already near the bottom).
+* The prompt-input component: `richBox` plus its chrome — the 📎 attach button (upload + file chips), the ✕ clear button, and Ctrl/Cmd+Enter to submit — is one factory, `promptBox(opts)` in `index.html`, also exposed as `grovy.promptBox` so extensions get the same box. The message box *is* a `promptBox` (`const box = promptBox({els: …})` adopting the composer's existing `#input`/`#attach`/`#clear`/`#file`/`#atts`, so its CSS and the send/steer/stop button, `/` picker, full-screen and per-session drafts stay composer-only chrome around it); the New issue form (`extensions/issues.js`) builds a fresh one. The component owns the paperclip and the cross (shown beside it while there is text), the upload (via an `upload(file)` callback the caller points at its endpoint), the chips with their remove ✕, and `outgoingText()` (the typed text plus `Attached: <path>` lines, the one place that composition lives). An upload that finishes after the list is replaced (the composer switching session) is dropped (a generation counter), replacing the old per-upload `view===target` guard. The shared formatting styles moved from `#input` to a `.rtbox` class every `richBox` carries. The `promptBox` checks in `tests/richbox_check.js` cover it in a real browser.
+* Scroll to latest: a round ⌄⌄ button above the composer shows when you're more than 300px from the bottom; it gets a dot when a render brought new events while you were scrolled up (the page sticks to the bottom — on a render and whenever the content grows, e.g. a late-laid-out widget — until you scroll up more than 160px; `stuck` in `index.html`, kept by the scroll handler and a `ResizeObserver` on `#main`: coming within 160px of the bottom sticks, and only a scroll *up* away from it unsticks, so growth landing between our own `scrollTo` and its scroll event can't unstick; opening a session sticks again). Growth within 400ms of a tap in the conversation (a card's "show all", an expander) is not followed, so it stays where it was. Limits: growth outside `#main` (the message box getting taller) is not followed. A new reply no longer scrolls to its first line.
 * Selection: the page is `user-select:none` except message text, code, tool input and widgets, so long-pressing a card or button doesn't start a selection. Selecting conversation text shows a "Quote selection" button docked above the message box; it appends the text as `> ` lines to the draft, and user bubbles render `>` lines as a quote block. The rest of a user bubble is markdown, like a reply (`md(text, {widgets: false})`: a ```` ```widget ```` you type stays code), with its time and ticks floated at the end of the last paragraph. Copy is left to the system's menu. A page can't hide or extend that menu on phones (cancelling `contextmenu` on a touch long-press doesn't stop Chrome on Android showing it, tested), so a floating bar of ours only stacked a second menu next to it. Each Claude reply also has Copy (its markdown) and Quote (its rendered text, first 1000 chars). Quotes start with a `> Claude:` or `> You:` line; the bubble shows that as a label, and tapping the quote scrolls to the loaded message containing its first 60 characters (otherwise it says to load earlier messages).
-* Attachments: the paperclip inside the empty text box (files come before the message; once anything is typed it becomes a ✕ that clears the box) uploads each picked file at once (`POST /api/sessions/NAME/attachments`, raw `application/octet-stream` body, which still forces a CORS preflight; name in `X-Filename`; ≤ `MAX_UPLOAD` 100 MB, streamed to disk). Files go to `grovy.attachments_dir()` = `$TMPDIR/grovy-UID[-hash of a non-default state dir]/attachments/SESSION/DATE-TIME-RAND-NAME` (name sanitised, mode 600, `O_EXCL|O_NOFOLLOW`). The `grovy-UID` folder lives in shared `/tmp`, so `private_dir` refuses to write unless it is a real directory owned by us with mode 700 (no planted symlink or open dir). Each upload prunes files older than 7 days. The message names them as `Attached: /path` lines (bubbles render those as chips); `/` and `!` commands can't carry attachments. Sessions get `permissions.additionalDirectories: [attachments_dir()]` in their `--settings` (verified: Read there is allowed without asking, denied in `-p` without it), so sessions started before this need ⋯ → Update session or will ask permission. Uploaded-but-unsent files are kept per session in the browser with the draft. Pictures (png/jpg/gif/webp) show as thumbnails via `GET /api/attachments/SESSION/FILE` (logged-in only; the name must match what `save_attachment` writes; opened `O_NOFOLLOW`, regular files only, under the same `private_dir` check; `Content-Security-Policy: default-src 'none'`, nosniff). Other files, and files already pruned, show as chips.
+* Attachments: the paperclip inside the text box (always shown; once anything is typed a ✕ that clears the text appears beside it; pasting a picture or file from the clipboard attaches it, unless the clipboard also carries text; in full-screen the paperclip sits beside send) uploads each picked file at once (`POST /api/sessions/NAME/attachments`, raw `application/octet-stream` body, which still forces a CORS preflight; name in `X-Filename`; ≤ `MAX_UPLOAD` 100 MB, streamed to disk). Files go to `grovy.attachments_dir()` = `$TMPDIR/grovy-UID[-hash of a non-default state dir]/attachments/SESSION/DATE-TIME-RAND-NAME` (name sanitised, mode 600, `O_EXCL|O_NOFOLLOW`). The `grovy-UID` folder lives in shared `/tmp`, so `private_dir` refuses to write unless it is a real directory owned by us with mode 700 (no planted symlink or open dir). Each upload prunes files older than 7 days. The message names them as `Attached: /path` lines (bubbles render those as chips); `/` and `!` commands can't carry attachments. Sessions get `permissions.additionalDirectories: [attachments_dir()]` in their `--settings` (verified: Read there is allowed without asking, denied in `-p` without it), so sessions started before this need ⋯ → Update session or will ask permission. Uploaded-but-unsent files are kept per session in the browser with the draft. Pictures (png/jpg/gif/webp) show as thumbnails via `GET /api/attachments/SESSION/FILE` (logged-in only; the name must match what `save_attachment` writes; opened `O_NOFOLLOW`, regular files only, under the same `private_dir` check; `Content-Security-Policy: default-src 'none'`, nosniff). Other files, and files already pruned, show as chips.
 * Background work (shells started with `run_in_background`, async subagents): `s["tasks"]` mirrors Claude Code's own
   list. Every `Stop` and `SubagentStop` carries the whole list as `background_tasks` (`[{id, type: shell|subagent,
   status, description, command | agent_type}]`, verified 2.1.325) and replaces ours, keeping when we first saw each
@@ -518,14 +612,23 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   shell) or `isAsync`+`agentId` (a subagent) adds it at once, `SubagentStart` adds/refreshes a subagent (unnamed
   internal agents, `agent_type` "", are skipped), a subagent's `PostToolUse` sets its `last` tool and count (never
   re-adding one the list dropped), and a `<task-notification><task-id>X` or `<agent-message from="X">` prompt
-  removes X. **A `SubagentStop` doesn't mean the subagent is done**: it also fires when the subagent ends a turn to
-  wait on its own background shell, and the same id later fires `SubagentStart` again (verified). Only the list or
+  removes X. In the conversation a task notice is a card (`taskNode`): its `<summary>` with a status dot, and on tap
+  the `<result>`, any other tags (`<usage>`'s own tags as `key=value`) and the output file; the ids are hidden. Only
+  the tags around the `<result>` are fields (`taskFields`): the report may hold tags of its own, and a report over
+  `MAX_FIELD` is cut by `core.clip` so its `<result>` never closes (what was kept shows). A prompt with several
+  notices is one card each (`taskNotes`; limitation: only the first one's task leaves the background list, the next
+  `Stop` corrects it). One with no `summary`/`status` tag falls back to the plain report view. **A `SubagentStop`
+  doesn't mean the subagent is done**: it also fires when the subagent ends a turn to wait on its own background shell, and the same id later fires `SubagentStart` again (verified). Only the list or
   the report ends it. Malformed list entries still count (never hide running work); at most `MAX_TASKS`=50 are
   detailed. The list is cleared by `SessionStart` startup/resume and `SessionEnd`, and not shown once exited. The UI
   shows "idle · ● N running" (pill, session list and sidebar: a separate blue mark, the state dot stays green) and a collapsed strip above the message
   box; tapping it lists each task with how long it has run, its command or agent type, and the subagent's last tool.
   `Stop` events also log `background_names`. Limitation: a background shell started by a *paused* subagent can't be
   attributed to it (the list has no owner field).
+* Another session's message arrives as a `<cross-session-message from-name="N">` prompt. Like the two above it is not
+  drawn as your message: `MACHINE` in `index.html` makes it a collapsed card headed "✉ Message from N"
+  (`machineNode`), and the session list says `message from another session` (`tasks.MACHINE_PROMPT`: keep the two in
+  step). Limitation: several in one prompt show as one card; the search sheet lists all three as "You".
 * "Worked for …" (in the reply's action row, before Copy and Quote; tap for the list): `UserPromptSubmit` starts `s["turn"]`; each main-agent `PostToolUse` appends `tool_summary` (tool name + its most telling argument, ≤120 chars; first `TURN_TOOLS`=100 kept, all counted); `Stop` records `worked`, `tools`, `tool_count` and ends the turn. In memory only: a daemon restart mid-turn loses that turn's list. Subagents' tools aren't listed there (they show in the background list).
   A turn with steps (below) folds those instead of the tool list.
 * **Steps** (`grovylib/steps.py`): what Claude writes between tool calls, and the calls, read live from Claude Code's
@@ -580,11 +683,15 @@ treated as a command, and only phone-safe ones are
 accepted:
 * skills and custom commands from `PROJECT/.claude/{skills,commands}` and `~/.claude/{skills,commands}`
 * claude.ai-synced skills, as `anthropic-skills:NAME` (not yet verified by typing one)
+* Claude Code's bundled skills (`commands.BUNDLED_SKILLS`: `/code-review`, `/simplify`, `/loop`, `/run`, `/fewer-permission-prompts`; verified to fire `UserPromptSubmit` in 2.1.332, and a name a Claude Code lacks ends `unconfirmed` via the reaper), which aren't on disk
+* `/reload-plugins` and `/reload-skills` (`commands.NO_TURN`: synchronous, no hook, verified 2.1.332, so like `/goal clear` the Enter is the receipt)
+* installed plugins' skills and commands (`plugins/installed_plugins.json`), as `PLUGIN:NAME`: user/managed installs, plus project/local installs for their own project (and below it); the most specific scope of a plugin wins. A plugin is offered only if `enabledPlugins` says `true` (user, project or local settings, later wins; project settings are read from the install's project and from the session's directory): silence or an unreadable settings file means unknown, so not offered. Managed settings are not read. A plugin from a local `directory` marketplace is read from that directory (as `claude plugin list` reports), not from its possibly stale install cache; `metadata.pluginRoot` is not honoured. Limitation: the list reflects the disk now, but a running Claude only sees plugin changes after `/reload-plugins` or a restart, so a just-installed plugin's command can be refused (the prompt then ends as unknown). Discovery never raises: a malformed plugin file costs only the plugin commands
 * `/clear`, `/compact` and `/goal` (the phone-safe built-ins, `commands.PHONE_SAFE`: they're reserved so a skill
   can't shadow them, but unlike menu-openers they produce a conversational effect that works when typed)
 
 Anything else (`/model`, `/config`, `/resume`, …) opens a terminal menu or prints only to the terminal, so it's
-refused with a pointer to `grovy attach`. Skill names that would shadow a built-in or alias (compared case-insensitively)
+refused with a pointer to `grovy attach` (an SDK session has no terminal and takes every command headless claude lists:
+see "SDK sessions"). Skill names that would shadow a built-in or alias (compared case-insensitively)
 are ignored. A message starting with `!` (bash mode) is refused as well. Commands are typed followed by a space, which closes Claude Code's fuzzy menu so
 Enter can't pick a neighbour. Skills confirm through `UserPromptSubmit`; `/clear` and `/compact` emit none and confirm
 through `SessionStart(source=clear|compact)`. Typing `/` in the composer opens a picker of the allowed commands. `/clear`
@@ -603,8 +710,8 @@ Only `/goal <condition>` fires `UserPromptSubmit`; **`/goal clear` (and the othe
 hook at all** (unlike `/clear`/`/compact`, which confirm via `SessionStart`). Claude Code handles them synchronously, so
 nothing would ever confirm the injected prompt: left alone, delivery kept the session falsely "working" until the
 confirm-timeout reaper flipped it to "unknown" with an error, jamming the **Clear** button and any goal queued behind it.
-`Prompts._goal_no_turn` recognises these, so `_paste` treats the Enter it pressed as the receipt — marks the prompt
-submitted, returns the session to idle, and delivers whatever was queued behind it.
+`Prompts._no_turn` recognises these (and `/reload-plugins`, `/reload-skills`), so `_paste` treats the Enter it pressed as the receipt — marks the prompt
+submitted, returns the session to idle (only if that prompt is still the one being typed, so a dialog or turn that took over isn't overwritten), and delivers whatever was queued behind it.
 
 **Side questions (`/btw`).** Claude Code's `/btw` answers a question about the session from its conversation without
 adding anything to the history — but it's interactive-only and its answer lives in an in-memory terminal overlay that
@@ -691,7 +798,9 @@ and reloads.
   (`--permission-mode default`); resume remembers it. The *Model* select defaults to ⚙ → Model's choice (see "Session
   settings and context"); another pick is for this session only and is remembered too.
 * **Continue a conversation.** Picking a folder also lists Claude's saved conversations for it (from
-  `~/.claude/projects/`), newest first, by AI title, size and age. Tapping one shows a preview (first message,
+  `~/.claude/projects/`), newest first, by AI title, size and age, in a folded `<details>` below the Start button
+  (a long list never pushes Start off screen, and its async arrival moves nothing above it; an answer for a folder
+  picked earlier is dropped, and "‹ Back" from a preview returns with the fold as it was). Tapping one shows a preview (first message,
   Claude's last reply), then:
   * **Continue here** starts a grovy session with `claude --resume <id>`.
   * **Fork a copy** adds `--fork-session`, giving a new id and leaving the original untouched.
@@ -702,7 +811,9 @@ and reloads.
 * **Session page.** The ⋯ menu is grouped under headers: *Conversation* (*Search this conversation*, *Pages* when
   Claude has published any, and extensions such as *Git* and *Document notes*) and *Session* (*Pin session* / *Unpin session*, *Rename*,
   *Update session*, *Stop session*
-  — or *Resume session* and *Remove from list* once it has ended; ended sessions also get a *Remove* button in the
+  — or *Resume session* once it has ended — and *Remove from list* always (on a running session it asks, then
+  stops and forgets it: `forget` with `stop: true`, refused for issues before anything is stopped, and the
+  *remove* event fires as usual so Worktrees offers its cleanup); ended sessions also get a *Remove* button in the
   list — and *Finish issue* for an issue). Items from `grovy.menu` fall under their `section`, or a trailing *More*
   if they name none, and ends with *Search commands* (the command palette). *Login link* is on the session-list menu
   only. Tapping the title switches between sessions. *Load earlier* pages back through the event log. Yes / No /
@@ -723,13 +834,30 @@ and reloads.
 settings file only at start), so the daemon routes alias → current name. Old history records are shown under the new name. An
 alias can't be taken by another session until the renamed one is removed.
 
+**Forgetting.** A session removed (⋯ → Forget, `grovy forget` noticed by `reconcile`, or a failed start) logs a `Forgot`
+record listing the names its records were logged under (its own and its aliases, `SessionLifecycle._tombstone`), so a
+later session of one of those names starts with no history: `Store._load` and `history()` drop the records before it that
+were logged under a listed name, and only those (a session renamed *to* a forgotten name keeps what it logged under its
+own). A session whose registry entry is gone only because it was renamed with no daemon running is not tombstoned
+(its alias still leads to it). `reconcile` drops nothing while `sessions.json` is unreadable (`sessions.registry_readable()`: `registry()` then answers `{}`, which is "can't tell", not "all forgotten"). Not cleared, so they show under the name's next session: the prompts and side questions of a removed session, and the pages of one dropped by `grovy forget` (`Store.forget` deletes pages, `reconcile` does not).
+
 **Status info.** Each session's status line runs `grovy statusline NAME`. It forwards model, effort, fast mode and
 context use to the daemon (shown by the built-in extension `extensions/context-bar.js` as a full-width bar just above the message box, below
 the reply chips, replacing the composer's top line, tap for details; and as "context N%" in the list), then prints your own
 configured status line, so the terminal looks the same. Your status line is looked up in your user settings and the
 session's own project folder, never in the folder Claude happens to be in: a cloned repo's `.claude/settings.json`
 must not get its command run without Claude's trust dialog. Sessions started before this existed report it after
-their next start.
+their next start. The same payload's `rate_limits` (5-hour and 7-day usage with reset time; account-wide, and only present for
+subscription logins after the first reply) is shown in the same details sheet, and by `context-bar.js` as a header button (slot `header`): a disc filled to the fuller of the two
+windows (amber past 75%, red past 90%), with "5h 41% · 7d 12%" beside it from 1000px up. Hidden without usage data. The
+numbers are the last ones *this session* heard (kept per session in `meta.limits`, and persisted like the rest of `meta`), so an
+idle or exited session can be behind the account; the extension therefore never shows a window whose `resets_at` has passed
+(unknown, not guessed), and a hub shows a peer's `limits` after `peers.rewrite_summary` re-validates them. Non-finite numbers
+(`json.loads` accepts NaN/Infinity) are dropped in `Store.status`, which would otherwise raise in `int()`. The goal banner's right padding on a wide screen is measured, not hard-coded: `fitGoalbar()` (index.html) pads it by what the floating
+header cluster covers, re-run on a header mutation or resize. On a phone (≤600px) the
+status pill is hidden and the header's slot buttons (usage, PR; the Git chip is laptop-only) are identical icon-only 36px squares
+(`.gh-num`, the PR number, is hidden), so the state in words (and the background-run count) is not on the header there; on a laptop the floating top-right cluster gets a fade behind it so conversation text
+scrolling under the chips isn't left cluttered (not drawn over the goal banner, which the header would otherwise hide, nor on the home screen).
 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
 and does three writes, each only when the user taps it: pushing the current branch, fetching, and fast-forwarding the
@@ -1042,6 +1170,17 @@ git; `extensions/overleaf.js` is the UI.
 the UI). ⚙ → GitHub pull requests (Alt+G) is the inbox; ⋯ → GitHub lists the session's repository's open PRs, or, in a
 review session, opens its PR.
 
+* **Machines.** On a gateway or a mixed trunk the inbox asks `inbox` of every machine that may have the plugin (a
+  graft known to lack it is skipped; this computer too on a mixed trunk), in parallel, 15 s each (one machine alone gets
+  its route's own deadline), and merges the rows (newest first; repositories counted once). A machine that is offline, lacks the plugin, has no `gh` login or doesn't answer is one warning line
+  ("pc: ..."), not a failed inbox. A row remembers its machine, which every later call carries (`{machine}` for routes
+  with no session; a session of a graft is `pc:NAME` and goes to pc by itself); rows are named by machine only when more
+  than one answered, and a PR on two machines is two rows (drafts and reviews are each machine's own). The plugin answers
+  with its machine's own session names (`sessions`, `closed_sessions`, `started`): the page prefixes them (`here()`)
+  before opening one or sending it back, never sending a bare name (on a mixed trunk it would act on a same-named local
+  session). Rewind does the same for `name`; the graft's session is fetched directly through the proxy, so it needs no
+  wait for the list. On one machine nothing changes.
+
 * **gh, never a token.** Everything goes through the GitHub CLI over the user's own `gh auth login`; grovy stores no
   credential. gh runs in the plugin's data folder with `-R HOST/OWNER/NAME`, never inside a repository, so nothing a
   repository's config or hooks name is run by it; `GH_REPO`, pagers, prompts and colour are switched off. The
@@ -1110,22 +1249,42 @@ review session, opens its PR.
   and closed at a later check. Finish issue doesn't apply to them (`issue.tag`); ⋯ → GitHub → Close ends one by hand.
 * **Review session shortcuts.** In a session the plugin started (`issue.tag` "github"), the page asks `review_of`
   (the plugin's own `reviews.json`, no gh call) once per visit (asked again at an update at least 30 s after a failure, so within about a minute; its "not found",
-  from a daemon still running an older plugin, doesn't mark the plugin missing): a `#N` button in the header slot opens the PR, and
+  from a daemon still running an older plugin, doesn't mark the plugin missing): its PR is the session badge (below), and
   while Claude is idle (`accepts_input`) Post review / Merge above the message box open the PR pane scrolled to that
   box. They only open the pane: posting and merging still go through its confirms.
 * **Merge.** Only the methods the repository allows; the default is the last one used on that repository
   (`prefs.json`). `gh pr merge --match-head-commit <the commit shown>`: if the PR moved, GitHub refuses. The confirm
-  dialog warns about a draft, failing or running checks, a missing approval, conflicts — it doesn't block: branch
+  dialog warns about failing or running checks, a missing approval, conflicts — it doesn't block: branch
   protection is GitHub's to enforce. *Delete branch* starts at the repository's own setting and only deletes the remote
   branch (gh runs outside any checkout). *Merge when ready* is `--auto`, offered while checks run. After a merge (not
   `--auto`): the user's clone's base branch is fast-forwarded — `git fetch REMOTE base:base` when it isn't checked out
   (git refuses anything but a fast-forward), `git pull --ff-only` in the worktree that has it out only when that tree
   has no uncommitted changes and no session working there is in any state but idle/error/exited (an unknown state
   counts as busy). Anything else leaves it, and says why.
+* **Drafts.** A draft PR has no merge box (GitHub refuses to merge one): it has *Ready for review* instead (`POST ready` →
+  `gh pr ready`, after a confirm), for someone with write access or its author; GitHub has the last word on access. The
+  quick *Merge* of a review session says why when the PR is a draft.
+* **Text.** A description or comment is Markdown (`grovy.md`) plus what GitHub's renderer takes and PR bodies lean on:
+  `<!-- comments -->` are dropped, task boxes show as ☐/☑, images as `🖼 alt` (a link when linked), and a whitelist of HTML
+  becomes Markdown or DOM built with `h()` (`<details>`/`<summary>` as real `details`, nested, closed unless `open`;
+  `b i em s code kbd a br p h1-h6 hr li pre`, tables flattened to text). Scripts, styles and iframes are dropped, a
+  link must be http(s), unknown tags and `Vec<T>` stay literal text, and code is never touched. Nothing is parsed as HTML.
 * **Links.** `#123` in Claude's replies (in a session whose folder is a GitHub clone) becomes a link to that PR, after
   one GraphQL query for the numbers in a message (owner and name passed as variables) says which are PRs. Code spans aren't
   searched, and a number starting with 0 or right after a colour word ("background #333") is taken for a colour code.
   github.com PR links open the PR here (Ctrl/⌘/Shift-click still opens GitHub).
+* **Session badge.** `#N` and a glyph for the state of the PR of the session's branch, after the status pill (the
+  `header` slot); tapping it opens that PR here (it is a link: Ctrl/⌘/Shift- or middle-click open GitHub in a new tab). `GET current?session=S[&fresh=1]` answers `{pr: {number, title, state,
+  url, repo, slug}}` or `{pr: null}`; state is the first of merged, closed, conflicts, failing, draft, open. A review
+  session's PR is the one it reviews. Otherwise GitHub is asked for the PRs with head `OWNER:BRANCH` (REST, exact: no
+  listing of the repository's PRs) for each owner of the clone's remotes, in the repository gh resolves and, if none, in
+  its parent (a clone of a fork; the parent is remembered); an open PR wins, and `gh pr view` gives its state. Kept 60 s
+  per repository, branch and set of owners (a merge from the PR screen empties it). The page asks on opening a session, when it goes idle (`fresh`: skips an
+  answer over 5 s old), after a merge from the PR screen, when the page comes back in front, and every 120 s while a
+  session is open and visible. The route has a slot of its own (`BADGE_MAX`): a poll finding it taken is turned away at once (nothing waits in a daemon route slot) and the page retries once, so polls never take the slots user actions need. At most `OWNERS_MAX` remote owners are asked about: the repository's own, then origin's, then the others by remote name. Tapping the badge sends the session along with the repo, so a peer's session is asked on the peer; the badge call itself bypasses `call()`, so an older plugin's "not found" doesn't mark the plugin missing.
+  No gh, login or PR: no badge. A GitHub hiccup is an error answer, ignored by the page (the badge stays, nothing is
+  kept). Limitations: a PR whose fork was deleted isn't matched; a branch name reused after its PR was merged shows
+  that PR until a new one is opened; a local branch pushed under another name isn't found (only its own name is asked).
 * Without gh, or logged out, the routes say so (and how to fix it); without the plugin, ⋯ → GitHub says so.
 
 **Issues.** One small change, in a session and a git worktree of its own, merged back in one tap (`grovylib/issues.py`,
@@ -1169,7 +1328,9 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   are attached before the session exists, so they can't key by it: `POST /api/issues/attachments`
   (`Store.save_issue_attachment`) stages each in a bucket of its own in the shared attachments folder and returns its
   absolute path; the first message names them as `Attached: <path>` lines (`box.outgoingText()`), which the new
-  session's Claude reads like any attachment. Hub only (no peer proxy), pruned by the same attachment TTL.
+  session's Claude reads like any attachment. Pruned by the same attachment TTL. With `?peer=NAME` the upload is streamed to that
+  machine (`Peers.upload_target`, same size limits there), so the file is staged where the issue is made; the page reads its
+  thumbnail back as `pc:issue-<hex>`.
 * ⋯ → Finish issue (shown only in an issue's session, `grovy.menu(..., {when})`) shows the commits and merges them:
   **a fast-forward done by grovy**, never by Claude, so nothing lands on the base branch without your tap. The page
   sends the commit the sheet showed (`tip`), and only that is merged: if Claude committed again since, it's refused
@@ -1207,13 +1368,14 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     admin directory it names exists and its `gitdir` points back at that very folder (a forged `gitdir:` line in any
     folder would otherwise borrow a trusted repo's name, and Claude would still show its dialog there). `.git` is read
     only if it is a regular file (`_first_line`): a FIFO of that name must not block the daemon. `/api/projects?main=1`,
-    which a page asks for when an extension's folder step is registered (and never for a peer's list), leaves out a linked
+    which a page asks for when an extension's folder step is registered (for a peer's list too, `peer=NAME&main=1`, unless that peer is known to lack the plugin: the peer applies it to its own repos), leaves out a linked
     worktree whose main checkout is listed too (`projects.main_of_worktree`), so one trusted on its own stays reachable; without it the list is complete. Starting a session in a worktree
     works either way, because the path is checked against `trusted_projects`.
   * *New session.* After a folder is picked, `grovy.newSessionStep` (index.html `folderStep`) lets the extension show a
     step instead: the main checkout (default), each existing worktree (`git worktree list`, so any location), *＋ New
     worktree…* and *Remove a worktree…*. Choosing a place continues into the usual screen for that path (its own
-    conversations, Continue/Fork, Start). A place with a running grovy session offers *Open session X* and *Start another
+    conversations, Continue/Fork, Start), with the folder list folded behind *Change folder…* (a place was chosen, and the
+    list took most of a phone screen; `newSession` folds it when a step's `done` sets `shut`; `back` restores the list). A place with a running grovy session offers *Open session X* and *Start another
     here*. Skipped for a peer's folders, and when the folder isn't a main checkout of a git repo (list fails: start as
     before).
   * *New worktree.* A name (the folder name and the branch) and a base branch (default branch first). A branch of that
@@ -1250,6 +1412,12 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     locked one (`git worktree unlock` first: grovy never passes the double `--force` git wants for it). With sessions
     to stop, the sheet checks again first, so a removal refused for changed risks doesn't cost them. The branch is deleted only if ticked, never the default branch, and only with
     `git branch -d`: unmerged commits stay on it.
+    The same sheet is offered when a worktree's session is removed from the list: `removeSessions` (index.html) emits
+    `grovy.on("remove", sessions)` with the summaries of the sessions that were really forgotten, and the extension
+    runs it for the worktree each is in (`cwd`, when `repo.wt`; `remove` accepts any folder inside a worktree and
+    resolves its root with `rev-parse --show-toplevel`), one worktree at a time (each sheet waits for its answer; closing
+    one by tapping outside drops the rest), skipping issue and main-checkout sessions and ones whose check fails
+    (already gone). Stopping a session doesn't offer it.
   * *Session list.* Each session summary carries `repo` (`{root: the main checkout, wt, name}` from `projects.repo_of`,
     cached 5s; peers' copies are validated in `peers.rewrite_summary`). `summary()` runs under the lock and only reads that
     cache (`repo_of(cwd, cached=True)`); `Store._warm_repos` fills it first, outside the lock, so a hung mount can't
@@ -1258,11 +1426,24 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
     `orderSessions`) lets the extension put a repository's sessions in one block (the first at top level, the rest
     indented, a pin raising the block): a worktree's session is tagged `⎇ NAME` after the repository's name, a main
     checkout `⎇ main` only when the repo has other sessions. Sessions with no `repo` keep the Issues nesting.
-  * *Limits.* Local sessions only (a peer's sessions are grouped by their own `repo`, but peers' worktrees can't be
-    listed, created or removed). Removing a worktree is by name from a list; creating and removing aren't in the
+  * *Other machines.* The step works for any machine (`ctx.machine`; `grovy.api(..., {machine})` sends the plugin's
+    routes with an `X-Grovy-Machine` header, see the plugin-routes paragraph under *Other machines*), so a gateway or trunk can list, create and remove a
+    graft's worktrees. Everything stays on the graft: its `plugins/worktrees.py` checks trust, `seen` and running
+    sessions against its own disk and sessions (the proxy keeps the two stateless calls, check then confirm, apart).
+    The plugin names sessions as the graft knows them (`sessions` in the check): the page shows and stops them as
+    `pc:NAME`. "Running here" hints and the offer after a session is removed match the session's machine. A graft that
+    lacks the plugin (`grovy.machineHas(m, "worktrees") === false`) gets no step and no `main=1`, so its worktrees
+    stay in its project list. The hub's proxy passes an error's message and `code`, not extra fields (`sessions`,
+    `risks` on a 409): the page doesn't use them.
+  * *Limits.* Removing a worktree is by name from a list; creating and removing aren't in the
     session ⋯ menu. A worktree whose folder was deleted by hand (`git worktree prune` pending) is left out of the lists.
 * **Report** (the built-in extension `extensions/report.js`, for bootstrapping grovy on itself) files an issue in
-  grovy's *own* repo straight from a picture of the screen. `Alt+R`, or a two-finger press-and-hold anywhere (~0.55s; a
+  grovy's *own* repo straight from a picture of the screen. With several machines (a trunk, a gateway) the overlay has a
+  machine choice: the report, its screenshot and the issue are made on that machine, in the grovy repo it has trusted
+  (not trusted there: that machine answers "trust the grovy repo first…", shown in the overlay). A graft refuses a report
+  made from its *own* page (`remote.trunk_host()`, the setup record: its copy isn't the one that gets merged and deployed)
+  and says to pick the machine from the trunk's page; the hub sends `routed: true` with a report it proxies, which skips only
+  that refusal (the user chose the machine). `Alt+R`, or a two-finger press-and-hold anywhere (~0.55s; a
   finger moving over 12px, lifting, or the browser cancelling the touch drops it: fingers always jitter a little), opens a
   paint overlay *on top of* the current page — a canvas plus a top action bar and a bottom note panel, appended to the
   body at a very high `z-index`. While it is open the page is shrunk into the space between the bars (each other
@@ -1323,8 +1504,9 @@ the `NewProjects` part of `Store`; the page side is `extensions/projects.js`).
   starting or deleting it needs it, so if another tab makes the same name again (which deletes the first, left
   behind), the first tab's Trust is refused rather than trusting a clone it never saw. Closing that sheet, Delete
   the clone, or a failed start after the sheet closed deletes the folder (only one grovy made and that never got a
-  session: `fresh`, in memory). Answering: the session is started as any other, then `newproject.accept_trust`
-  reads the visible screen (`capture-pane` without scrollback, the only screen reading grovy does) and presses Down
+  session: `fresh`, in memory). Answering (a terminal session; an SDK one, the default, has no dialog: see "Trust" under SDK sessions): the session is started as any other, then `newproject.accept_trust`
+  reads the visible screen (`capture-pane` without scrollback; the only other screen reading grovy does is the plan
+  dialog's, see "Plan mode") and presses Down
   only while "No, exit" is the one highlighted line of that question, and Enter only while "Yes, I trust this
   folder" is (wording verified with Claude Code 2.1.328, whose default is No); a key that changed nothing in 2s is
   pressed again, 3 times at most, and only while the screen is exactly as it was when it was pressed (Claude's
@@ -1354,7 +1536,7 @@ same ＋ (New…) and ⋯ (settings) as the phone's home screen. There is no hea
 (over the margin beside the conversation; on a window just over 1000px they can overlap a message's corner). The grove
 backdrop stays, fainter, behind every route. Right-click (a mouse only: the event's `pointerType`, or `pointer: fine`
 when it has none) does what ⋯ menus and an item's own small buttons do on the phone (`#ctx`). Any node can carry items
-(`h(..., {ctx: el => [...]})`; extensions: `grovy.contextMenu(node, items)`); the menu lists the nearest one's, then
+(`h(..., {ctx: el => [...]})`; extensions: `grovy.contextMenu(node, items, {append})`: `append` adds to the node's own items instead of replacing them); the menu lists the nearest one's, then
 each enclosing one's below a divider (a code block's Copy code, then its reply's Copy, Quote, Show tool calls). Items
 that mirror a button go through `press(button)`, which clicks that button, so its checks hold (Allow on a card too large
 to show stays disabled), and on a permission card the first, focused item is a Copy, so Enter in the menu never
@@ -1528,6 +1710,226 @@ shows. **Stop sharing** (`grovy page unshare NAME`) revokes it; sharing again is
 revokes it too. Sharing exists **only on the phone**: there is no CLI or socket command for it, so a Claude
 session can publish pages but can't make one public.
 
+## SDK sessions
+
+A second session backend next to Claude Code's terminal UI (the registry entry's `kind`: `"sdk"`, or `"tui"`, which is also
+what a missing key means). An SDK session is web-UI only: claude runs headless, there is nothing to attach to and no live
+token streaming (the phone shows the same events as for a TUI session). It uses the same Claude login and settings.
+
+**Process.** It is still a tmux session `grovy-NAME` with the same tags and environment, so liveness, reconcile, kill,
+rename, the OOM guard (it moves the runner and its child claude) and `import grovy` in scripts work unchanged. The pane runs
+`grovy sdk-run NAME -- ARGS` (`grovylib/sdkrun.py`) instead of claude; `sessions.start_session(..., kind="sdk")` picks that
+argv, and `SessionLifecycle.create(..., kind=)` takes the kind (default `"sdk"`: see "Choosing the backend" below). The runner spawns
+`claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` with the
+session's own flags (`--resume`, `--fork-session`, `--model`, `--permission-mode`; the ⚙ → Model default as for the TUI),
+`--session-id UUID` for a new conversation or a fork (so the id is known at once; verified that claude accepts it with
+`--resume --fork-session`; never with `--continue`/`-c`/`-r`/`--resume ID`/`--resume=ID` alone, which claude refuses: `claude.split_resume`
+recognises every form, and the registry forgets them all so `grovy resume` adds its own `--resume ID`; after `--continue` the id is learned from the stream), and `--settings` of a file with the auto-mode hints and the attachments folder but no hooks and
+no status line (`claude.sdk_settings`). Claude's own system prompt is kept; grovy's context (widget guide, the user's
+`instructions.md`: `claude.session_context(name, issue=False)`, the same text the SessionStart hook gives a TUI session) goes in
+`--append-system-prompt`. An issue's note is **not** there: it can quote text a stranger wrote (a pull request's title), which
+must not become system-prompt text. It goes in as `additionalContext` of the first main-agent UserPromptSubmit callback after each
+SessionStart (start, `/clear`, `/compact`; `Runner.run_hook`), where a TUI session gets it as SessionStart context. When claude exits the runner exits, and reconcile marks the session exited. SIGHUP/SIGTERM
+(tmux kill) terminate claude. claude's stderr goes to the pane.
+
+**Hooks.** `initialize` registers a callback for every event in `claude.HOOK_EVENTS` but PermissionRequest. Each
+`hook_callback` is handed, in order, to `hook.handle(name, payload)`, the function `grovy hook` (`cmd_hook`) also calls; the
+dict it returns is the control response (PostToolUse steering is `additionalContext`, exactly as for the TUI). Verified
+(claude 2.1.335): claude does not send SessionStart for startup or `--resume` to callbacks (it does for `/clear`, `/compact`),
+so the runner synthesizes it right after `initialize` (`source` startup/resume, the session id, the transcript path Claude
+files it under); it is the same record as in the TUI. A `/clear` changes the session id; `handle` keeps the registry's
+`claude_session_id` current, as for the TUI. `can_use_tool` requests (what would be a terminal dialog) are turned into a
+PermissionRequest payload and go through the same `handle`, in a worker thread each; allow answers `updatedInput` (the
+original input, or the answers to an AskUserQuestion), anything else (a deny, a request that ended with no decision) is a
+deny: never an allow. A permission request is sent only once the outbox is empty, so an older event can't land after it
+and undo `needs_input`.
+
+**SDK permission cards.** Claude waits without a timeout for a `can_use_tool` answer (verified: 260 s), and there is no
+terminal to fall back to, so the daemon gives an SDK session's request no expiry (`expires` is null, the card has
+`sdk: true`) and no `PERM_TIMEOUT` park/terminal fallback (`wait_permission`, `decide` and `choose_plan` skip the
+expiry checks): it stays until the user answers, interrupts, or the session ends, and nothing is ever auto-approved or
+auto-declined. The runner's own wait has no timeout either (`ask_permission` ignores the hook's). TUI behaviour is unchanged.
+What ends a card early, each with a note that does not say "terminal": claude withdraws it (`control_cancel_request`: the
+runner closes the daemon's connection, the card expires; the session is then `working` until the turn's result frame ends
+it, never `unknown`, because claude is no longer blocked and the result frame is coming); the turn ends
+(`Store.turn_ended`); the session ends. After a daemon restart the runner asks again, so the card comes back once (the
+daemon's requests are in memory only); a new request with the `tool_use_id` of a pending one replaces it ("asked again"),
+so a reconnect can't leave two cards. A decision already delivered is not asked again (the runner answers claude once,
+then forgets the request). A decision lost with the daemon (written, never received) is asked again: the user decides
+twice, never zero times with an effect.
+*Interrupt.* `Store.interrupt` of an SDK session is allowed with a card open (the TUI refuses: there it is answered in the
+UI). It sends claude the interrupt with `spare_background_tasks: true` (as the TUI's Esc, it ends the turn only: verified on claude 2.1.335 with a
+background Agent running `sleep`, a bare interrupt kills the background agents and their commands (`task_updated` status `killed`), with the flag they carry on); claude cancels the request itself, and the card is expired too (only the main agent's:
+a background agent's card, `agent_id` set, stays, as it does at the end of a turn). The ■ button shows while a card is open,
+but the session is set `working` ("interrupting") only if a main turn was running when it was tapped (working, or a main-agent
+card open) and nothing changed while the runner answered (the turn didn't end, no queued prompt started); with only a background
+agent's card open nothing would ever end "interrupting". The tool is denied by claude's own interrupt (no answer is sent to a withdrawn request).
+*Too large to show.* A request over `MAX_REVIEW` still can't be approved, as in the TUI, but for an SDK session the card
+says so and offers only Deny (the TUI card points at the terminal); Claude is told the denial and can do it in smaller steps.
+*Questions.* AskUserQuestion is the existing question card; its answers go back as `updatedInput` (the original `questions`
+plus `answers` keyed by question text), free text included (verified in a real run).
+*Plans.* ExitPlanMode is answered through the permission response, not by pressing a number in a dialog:
+`Store.choose_plan` (what the plan-mode extension calls, unchanged) replies `allow` with
+`updatedPermissions: [{"type":"setMode","mode":M,"destination":"session"}]`, M = `perms.SDK_PLAN_MODES`: "auto" (the
+option "use auto mode") is mode `auto`, "manual" ("manually approve edits") is `default`. Without `setMode` claude drops
+to `default`. A plain allow of a plan is refused (400); a reject with feedback is a deny carrying the words, Claude revises
+and asks again. The reply reaches the hook output as `updatedPermissions` (`hook.permission_output`, only ever set for SDK).
+*Suggestions.* The card has no "always allow" options in the TUI either, so `permission_suggestions` are passed in the
+request payload but not shown or applied.
+
+**Outbox.** Everything the runner tells the daemon (hook records, status line, turn ends) goes through one ordered queue
+that retries until the daemon answers (it is away for about a second when restarted); each message carries `"ack": true` and
+the next is sent once the daemon has applied the last, because every connection is its own thread there and back-to-back
+sends could be applied out of order. Only `{"ok": true}` counts as applied: a closed connection with no answer (the daemon died
+or failed on it) is sent again, and the daemon acks even a message it refuses as invalid; one that is never acked is dropped
+(logged) after `MAX_FAILS` answers, so it can't block the rest (a daemon that is simply down is waited for without limit).
+The turn-end message goes through the same queue as the hook callbacks (`hookq`), behind those queued before the result frame,
+so a late PostToolUse can't set a finished turn `working` again; a callback claude has cancelled is not run. A PostToolUse waits up to 3 s for its steering answer, then goes on without (and without
+asking for steering, so nothing is taken from the queue for nobody). A permission request that loses its connection to a
+restarting daemon simply asks again. Messages queued while the daemon is down are applied when it is back.
+
+**Daemon to runner.** The runner listens on `<state>/sdk/NAME.sock` (`core.sdk_sock_path`, with the same long-path fallback to
+`$XDG_RUNTIME_DIR` as the daemon's own socket, decided by the longest possible name so a rename never changes the folder: `os.rename`
+can't cross filesystems; renamed with the session) for one JSON line: `{"op":"prompt","text"}` (a user
+message, written whole: no chunked typing and no 20,000-character limit), `{"op":"interrupt"}`, and
+`{"op":"control","request":{"subtype":...}}` for any control request (answered `{"ok":true,"response":...}`). `Store.paste` and
+`Store.key` default to a dispatch on the session's `kind`: the TUI as before, or `sdkrun.command` (Escape is an interrupt, any
+other key an error). `Store._paste` does not take a command like /reload-plugins as "done at Enter" for an SDK session: its
+result frame ends it.
+
+**Ending a turn without a hook.** An interrupt (Esc) fires no hook in the TUI, so there the session is left `unknown`. Here the
+result frame is a confirmation: when a `result` arrives that no Stop/StopFailure hook (or `/clear`, and `/compact` typed by
+us, whose SessionStart is their end) preceded in this turn, the runner sends `{"type":"turn_ended", reason: interrupted |
+command | ended, result, ...}` and `Store.turn_ended` sets a *working* session idle (and confirms an injected prompt: a built-in
+command like `/context` fires no UserPromptSubmit; its answer is `result`, kept for later use). It sends nothing when a Stop
+came first, and nothing when a prompt was written after the turn began (`session_state_changed running` not seen yet: the
+result belongs to the turn before), so a late result can never turn a new turn idle. Needs
+`CLAUDE_CODE_SDK_READS_SESSION_STATE=1` (set by the runner) for those frames; without them nothing is ever sent
+(the state then stays as it was: never guessed).
+
+**Status line.** Claude runs no status line headless. The runner sends the daemon the `statusline` message `grovy statusline`
+sends (`hook.STATUS_FIELDS`): the model (the resolved id from `system/init`, shown by its display name from the `initialize`
+answer), the effort from the hook payloads, `rate_limit_event` windows (a 0-1 fraction there, percent here), and after each
+result the context percentage of `get_context_usage` (`mode: "summary"`, no model call).
+
+**Commands.** An SDK session may be sent every command headless claude lists (`initialize`'s `commands`: built-ins, skills,
+plugins' commands, kept by the runner and refreshed by `system/commands_changed`; the daemon asks it with the socket op
+`{"op":"info"}`, every time: it answers from memory, and a daemon restart loses nothing). `GET /api/sessions/NAME/commands` and `prompts.enqueue` use
+that list, not the TUI's `PHONE_SAFE`; the TUI's rules are unchanged. If the runner doesn't answer, a slash command is
+refused with 409 (its commands aren't known). Not sent, with a message naming the grovy way (`commands.SDK_REFUSED`): what
+claude has no headless equivalent of or grovy does itself (`/resume` and `/continue` -> Continue a conversation, `/rewind`
+and `/fork` -> Rewind, `/exit` -> Kill, `/export` -> Share, `/permissions` `/hooks` `/memory` `/add-dir` -> edit the settings
+or CLAUDE.md files, `/plugin`, `/login`, `/logout` -> a terminal, ...). A name claude doesn't list is refused too: an
+unknown `/x` would reach the model as plain text. `/rename` is refused (it would rename only claude's conversation title,
+not grovy's session): use Rename. `/btw` stays what the page does itself (a side question) for both kinds.
+*Output.* Local built-ins (`/context`, `/usage`, `/model X`, `/effort X`, `/recap`, `/mcp`, `/output-style` ... verified: they
+fire no hook, `num_turns` 0) answer in the result frame; the runner's `turn_ended` (reason `command`) carries the text and
+`Store.turn_ended` records a **`CommandResult`** event `{prompt, text, error}` (nothing for an empty answer, as `/clear` and
+`/compact` give), marks the prompt submitted and sets the session idle, so the queue goes on. The page draws it as a reply
+(markdown, folded when long) under the command's name. Plugins see it in `on("event")` and extensions in `render`; a reply to
+read or forward is still only `Stop`. `/effort X` fires no hook, so the runner takes the new level from its answer
+(`Set effort level to X`) for the status line.
+
+**Settings from the phone.** `GET/POST /api/sessions/NAME/settings` (`grovylib/sdkset.py`; 409 for a terminal session or an
+exited one; proxied to peers; the machine's `/api/info` says `features: ["sdk-settings", "sdk-sessions"]`, which the page checks for `pc:NAME`
+sessions). GET gives what the pickers show, from claude's own `initialize` answer: the models (value, name, description; not
+the `default` entry: `set_model` with null resets to the *account* default, not the launch model, so there is no "reset"),
+the efforts the current model supports, the permission modes, and the current values. POST takes exactly one of `model`,
+`effort`, `mode` and sends the runner a control request: `set_model` (takes effect with the next message), `apply_flag_settings
+{"settings":{"effortLevel":L}}`, `set_permission_mode`. Claude validates only the mode (an invalid effort is answered
+success and ignored), so values are checked against the lists first (400). Modes offered: default, acceptEdits, plan, and
+auto when the model supports it; not dontAsk or bypassPermissions (nothing is approved unasked). The runner applies the
+answer to its status line at once and records a `Settings` event (`{model|effort|mode}`, a line in the conversation).
+*Mode.* The runner follows the permission mode from `initialize`, `system/init`, `system/status`, `set_permission_mode` answers
+and a plan approved with `setMode`, and sends it with the status line (`permission_mode`, only for an SDK session's `meta.mode`).
+The model is known from `initialize` + the launch `--model` before the first message (claude's `system/init` comes with it).
+The page: the context-bar sheet lists the mode, and the built-in extension `extensions/sdk-settings.js` adds ⋯ -> Model and
+permissions and a quiet line above the message box with the mode, model and effort (`st.meta`, from the status line).
+*Fast mode.* Shown, not switchable: `fast_mode_state`/`fast_mode_disabled_reason` come back as `off`/`sdk_opt_in_required` and
+claude answers `/fast on` with "Fast mode is not available in the Agent SDK". `apply_flag_settings {"fastMode":true}` clears the
+opt-in reason, but on the account tested the reason then becomes `preference` and fast mode stays off, so a working toggle
+could not be verified: POST `fast` is refused (409) and the sheet shows it disabled.
+
+**No terminal.** `grovy attach NAME` and `grovy logs NAME` say the session has no terminal; `GET /api/sessions/NAME/screen` and
+`POST /api/sessions/NAME/terminal` answer 409 (so `grovy attach pc:NAME` and `grovy logs pc:NAME`, which call them, print that
+message). The page's hints for a session that needs input, is starting or fails to deliver never send an SDK session to
+the terminal; `grovy attach` text stays for terminal sessions.
+
+**Differences from Terminal sessions.** The one list (the user-facing version is in `docs/guide.md`). *Inherent* = headless
+claude (2.1.335) does it that way; *grovy* = our choice, could be improved later. What is the same: hooks, permission cards, plans,
+questions, steering, subagents, background tasks, the steps view and Rewind work from the same payloads and transcript.
+
+| difference | |
+|---|---|
+| No terminal: `grovy attach`, `grovy logs`, the screen and `POST .../terminal` say so (409); the page never points an SDK session at a terminal | inherent |
+| No live token streaming: the reply appears whole, when the message is complete. Claude can send partial chunks (`--include-partial-messages`, `stream_event` frames); the runner doesn't ask for them and the page has no unfinished-message view | grovy |
+| Fast mode can't be verified headless: the state is shown, the toggle is disabled, `POST fast` is 409 (see "Fast mode" above) | inherent |
+| `/model X` and the model picker apply from the next message | inherent |
+| The effort is unknown until set or the first hook payload (the TUI's status line reports it from the start) | inherent |
+| Terminal-only commands are refused with a pointer to the grovy way (`commands.SDK_REFUSED`: `/resume` `/continue` `/rewind` `/fork` `/exit` `/quit` `/export` `/rename` `/permissions` `/allowed-tools` `/approved-tools` `/hooks` `/memory` `/add-dir` `/plugin` `/plugins` `/login` `/logout` `/status` `/cost` `/theme` `/vim` `/statusline` `/terminal-setup` `/ide` `/keybindings`); any name claude doesn't list is refused as unknown (an unknown `/x` would reach the model as text); `/focus` and `/color` are terminal-only in claude's own list, and what it answers is shown as the reply | inherent (the list) / grovy (the pointers) |
+| `/rename` is refused: it would rename only claude's conversation title; use Rename | grovy |
+| `/mcp` prints only a count of servers, `/agents` (the wizard) doesn't exist | inherent |
+| `/doctor`, `/init`, `/import` are skills that run a model turn (and may ask permissions) | inherent |
+| A user skill named like a refused built-in is not offered or sent: the filter is by name | grovy |
+| The startup/resume SessionStart hook isn't delivered over the stream: grovy synthesizes it (`/clear` and `/compact` are delivered); hooks in the user's settings.json, including their SessionStart, still run | inherent / grovy (the synthesis) |
+| No SessionStart context after `/clear` (the system prompt keeps it; adding it again would duplicate it) | grovy |
+| An edit of `instructions.md` reaches a running session only on Update (the context is in `--append-system-prompt` at start; the SDK fingerprint includes the guide and the instructions, so Update is offered) | inherent |
+| An issue's note reaches an SDK session as context of its first prompt (after each start, `/clear`, `/compact`), not in the system prompt: it can quote a stranger's text | grovy |
+| The workspace-trust dialog is skipped, and the folder's hooks, MCP servers and settings run at once: grovy enforces trust itself (see "Trust") | inherent / grovy (enforcement) |
+| The trust write to `~/.claude.json` isn't locked against a concurrent writer (a write of Claude's in that instant could be lost; trust is only added) | grovy |
+| A request over `MAX_REVIEW` can only be denied (the card offers only Deny; the TUI card points at the terminal) | grovy, same as the TUI |
+| No "always allow" suggestions on the card (`permission_suggestions` are passed on, not shown); the TUI card has none either | grovy, same as the TUI |
+| Permission cards never expire, and no request is auto-answered: nothing to fall back to | grovy |
+| An Allow tapped in the instant claude withdraws the request (`control_cancel_request`) can show as allowed though claude never received it; the card ends `failed` and the session is `working` until the result frame ends the turn (not `unknown`) | inherent (race) |
+| An SDK built-in command may run longer than `CONFIRM_TIMEOUT` with no UserPromptSubmit: the reconcile reaper gives an SDK session's in-flight prompt `states.COMMAND_TIMEOUT` (600 s) while its tmux session lives (the result frame is the receipt: `Store.turn_ended`), where a Terminal session's becomes `unconfirmed` after 30 s. A lost `turn_ended` can therefore block the queue for at most that long | grovy |
+| A lone surrogate in claude's tool input or output can't be written as UTF-8: the event log and state file escape it (`core.json_text`), and the runner writes ASCII JSON to claude (a plain `ensure_ascii=False` dropped permission answers silently) | grovy |
+| Queued messages are never typed (steering is how a message reaches a working session), as for the TUI | grovy |
+| Rate limits come only from `rate_limit_event` (`unifiedWindows`: five-hour and weekly, sent at the start of a turn), so they appear after the first reply and are as fresh as the last turn; `get_usage` isn't used | grovy |
+| The context percentage is `get_context_usage` (summary) after each result, so it's absent until the first reply | inherent |
+| `grovy ls` shows no backend (trunks parse its columns); the session list marks a terminal session with " · terminal" | grovy |
+| `grovy new pc:X` doesn't check that the peer has SDK sessions: an older peer starts a terminal session (the page checks `features`) | grovy |
+| `grovy new --trust` is refused for a peer | grovy |
+| `grovy new` records the trust before the runner starts (claude rewrites `~/.claude.json` at start-up); a start that is then refused leaves the folder trusted: you said so with `--trust` or yes | grovy |
+| Each runner message carries a `mid`; the daemon applies a `mid` once (the last 4096; `SEEN_MIDS` in `grovyd.py`), so a resend after a slow ack is dropped. A daemon restart forgets them: a message applied just before it, whose ack was lost, applies again. A duplicate arriving while the first is still being applied waits for it (up to `DUP_WAIT`, then is not answered and the runner resends) before it is acked, so a later message can't overtake it | grovy |
+| Steering a PostToolUse answer that reached nobody (the runner's 3 s wait ended, or the connection broke) goes back to the queue (`Store.untake_steers`), to be steered at the next tool call or typed-in as a prompt at the turn's end | grovy |
+
+**Choosing the backend.** The field is `kind`: `"sdk"` or `"tui"` (the registry's and the summary's own name for it).
+Every way of starting a session gives SDK unless told `tui`:
+* `POST /api/sessions` `{kind}`: missing or null is `sdk`, anything but the two strings is 400 (`Store.create`). The
+  new-session sheet has a "Runs as" choice (SDK / Terminal), SDK first; it is remembered only within the sheet (going back
+  from a conversation's preview, switching machine), a fresh sheet starts on SDK. It is offered, and `kind` sent, only for a
+  machine that says `"sdk-sessions"` in its `/api/info` `features` (this one always): an older peer would ignore the field and
+  start a terminal session, so for it the choice is hidden and nothing is sent (it starts what it always did). The same
+  daemon's `/api/projects`, `/api/issues` and `/api/projects/start` have no field: SDK.
+* `grovy new [--tui|--sdk] [--trust] NAME PATH`: SDK by default. The flags may follow NAME PATH (before any `--`; they are
+  taken out of the claude arguments, `remote.take_new_flags`). `grovy new --tui pc:NAME` / `trunk:NAME` forward the choice
+  (`--sdk`/`--tui` are sent as `kind`; without either the machine's own default applies). `grovy ls` shows no backend
+  column (its plain columns are parsed by trunks); the session list shows ` · terminal` on a terminal session.
+* Issues (`create_issue(kind=)`, and so the github plugin's review sessions via `Api.start_issue(kind="sdk")`), New project
+  (`start_project(kind=)`) and `Api.start_session(kind=None)`: SDK. `start_session(like=X)` with no `kind` takes X's backend, so
+  Rewind's copy of a conversation runs as the session it was made from. Resume, Update (`Store.restart`) and
+  `grovy resume` restart with the registry's own `kind`; nothing switches a session's backend.
+* `peers.rewrite_summary` keeps `kind` and reduces it to `"sdk"`/`"tui"` (an older peer sends none: `tui`, which is what it
+  runs). `POST /api/sessions` to a peer forwards the body, `kind` included.
+
+**Trust.** A TUI session in a folder Claude hasn't been told to trust stops at the workspace-trust dialog and its hooks wait.
+Headless claude has no dialog and runs the folder's hooks, MCP servers and settings at once, so for an SDK session grovy
+asks for the consent itself, only ever at the moment it is given (nothing is remembered but the trust Claude itself records):
+* The new-session sheet, `create` and `create_issue` only ever start in a folder `projects.trusted_projects()` lists (the
+  same rule as for the terminal: a git repo is its own boundary; an issue's worktree is a linked worktree of a trusted repo),
+  so the folder list *is* the consent, for either backend.
+* `grovy new` of an SDK session in a folder that isn't trusted (`projects.folder_trusted`) refuses unless `--trust` is given
+  or, on a terminal, the user answers yes to "Trust it and start?" (default no); without a terminal and without `--trust` it
+  refuses and names `--trust` and `--tui`. Then `projects.trust_folder` writes `hasTrustDialogAccepted` for the folder (its
+  git root) into `~/.claude.json`, as accepting the dialog does: it replaces the file atomically with every other key
+  untouched, never touches one it can't read, and isn't locked against Claude writing the file in the same instant (a write
+  of Claude's in that moment could be lost; trust is only added). `--trust` is refused for a peer (a folder is trusted there or
+  not). `--tui` keeps the old behaviour (the dialog, and the note about it).
+* New project: the consent is the existing one (the first session of a blank project, or a clone's "Trust" after its list of what
+  it would run). `Lifecycle.trust_folder` records the trust *before* the runner starts (claude rewrites `~/.claude.json` at start-up and would race
+  it; no dialog to press keys in: `accept_trust` is for `kind="tui"` only); a failure to write it starts nothing (409) and the
+  project stays to try again. `grovy new` records it before the runner starts too (a start refused after that leaves the folder trusted).
+
 ## Other machines (peers)
 
 **How the CLI looks (`grovylib/tui.py`).** Commands people read (`ls`, `peer ls`, `page ls`, `doctor`, `url`, the
@@ -1587,7 +1989,7 @@ it from there, as in ssh (`~~` sends a `~`; what was typed before it is still se
 then `~.` ends it too, as in ssh); SIGTERM ends it cleanly; an end tmux didn't clean up after (`~.`, a
 dropped link, a signal) resets the terminal (alternate screen, mouse, bracketed paste, cursor) and says why. The
 size is the terminal's own (`os.get_terminal_size` on stdin). Only with `GROVY_TERMINAL=on` in the graft's
-environment (setup asks a graft, default yes, and writes it into the unit): it is a full terminal (tmux runs
+environment (setup asks a graft, default no, and writes it into the unit): it is a full terminal (tmux runs
 commands), so whoever holds the token, i.e. the trunk, can then run anything as you on the graft. Off, the trunk
 still lists, starts, stops and messages the sessions, as the phone does.
 
@@ -1637,8 +2039,8 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
 ```
 
 * **Every machine runs its own, unchanged grovyd.** Sessions, hooks, permissions, containers stay where they run, and
-  a peer keeps working when the link is down (its own phone link included). Nothing peer-specific runs on the peer
-  except the tunnel and `?notify=1` below.
+  a peer keeps working when the link is down (sessions, hooks and permissions in the terminal; it has no phone page,
+  see "Headless graft"). Nothing peer-specific runs on the peer except the tunnel and `?notify=1` below.
 * **Transport.** `grovy peer tunnel HOST [--name pc] [--remote-socket PATH] [--port 7333]`, run on the peer, loops
   forever: over ssh it first runs `sh -c '…'` on the hub to make the socket's folder (0700), remove a stale socket
   (sshd only binds over one with `StreamLocalBindUnlink yes`, which it usually lacks) and print the socket's absolute
@@ -1685,12 +2087,63 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   resume, kill, forget; permission and question answers; prompt cancel; page view/share/delete and shared pages;
   attachment and image thumbnails (only `image/png|jpeg|gif|webp`, re-served with `default-src 'none'`); uploads
   (streamed to the peer, never held in memory); offered downloads (streamed, re-served as `attachment`
-  octet-stream); an issue's status/finish/discard; plugin routes whose `session` (query or body) is a peer's (sent to
-  the peer's plugin of the same name; GETs still need `X-Grovy`); new sessions (`POST /api/sessions` with name
-  `pc:NAME`), with `/api/projects?peer=pc` and `/api/conversations?…&peer=pc` for the ＋ sheet. A peer's answer keeps
-  its status code, its error text gets `pc: ` in front; a peer that refuses the token gives 502 (never 401, which the
+  octet-stream); an issue's status/finish/discard; plugin routes whose `session` (query or body) is a peer's, or that carry
+  an `X-Grovy-Machine: NAME` header (`grovy.api(path, body, {machine})` sends it for plugin routes: for a route with no
+  session, a machine-wide call; the session loses its prefix; unknown machine 404 "no machine named", `session=pc:x`
+  with another machine 400). A plugin's own `peer` query param or body field is its own: it passes through untouched,
+  locally and through the proxy. The route is sent to the peer's plugin of the same name, so it runs on the machine addressed, never on the hub;
+  plugin state (settings, caches, tokens) is per machine. GETs still need `X-Grovy`, and work the same on a gateway
+  and on a mixed trunk; new sessions (`POST /api/sessions` with name
+  `pc:NAME`), with `/api/projects?peer=pc` and `/api/conversations?…&peer=pc` for the ＋ sheet. **Issues, new projects and
+  Report by machine** (`peers.MACHINE_POST`, a string `peer` in the body): `POST /api/issues`, `/api/projects/start` and
+  `/api/report` run on that machine and the `name` they return is rewritten to `pc:NAME` (so the page opens the session
+  there); `/api/projects/new` waits as long as a clone may take (330 s), `/api/projects/discard` goes to the same machine as
+  the `new` (the token is the graft's); `GET /api/issues/projects?peer=` and `GET /api/projects/new?peer=` (the projects
+  folder, named in the sheet) list that machine's; the issue and screenshot uploads take `?peer=` (`UPLOAD_ANON`). The
+  clone's trust review stays on the graft (it reads that machine's files and presses its trust dialog). A request
+  naming a machine that nothing proxied is refused, never run on the hub. A peer's answer keeps
+  its status code, its error text gets `pc: ` in front and a machine-readable `code` (a short `[a-z0-9-]` word, e.g.
+  `no-plugin`) is kept; a peer that refuses the token gives 502 (never 401, which the
   phone would take for its own login), an unreachable one 502 `pc is offline (last seen …): no tunnel (is grovy peer
-  tunnel running on pc?)`. Answers are capped at 16 MB. Requests time out after 20s.
+  tunnel running on pc?)` (a POST to a peer already `offline`: 503 `pc is offline` at once). Answers are capped at
+  16 MB. Requests time out after 20s (plugin routes 35s).
+* **Version and capabilities.** Every daemon (normal and trunk-only) answers `GET /api/info` (token and `X-Grovy`; also
+  passes a gateway's gate): `{api: 1, version, role: "trunk"|"trunk-only"|"graft", host, plugins: [{name, builtin}], plugins_failed,
+  extensions: [{name, on}], terminal}` (`grovylib/info.py`: names and booleans only, no paths or env values). `version` is
+  the newest tag reachable from the checkout (`core.version()`, one `git describe` per process, cached: the code on disk
+  changes only with a restart); it is null outside a tagged checkout. A `Peer` reads it at connect and on every full
+  resync, tolerating failure: a 404/403 (an older grafted grovy) is `info = {api: 0}`, any other failure keeps the last
+  answer, and neither fails the refresh. The answer is the peer's word: only a checked `api`, `version` (a short
+  tag-like string), plugin names and `plugins_loading` are kept. `Peer.status()` (so `peers[]` in `/api/sessions`, and `grovy peer ls`) carries
+  `version`, `api` (null until learned), `plugins` (names; null while unknown: not read, api 0, or still loading) and `skew`: true when the peer is api 0 or both versions are
+  known and differ. A gateway shows it, never acts on it: grafts are updated on their own machine (`grovy update`).
+  `grovy.machines()` entries carry `version`, `api`, `plugins`, `skew`; `grovy.machineHas(machine, plugin)` is true/false,
+  or null when unknown (this machine, older graft, not yet read: callers should try the route, which answers `no-plugin`).
+  ⚙ → Machines (`extensions/machines.js`, shown only when a machine besides this one exists) lists the machines and
+  opens Machines → NAME (state, version with the skew warning, plugins, that machine's settings); `grovy.machineSettings(fn)`
+  lets other code add sections to that sheet, and `grovy.openMachine(name?)` opens it. With other machines, ⚙ → Idle timeout and ⚙ → Model are
+  not shown: those settings are in it.
+* **Settings by machine (`GET/POST /api/config`).** Every daemon answers `GET /api/config` (needs `X-Grovy`) with a typed
+  document keyed by setting name, `{settings: [{key, type: bool|int|choice, value, default, label, help?, min?, max?,
+  choices?, free?}], readonly: [{key, label, value}]}`, and `POST /api/config {key, value}` (or `{values: {...}}`)
+  validates and applies on that daemon, logging each change. `grovylib/settings.py` is the whole surface, a hard-coded
+  allowlist: `idle.on` (the `idle` extension flag, `appearance.set_extension`), `idle.minutes` (1–1440; the idle plugin's
+  `config.json`, whose helpers moved into `settings.py` so the plugin's route and this share one validation and file),
+  `model.default` (`claude.set_default_model`; `choices` as `/api/model` lists them plus "Claude Code's default";
+  `free`: any valid model name is accepted, as ⚙ → Model's "Other"). The values are all validated before any is applied.
+  Anything else is `400`; the one-machine screens (⚙ → Extensions, Idle timeout, ⚙ → Model) are the same backends and
+  unchanged. `readonly` lists yes/no facts that can't be set from here (terminal consent, a notify command set, a plugins
+  folder, `instructions.md` present), never a value or path. The hub proxies `GET /api/config?peer=NAME`, `POST
+  /api/config` with `peer` in the body, and `/api/model` the same way (`Peers._get/_post`, the core timeout), also on a
+  gateway; without `peer` it answers for itself (a gateway's own document has no settings: it has no sessions). An older
+  graft answers `404`, which the sheet shows as "too old to be configured from here". The sheet draws any document
+  generically (toggle, number field with bounds, select), the machine's refusal under the field, and the read-only
+  items greyed with "change it on that machine with `grovy setup`". This is the transport a declared-schema overhaul
+  would keep: it only adds entries.
+* **A named machine is never ignored.** A GET carrying `peer=` or a POST with `peer` in its body that no proxy handled (a route
+  with no machine form, an unknown name) is refused `404` in the dispatch (`grovyd.unproxied`: "no machine named …", or
+  "this can't be sent to another machine" for a known one), after the proxy, for every non-plugin `/api/` route: it must never run on the hub instead (`/api/restart`, `/api/extensions`).
+  A plugin route (`/api/x/…`) names its machine with `X-Grovy-Machine` instead, and is refused the same way if that header wasn't proxied.
 * **Pages from a peer** are served by the hub with the hub's own `PAGE_CSP` (and `X-Frame-Options: SAMEORIGIN`), only
   if the peer says `text/html`; the peer's headers are dropped. Shared ones (`/s/pc:<hex>`) need no login, exactly
   like the hub's own, and work while the peer is reachable.
@@ -1719,8 +2172,9 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
 * **Notifications.** On the peer, a stream opened with `?notify=1` (a hub) also receives `{"notify": {session, kind,
   text}}` at each `Store._notify` (browsers' streams never do, so they are unchanged); it is counted apart from the
   browsers at the same address in the per-client stream cap (through the tunnel that address is 127.0.0.1). The hub
-  passes each one to its own `_notify` as `pc:NAME`: `GROVY_NOTIFY_CMD`, and plugins' `notify` callbacks. After the link was down, a session that now waits on you and didn't before gets one "needs you (while the
-  link was down)" notification, read from the peer's state. At most 20 per peer per minute of each class are passed
+  passes each one to its own `_notify` as `pc:NAME`: `GROVY_NOTIFY_CMD`, and plugins' `notify` callbacks (push). **The hub pushes; the graft's own notify command still runs:** `Store._notify` decides per event, at the moment it fires: if a `?notify=1` subscriber is attached it streams the event and skips only the built-in `push` plugin's `notify` callback on the peer (`plugins.emit(..., skip=("push",))`: the phone subscribes on the hub); the peer's own `GROVY_NOTIFY_CMD` (explicit per-machine config) and every other plugin's `notify` callback still run there, so setting the same command on both machines notifies twice; with none attached (the link is down) everything runs, as unfollowed, so nothing is lost while the hub is unreachable. The flood throttle on the hub is its own (`_may_notify`); the peer's `Notifier` has its own gap. A dead link whose stream the peer hasn't noticed yet still counts as attached: events in that window are streamed into the void. Through the tunnel the peer's end of the stream is a local socket to its `ssh`, which keeps taking writes until ssh gives up on the hub (`ServerAliveInterval=30`, `ServerAliveCountMax=3`: about 90 s). Only its own sessions' events are streamed: a follower drops a `pc:NAME`, so a hub that is itself followed (a gateway in front of a trunk with grafts) notifies its peers' events itself. After the link was down, a session that now waits on you and didn't before gets one "needs you (while the
+  link was down)" notification, and one that was working then and is idle or in error now gets "finished"/"failed (while
+  the link was down)", read from the peer's state. At most 20 per peer per minute of each class are passed
   on (the rest are dropped and logged): "needs you" has a budget of its own, so a burst of "finished" can never
   swallow a permission request; and a peer removed or replaced in peers.json delivers nothing more, even from a stream that was
   still connecting.
@@ -1736,6 +2190,23 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   names must be valid; events need a numeric id and a type; every summary field the page reads is type-checked
   (unknown states become `unknown`); any answer that still doesn't fit gives 502 "pc answered something unexpected".
   The pre-login `/s/pc:…` route answers a plain 404 for every failure (no peer names, reachability or errors).
+* **Trust: remote configuration.** What the hub can change on a peer is only the allowlist in `grovylib/settings.py`
+  (`/api/config`, plus `/api/model`), each value validated by the peer's own daemon and logged there; nothing is a
+  pass-through of keys. **Never settable remotely:** `GROVY_TERMINAL` (the terminal consent), bind/port/TLS/token,
+  `GROVY_NOTIFY_CMD`, `GROVY_CLAUDE`, the plugins folder, `instructions.md`, `custom.css`/`custom.js`, HOME and the state
+  dir: each runs code or injects prompts, so they change only with `grovy setup` on that machine and are shown, at
+  most, as yes/no. `grovy setup` for a graft asks about the terminal with the default No.
+* **`grovy config` (break-glass).** `grovy config` lists this daemon's settings (key, value, allowed range or choices)
+  and the read-only items; `grovy config KEY` prints one value; `grovy config KEY VALUE` sets it. The CLI reads the
+  typed document, parses VALUE by the setting's type (bool on/off/true/false/yes/no/1/0, int, choice text) and sends
+  it to the daemon's socket (`config` message, allowed on a gateway), which runs the same `settings.apply` as
+  `/api/config`: same validation, and the change is logged (`from grovy config`). A stopped daemon is reported, never
+  worked around. `grovy config MACHINE: [KEY [VALUE]]` (or `MACHINE:KEY`) does the same on a graft from the hub through the hub's link to
+  it (`GET/POST /api/config` with that peer's token, as `remote.py` does for sessions); on a graft `grovy config trunk:`
+  runs `grovy config` on the trunk over ssh. Only the allowlist is reachable this way, so it is no wider than the phone.
+* **Trust: browser-only routes on a graft.** A graft refuses the page, login, cookie and the page-settings POSTs even
+  with the token ("Headless graft"), and accepts only a Bearer token: a token that leaked through the trunk's page or
+  the tunnel can't open a browser session on the graft, only drive its API as the hub already can.
 * **Trust: what the link gives a peer.** Through grovy, nothing: the hub connects to the peer, never the reverse, and
   no route lets a peer reach the hub's sessions, files or plugins. **The SSH login is another matter.** By default
   `grovy peer tunnel` logs in to the hub with an ordinary key and runs `sh -c` there, so whoever controls the PC (or
@@ -1756,6 +2227,86 @@ PC: grovyd (127.0.0.1:7333) ◄── ssh -R ──── hub: ~/.local/state/gr
   So treat a PC with a tunnel key as able to act as you on the hub's grovy: give the key to machines you trust as much
   as the hub itself, and prefer the restricted entry above over a plain key.
 
+## Headless graft
+
+A graft is managed from its trunk, so its own grovy serves no phone page (the trunk's page reaches everything through
+the proxy: routes by `peer=`, `/api/info`, `/api/config`, ⚙ → Machines; `grovy config` is the break-glass).
+
+* **On/off.** `core.graft()`, the mirror of `trunk_only()`: `GROVY_GRAFT=1` (`0`: off, whatever the file says), else the
+  file `graft` in the config folder. `grovy setup` with role graft writes it (and the record says `headless`); setup with
+  any other role removes it, so it is never there together with `trunk-only` (`--trunk-only --role graft` is refused,
+  and a gateway ignores it: `GRAFT = core.graft() and not TRUNK_ONLY`). `grovy cleanup` removes it. The daemon reads it
+  once at start, so setup restarts the service when it changes. Without the marker (one machine, a trunk, a graft set up
+  before this existed) nothing changes; such a graft goes headless when setup is run on it again. The graft's setup also
+  no longer writes `custom.css`/`custom.js` templates (nothing would serve them).
+* **Refused** (`grovyd.HEADLESS = GRAFT and GROVY_GRAFT_UI != "1"`): `GET /` (with or without `?token=`: no cookie is
+  ever set), `/assets/`, `manifest.webmanifest`, `/sw.js` answer `403` with "This machine is managed from its trunk; its phone
+  page is off. GROVY_GRAFT_UI=1 turns it back on." (sent before any login, so it names no host); `POST /api/login-link`, `/api/theme` and
+  `/api/extensions` answer the same as JSON, even with the token. The login page is therefore never shown, and custom.css/js,
+  themes and the extension list are only ever inlined in that page.
+* **Bearer only.** `_authed` ignores the cookie in this mode: no browser session can exist, so the token as
+  `Authorization: Bearer` (what a hub's `Peer` sends for every request, including `/s/pc:…`, `/p/pc:…` and the event
+  stream) is the only way in. Kept: the token-protected API, `/api/events`, `/p/<id>`, `/xfile/<id>`, `/s/<token>` (a
+  hub proxies the pre-login `/s/pc:` there), attachments and images, the hook socket, the terminal relay (if consented), plugin routes.
+* **Also.** `GET /api/info` says `role: "graft"` (also with `GROVY_GRAFT_UI=1`). No update-check thread (the trunk shows
+  version skew). `grovy url`, setup's finish screen and "show the login link" print that it is managed from the trunk
+  instead of a link or QR code; `grovy doctor` says so too. Which of them applies is asked of the running daemon (the socket `status` reply has `headless`, as the daemon read its own unit's `GROVY_GRAFT_UI`); only with no daemon running does the shell's own environment and the marker decide (`install.headless_note`).
+* **Limitations.** The listener is still a loopback TCP port. Read by the CLI from the marker or its own environment, so
+  `GROVY_GRAFT_UI=1` set only in the unit isn't seen by `grovy url` (which then still says there is no link).
+
+## Trunk-only (gateway)
+
+A trunk with no sessions of its own, for a tiny always-on VM that only fronts other machines' grovy. It needs Python 3.11
+(and the `openssl` command, which the push plugin signs with) and nothing else: no tmux, no `claude`.
+
+* **On/off.** `core.trunk_only()`: `GROVY_TRUNK_ONLY=1` (`0`: off, whatever the file says), else the file `trunk-only` in
+  the config folder, which `grovy setup` (`--trunk-only`, or the "Gateway" answer) writes so the CLI and the daemon
+  agree; `grovy cleanup` removes it (the record says `trunk_only`; it looks in the home setup ran with), and setting up a
+  normal trunk, or a graft, again takes it off. The daemon reads it once, when it starts, so setup restarts the service
+  whenever the answer changes (a running daemon would otherwise keep the old mode: a trunk-only one refuses every hook,
+  so the sessions a normal trunk then starts would be blind). Setup then checks only Python (and warns, without
+  stopping, when `openssl` is missing). The same blindness is why it warns when it turns a computer with running grovy
+  sessions into a gateway: they run on, unlisted, with every hook refused.
+* **No tmux.** A gateway needn't have it: on a gateway (`core.trunk_only()`), `tmuxctl.tmux_managed()` takes a missing
+  tmux for no sessions, so `grovy ls`, `grovy cleanup` and the "is NAME here?" question of `grovy kill NAME` work, and
+  `grovy doctor` skips the tmux and claude checks. Anywhere else a missing tmux still raises: read as "no sessions", it
+  would make `reconcile` mark every running session exited.
+* **Nothing local is loaded.** `grovyd.py` imports `store`, `sessions`, `manage`, `tmuxctl`, `claude`, `terminal`,
+  `projects`, `oom`, `newproject`, `commands` and `update` only when the flag is off, and builds a `TrunkStore`
+  (`grovylib/trunk.py`: the live-stream subscribers and `_notify`, which is all `Peers` and the push plugin use) instead of
+  `Store`. `grovy serve` goes straight to `grovyd` from `grovy.py` (as `hook` does), not through `cli.py`, which imports every session module; `tests/test_trunk.py` runs both `import grovyd` and `grovy.main(['serve'])` in a fresh Python and asserts none of them is in `sys.modules`. There is
+  no reconcile, steps-tail or update-check loop. `states.session_order` (not `store`) sorts the merged list.
+* **Refusals.** After peer proxying (a `pc:NAME` route still works), the HTTP layer answers only `TRUNK_GET` (page, session
+  list, event stream, page list), `TRUNK_POST` (settings, login link, client errors, restart), canned answers for
+  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push`, so any other plugin without `X-Grovy-Machine` or a `pc:` session is `404`
+  with `"code": "no-plugin"`); everything else, and uploads, terminals and
+  the report/issue uploads, is `403 "this is a trunk-only grovy…"`. The Unix socket answers only `status`, `peers` and `config` (`grovy config`); a hook
+  or any other message gets the same refusal (never a hang). The CLI refuses `new`, `resume`, `attach`, `kill`, `rename`,
+  `forget`, `logs`, `page`, `x`, `image`, `note`, `show`, `progress`, `tail` for local names; `MACHINE:NAME` goes on as
+  usual. `GET /api/sessions` carries `trunk_only: true`: the page's New session then starts on the first online runner and
+  doesn't offer this machine.
+* **Page.** The extensions that act only on the machine whose page it is (`updates`: no remote update, decided;
+  `grovyd.TRUNK_HIDDEN`, by the name the extension registers, `ext_name()`, not its file name) aren't sent to a gateway's
+  page, so they're not in ⚙ → Extensions either; the ones that have a machine path are sent. Machine settings are the
+  allowlisted `/api/config` above, never a pass-through. The page gets `<meta name="grovy-trunk-only">` and
+  `grovy.trunkOnly`: there is no ⚙ → Model there, it is in ⚙ → Machines (each machine's model is its own; the new-session picker asks
+  the chosen machine, `/api/model?peer=`); **Idle** is sent too (and on, since `appearance.default_off()` is empty on a
+  gateway): its ⚙ entry is hidden wherever other machines exist and Machines can open (one entry, not three opening
+  the same sheet): Machines → NAME is where the switch and the timeout are that machine's, and the sweep keeps
+  running on the machine with the sessions, never as a remote kill; GitHub's inbox (⚙ → GitHub pull requests, Alt+G) asks every
+  runner, and ⋯ → GitHub on a runner's session is proxied. New issue, New project and Report are sent: they show a
+  *Machine* choice (`grovy.machineBar`, starting at `grovy.defaultMachine()`: the first online runner on a gateway, this
+  computer on a trunk; no choice with one machine) and send the machine with every call (`peer=`, or `X-Grovy-Machine` on plugin routes). ⚙ → Help's topics tagged `needsSessions`
+  (none today) would be left out, and ⚙ → Notifications' HTTPS hint says "this gateway's computer".
+* **Plugins.** Only the built-in `push` is loaded (`Plugins(only=("push",))`), never the user's own folder: they act on
+  local sessions. Push still gets the notifications peers send up.
+* **Cost.** Measured (Python 3.14, fresh state): about 32 MB RSS and 4 threads, against 34 MB and 6 for a full daemon with
+  no sessions. The saving is small: the interpreter, `http.server`/`ssl` and the page (~0.65 MB of HTML/JS held for serving)
+  dominate. A running full daemon grows with session history; a gateway doesn't. Each runner adds one `sshd` connection
+  and one event-stream thread.
+* **Limitations.** Not hardened: it relies on not loading the code, not on the OS (a systemd sandbox would be extra).
+  HTTPS is the sysadmin's (`GROVY_TLS_CERT`/`KEY`).
+
 ## Out of memory
 
 systemd-oomd kills a whole cgroup once memory pressure in your user manager (`user@UID.service`, limit 50% for 20s
@@ -1769,7 +2320,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   because the scope and the monitored `user@UID.service` have the same owner. Setting the property later
   (`systemctl set-property`) does **not** set the attribute; it has to be given at creation. Sessions already running
   are moved too (their already-running children stay where they were), and a resumed session's new Claude is moved
-  on the next pass. Without `busctl`/`journalctl` or a user manager, nothing is done.
+  on the next pass. systemd fails the whole call if any listed PID has exited (an SDK session lists the runner and claude's children, which come and go), so it is retried with a fresh child list and then with the pane's process alone; a session whose shielding still failed is not marked done (`oom_pid` unset) and the next pass tries again, up to `manage.OOM_TRIES` passes (the warning is printed once). Without `busctl`/`journalctl` or a user manager, nothing is done.
 * **Say so.** The session remembers its scopes. When its tmux session vanishes, the daemon asks the user journal
   (`journalctl --user -u SCOPE`) whether the OOM killer took it, and if so records a `Killed` event ("killed by the
   out-of-memory killer"), which the chat shows and the notifier sends.
@@ -1789,7 +2340,7 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 | daemon restarted | sessions untouched; state reloaded and reconciled against tmux; `needs_input` stays `needs_input` (Claude falls back to its terminal dialog); in-flight prompts → `unconfirmed`; a "type anyway" consent never survives a restart |
 | daemon crashes during a permission | hook sees EOF → no output → terminal dialog |
 | Claude exits / tmux killed by hand | `SessionEnd` or reconciliation → `exited`; pending permissions expire; queued prompts → `failed` |
-| Claude dies at once on start (bad flag, unresolved `--resume` id, a `GROVY_CLAUDE` wrapper that fails its own setup) | the tmux session is already gone before `start_session` tags it, so `set-option` would fail with "no such session"; that's swallowed (only a tagging failure on a still-live session is raised) and `check_started` reports "claude exited immediately; to see why run: …" instead |
+| Claude dies at once on start (bad flag, unresolved `--resume` id, a `GROVY_CLAUDE` wrapper that fails its own setup) | the tmux session is already gone before `start_session` tags it, so `set-option` would fail with "no such session"; that's swallowed (only a tagging failure on a still-live session is raised) and `check_started` reports "claude exited immediately; to see why run: …" instead; `Store.create` then forgets the registry entry that start had already written (the name was free, so it is that failed start's), so no ended session is left in the list holding the name |
 | resumed with a new Claude session_id | `SessionStart` updates the id; history stays under the grovy name |
 | prompt while busy | queued, typed after `Stop` |
 | two clients send prompts | each is queued (under a lock) and delivered one at a time, in order |
@@ -1799,7 +2350,8 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
 | truncated event log | bad lines skipped; a newline is added so the next record isn't corrupted |
 | duplicate hook delivery | identical payloads are deduplicated (except permission requests, which are each a live hook) |
 | you type in the terminal while the page is open | hooks report it like any other prompt; the page follows |
-| a peer's tunnel drops (PC asleep, network change) | its sessions show `unknown`, "pc is offline (last seen …)" on the home screen, actions answer 502; the PC keeps working on its own; the tunnel and the hub reconnect by themselves and the hub re-fetches everything |
+| a peer's tunnel drops (PC asleep, network change) | its sessions show `unknown`, "pc is offline (last seen …)" on the home screen for its first hour (`OFFLINE_WARN`; one offline longer, or never
+  seen, is shown only in ⚙ → Machines and the new-session machine list), actions answer 502; the PC keeps working on its own; the tunnel and the hub reconnect by themselves and the hub re-fetches everything |
 | a peer's grovyd restarts | the stream ends: offline, then online with a fresh list once it's back |
 | the hub's grovyd restarts | the peer is unaffected; the hub reconnects at start (peers.json is read then) |
 | stale socket left on the hub | removed by `grovy peer tunnel` before each connect |
@@ -1822,24 +2374,37 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   If a dialog that emits no hook is open (`/model`, `/config`, a rewind menu, the workspace-trust prompt…), the
   keystrokes go to that dialog. grovy only types in hook-confirmed idle states, and every typed prompt must be
   confirmed by `UserPromptSubmit`, but a non-zero window remains. Use the terminal for anything unusual.
-* **Workspace trust.** Claude holds back *all* hooks until a new folder's trust dialog is accepted. ＋ → New project
+* **Workspace trust (Terminal sessions).** Claude holds back *all* hooks until a new folder's trust dialog is accepted. ＋ → New project
   answers it for the projects it makes; for any other git repo you haven't opened in Claude before, `grovy attach`
   once and accept it. Until then the session shows `starting`. The phone only offers folders that won't hit the
   dialog. Answering it relies on the dialog's wording: if a Claude Code update changes it, grovy presses nothing and
   says to answer in the terminal. A clone left on the trust sheet when the daemon restarts stays on disk.
 * **After answering a dialog in the terminal**, state can be `unknown` until Claude's next hook event
   (e.g. its `idle_prompt` notification); see the "type anyway?" confirmation above.
-* Not every dialog emits `PermissionRequest` (e.g. MCP elicitations, plan approval). Those show as
+* Not every dialog emits `PermissionRequest` (e.g. MCP elicitations; plan approval does, see "Plan mode"). Those show as
   "needs input in terminal" at best. The page doesn't pretend to handle them.
 * Events emitted while the daemon is down are not replayed.
 * **Peers** (other machines, see "Other machines"):
-  * ＋ → New issue and ＋ → New project work on the hub only (an issue session that already exists on a peer can be
-    finished or discarded from the hub). ⚙ Settings (Extensions, Theme, the login link), `custom.css`/`custom.js` are the hub's.
+  * `/btw` (`POST .../side`) is proxied like the other session verbs (`SESSION_POST`), on a mixed trunk and a gateway.
+  * ＋ → New issue, ＋ → New project and Report run on the machine chosen in their sheet (see `peer=NAME` above); the new-session
+    empty state names the machine ("On pc, run claude once…"). ⚙ Settings (Extensions, Theme, the login link), `custom.css`/`custom.js` are the hub's.
   * The hub's plugins see peers' sessions only through `notify`; `grovy.on("event")`,
     `grovy.on("state")`, `grovy.sessions()`, `grovy.session()` and `grovy.send()` cover local sessions only. The hub's
-    `grovy` command (`ls`, `attach`, `logs`, `kill`, ...) is local too: the terminal of a peer's session is on the peer.
-  * Notifications sent while the link is down are lost; on reconnect only "needs you" is made up for (from the peer's
-    state). A "finished" or "failed" during the gap shows in the list, not as a notification.
+    `grovy` command reaches a peer's sessions as `grovy attach|logs|kill|resume|forget|rename|new pc:NAME` and `grovy ls`
+    (`grovylib/remote.py`, straight through the peer's socket; `attach` needs the peer's terminal consent); the
+    session-side tools (`x`, `page`, ...) are local.
+  * A POST to an `offline` peer (its event stream is down) is answered at once with `503 "NAME is offline"` instead of
+    waiting `REQUEST_TIMEOUT` (20 s); nothing is queued. A `stale` or `connecting` peer is still tried (its stream is up:
+    an Allow or an Interrupt may get through), as are GETs. A peer's page (`/p/pc:ID`) of an offline peer is a
+    `503 "NAME is offline."`, not "This page was deleted.".
+  * A proxied plugin route (`/api/x/...?session=pc:...`) gets `PLUGIN_TIMEOUT` (35 s), above the 25-30 s the plugins allow
+    themselves (git push, GitHub, Overleaf); the core API keeps 20 s.
+  * `GET /api/sessions` carries `problems` (what is wrong with `peers.json`: unreadable, group/world-readable, bad entries)
+    next to `peers`, whenever the file had any; the page shows them as warning lines in the list and the new-session sheet.
+  * While the link is down the peer notifies on its own machine (its `GROVY_NOTIFY_CMD`, its push) but the hub does not
+    hear it; on reconnect the hub makes up, from the peer's states then and now, "needs you" for a session that waits now
+    and didn't, and "finished"/"failed" for one that was working and is now idle/in error (no event cursor: a session
+    that finished and started again during the gap, or a turn finished in an idle session, isn't told).
   * Timestamps are the peer's: the clocks are assumed in sync (NTP). The phone keeps the hub's clock offset.
   * A peer running an older grovy works, without its notifications (it ignores `?notify=1`).
   * A peer's shared page link goes through the hub and works only while the peer is reachable.

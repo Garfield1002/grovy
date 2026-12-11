@@ -68,8 +68,26 @@ def _login_warnings(bases, tok, ours=False):
         tui.caution("(no token: anyone who can reach these addresses can use grovy)")
 
 
+def headless_note():
+    """Why this computer has no phone link (a graft: managed from its trunk), or None when it has one. The running
+    daemon says (it read its own unit's environment, which this shell may not share); only without one is it this
+    shell's GROVY_GRAFT/GROVY_GRAFT_UI and the markers."""
+    try:
+        headless = client.sock_request({"type": "status"}, timeout=1).get("headless")
+    except (OSError, ValueError, AttributeError):
+        headless = None
+    if headless is False or (headless is None and (not core.graft() or core.trunk_only() or core.env("GRAFT_UI") == "1")):
+        return None
+    g = read_record().get("graft")
+    trunk = g.get("trunk") if isinstance(g, dict) else None
+    return f"This machine is managed from its trunk{f' ({trunk})' if trunk else ''}: it has no phone page, so no login link."
+
+
 def cmd_url(_):
     """Print the phone login link(s): open one once per device; it sets a cookie."""
+    note = headless_note()
+    if note:
+        core.die(note)
     try:
         links, bases, tok, ours = login_links()
     except (OSError, ValueError):
@@ -97,12 +115,19 @@ def cmd_doctor(_):
     def info(text):
         print(f"  {tui.paint('·', 'dim')} {tui.paint(text, 'dim')}" if fancy else f"[info] {text}")
 
+    gateway = core.trunk_only()   # runs no sessions: needs neither tmux nor claude
+    note = headless_note()
+    if note:
+        info(note + " (`grovy config` changes its settings from here)")
     check("python >= 3.11", sys.version_info >= (3, 11), sys.version.split()[0])
-    t = shutil.which("tmux")
-    check("tmux", t, tmuxctl.tmux("-V").stdout.strip() if t else "not found")
-    c = shutil.which(claude.claude_cmd())
-    ver = subprocess.run([c, "--version"], capture_output=True, text=True).stdout.strip() if c else "not found"
-    check("claude", c, ver)
+    if gateway:
+        info("trunk-only: no sessions of its own, so no tmux or claude needed")
+    else:
+        t = shutil.which("tmux")
+        check("tmux", t, tmuxctl.tmux("-V").stdout.strip() if t else "not found")
+        c = shutil.which(claude.claude_cmd())
+        ver = subprocess.run([c, "--version"], capture_output=True, text=True).stdout.strip() if c else "not found"
+        check("claude", c, ver)
     sd = core.state_dir()
     check("state dir private", (os.stat(sd).st_mode & 0o077) == 0, sd)
     try:
@@ -124,14 +149,14 @@ def cmd_doctor(_):
         st = client.sock_request({"type": "status"})
         check("daemon socket", True, f"{len(st.get('sessions', {}))} session(s) known")
         check("daemon http", True, st.get("url", ""))
-        if "claude" in st:   # the daemon's PATH can differ from this shell's (systemd)
+        if "claude" in st and not st.get("trunk_only"):   # the daemon's PATH can differ from this shell's (systemd)
             check("daemon finds claude", st["claude"], st["claude"] or f"{claude.claude_cmd()!r} not on the daemon's PATH "
                   "(set PATH or GROVY_CLAUDE in its environment)")
     except (OSError, ValueError) as e:
         info(f"daemon not running ({e}): start it with `grovy serve`")
     live, reg = tmuxctl.tmux_managed(), sessions.registry()
     for n in sorted(live):
-        hs = os.path.join(sd, "hooks", f"{n}.json")
+        hs = os.path.join(sd, "hooks", f"{n}{'.sdk' if sessions.kind_of(reg.get(n)) == 'sdk' else ''}.json")
         check(f"session {n}: hooks file", os.path.exists(hs), hs)
     for n in sorted(set(reg) - set(live)):
         info(f"session {n}: exited (grovy resume {n} / grovy forget {n})")

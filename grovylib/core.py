@@ -21,6 +21,46 @@ def env(name, default=None):
     return default if v is None else v
 
 
+def trunk_only():
+    """A trunk-only install: no sessions of its own, only other machines' (grovylib/trunk.py). GROVY_TRUNK_ONLY=1 (0:
+    not, whatever the file says), else the file `trunk-only` in the config folder, which `grovy setup` writes so the CLI
+    and the daemon agree."""
+    v = env("TRUNK_ONLY")
+    return v == "1" if v else os.path.exists(os.path.join(config_dir(), "trunk-only"))
+
+
+def graft():
+    """A graft: this computer's grovy is managed from its trunk and serves no phone page (grovyd.py). GROVY_GRAFT=1 (0:
+    not, whatever the file says), else the file `graft` in the config folder, which `grovy setup` writes. Read once, at
+    daemon start."""
+    v = env("GRAFT")
+    return v == "1" if v else os.path.exists(os.path.join(config_dir(), "graft"))
+
+
+_version = []
+_version_failed = [0.0]   # monotonic time of the last failed git call
+VERSION_RETRY = 60
+
+
+def version():
+    """The newest tag reachable from this folder's HEAD (e.g. "v1.9.2"), or None outside a tagged git checkout.
+    Read once per process (the code on disk changes only with a restart; the daemon asks at start, off the request
+    path); a failure (git missing, a timeout) is not remembered, but retried at most once a minute (a hung git must
+    not stall every caller)."""
+    if not _version:
+        if _version_failed[0] and time.monotonic() - _version_failed[0] < VERSION_RETRY:
+            return None
+        import subprocess   # here, not at the top: scriptlib imports core and must stay import-cheap
+        try:
+            r = subprocess.run(["git", "-C", HERE, "describe", "--tags", "--abbrev=0"], capture_output=True, text=True,
+                               timeout=10, stdin=subprocess.DEVNULL)
+            _version.append((r.stdout.strip() or None) if r.returncode == 0 else None)
+        except (OSError, subprocess.SubprocessError):
+            _version_failed[0] = time.monotonic()
+            return None
+    return _version[0]
+
+
 def env_int(name, default):
     try:
         return int(env(name, default))
@@ -116,6 +156,18 @@ def sock_path():
     return os.path.join(rt, "grovy-" + hashlib.sha256(state_dir().encode()).hexdigest()[:12] + ".sock")
 
 
+def sdk_sock_path(name):
+    """The Unix socket of an SDK session's runner (grovylib/sdkrun.py), where the daemon sends prompts and interrupts.
+    Same length rule as sock_path, judged by the longest possible name (a rename must never move the socket to another
+    folder: os.rename can't cross filesystems)."""
+    p = os.path.join(state_dir(), "sdk", name + ".sock")
+    if len(os.path.join(state_dir(), "sdk", "x" * 32 + ".sock").encode()) < 100:
+        return p
+    import hashlib
+    rt = os.environ.get("XDG_RUNTIME_DIR") or state_dir()
+    return os.path.join(rt, "grovy-sdk-" + hashlib.sha256((state_dir() + "/" + name).encode()).hexdigest()[:12] + ".sock")
+
+
 def die(msg, code=1):
     from . import tui   # only when it's needed: hooks import this module
     print(tui.paint("grovy:", "red", "bold", stream=sys.stderr) + f" {msg}", file=sys.stderr)
@@ -126,11 +178,22 @@ def valid_name(name):
     return isinstance(name, str) and bool(NAME_RE.fullmatch(name))
 
 
+def json_text(obj, **kw):
+    """JSON with readable non-ASCII, unless it holds a lone surrogate (claude's output can): that can't be written as
+    UTF-8, so it is escaped instead (json.loads reads it back the same)."""
+    text = json.dumps(obj, ensure_ascii=False, **kw)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        text = json.dumps(obj, **kw)
+    return text
+
+
 def atomic_write_json(path, data):
     tmp = f"{path}.tmp.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=1, ensure_ascii=False)
+        f.write(json_text(data, indent=1))
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)

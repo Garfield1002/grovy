@@ -71,6 +71,15 @@ class TestPlugins(StoreCase):
         self.store._notify("a", "done", "finished")
         self.assertTrue(self.wait_for(lambda: ("notify", "a", "done") in seen))
 
+    def test_emit_can_skip_a_plugin_by_name(self):
+        code = "def setup(grovy):\n    grovy.on('notify', lambda *a: SEEN.append(a))\nSEEN = []\n"
+        host, _ = self.load({"push.py": code, "mine.py": code})
+        host.emit("notify", "a", "done", "x", skip=("push",))
+        mine = sys.modules["grovy_plugin_mine"].SEEN
+        self.assertTrue(self.wait_for(lambda: mine))
+        time.sleep(0.1)
+        self.assertEqual(sys.modules["grovy_plugin_push"].SEEN, [])
+
     def test_slow_or_failing_plugin_never_blocks_the_store(self):
         gate = threading.Event()
         slow = "import threading\nGATE = None\ndef setup(grovy):\n    grovy.on('event', lambda s, r: GATE.wait(5))\n"
@@ -1236,8 +1245,9 @@ class TestPluginRoutes(unittest.TestCase):
         cls.httpd.shutdown()
         cls.reg.stop()
 
-    def req(self, path, body=None, token=True, header=True):
+    def req(self, path, body=None, token=True, header=True, headers=None):
         h = {"Cookie": "grovy_token=" + "t" * 32} if token else {}
+        h.update(headers or {})
         if header:
             h["X-Grovy"] = "1"
         data = None
@@ -1259,6 +1269,9 @@ class TestPluginRoutes(unittest.TestCase):
             self.assertEqual(self.req("/api/x/good/echo/body", {"a": 1})[0], 503)
             with mock.patch.dict(os.environ, {"GROVY_PLUGINS": "0"}):
                 self.assertEqual(self.req("/api/x/good/hello")[0], 404)   # plugins off: there will be none
+                # with the code the extensions back off on (they no longer read "not found" in the message)
+                self.assertEqual(self.req("/api/x/good/hello")[1].get("code"), "no-plugin")
+                self.assertEqual(self.req("/api/x/good/echo/body", {"a": 1})[1].get("code"), "no-plugin")
         finally:
             self.store.plugins = was
 
@@ -1276,6 +1289,15 @@ class TestPluginRoutes(unittest.TestCase):
         self.assertIn("ZeroDivisionError", res["error"])
         self.assertEqual(self.req("/api/x/good/notjson")[0], 500)
         self.assertEqual(self.req("/api/sessions")[0], 200)                          # the daemon is still fine
+
+    def test_a_machine_named_with_no_peers_is_refused_not_run_here(self):
+        """Review: with no peer configured, `peer=pc` (grovy.api's {machine}) skipped the proxy and ran on this machine."""
+        code, res = self.req("/api/x/good/hello?who=me", headers={"X-Grovy-Machine": "pc"})
+        self.assertEqual((code, res["error"]), (404, "no machine named 'pc'"))
+        code, res = self.req("/api/x/good/echo/body", {"a": 1}, headers={"X-Grovy-Machine": "pc"})
+        self.assertEqual((code, res["error"]), (404, "no machine named 'pc'"))
+        # a plugin's own `peer` is its business: it runs here, untouched
+        self.assertEqual(self.req("/api/x/good/hello?who=me&peer=pc")[0], 200)
 
 
 
@@ -1298,8 +1320,9 @@ class TestNewProjects(StoreCase):
             trusted_projects = staticmethod(lambda: [])
 
             @staticmethod
-            def start(name, path, extra):
+            def start(name, path, extra, kind=None):
                 test.started.append((name, path, extra))
+                test.__dict__.setdefault("kinds", []).append(kind)
                 test.live[name] = "%9"
 
             @staticmethod
@@ -1308,6 +1331,13 @@ class TestNewProjects(StoreCase):
                     raise RuntimeError(test.trust_error)
                 test.trusted.append((name, path))
 
+            @staticmethod
+            def trust_folder(path):
+                if test.trust_error:
+                    raise RuntimeError(test.trust_error)
+                test.trusted_folders.append(path)
+
+        self.trusted_folders = []
         self.store.lifecycle = Fake()
 
     def tearDown(self):
@@ -1320,7 +1350,7 @@ class TestNewProjects(StoreCase):
         self.assertEqual((made["path"], made["kind"], made["review"]), (os.path.join(self.dev, "my.app"), "blank", []))
         self.assertTrue(os.path.isdir(os.path.join(made["path"], ".git")))
         self.assertEqual(self.store.start_project(made["path"], "forged")[0], 404)     # only the page that made it
-        code, r = self.store.start_project(made["path"], made["token"], "Set up a README", ask=True)
+        code, r = self.store.start_project(made["path"], made["token"], "Set up a README", ask=True, kind="tui")
         self.assertEqual(code, 200, r)
         self.assertEqual(r["name"], "my-app")
         self.assertEqual(self.started, [("my-app", made["path"], ["--permission-mode", "default"])])
@@ -1436,7 +1466,7 @@ class TestNewProjects(StoreCase):
     def test_a_start_that_failed_late_keeps_the_folder(self):
         """tmux timed out after making the session: deleting the folder then would pull it from under Claude."""
         made = self.store.new_project("blank", "t")[1]
-        def late(name, path, extra):
+        def late(name, path, extra, kind=None):
             self.live[name] = "%9"
             raise RuntimeError("tmux display-message timed out after 5s")
         self.store.lifecycle.start = late
@@ -1483,10 +1513,28 @@ class TestNewProjects(StoreCase):
     def test_trust_not_answered_leaves_the_message_unsent(self):
         self.trust_error = "Claude's trust question didn't show as expected: answer it in the terminal"
         made = self.store.new_project("blank", "t")[1]
-        code, r = self.store.start_project(made["path"], made["token"], "hello")
+        code, r = self.store.start_project(made["path"], made["token"], "hello", kind="tui")
         self.assertEqual(code, 200)
         self.assertEqual((r["queued"], r["warning"]), (False, self.trust_error))
         self.assertEqual(self.store.prompts, [])
+
+    def test_a_new_project_is_an_sdk_session_by_default_and_grovy_records_the_trust(self):
+        """There is no trust dialog to answer in an SDK session: the trust is recorded (clone: only on the user's yes)."""
+        made = self.store.new_project("blank", "sd")[1]
+        self.assertEqual(self.store.start_project(made["path"], made["token"], "hi")[0], 200)
+        self.assertEqual(self.kinds, ["sdk"])
+        self.assertEqual((self.trusted, self.trusted_folders), ([], [made["path"]]))
+
+    def test_a_new_project_refuses_an_unknown_kind_before_starting_anything(self):
+        made = self.store.new_project("blank", "k")[1]
+        self.assertEqual(self.store.start_project(made["path"], made["token"], "", kind="x")[0], 400)
+        self.assertEqual(self.started, [])
+
+    def test_an_sdk_clone_is_not_trusted_without_the_yes(self):
+        made = self.store.new_project("blank", "c")[1]
+        self.store.fresh[made["path"]]["kind"] = "clone"
+        self.assertEqual(self.store.start_project(made["path"], made["token"], "")[0], 400)
+        self.assertEqual((self.started, self.trusted_folders), ([], []))
 
     def test_first_message_is_words(self):
         made = self.store.new_project("blank", "t")[1]
@@ -1603,8 +1651,9 @@ class TestIssues(StoreCase):
             trusted_projects = staticmethod(lambda: [test.repo, "/not-a-repo"])
 
             @staticmethod
-            def start(name, path, extra):
+            def start(name, path, extra, kind=None):
                 test.started.append((name, path, extra))
+                test.__dict__.setdefault("kinds", []).append(kind)
                 test.live[name] = "%9"
 
             @staticmethod
@@ -1688,6 +1737,15 @@ class TestIssues(StoreCase):
         self.assertIsNone(self.store.summary("a")["issue"])
         self.assertEqual(self.start_issue()[0], name + "-2")                 # same words: a name of its own
 
+    def test_an_issue_session_is_sdk_unless_told_tui(self):
+        self.start_issue()
+        self.assertEqual(self.store.create_issue(self.repo, "other", kind="tui")[0], 200)
+        self.assertEqual(self.store.create_issue(self.repo, "third", kind="sdk")[0], 200)
+        self.assertEqual(self.kinds, ["sdk", "tui", "sdk"])
+        before = len(self.started)
+        self.assertEqual(self.store.create_issue(self.repo, "bad", kind="x")[0], 400)
+        self.assertEqual(len(self.started), before)
+
     def test_create_validation(self):
         self.assertEqual(self.store.create_issue(self.repo, "  ")[0], 400)
         self.assertEqual(self.store.create_issue("/etc", "x")[0], 400)               # not a trusted project
@@ -1700,7 +1758,7 @@ class TestIssues(StoreCase):
         self.assertIsInstance(got[0]["recent"], float)                     # for the picker's most-recent sort
 
     def test_failed_start_cleans_up(self):
-        def fail(*a):
+        def fail(*a, **k):
             raise ValueError("no claude")
         self.store.lifecycle.start = staticmethod(fail)
         self.assertEqual(self.store.create_issue(self.repo, "fix it"), (409, "no claude"))

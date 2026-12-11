@@ -2,9 +2,17 @@
 
 [← README](../README.md)
 
-Each Claude session runs in its own tmux session on your computer, exactly as if you had started `claude` in a
-terminal. grovy listens to Claude's hooks and shows everything on a phone-friendly page. The terminal never goes
-away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
+Each Claude session runs on your computer, in its own tmux session, and grovy shows everything on a phone-friendly
+page. A session runs in one of two ways, chosen when you start it (＋ → New session → **Runs as**):
+
+- **SDK** (the default): Claude runs without a terminal, driven by grovy. You use it from the page or phone only: there is
+  nothing to `grovy attach` to. Same Claude, login and settings.
+- **Terminal:** the real Claude Code in tmux, exactly as if you had typed `claude`. `grovy attach NAME` puts you in it
+  (detach with Ctrl-b d). From the command line: `grovy new --tui NAME FOLDER`. Pick it when you want to sit at the terminal too.
+
+A session keeps its way of running for good (resume, update and Rewind keep it); a Terminal session shows "· terminal"
+in the list. In an SDK session, **fast mode** can't be switched on, and a few terminal-only commands (`/resume`, `/rename`,
+`/permissions`, `/plugin`, ...) answer with the grovy way to do it instead.
 
 ## Sessions
 
@@ -14,11 +22,20 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
   it stays quick with many projects. ⚙ holds grovy's own settings, and **Help** — short in-app guides to grovy's
   features, starting with the issue loop. ⋯ on a session pins it to the top of the list
   (marked with a small pin), renames or stops it; an ended session can be resumed later.
+  The small ⟲ after the time on a message you sent (or **Rewind to here** when you right-click it) starts a new session from the conversation as it was before that
+  message and gives you the message back to edit. The old session stays as it is, and files are not restored.
+  To stop idle sessions automatically, switch on Idle in ⚙ → Extensions (see [customize](customize.md)). With other machines, ⚙ → Machines → NAME sets Idle and the default model of each one.
 - **Command palette:** ⚡ on the session list (⋯ → Search commands in a session), or `Ctrl`/`⌘`+`K` on a keyboard,
   opens one searchable list of everything you can do here plus a jump to any session or page — start typing and press Enter.
   *Restart grovy* there reloads grovy's daemon (after you change grovy itself); your sessions keep running.
+- **Usage limits:** with a Claude subscription, a button at the top shows how much of your 5-hour and weekly usage is
+  used (the disc turns amber, then red, as it fills); tap it for the numbers and when they reset. It appears after
+  Claude's first reply, and a figure disappears once its window has reset until Claude reports again.
 - **Background work:** subagents and commands Claude left running show as "idle · 2 running"; tap the strip above
   the message box to see each one, how long it has run and what it is doing.
+- **Model, effort and permissions (SDK sessions):** ⋯ → Model and permissions changes the model (from the next
+  message), the effort and the permission mode (default, accept edits, plan, auto) of a running session; a quiet line above the
+  message box always shows its mode, model and effort.
 - **Model:** ⚙ → Model picks the Claude model new sessions start with (Opus 5.5, Sonnet 5.5, … or any name `claude
   --model` takes), or leaves it to your Claude Code settings. *New session* can pick another for one session. A
   running session switches on ⋯ → Update session.
@@ -32,7 +49,8 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
 
 - **Chat:** Claude's replies, rendered properly (tables, code, lists), plus what's happening now.
 - **Messages:** type to Claude; messages wait in a queue while Claude is busy. `/` lists the skills and commands
-  that work from the phone.
+  that work from the phone. An SDK session takes every command Claude lists (`/context`, `/usage`, `/mcp`, skills...), and
+  the output of the built-in ones shows as a reply.
 - **Goals:** send `/goal <what you want>` and Claude keeps working until it's done. A banner under the header shows
   the goal, with a Clear button (or send `/goal clear`).
 - **Side questions:** send `/btw <question>` to ask about the session without changing the conversation — the answer
@@ -48,7 +66,7 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
   switches by hand.
 - **Formatting:** type markdown (`**bold**`, `*italic*`, `` `code` ``, `> quote`, lists) and the message box shows it
   as you type; your messages show it formatted too.
-- **Attachments:** tap the paperclip in the empty message box to send photos or files; Claude gets them as files it
+- **Attachments:** tap the paperclip in the message box (or paste a copied picture) to send photos or files; Claude gets them as files it
   can open (kept for 7 days). Photos show in your message.
 - **Voice mode:** ⋯ → Voice mode in a session lets you talk to Claude hands-free: say your message, end with "send",
   and grovy reads the reply aloud, then listens again. Say "more", "repeat", "scratch that" or "voice off".
@@ -58,8 +76,12 @@ away: `grovy attach NAME` puts you in the real session (detach with Ctrl-b d).
 ## Approvals and questions
 
 When Claude wants to run a command or edit a file, you see the full command or diff and tap Allow or Deny.
-Questions Claude asks you show up as cards you answer with a tap. If you don't answer on the phone, Claude's
-normal question in the terminal is still there.
+Questions Claude asks you show up as cards you answer with a tap. In a Terminal session, if you don't answer on the
+phone, Claude's normal question in the terminal is still there; in an SDK session the card simply waits for you, as long as it takes.
+
+When Claude finishes a plan (plan mode), you get a "Claude's plan" card with the plan to read. Tap Approve (auto mode, or
+review each edit) to let it go ahead, or Reject, add what should change, and Claude revises the plan. Select part of the
+plan and tap Quote to put it in the Reject box.
 
 ## What Claude can show you
 
@@ -76,7 +98,7 @@ normal question in the terminal is still there.
 
 - **Worktrees:** after you pick a project in ＋ → New session, choose where to start: the project itself, one of its
   git worktrees, or a new one (give it a name and a base branch; files listed in the project's `.worktreeinclude`,
-  such as `.env`, are copied in). Sessions of one project are listed together, each marked with its worktree. *Remove
+  such as `.env`, are copied in); this works on other machines too. Sessions of one project are listed together, each marked with its worktree. *Remove
   a worktree…* tells you first what would be lost. New worktrees go where you say in `worktrees.json`
   ([customize](customize.md)).
 - **Issues:** ＋ → New issue (or Alt+N) starts Claude on one small fix in a copy of the project of its own (a git
@@ -85,11 +107,13 @@ normal question in the terminal is still there.
   ⋯ → Finish issue shows the commits; one tap merges them into your main branch and cleans everything up. When Claude's
   answer sounds finished, a **Review · Finish issue** bar appears above the message box as a shortcut: Finish issue
   opens that same merge sheet, and Review fills the box with a prompt asking Claude to double-check its work first.
+  With several machines connected the sheet asks which one to start it on.
 - **Report (for grovy itself):** press **Alt+R**, or hold two fingers on the screen for a moment, to paint over
   anything in grovy's own UI you don't like, add a line about what's wrong, and file it as an issue in your grovy
-  repo; the agent gets a screenshot with your paint on it. It paints on top of what you were doing and leaves it untouched, so cancelling puts you right back.
+  repo; the agent gets a screenshot with your paint on it. It paints on top of what you were doing and leaves it untouched, so cancelling puts you right back. With several machines, you pick the one whose grovy repo it is filed in.
 - **New projects:** ＋ → New project (or Alt+P) makes a blank repository or clones one into `~/dev` and starts Claude in it.
   For a clone, you see first which of its files Claude would load (some can run commands) and say whether to trust it.
+  With several machines connected you choose which one makes it.
 - **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
   and diff. On a computer, a chip at the top says how your branch compares with the remote's main branch
   (`↑3 ↓1 origin/main`: 3 commits ahead, 1 behind, as of the last fetch); tap it for the graph. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
@@ -113,17 +137,22 @@ normal question in the terminal is still there.
   in the browser and Push to send yours up. The sheet lists the project's `.tex` files — tap one to edit, comment on or
   review it in the document pane — then Push. grovy never sees your Overleaf token; it uses the login you already set up.
 - **GitHub pull requests:** ⚙ → GitHub pull requests (or Alt+G) lists the PRs waiting on your review and the open PRs
-  of your projects' GitHub repos; ⋯ → GitHub lists the session's repo's. Open one for its checks, description,
+  of your projects' GitHub repos; ⋯ → GitHub lists the session's repo's. With several
+  computers (a gateway, or a trunk with runners) the list gathers every computer's, named by computer. Open one for its checks, description,
   reviews and diff; tap a line of the diff to comment on it. Your review is a draft until you post it — Approve,
   Comment or Request changes. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own and in auto mode, and
   its Claude writes into that same draft (summary and line comments): you read it, change it and post it — Claude never
-  posts. In that review session, a **#N** button at the top opens the PR, and once Claude is idle **Post review** and
+  posts. In that review session, once Claude is idle, **Post review** and
   **Merge** sit above the message box, each opening the PR at that step. If the PR changes files Claude Code loads and can act on (`.claude/`, `.mcp.json`, `CLAUDE.md`), you're shown
   them first and asked. **Merge** offers the methods the repo allows (it remembers your last), warns about failing checks
   or a missing approval, and only merges the commit you were shown; **Merge when ready** lets GitHub merge it once the
   checks pass. After a merge your local copy of the base branch is fast-forwarded when that's safe, and the PR's review
   session closes (once Claude is idle). `#123` and PR links in Claude's replies open the PR. Needs the GitHub CLI
   (`gh`), logged in once with `gh auth login`; grovy never sees your token.
+  When the session's branch has a PR (also one opened from your fork), a small `#123` badge beside "idle" shows its
+  state — draft, open, merge conflicts, failing checks, merged or closed — and tapping it opens that PR here (Ctrl- or ⌘-click opens it on GitHub instead).
+  A draft PR has **Ready for review** instead of Merge. Descriptions and comments are shown formatted, including
+  collapsible sections.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour
   codes such as `#3e5482` show a dot of the colour.
 
@@ -147,9 +176,9 @@ On a wide screen, your sessions and pages stay in a sidebar beside the conversat
 ## Commands
 
 ```sh
-grovy new api ~/src/api        # start Claude in a folder (also from the phone: ＋)
+grovy new api ~/src/api        # start Claude in a folder (also from the phone: ＋); add --tui for a Terminal session
 grovy ls                       # sessions and their state
-grovy attach api               # the real terminal
+grovy attach api               # the real terminal (Terminal sessions only)
 grovy resume api               # continue an ended session
 grovy rename api backend       # rename it
 grovy kill api                 # stop it
@@ -165,3 +194,7 @@ with `NO_COLOR` set or `--plain`, it prints the plain columns scripts can read.
 bash-completion package, add `eval "$(grovy completion bash)"` to `~/.bashrc`.
 
 With [another computer](setup.md#another-computer) joined, these commands work on its sessions too.
+
+`grovy config` lists this computer's settings (idle timeout, default model); `grovy config idle.minutes 45` changes
+one, and `grovy config pc:` does the same on a joined computer, with no phone needed. It is the way to look at a
+computer you only reach over ssh.

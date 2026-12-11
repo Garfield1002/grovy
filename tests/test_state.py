@@ -35,6 +35,53 @@ class TestValidation(unittest.TestCase):
 
 
 
+class TestVersion(unittest.TestCase):
+    """core.version(): git is spawned lazily, and a failure is retried on a later call, not remembered as "no tag"."""
+
+    def setUp(self):
+        for name, v in (("_version", []), ("_version_failed", [0.0])):
+            p = mock.patch.object(core, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_failed_git_call_is_not_cached_but_a_real_answer_is(self):
+        ok = mock.Mock(returncode=0, stdout="v1.2\n")
+        with mock.patch("subprocess.run", side_effect=[subprocess.TimeoutExpired("git", 10), ok]) as run:
+            self.assertIsNone(core.version())
+            self.assertIsNone(core.version())   # not again within the minute: a hung git stalls no caller
+            self.assertEqual(run.call_count, 1)
+            core._version_failed[0] -= core.VERSION_RETRY
+            self.assertEqual(core.version(), "v1.2")   # retried
+            self.assertEqual(core.version(), "v1.2")   # cached
+            self.assertEqual(run.call_count, 2)
+        with mock.patch.object(core, "_version", []), mock.patch("subprocess.run", return_value=mock.Mock(returncode=128, stdout="")) as run:
+            self.assertIsNone(core.version())   # git said there is no tag: that is an answer
+            self.assertIsNone(core.version())
+            self.assertEqual(run.call_count, 1)
+
+    def test_core_does_not_import_subprocess_at_load(self):
+        out = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import grovylib.core; "
+                              "print('subprocess' in sys.modules)" % ROOT], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "False", out.stderr)
+
+
+class TestCleanEnv(unittest.TestCase):
+    def _run(self, code, **env):
+        return subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import _base, os; %s"
+                               % (os.path.dirname(os.path.abspath(__file__)), code)],
+                              capture_output=True, text=True, env={**os.environ, **env})
+
+    def test_bootstrap_drops_the_runners_grovy_and_ccs_variables(self):
+        # run from a grovy session, GROVY_TLS=off etc. leaked into the suite and failed every TestHttps test
+        out = self._run("print(sorted(k for k in os.environ if k.startswith(('GROVY_', 'CCS_'))))",
+                        GROVY_TLS="off", GROVY_SESSION="x", CCS_PORT="1", GROVY_FAST="1")
+        self.assertEqual(out.stdout.strip(), "['GROVY_FAST', 'GROVY_STATE_DIR']", out.stderr)
+
+    def test_fast_zero_is_not_fast(self):
+        self.assertEqual(self._run("print(_base.FAST)", GROVY_FAST="0").stdout.strip(), "False")
+        self.assertEqual(self._run("print(_base.FAST)", GROVY_FAST="1").stdout.strip(), "True")
+
+
 class TestAttachmentsDir(unittest.TestCase):
     def test_sessions_may_read_attachments(self):
         with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": os.path.join(TMP, "sd1"), "TMPDIR": "/tmp"}):
@@ -193,6 +240,12 @@ class TestState(StoreCase):
         self.store.ingest("a", ev("UserPromptSubmit", prompt="<task-notification>\n<status>done</status>"))
         self.assertEqual(self.store.sessions["a"]["activity"], "task notification")
 
+    def test_another_sessions_message_is_not_shown_as_raw_xml(self):
+        """The session list's preview must not be '<cross-session-message from=...' (the page shows a card for it)."""
+        self.store.ingest("a", ev("UserPromptSubmit", prompt='<cross-session-message from="uds:/x.sock" from-name="b">\nhi</cross-session-message>'))
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+        self.assertEqual(self.store.sessions["a"]["activity"], "message from another session")
+
     def test_terminal_only_dialog(self):
         self.store.ingest("a", ev("Notification", notification_type="permission_prompt", message="x"))
         self.assertEqual(self.store.sessions["a"]["state"], "needs_input")
@@ -349,7 +402,7 @@ class TestConversations(StoreCase):
             trusted_projects = staticmethod(lambda: ["/ok"])
             conversations = staticmethod(lambda p: [{"id": self.ID1}, {"id": self.ID2}])
             live_conversations = staticmethod(lambda: {i: 1 for i in live_terminal})
-            start = staticmethod(lambda n, p, e: started.append(e))
+            start = staticmethod(lambda n, p, e, kind=None: started.append(e))
 
         self.store.lifecycle = Fake()
         self.assertEqual(self.store.create("x", "/ok", False, resume="../../etc")[0], 400)
@@ -382,6 +435,135 @@ class TestForget(StoreCase):
             self.assertNotIn("b", self.store.sessions)
             self.assertEqual(self.store.forget("zz")[0], 404)
 
+    def test_forget_with_stop_stops_a_running_session_first(self):
+        import contextlib
+        regs = {"a": {"cwd": "/a"}}
+        @contextlib.contextmanager
+        def locked():
+            yield regs
+        with mock.patch.object(sessions, "registry_locked", locked):
+            self.assertEqual(self.store.forget("a")[0], 409)
+            self.assertIn("a", self.live)
+            with mock.patch.object(sessions, "kill_session", lambda n: self.live.pop(n)):
+                self.assertEqual(self.store.forget("a", stop=True), (200, "removed"))
+            self.assertNotIn("a", regs)
+
+    def test_forget_with_stop_leaves_an_issue_session_running(self):
+        self.store.issues["a"] = {}
+        with mock.patch.object(sessions, "kill_session", side_effect=AssertionError("stopped")):
+            self.assertEqual(self.store.forget("a", stop=True)[0], 409)
+
+    def test_forgotten_history_is_not_inherited_by_the_next_session_of_that_name(self):
+        import contextlib
+        regs = {"b": {"cwd": "/b"}}
+        @contextlib.contextmanager
+        def locked():
+            yield regs
+        with mock.patch.object(sessions, "registry_locked", locked):
+            self.store._record("b", "UserPromptSubmit", {"prompt": "old"})
+            del self.live["b"]
+            self.store.reconcile()
+            self.store.forget("b")
+            self.assertEqual(list(self.store.events.get("b", ())), [])
+            self.assertEqual(self.store.history("b", before=10**9), [])
+            self.store._record("b", "UserPromptSubmit", {"prompt": "new"})
+            self.assertEqual([r["data"]["prompt"] for r in self.store.history("b", before=10**9)], ["new"])
+
+    def test_unreadable_registry_forgets_nothing(self):
+        regs = {"b": {"cwd": "/b"}}
+        ok = [True]
+        with mock.patch.object(sessions, "registry", lambda: regs), \
+                mock.patch.object(sessions, "registry_readable", lambda: ok[0]):
+            self.store._record("b", "UserPromptSubmit", {"prompt": "old"})
+            del self.live["b"]
+            self.store.reconcile()
+            regs.clear(); ok[0] = False   # sessions.json corrupt: registry() answers {}
+            self.store.reconcile()
+            self.assertIn("b", self.store.sessions)
+            self.assertIn("old", [r["data"].get("prompt") for r in self.store.history("b", before=10**9)])
+
+    def test_dropped_from_the_registry_by_the_cli_also_starts_blank(self):
+        regs = {"b": {"cwd": "/b"}}   # `grovy forget` only deletes the registry entry; reconcile notices
+        with mock.patch.object(sessions, "registry", lambda: regs):
+            self.store._record("b", "UserPromptSubmit", {"prompt": "old"})
+            del self.live["b"]
+            self.store.reconcile()
+            regs.clear()
+            self.store.reconcile()
+            self.assertNotIn("b", self.store.sessions)
+            self.assertEqual(self.store.history("b", before=10**9), [])
+            self.assertEqual(list(self.store.events.get("b", ())), [])
+
+    def prompts(self, name, store=None):
+        return [r["data"]["prompt"] for r in (store or self.store).history(name, before=10**9)
+                if r["type"] == "UserPromptSubmit"]
+
+    @staticmethod
+    def mem(store, name):   # the prompts a (re)loaded Store holds in memory
+        return [r["data"]["prompt"] for r in store.events.get(name, ()) if r["type"] == "UserPromptSubmit"]
+
+    def locked(self, regs):
+        import contextlib
+        @contextlib.contextmanager
+        def locked():
+            yield regs
+        return mock.patch.object(sessions, "registry_locked", locked)
+
+    def test_forgetting_a_renamed_session_also_clears_the_name_it_had(self):
+        regs = {"b": {"cwd": "/b", "aliases": ["was"]}}
+        with mock.patch.object(sessions, "registry", lambda: regs), self.locked(regs):
+            self.store.reconcile()   # learns the alias
+            self.store._record("was", "UserPromptSubmit", {"prompt": "before the rename"})
+            self.assertEqual(self.prompts("b"), ["before the rename"])
+            del self.live["b"]
+            self.store.reconcile()
+            self.assertEqual(self.store.forget("b"), (200, "removed"))
+            regs["was"] = {"cwd": "/w"}   # a new session takes the old name
+            self.store.reconcile()
+            self.assertEqual(self.prompts("was"), [])
+            self.assertEqual(self.prompts("b"), [])
+            again = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
+            self.assertEqual(self.mem(again, "was"), [])
+
+    def test_a_session_renamed_to_a_forgotten_name_keeps_its_own_history(self):
+        regs = {"b": {"cwd": "/b"}, "a": {"cwd": "/a"}}
+        with mock.patch.object(sessions, "registry", lambda: regs), self.locked(regs):
+            self.store._record("b", "UserPromptSubmit", {"prompt": "the forgotten one's"})
+            self.store._record("a", "UserPromptSubmit", {"prompt": "mine"})
+            del self.live["b"]
+            self.store.reconcile()
+            self.assertEqual(self.store.forget("b"), (200, "removed"))
+            regs["b"] = {**regs.pop("a"), "aliases": ["a"]}   # a is renamed to the name that was just freed
+            self.store.reconcile()
+            self.assertEqual(self.prompts("b"), ["mine"])
+            again = store.Store(self.dir, tmux_live=lambda: dict(self.live), paste=lambda *a, **k: None)
+            self.assertEqual(self.mem(again, "b"), ["mine"])
+
+    def test_restart_drops_what_a_forgot_record_covers(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        recs = [{"id": 1, "ts": 1, "session": "b", "claude_session_id": None, "type": "UserPromptSubmit", "data": {"prompt": "old"}},
+                {"id": 2, "ts": 1, "session": "b", "claude_session_id": None, "type": "Forgot", "data": {"names": ["b"]}},
+                {"id": 3, "ts": 1, "session": "b", "claude_session_id": None, "type": "UserPromptSubmit", "data": {"prompt": "new"}}]
+        with open(os.path.join(d, "events.jsonl"), "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in recs))
+        with mock.patch.object(sessions, "registry", lambda: {}):
+            s = store.Store(d, tmux_live=lambda: {}, paste=lambda *a, **k: None)
+        self.assertEqual([r["id"] for r in s.events["b"]], [3])
+        self.assertEqual(s.seq, 3)
+
+    def test_a_session_renamed_while_the_daemon_was_down_keeps_its_history(self):
+        """`grovy rename` with no daemon only edits the registry and tmux: the old name's state is then dropped by
+        reconcile, which must not tombstone it (its records are the renamed session's)."""
+        regs = {"b": {"cwd": "/b", "aliases": ["was"]}}
+        with mock.patch.object(sessions, "registry", lambda: regs):
+            self.store.reconcile()
+            self.store._record("was", "UserPromptSubmit", {"prompt": "kept"})
+            self.store.sessions["was"] = {"name": "was", "state": "exited", "cwd": "/b", "claude_session_id": None,
+                                          "last_event": 1, "activity": "", "last_error": None, "background": 0, "injecting": None}
+            self.store.reconcile()
+            self.assertNotIn("was", self.store.sessions)
+            self.assertEqual(self.prompts("b"), ["kept"])
+
 
 
 class TestStatusLine(StoreCase):
@@ -393,7 +575,7 @@ class TestStatusLine(StoreCase):
         self.store.publish = lambda name=None: sent.append(name)
         self.store.status("a", self.SAMPLE)
         self.assertEqual(self.store.sessions["a"]["meta"],
-                         {"model": "Opus 5.5", "effort": "medium", "fast": False, "context": 34})
+                         {"limits": None, "model": "Opus 5.5", "effort": "medium", "fast": False, "context": 34})
         self.store.status("a", self.SAMPLE)                      # unchanged: no browser update
         self.assertEqual(sent, ["a"])
         self.store.status("a", {**self.SAMPLE, "context_window": {"used_percentage": 12.9}})
@@ -401,6 +583,15 @@ class TestStatusLine(StoreCase):
         self.store.status("a", {**self.SAMPLE, "context_window": {"current_usage": None}, "model": "junk"})
         self.assertEqual(self.store.sessions["a"]["meta"]["context"], None)
         self.assertEqual(self.store.sessions["a"]["meta"]["model"], None)
+        self.store.status("a", {**self.SAMPLE, "rate_limits": {"five_hour": {"used_percentage": 41.5, "resets_at": 1780000000},
+                                                               "seven_day": {"used_percentage": "x"}}})
+        self.assertEqual(self.store.sessions["a"]["meta"]["limits"], {"5h": {"used": 41, "resets": 1780000000}})
+        nan, inf = float("nan"), float("inf")                    # json.loads accepts these; int() of them raises
+        self.store.status("a", {**self.SAMPLE, "context_window": {"used_percentage": nan},
+                                "rate_limits": {"five_hour": {"used_percentage": 7, "resets_at": inf},
+                                                "seven_day": {"used_percentage": inf}}})
+        self.assertEqual(self.store.sessions["a"]["meta"]["limits"], {"5h": {"used": 7, "resets": None}})
+        self.assertEqual(self.store.sessions["a"]["meta"]["context"], None)
         self.store.status("zz", self.SAMPLE)                     # unknown session: ignored
 
     def test_command_forwards_and_prints_users_statusline(self):
@@ -410,13 +601,15 @@ class TestStatusLine(StoreCase):
         msgs, out = [], io.StringIO()
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}), \
                 mock.patch.object(client, "sock_request", lambda m, **k: msgs.append(m)), \
-                mock.patch("sys.stdin", io.StringIO(json.dumps({**self.SAMPLE, "transcript_path": "/secret"}))), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps({**self.SAMPLE, "transcript_path": "/secret",
+                                                                "rate_limits": {"five_hour": {"used_percentage": 3}}}))), \
                 redirect_stdout(out):
             hook.cmd_statusline("a")
             settings = json.load(open(claude.hook_settings("sl")))
         self.assertEqual(out.getvalue(), "my-own-status-line\n")
         self.assertEqual(msgs[0]["type"], "statusline")
         self.assertNotIn("transcript_path", msgs[0]["data"])     # only the fields grovy uses are forwarded
+        self.assertEqual(msgs[0]["data"]["rate_limits"], {"five_hour": {"used_percentage": 3}})
         self.assertEqual(settings["statusLine"]["padding"], 2)
         self.assertTrue(settings["statusLine"]["command"].endswith("'statusline' 'sl'"))
 

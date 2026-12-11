@@ -258,11 +258,13 @@ class Issues:
                     pass
         return 200, out
 
-    def create_issue(self, folder, text, ask=False, start=None, stem=None, note=None, tag=None, extra=None):
+    def create_issue(self, folder, text, ask=False, start=None, stem=None, note=None, tag=None, extra=None, kind="sdk"):
         """start: a commit to branch from (default: the tip of the default branch); stem: the session/branch name to
         start from (default: from the text); note: what Claude is told at SessionStart instead of the issue note; tag:
         the plugin that owns it (grovy.start_issue): such an issue isn't merged with Finish issue, its plugin ends it.
-        extra: more arguments for claude (after grovy's own). A start commit is checked out with filters and hooks off."""
+        extra: more arguments for claude (after grovy's own). kind: "sdk" (default) or "tui", as for a new session. A start commit is checked out with filters and hooks off."""
+        if kind not in ("tui", "sdk"):
+            return 400, "kind must be tui or sdk"
         if extra is not None and not (isinstance(extra, list) and all(isinstance(a, str) for a in extra)):
             return 400, "extra: a list of claude arguments"
         if start is not None and not (isinstance(start, str) and re.fullmatch(r"[0-9a-f]{40}", start)):
@@ -301,7 +303,8 @@ class Issues:
                 self.issues[name] = issue
                 self._save_issues()   # before the session starts: its SessionStart hook reads this
             try:
-                self.lifecycle.start(name, wt, (["--permission-mode", "default"] if ask is True else []) + (extra or []))
+                self.lifecycle.start(name, wt, (["--permission-mode", "default"] if ask is True else []) + (extra or []),
+                                     kind=kind)
             except (ValueError, RuntimeError) as e:
                 with self.lock:
                     self.issues.pop(name, None)
@@ -440,19 +443,20 @@ class Issues:
             notes = self._close(name, issue, force=True)
         return 200, {"message": "discarded" + ("; " + "; ".join(notes) if notes else "")}
 
-    def report_grovy_issue(self, note, context="", ask=False):
+    def report_grovy_issue(self, note, context="", ask=False, routed=False):
         """File an issue in grovy's own repository from the phone's "report" overlay (extensions/report.js): the user
         painted over the screen and wrote what's wrong. Composes the agent's first message (their note, then the
         captured on-screen context, with grovy's repo and commit) and creates the issue exactly like create_issue.
-        A graft can't yet file on its trunk, so filing is refused there with a clear message rather than quietly
-        filing on the graft's own copy (which isn't the one that gets merged and deployed)."""
+        On a graft, from its own page, it is refused with a clear message rather than quietly filed on the graft's own
+        copy (which isn't the one that gets merged and deployed); routed=True (the trunk's page sent it here, the user
+        having picked this machine to run it on) skips that refusal: the copy is the one they chose."""
         from . import remote   # lazy: this module is imported by the hook, so keep its import cheap
         if not isinstance(note, str) or not note.strip():
             return 400, "say what you don't like"
-        trunk = remote.trunk_host()
+        trunk = None if routed else remote.trunk_host()
         if trunk:
-            return 409, (f"this grovy is grafted onto {trunk}: file grovy issues from the trunk itself for now "
-                         "(filing on the trunk from a graft isn't wired up yet)")
+            return 409, (f"this grovy is grafted onto {trunk}: open the report from the trunk's page and pick this "
+                         "machine to run it on (or file it on the trunk itself)")
         root = grovy_repo()
         if not root:
             return 409, "can't find grovy's own git repository to file the issue against"

@@ -1,10 +1,11 @@
 """Start, resume, rename, restart, stop and forget sessions; reconcile with tmux."""
 import sys
 
-from . import claude, core, newproject, projects, sessions, states
+from . import claude, commands, core, newproject, projects, sessions, states
 
 
-CONFIRM_TIMEOUT = 30     # seconds for UserPromptSubmit to confirm an injected prompt
+OOM_TRIES = 3         # reconcile passes that try to shield one session's Claude from the OOM killer before giving up
+CONFIRM_TIMEOUT = 30    # seconds for UserPromptSubmit to confirm an injected prompt
 
 
 class Lifecycle:
@@ -15,9 +16,13 @@ class Lifecycle:
         return projects.trusted_projects()
 
     @staticmethod
-    def start(name, path, extra):
-        sessions.start_session(name, path, extra)
-        sessions.check_started(name, path, extra)
+    def start(name, path, extra, kind="tui"):
+        sessions.start_session(name, path, extra, kind)
+        sessions.check_started(name, path, extra, kind=kind)
+
+    @staticmethod
+    def trust_folder(path):
+        projects.trust_folder(path)
 
     @staticmethod
     def accept_trust(name, path):
@@ -66,10 +71,15 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk"):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
-        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's."""
+        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
+        kind "sdk" (the default; every way of starting a session gives it unless told "tui"): claude runs headless under grovy's
+        runner (sdkrun.py) instead of its terminal UI. Either way the folder must already be trusted: that is the consent
+        (an SDK session would run the folder's hooks and MCP servers without any dialog, so it is never started elsewhere)."""
+        if kind not in ("tui", "sdk"):
+            return 400, "kind must be tui or sdk"
         if not core.valid_name(name):
             return 400, "name: letters, digits, - and _ (max 32)"
         if not isinstance(path, str) or path not in self.lifecycle.trusted_projects():
@@ -91,8 +101,12 @@ class SessionLifecycle:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
         try:
-            self.lifecycle.start(name, path, extra)
+            self.lifecycle.start(name, path, extra, kind=kind)
         except (ValueError, RuntimeError) as e:
+            # claude can die after the registry entry was written ("exited immediately"): the name was free above, so
+            # whatever is held under it is this failed start, and it must not stay in the list, blocking the name.
+            # (forget refuses a session that is still running, so a session of someone else's is never touched.)
+            self.forget(name)
             return 409, str(e)
         self.reconcile()
         return 200, "started"
@@ -178,20 +192,49 @@ class SessionLifecycle:
         code, msg = self.resume(name)
         return (200, "updated: " + msg) if code == 200 else (code, "stopped, but resume failed: " + msg)
 
-    def forget(self, name):
-        """Remove an ended session from the list (its conversation stays resumable from ＋)."""
-        if name in self.tmux_live():
+    def stop_if_quiet(self, name, quiet, why):
+        """Stop a session only if, right now, nothing can be cut off (idle or error, no background work, no pending
+        request, no prompt in flight) and nothing happened for `quiet` seconds. Re-checked under the lock, so a session
+        that just got busy is left alone (but not one that turns busy during the tmux kill that follows). Records `why`
+        as an "Idle stop" event once stopped. Returns (status, message)."""
+        with self.lock:
+            s = self.sessions.get(name)
+            if not s:
+                return 404, "unknown session"
+            if (s["state"] not in states.INPUT_STATES or s.get("background") or self._pending(name)
+                    or any(p["session"] == name and p["status"] in ("queued", "injected") for p in self.prompts)
+                    or not s["last_event"] or core.now() - s["last_event"] < quiet):
+                return 409, "not idle"
+        code, msg = self.kill(name)
+        if code == 200:   # recorded only once it is stopped (the record works on an ended session too)
+            with self.lock:
+                self._record(name, "Idle stop", {"why": why})
+        return code, msg
+
+    def forget(self, name, stop=False):
+        """Remove an ended session from the list (its conversation stays resumable from ＋). With `stop`, a running
+        one is stopped first (after the issue check, so a refused session is left running)."""
+        running = name in self.tmux_live()
+        if running and not stop:
             return 409, f"{name} is still running; stop it first"
         if name in self.issues:   # its worktree and branch would be left with no way to finish or discard them
             if self.issues[name].get("tag"):
                 return 409, f"{name} belongs to the {self.issues[name]['tag']} plugin: close it from there"
             return 409, f"{name} is an issue: open it and use ⋯ → Finish issue (or Discard) instead"
+        if running:
+            code, msg = self.kill(name)
+            if code != 200:
+                return code, msg
+            if name in self.tmux_live():
+                return 409, f"{name} is still running; stop it first"
         with sessions.registry_locked() as reg:
-            if reg.pop(name, None) is None and name not in self.sessions:
+            entry = reg.pop(name, None)
+            if entry is None and name not in self.sessions:
                 return 404, "unknown session"
         with self.lock:
             self.sessions.pop(name, None)
             self.live.pop(name, None)
+            self._tombstone(name, (entry or {}).get("aliases") or ())
             self._save_state()
             for pid in [k for k, p in self.pages.items() if p["session"] == name]:
                 self._drop_page(pid)
@@ -207,10 +250,19 @@ class SessionLifecycle:
         return 200, "stopped"
 
     # ------------------------------------------------------------ reconciliation
+    def _tombstone(self, name, aliases=()):
+        """Under the lock, as a session is dropped: a later session of this name, or of a name it was renamed from,
+        must not inherit its history. `Forgot` lists the names the session's records were logged under; `_load` and
+        `history()` drop the records before it that were logged under one of them, and only those (a session renamed
+        *to* one of these names later keeps its own, logged under its own name)."""
+        names = {name, *aliases, *(a for a, n in self.aliases.items() if n == name)}
+        self._record(name, "Forgot", {"names": sorted(names)})
+        self.events.pop(name, None)
+
     def reconcile(self):
         changed, gone = set(), []
         try:   # outside the lock: reads the user's settings files
-            expected = {n: claude.session_fingerprint(n) for n in sessions.registry()}
+            expected = {n: claude.session_fingerprint(n, sessions.kind_of(e)) for n, e in sessions.registry().items()}
         except (OSError, ValueError) as e:
             print(f"grovyd: can't tell whether sessions are up to date: {e}", file=sys.stderr)
             expected = {}
@@ -223,9 +275,11 @@ class SessionLifecycle:
                 print(f"grovyd: reconcile skipped: {e}", file=sys.stderr)
                 return
             reg = sessions.registry()
-            self.aliases = {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
+            readable = sessions.registry_readable()   # else {} means "can't tell", not "all forgotten"
+            was, self.aliases = self.aliases, {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
+                s["kind"] = sessions.kind_of(reg.get(name) or s)   # a session predating the SDK backend is "tui"
                 if name in reg:
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")
                     s["start_cwd"] = reg[name].get("cwd")   # where it was started: `cwd` follows Claude's `cd`
@@ -246,21 +300,33 @@ class SessionLifecycle:
                 elif name in live and s["state"] == "exited":
                     self._set(name, "starting", "process started")
                     changed.add(name)
-                if name not in reg and name not in live:
-                    del self.sessions[name]  # forgotten
+                if name not in reg and name not in live and readable:
+                    del self.sessions[name]  # forgotten (also by `grovy forget`, which only edits the registry)
+                    self.live.pop(name, None)
+                    if name not in self.aliases:   # (else it was renamed behind our back, and lives on under its new name)
+                        self._tombstone(name, [a for a, n in was.items() if n == name])
                     changed.add(name)
             for pid in [k for k, p in self.perms.items()
                         if p["status"] not in ("pending", "deciding") and core.now() - p["created"] > 3600]:
                 del self.perms[pid]
             for p in self.prompts:
-                limit = states.COMMAND_TIMEOUT if p.get("command") in ("clear", "compact") else CONFIRM_TIMEOUT
+                # An SDK session's built-in command can run for minutes with no UserPromptSubmit (it fires none): the
+                # result frame is its receipt (store.turn_ended), so it gets the long timeout while its runner lives
+                # (and is still reaped then: a lost turn_ended must not block the queue forever).
+                sdk_up = p["session"] in live and (self.sessions.get(p["session"]) or {}).get("kind") == "sdk"
+                limit = states.COMMAND_TIMEOUT if sdk_up or p.get("command") in ("clear", "compact") else CONFIRM_TIMEOUT
                 if p["status"] == "injected" and core.now() - p["updated"] > limit:
                     p["status"], p["updated"] = "unconfirmed", core.now()
                     p["error"] = "no UserPromptSubmit seen; check the terminal"
                     changed.add(p["session"])
                     s = self.sessions.get(p["session"])
                     if s and s["state"] == "working" and s.get("injecting") == p["id"]:
-                        self._set(p["session"], "unknown", "prompt not confirmed")
+                        # A bundled skill this Claude Code lacks prints "Unknown command" with no hook (verified
+                        # 2.1.332) and leaves it idle; anything else unconfirmed is a real unknown.
+                        if p.get("command") in commands.BUNDLED_SKILLS:
+                            self._set(p["session"], "idle", "command not recognised")
+                        else:
+                            self._set(p["session"], "unknown", "prompt not confirmed")
                 elif p["status"] == "queued" and p["session"] not in live:  # incl. forgotten sessions: never
                     # deliver into a future session that merely reuses the name
                     p["status"], p["error"], p["updated"] = "failed", "session not running", core.now()
@@ -296,14 +362,21 @@ class SessionLifecycle:
         for name, pid in todo:
             scope = self.oom.scope(pid)
             scopes = [scope] if scope else []
+            failed = False
             if scope and not scope.startswith("grovy-"):
                 new = self.oom.protect(name, pid)
                 if new:
                     scopes.append(new)
-                else:
-                    print(f"grovyd: couldn't shield {name} from the OOM killer", file=sys.stderr)
+                else:   # not recorded as done (oom_pid): the next reconcile tries again, up to OOM_TRIES passes (each is
+                    # up to three busctl calls: a permanent failure must not repeat them forever); the warning only once
+                    tries = self._oom_tries[(name, pid)] = self._oom_tries.get((name, pid), 0) + 1
+                    failed = tries < OOM_TRIES
+                    if tries == 1:
+                        print(f"grovyd: couldn't shield {name} from the OOM killer", file=sys.stderr)
             with self.lock:
                 s = self.sessions.get(name)
                 if s:
-                    s["oom_pid"], s["scopes"] = pid, scopes
+                    s["scopes"] = scopes
+                    if not failed:
+                        s["oom_pid"] = pid
                     self._save_state()

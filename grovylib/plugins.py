@@ -19,7 +19,7 @@ import sys
 import threading
 import traceback
 
-from . import core
+from . import appearance, core
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ROUTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,3}")
@@ -135,9 +135,66 @@ class Api:
         """Send a message to a session, with exactly the rules of the phone's Send button (queued while Claude is busy,
         never forced). Returns (status, result); the result is a copy."""
         self._alive("send")
+        code, res = self._host.store.enqueue(session, text, False)   # not under the lock: it may ask an SDK runner (a socket round trip)
         with self._host.store.lock:
-            code, res = self._host.store.enqueue(session, text, False)
             return code, copy.deepcopy(res)
+
+    def stop_if_quiet(self, session, seconds, why="stopped while idle"):
+        """Stop a session (its conversation stays resumable) only if, at this moment, it is idle or in error, has no
+        background work, no request waiting for an answer and no prompt in flight, and has been quiet for `seconds`.
+        Returns (status, message); 409 means it was left alone."""
+        self._alive("stop_if_quiet")
+        return self._host.store.stop_if_quiet(session, seconds, str(why)[:200])
+
+    def conversation(self, session):
+        """A local session's Claude conversation: {id, path, cwd} (path: its transcript file, which Claude owns: read
+        it, never change it; cwd: the folder the session was started in, where Claude files the conversation, not
+        wherever Claude has `cd`'d since), or None until Claude has said something there, once the session has ended,
+        and for another computer's session."""
+        self._alive("conversation")
+        with self._host.store.lock:
+            s = self._host.store.sessions.get(session)
+            folder = s and (s.get("start_cwd") or s.get("cwd"))
+            if not s or not s.get("transcript") or not folder:
+                return None
+            return {"id": s.get("claude_session_id"), "path": s["transcript"], "cwd": folder}
+
+    def start_session(self, name, folder, resume=None, like=None, kind=None):
+        """Start a session in `folder` (one of trusted_projects()), as ＋ → New session does. resume: the id of a saved
+        conversation of that folder to continue (it must be in the folder's Claude project dir). like: another session
+        whose model and "ask before running tools" it keeps (other permission modes are not carried over: the new
+        session asks nothing it wasn't asked to, never less) and its backend. kind: "sdk" or "tui" (headless
+        claude, or its terminal UI); default: like's, else "sdk". (status, message)"""
+        self._alive("start_session")
+        from . import sessions   # here, not at the top: a trunk-only daemon loads plugins but no session module
+        args = (sessions.registry().get(like) or {}).get("args") if like else None
+        args = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
+
+        def flag(f):
+            return args[args.index(f) + 1] if f in args[:-1] else None
+        if kind is None:
+            kind = sessions.kind_of(sessions.registry().get(like)) if like else "sdk"
+        return self._host.store.create(name, folder, flag("--permission-mode") == "default", resume=resume,
+                                       model=flag("--model"), kind=kind)
+
+    def setting(self, key):
+        """The value of one of this machine's settings (grovylib/settings.py: e.g. "idle.minutes"), the same one
+        ⚙ → Machines shows and other machines may change. KeyError for an unknown key."""
+        self._alive("setting")
+        from . import settings
+        return settings.get(key)
+
+    def set_setting(self, key, value):
+        """Change one of this machine's settings, validated as from ⚙ → Machines. (status, body)."""
+        self._alive("set_setting")
+        from . import settings
+        return settings.apply({"key": key, "value": value}, core.trunk_only())
+
+    def extension_on(self, name):
+        """Whether the page extension NAME is switched on in ⚙ → Extensions (some start off). For a plugin that
+        belongs to an extension and should do nothing while it is off."""
+        self._alive("extension_on")
+        return name not in appearance.extensions_off()
 
     def trusted_projects(self):
         """Folders a session may start in (the ones Claude won't stop at the workspace-trust dialog), as ＋ New
@@ -158,17 +215,17 @@ class Api:
         code, out = self._host.store.issue_projects()
         return copy.deepcopy(out) if code == 200 else []
 
-    def start_issue(self, folder, text, start=None, name=None, note=None, ask=False, claude_args=None):
+    def start_issue(self, folder, text, start=None, name=None, note=None, ask=False, claude_args=None, kind="sdk"):
         """Start an issue owned by this plugin, like ＋ → New issue: a session in a new git worktree of `folder` (one
         of projects()), whose first message is `text`. start: a full commit hash to branch from (it must already be in
         that repository; default: the tip of its default branch). name: the session/branch name to start from
         (lowercase, digits, -). note: what Claude is told at SessionStart instead of grovy's issue note. The phone
         doesn't offer Finish issue for it: the plugin ends it with close_issue(). ask=True: Claude asks before acting
         (permission mode "default", whatever the user's own default is). claude_args: more arguments for claude (kept
-        for a resume). Returns (status, {name} or error)."""
+        for a resume). kind: "sdk" (default) or "tui". Returns (status, {name} or error)."""
         self._alive("start_issue")
         code, res = self._host.store.create_issue(folder, text, ask is True, start=start, stem=name, note=note,
-                                                  tag=self.name, extra=list(claude_args) if claude_args else None)
+                                                  tag=self.name, extra=list(claude_args) if claude_args else None, kind=kind)
         return code, copy.deepcopy(res)
 
     def close_issue(self, name, idle_only=True):
@@ -220,9 +277,10 @@ class Cmd:
 
 
 class Plugins:
-    def __init__(self, store, folder=None, builtin=None):
+    def __init__(self, store, folder=None, builtin=None, only=None):
         self.store = store
         self.folder = folder or os.path.join(core.config_dir(), "plugins")
+        self.only = only   # a trunk-only daemon loads just these built-ins, never the user's (they act on local sessions)
         self.builtin = builtin   # grovyd passes BUILTIN_DIR; None loads only the user's (as the tests do)
         self.handlers = {e: [] for e in EVENTS}
         self.routes = {}
@@ -239,9 +297,10 @@ class Plugins:
     def load(self):
         if core.env("PLUGINS", "1") == "0":
             return self
-        mine = _scripts(self.folder)
+        mine = {} if self.only else _scripts(self.folder)
         # built-in ones first (unless replaced by one of the user's), then the user's, each in file-name order
-        builtin = _scripts(self.builtin) if self.builtin else {}
+        builtin = {f: p for f, p in (_scripts(self.builtin) if self.builtin else {}).items()
+                   if self.only is None or f[:-3] in self.only}
         taken = {_modname(f) for f in mine}   # a user's a-b.py also replaces a built-in a_b.py (same module name)
         files = sorted((f, p) for f, p in builtin.items() if _modname(f) not in taken) + sorted(mine.items())
         modules = {}
@@ -302,12 +361,12 @@ class Plugins:
                 sys.modules.pop(modname, None)
         return err
 
-    def emit(self, event, *args):
-        """Called by Store, often under its lock: only queues, never waits."""
+    def emit(self, event, *args, skip=()):
+        """Called by Store, often under its lock: only queues, never waits. `skip`: plugin names that don't get it."""
         if not self.handlers[event]:
             return
         try:
-            self.q.put_nowait((event, copy.deepcopy(args)))
+            self.q.put_nowait((event, copy.deepcopy(args), skip))
         except queue.Full:
             self.dropped += 1
             if self.dropped in (1, 100) or self.dropped % 1000 == 0:
@@ -317,8 +376,10 @@ class Plugins:
 
     def _run(self):
         while True:
-            event, args = self.q.get()
+            event, args, skip = self.q.get()
             for name, fn in list(self.handlers[event]):
+                if name in skip:
+                    continue
                 try:
                     fn(*args)
                 except BaseException as e:   # SystemExit included: the worker must outlive any plugin
@@ -329,6 +390,8 @@ class Plugins:
         a deadline, so one that never returns costs a thread, not one of the server's connection slots."""
         fn = self.routes.get((plugin, method, path))
         if fn is None:
+            if plugin not in self.loaded:   # not this route: the plugin itself isn't loaded on this machine
+                return 404, {"error": f"no plugin {plugin!r} is loaded here", "code": "no-plugin"}
             return 404, {"error": "not found"}
         if not self.running.acquire(blocking=False):
             return 503, {"error": f"too many plugin requests are still running (at most {ROUTES_RUNNING})"}

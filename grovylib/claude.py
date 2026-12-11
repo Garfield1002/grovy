@@ -104,6 +104,19 @@ def auto_mode_hints():
     }
 
 
+def base_settings():
+    """The parts of a session's --settings file that don't depend on the backend: auto-mode hints and the folder
+    for files sent from the phone."""
+    return {"autoMode": auto_mode_hints(),
+            "permissions": {"additionalDirectories": [core.attachments_dir()]}}   # files sent from the phone
+
+
+def sdk_settings(name):
+    """What an SDK session gets via --settings: no hooks and no status line (the runner drives it over the
+    stream and builds the status itself, grovylib/sdkrun.py)."""
+    return base_settings()
+
+
 def session_settings(name):
     """What a session started now gets via --settings: hooks, status line, auto-mode hints."""
     cmd = " ".join(_shquote(a) for a in grovy_cmd() + ["hook", name])
@@ -120,27 +133,33 @@ def session_settings(name):
     own = user_statusline()
     if own and isinstance(own.get("padding"), int):
         status["padding"] = own["padding"]
-    return {"hooks": hooks, "statusLine": status, "autoMode": auto_mode_hints(),
-            "permissions": {"additionalDirectories": [core.attachments_dir()]}}   # files sent from the phone
+    return {"hooks": hooks, "statusLine": status, **base_settings()}
 
 
-def session_fingerprint(name):
+def session_fingerprint(name, kind="tui"):
     """Identifies what a session started now would run with. Claude reads its settings only at start, so a
     session whose recorded fingerprint differs is out of date (offer ⋯ → Update session)."""
     import hashlib
-    blob = {"settings": session_settings(name), "env": SESSION_ENV_VERSION}
+    blob = {"settings": sdk_settings(name) if kind == "sdk" else session_settings(name), "env": SESSION_ENV_VERSION}
+    if kind == "sdk":
+        blob["kind"] = kind
+        # What it is told at start (--append-system-prompt) is fixed for the run. The guide is hashed as it is, not as
+        # session_context renders it: that depends on the caller's PYTHONPATH, which the CLI and the daemon differ in.
+        # (Not an issue's note: it isn't in the system prompt, the runner gives it as context of the first prompt.)
+        blob["context"] = [core.env("WIDGETS", "1"), WIDGET_GUIDE, user_instructions()]
     if core.home_env():   # passed to the session's environment (only when set, so default setups don't change)
         blob["config"] = core.home_env()
     blob = json.dumps(blob, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def hook_settings(name, file_name=None):
+def hook_settings(name, file_name=None, kind="tui"):
     """Settings file passed to claude via --settings; registers `grovy hook NAME` for our events.
-    file_name lets a rename rewrite the file a running Claude already points at."""
-    path = os.path.join(core.state_dir(), "hooks", f"{file_name or name}.json")
+    file_name lets a rename rewrite the file a running Claude already points at. An SDK session's has no hooks
+    and its own file (NAME.sdk.json)."""
+    path = os.path.join(core.state_dir(), "hooks", f"{file_name or name}{'.sdk' if kind == 'sdk' else ''}.json")
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    core.atomic_write_json(path, session_settings(name))
+    core.atomic_write_json(path, sdk_settings(name) if kind == "sdk" else session_settings(name))
     return path
 
 
@@ -225,6 +244,38 @@ def user_instructions():
         print(f"grovy hook: ignoring {path}: over {INSTRUCTIONS_MAX // 1024} KB", file=sys.stderr)
         return ""
     return text.strip()
+
+
+def split_resume(args):
+    """(args without any continue/resume flag, whether there was one, the conversation id or None). Every form claude
+    takes: `-c`/`--continue` (the folder's latest conversation, no id), `-r ID`/`--resume ID`/`--resume=ID`."""
+    rest, resumed, sid, args = [], False, None, list(args)
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-c", "--continue"):
+            resumed = True
+        elif a in ("-r", "--resume"):
+            resumed = True
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                i += 1
+                sid = args[i]
+        elif a.startswith("--resume="):
+            resumed, sid = True, a[len("--resume="):] or sid
+        else:
+            rest.append(a)
+        i += 1
+    return rest, resumed, sid
+
+
+def session_context(name, issue=True):
+    """What Claude is told at the start of a session and after /clear and /compact: the widget guide, the user's own
+    instructions and an issue's note. The SessionStart hook adds it as context (TUI); an SDK session gets it as
+    --append-system-prompt, without the issue's note (`issue=False`): that can hold text a stranger wrote (a PR's
+    title), so it goes in as context (sdkrun.Runner.run_hook), never into the system prompt."""
+    from . import issues   # here: issues imports sessions, which imports this module
+    return "\n\n".join(filter(None, [widget_guide() if core.env("WIDGETS", "1") != "0" else "",
+                                      user_instructions(), issues.context_for(name) if issue else ""]))
 
 
 def widget_guide():

@@ -40,6 +40,19 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(h["X-Frame-Options"], "DENY")
         self.assertNotIn("Access-Control-Allow-Origin", h)
 
+    def test_new_session_kind_is_sdk_unless_told(self):
+        """POST /api/sessions: no `kind` is an SDK session, "tui" a terminal one, anything else a 400."""
+        kinds = []
+        lc = mock.Mock()
+        lc.trusted_projects.return_value = ["/ok"]
+        lc.start.side_effect = lambda n, p, e, kind=None: kinds.append(kind)
+        with mock.patch.object(self.store, "lifecycle", lc):
+            for body, want in (({}, 200), ({"kind": "sdk"}, 200), ({"kind": "tui"}, 200), ({"kind": None}, 200),
+                               ({"kind": "x"}, 400), ({"kind": ["sdk"]}, 400), ({"kind": ""}, 400)):
+                code, raw, _ = self.req("/api/sessions", {"name": "k" + str(len(kinds)) + "x", "path": "/ok", **body}, {"X-Grovy": "1"})
+                self.assertEqual(code, want, (body, raw))
+        self.assertEqual(kinds, ["sdk", "sdk", "tui", "sdk"])
+
     def test_login_cookie_is_lax_not_strict(self):
         """Regression: scanning the setup QR (or opening the link from any other app) is an externally-initiated
         navigation, and a SameSite=Strict cookie is withheld on it. The browser followed the /?token= redirect to
@@ -494,6 +507,19 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(self.req(p, raw=b"x" * (grovyd.MAX_BODY + 1))[0], 413)
         self.assertEqual(self.req(p, {"text": "ok"})[0], 200)
 
+    def test_plan_choose_and_reject_feedback_routes(self):
+        """/choose reaches Store.choose_plan (400 for a bad choice, 404 for an unknown id); a deny's `message` reaches
+        Store.decide."""
+        calls = []
+        with mock.patch.object(self.store, "choose_plan", lambda pid, c: (calls.append(("choose", pid, c)), (200, "ok"))[1]), \
+             mock.patch.object(self.store, "decide", lambda pid, d, a=None, m=None: (calls.append(("decide", pid, d, m)), (200, "ok"))[1]):
+            pid = "a" * 32
+            self.assertEqual(self.req(f"/api/permissions/{pid}/choose", {"choice": "auto"})[0], 200)
+            self.assertEqual(self.req(f"/api/permissions/{pid}/decision", {"decision": "deny", "message": "use a queue"})[0], 200)
+        self.assertEqual(calls, [("choose", pid, "auto"), ("decide", pid, "deny", "use a queue")])
+        self.assertEqual(self.req("/api/permissions/notanid/choose", {"choice": "auto"})[0], 404)
+        self.assertEqual(self.req("/api/permissions/" + "b" * 32 + "/choose", {"choice": "nope"})[0], 400)
+
     def test_login_page_and_enrollment(self):
         self.httpd.token = "s3cret"
         try:
@@ -550,6 +576,91 @@ class TestHttp(unittest.TestCase):
         self.assertIn(b'"session": "a"', r.readline())
         r.close()
 
+
+class TestHeadlessGraft(unittest.TestCase):
+    """A graft serves no phone page: only the Bearer token opens the API; the browser-only routes are refused."""
+    TOKEN = "g" * 32
+
+    @classmethod
+    def setUpClass(cls):
+        cls.reg = mock.patch.object(sessions, "registry", lambda: {})
+        cls.reg.start()
+        cls.store = store.Store(tempfile.mkdtemp(dir=TMP), tmux_live=lambda: {"a": "%1"}, paste=lambda *a: None)
+        cls.store.reconcile()
+        cls.httpd = grovyd.HttpServer(("127.0.0.1", 0), grovyd.Http)
+        cls.httpd.store, cls.httpd.token = cls.store, cls.TOKEN
+        cls.httpd.page = grovyd.load_index()
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.stopping = True
+        cls.httpd.shutdown()
+        cls.reg.stop()
+
+    def setUp(self):
+        for name, v in (("HEADLESS", True), ("GRAFT", True)):
+            p = mock.patch.object(grovyd, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def req(self, path, body=None, headers=None):
+        data = json.dumps(body).encode() if body is not None else None
+        h = {"Content-Type": "application/json"} if data is not None else {}
+        h.update(headers or {})
+        r = urllib.request.Request(self.base + path, data=data, headers=h, method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    BEARER = {"Authorization": "Bearer " + TOKEN, "X-Grovy": "1"}
+
+    def test_the_page_assets_and_login_are_refused_even_with_the_token(self):
+        for path in ("/", "/?token=" + self.TOKEN, "/assets/icon-64.png", "/manifest.webmanifest", "/sw.js"):
+            for h in ({}, self.BEARER):
+                code, body = self.req(path, headers=h)
+                self.assertEqual(code, 403, path)
+                self.assertIn(b"managed from its trunk", body)
+                self.assertIn(b"GROVY_GRAFT_UI=1", body)
+        for path in ("/api/login-link", "/api/theme", "/api/extensions"):
+            code, body = self.req(path, {"x": 1}, self.BEARER)
+            self.assertEqual(code, 403, path)
+            self.assertIn("managed from its trunk", json.loads(body)["error"])
+
+    def test_no_cookie_login_but_the_bearer_token_opens_the_api(self):
+        self.assertEqual(self.req("/api/sessions")[0], 401)
+        self.assertEqual(self.req("/api/sessions", headers={"Cookie": "grovy_token=" + self.TOKEN})[0], 401)
+        self.assertEqual(self.req("/api/sessions", headers={"Authorization": "Bearer nope"})[0], 401)
+        code, body = self.req("/api/sessions", headers=self.BEARER)
+        self.assertEqual(code, 200)
+        self.assertIn("a", [x["name"] for x in json.loads(body)["sessions"]])
+        self.assertEqual(self.req("/api/pages", headers=self.BEARER)[0], 200)
+        self.assertEqual(self.req("/api/events", headers={"Authorization": "Bearer nope"})[0], 401)
+
+    def test_info_says_graft(self):
+        code, body = self.req("/api/info", headers=self.BEARER)
+        self.assertEqual((code, json.loads(body)["role"]), (200, "graft"))
+
+    def test_the_page_comes_back_with_graft_ui(self):
+        with mock.patch.object(grovyd, "HEADLESS", False):   # GROVY_GRAFT_UI=1
+            self.assertEqual(self.req("/", headers=self.BEARER)[0], 200)
+            self.assertEqual(self.req("/sw.js")[0], 200)
+            self.assertEqual(self.req("/api/sessions", headers={"Cookie": "grovy_token=" + self.TOKEN})[0], 200)
+            self.assertEqual(json.loads(self.req("/api/info", headers=self.BEARER)[1])["role"], "graft")
+
+    def test_the_mode_is_read_from_the_environment_once(self):
+        def load(**env):
+            with mock.patch.dict(os.environ, env):
+                return subprocess.run([sys.executable, "-c", "import grovyd; print(grovyd.GRAFT, grovyd.HEADLESS)"],
+                                      capture_output=True, text=True, cwd=ROOT, timeout=30,
+                                      env={**os.environ, **env}).stdout.split()
+        self.assertEqual(load(GROVY_GRAFT="1", GROVY_GRAFT_UI="", GROVY_TRUNK_ONLY="0"), ["True", "True"])
+        self.assertEqual(load(GROVY_GRAFT="1", GROVY_GRAFT_UI="1", GROVY_TRUNK_ONLY="0"), ["True", "False"])
+        self.assertEqual(load(GROVY_GRAFT="0", GROVY_TRUNK_ONLY="0"), ["False", "False"])
+        self.assertEqual(load(GROVY_GRAFT="1", GROVY_TRUNK_ONLY="1"), ["False", "False"])   # a gateway is never a graft
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")

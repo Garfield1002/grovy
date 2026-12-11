@@ -63,7 +63,7 @@ class LiveCards:
         return 200, out
 
     def _log_live(self, meta):
-        self._log.write(json.dumps(meta["rec"], ensure_ascii=False) + "\n")   # same id: the last line wins on load
+        self._log.write(core.json_text(meta["rec"]) + "\n")   # (tolerates a lone surrogate) same id: the last line wins on load
         meta["logged"], meta["dirty"] = core.now(), False
 
     def flush_live(self):

@@ -1,11 +1,12 @@
 """The daemon's state: sessions, events, history. Store is assembled from the feature classes below."""
 import hashlib
 import json
+import math
 import os
 import threading
 from collections import deque
 
-from . import core, manage, perms, projects, sessions, states, tasks, tmuxctl
+from . import core, manage, perms, projects, sdkrun, sessions, states, tasks, tmuxctl
 from .tasks import Tasks
 from .perms import Permissions
 from .prompts import Prompts
@@ -16,6 +17,7 @@ from .uploads import Attachments
 from .issues import Issues
 from .newproject import NewProjects
 from .steps import Steps
+from .sdkset import SdkSettings
 from . import sidequery
 from .sidequery import SideQueries
 
@@ -38,9 +40,7 @@ KEEP = {
 }
 
 
-def session_order(s):
-    """How the session list is sorted: waiting on you first, then by state, then the most recently active."""
-    return (states.STATE_RANK.get(s["state"], 9) if not s["pending_permissions"] else -1, -(s["last_event"] or 0))
+session_order = states.session_order   # moved to states.py so the trunk-only daemon needn't import this module
 
 
 def _last(events, limit):
@@ -59,20 +59,48 @@ def _owner(r):
     return r.get("session", r.get("ccs"))
 
 
+def _forgotten(r):
+    """The names a `Forgot` record covers: what the removed session's records were logged under (manage._tombstone)."""
+    names = r["data"].get("names") if isinstance(r.get("data"), dict) else None
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else {_owner(r)}
+
+
+def _forgot_marks(path):
+    """name -> id of the last `Forgot` record covering it in the event log: whatever was logged under that name
+    before it belonged to a session that has since been removed."""
+    marks = {}
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if b'"Forgot"' in line:   # (cheap test first: the log can be large)
+                    try:
+                        r = json.loads(line)
+                        if r.get("type") == "Forgot":
+                            for n in _forgotten(r):
+                                marks[n] = max(marks.get(n, 0), int(r["id"]))
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+    except OSError:
+        pass
+    return marks
+
+
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
-            Steps, SideQueries):
-    def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=tmuxctl.paste_prompt, notifier=None,
-                 key=tmuxctl.send_key, lifecycle=None, oom=None, side_run=sidequery.run,
+            Steps, SideQueries, SdkSettings):
+    def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=None, notifier=None,
+                 key=None, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run,
                  resubmit=tmuxctl.resubmit):
         self.dir = sdir
         self.lock = threading.RLock()
         self.tmux_live = tmux_live
-        self.paste = paste
-        self.resubmit = resubmit   # presses Enter again on a prompt Claude Code dropped (Prompts._watch_submit)
-        self.key = key
+        self.paste = paste or self._paste_by_kind   # (name, text, command, abort=): type into the TUI, or hand to the runner
+        self.resubmit = resubmit   # presses Enter again on a prompt Claude Code dropped (Prompts._watch_submit; TUI only)
+        self.key = key or self._key_by_kind         # (name, key)
+        self.screen = screen    # name -> the visible pane (to check a dialog before answering it)
         self.lifecycle = lifecycle or manage.Lifecycle()
         self.notifier = notifier
         self.oom = oom          # OomGuard or None (tests, systems without systemd)
+        self._oom_tries = {}       # (session, pid) -> failed shielding passes so far (manage.OOM_TRIES)
         self.sessions = {}      # name -> runtime dict
         self.events = {}        # name -> deque of event records
         self.perms = {}         # id -> permission dict (includes threading.Event under "_ev")
@@ -126,6 +154,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             p["force"] = False  # a confirmation never outlives the moment it was given
             if p.get("status") == "injected":  # crashed between typing and confirmation: never re-send
                 p["status"], p["error"] = "unconfirmed", "daemon restarted before confirmation"
+        forgot = _forgot_marks(self.log_path)
         try:
             with open(self.log_path, "rb") as f:
                 for line in f:
@@ -133,8 +162,11 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                         rec = json.loads(line)
                         if "session" not in rec and "ccs" in rec:  # pre-rename record
                             rec["session"] = rec.pop("ccs")
-                        rec["session"] = self._canon(rec["session"])  # recorded under a name since renamed
+                        raw = rec["session"]
+                        rec["session"] = self._canon(raw)  # recorded under a name since renamed
                         self.seq = max(self.seq, int(rec["id"]))
+                        if rec.get("type") == "Forgot" or forgot.get(raw, 0) > int(rec["id"]):
+                            continue   # a removed session's: a later one with this name (or one renamed to it) starts blank
                         q = self.events.setdefault(rec["session"], deque(maxlen=HISTORY))
                         if rec.get("type") == "Live":   # a live widget is re-logged under its id on each update
                             key = (rec.get("data") or {}).get("key")
@@ -186,6 +218,27 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         core.atomic_write_json(self.prompts_path, self.prompts)
 
     # ------------------------------------------------------------ helpers
+    def _is_sdk(self, name):
+        with self.lock:
+            return (self.sessions.get(name) or {}).get("kind") == "sdk"
+
+    def _paste_by_kind(self, name, text, command=False, abort=None):
+        """Deliver a prompt: typed into the TUI's pane, or, for an SDK session, written whole as one message by its
+        runner (no typing, no length limit). `abort()` is asked once before the write: nothing is typed in between."""
+        if not self._is_sdk(name):
+            return tmuxctl.paste_prompt(name, text, command, abort=abort)
+        why = abort() if abort else None
+        if why:
+            raise tmuxctl.PasteAborted(why)
+        sdkrun.command(name, {"op": "prompt", "text": text})
+
+    def _key_by_kind(self, name, key):
+        if not self._is_sdk(name):
+            return tmuxctl.send_key(name, key)
+        if key != "Escape":
+            raise RuntimeError(f"an SDK session has no terminal to press {key} in")
+        sdkrun.command(name, {"op": "interrupt"})   # Escape is the user's "stop"
+
     @staticmethod
     def _read_aliases():
         return {a: n for n, v in sessions.registry().items() for a in (v.get("aliases") or [])}
@@ -197,7 +250,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     def _session(self, name):
         s = self.sessions.get(name)
         if s is None:
-            s = self.sessions[name] = {"name": name, "state": "starting", "cwd": None,
+            s = self.sessions[name] = {"name": name, "kind": "tui", "state": "starting", "cwd": None,
                                        "claude_session_id": None, "last_event": None, "activity": "",
                                        "last_error": None, "background": 0, "injecting": None}
         return s
@@ -205,7 +258,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     def _record(self, name, etype, data, sid=None):
         self.seq += 1
         rec = {"id": self.seq, "ts": core.now(), "session": name, "claude_session_id": sid, "type": etype, "data": data}
-        self._log.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self._log.write(core.json_text(rec) + "\n")   # (tolerates a lone surrogate in claude's tool input)
         self.events.setdefault(name, deque(maxlen=HISTORY)).append(rec)
         if self.plugins:
             self.plugins.emit("event", name, rec)
@@ -229,8 +282,13 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
 
     def _notify(self, name, kind, text):
         # A hub following this daemon (grovylib/peers.py) asked for these on its event stream (?notify=1).
+        # Decided per event: with a hub attached the hub pushes (the phone subscribes there), so this daemon skips only
+        # the built-in push; its own GROVY_NOTIFY_CMD (explicit per-machine config) and other plugins' notify callbacks
+        # still run (the same command on both machines notifies twice); with none attached (link down) all run, as unfollowed.
+        # Only this daemon's own sessions: a follower drops a peer's "pc:NAME" (core.valid_name), so a hub that is itself
+        # followed (a gateway in front of a trunk with grafts) still tells its grafts' events itself.
         msg = None
-        for q in list(self.subscribers):
+        for q in (list(self.subscribers) if ":" not in name else []):
             if getattr(q, "notify", False):
                 msg = msg or json.dumps({"notify": {"session": name, "kind": kind, "text": str(text)[:300]}})
                 q.append(msg)
@@ -238,7 +296,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         if self.notifier:
             self.notifier.send(name, kind, text)
         if self.plugins:
-            self.plugins.emit("notify", name, kind, text)
+            self.plugins.emit("notify", name, kind, text, skip=("push",) if msg else ())
 
     # ------------------------------------------------------------ hook ingestion
     def ingest(self, name, payload):
@@ -281,6 +339,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         if isinstance(tp, str) and os.path.isabs(tp):   # between turns, after s["tx"] is gone (steps.py)
             s["transcript"] = tp
         self._steps_follow(s, payload)
+        if ev in perms.PLAN_MOVED_ON:
+            self._expire_plans(name, payload)
         if ev != "PostToolUse":
             data = {k: core.clip(payload[k]) for k in KEEP.get(ev, ()) if k in payload}
             if ev in ("Stop", "StopFailure"):
@@ -325,8 +385,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             text = core.norm(payload.get("prompt", ""))
             m = tasks.MACHINE_PROMPT.match(text)  # injected by Claude Code itself, not typed by the user
             self._steps_begin(s, payload)   # (before the state changes: it tells a new turn from one going on)
-            self._set(name, "working", ("subagent report" if m.group(1) == "agent-message" else "task notification")
-                      if m else "prompt: " + text[:120])
+            self._set(name, "working", tasks.MACHINE_LABEL[m.group(1)] if m else "prompt: " + text[:120])
             done = tasks.MACHINE_TASK.match(text)
             if done:   # that task has finished (Claude Code's next list will agree)
                 self._drop_task(s, done.group(1) or done.group(2))
@@ -375,11 +434,40 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 self._steps_end(s)
                 self._fail_queued(name, "Claude exited before it was sent")
 
+    def turn_ended(self, name, d):
+        """An SDK session's runner saw a turn's result frame that no Stop hook accompanied: the turn was interrupted
+        (from the phone), or it was a built-in command like /context, which runs without a model and fires no hook.
+        The result frame confirms Claude is idle again (unlike Esc in the TUI, which emits nothing, so the session is
+        left "unknown" there). Only a working session changes: a result after a Stop is never sent (sdkrun.py)."""
+        name = self._canon(name)
+        with self.lock:
+            s = self.sessions.get(name)
+            if not s or s.get("kind") != "sdk" or s["state"] not in ("working", "needs_input"):
+                return
+            self._expire_perms(name, "the turn ended", main_only=True)   # a request still open belonged to it (control_cancel_request)
+            sent = None
+            for p in self.prompts:   # a command's only receipt (no UserPromptSubmit)
+                if p["session"] == name and p["status"] == "injected":
+                    p["status"], p["updated"], sent = "submitted", core.now(), p
+            reason = d.get("reason")
+            text = d.get("result")
+            if reason == "command" and isinstance(text, str) and text.strip():   # a local command's output: the reply
+                self._record(name, "CommandResult", {"prompt": core.clip(sent["text"], 500) if sent else None,
+                                                     "text": core.clip(text, 4000), "error": d.get("is_error") is True},
+                             d.get("session_id") if isinstance(d.get("session_id"), str) else None)
+            self._set(name, "idle", "interrupted" if reason == "interrupted" else
+                      "command finished" if reason == "command" else "turn ended")
+            self._save_state()
+            self._save_prompts()
+        self.publish(name)
+        self.try_deliver(name)
+
     def status(self, name, d):
         """Status-line data (model, effort, context). Claude refreshes it often: keep it in memory and
         only notify browsers when something visible changed."""
-        def num(v):
-            return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        def num(v):   # finite: json.loads accepts NaN/Infinity, which int() refuses and the browser can't parse
+            ok = isinstance(v, int) or (isinstance(v, float) and math.isfinite(v))
+            return v if ok and not isinstance(v, bool) else None
         cw = d.get("context_window") if isinstance(d.get("context_window"), dict) else {}
         used = None
         if num(cw.get("remaining_percentage")) is not None:  # accounts for the compaction reserve
@@ -388,13 +476,22 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             used = int(cw["used_percentage"])
         model = d.get("model") if isinstance(d.get("model"), dict) else {}
         effort = d.get("effort") if isinstance(d.get("effort"), dict) else {}
-        meta = {"model": str(model.get("display_name") or model.get("id") or "")[:40] or None,
+        rl = d.get("rate_limits") if isinstance(d.get("rate_limits"), dict) else {}
+        limits = {}
+        for k, key in (("5h", "five_hour"), ("7d", "seven_day")):   # account-wide, not per session
+            w = rl.get(key) if isinstance(rl.get(key), dict) else {}
+            if num(w.get("used_percentage")) is not None:
+                limits[k] = {"used": max(0, min(100, int(w["used_percentage"]))), "resets": num(w.get("resets_at"))}
+        meta = {"limits": limits or None, "model": str(model.get("display_name") or model.get("id") or "")[:40] or None,
                 "effort": str(effort.get("level") or "")[:20] or None,
                 "fast": d.get("fast_mode") is True,
                 "context": max(0, min(100, used)) if used is not None else None}
         with self.lock:
             name = self._canon(name)
             s = self.sessions.get(name)
+            if s and s.get("kind") == "sdk":   # the TUI has no way to say it (and a meta of its own stays as it was)
+                mode = d.get("permission_mode")
+                meta["mode"] = mode[:20] if isinstance(mode, str) and mode else None
             if not s or s.get("meta") == meta:
                 return
             s["meta"] = meta
@@ -413,7 +510,13 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if not isinstance(r, dict) or self._canon(_owner(r)) != name:
+                    if not isinstance(r, dict):
+                        continue
+                    if r.get("type") == "Forgot":   # what came before, under the removed session's names, was its own
+                        gone = _forgotten(r)
+                        out = [x for x in out if _owner(x) not in gone]
+                        continue
+                    if self._canon(_owner(r)) != name:
                         continue
                     if q:
                         d = r.get("data") or {}

@@ -75,11 +75,15 @@ button.gref { cursor:pointer; background:none; }
 .gg-head .gg-push { font-size:13px; } .gg-head .gg-age { color:var(--mut); }`);
 
   // ---- data
-  let pluginOff = 0;   // the daemon said the git plugin isn't there: don't ask again before this time (it may be loading)
+  // the daemon said the git plugin isn't there (code no-plugin): don't ask that machine again for a minute (it may be loading)
+  const off = {};   // machine -> until when its plugin counts as missing: per machine (a graft can lack what the gateway has)
+  const sessOf = (path, body) => (body && body.session) || decodeURIComponent((String(path).match(/[?&]session=([^&]*)/) || [])[1] || "");
+  const isOff = s => Date.now() < (off[grovy.machineOf(s) || ""] || 0);   // s: a session name, or none for this machine
   const enc = encodeURIComponent;
   async function call(path, body) {
-    try { const r = await grovy.api("/api/x/git/" + path, body); pluginOff = 0; return r; }
-    catch (e) { if (/not found/i.test(e.message) && !/no such/i.test(e.message)) pluginOff = Date.now() + 60000; throw e; }
+    const m = grovy.machineOf(sessOf(path, body)) || "";
+    try { const r = await grovy.api("/api/x/git/" + path, body); off[m] = 0; return r; }
+    catch (e) { if (grovy.isNoPlugin(e, m || null)) off[m] = Date.now() + 60000; throw e; }
   }
   const short = x => String(x).slice(0, 8);
   function age(t) {
@@ -100,7 +104,7 @@ button.gref { cursor:pointer; background:none; }
   // (made, moved or deleted a branch): it is always looked up afresh.
   grovy.on("render", (node, e) => {
     const s = grovy.session;
-    if (!s || Date.now() < pluginOff) return;
+    if (!s || isOff(s)) return;
     const fresh = e && e.type === "Stop";
     for (const c of node.querySelectorAll("code")) {
       if (c.closest("pre, a, button, .gitref") || c.children.length) continue;
@@ -198,9 +202,7 @@ button.gref { cursor:pointer; background:none; }
   cursor:pointer; max-width:220px; }
 .gg-top[hidden] { display:none; }
 .gg-top .up { color:var(--ok); } .gg-top .down { color:var(--warn); }
-.gg-top .base { color:var(--mut); overflow:hidden; text-overflow:ellipsis; min-width:0; }
-/* the goal banner keeps its text and Clear button clear of the wider top-right cluster */
-@media (min-width: 1000px) { body:has(.gg-top:not([hidden])) #goalbar { padding-right:660px; } }`);
+.gg-top .base { color:var(--mut); overflow:hidden; text-overflow:ellipsis; min-width:0; }`);
   const wide = window.matchMedia("(min-width: 1000px)");
   const topBtn = h("button", {class: "gg-top", hidden: "", onclick: () => showGraph(grovy.session)});
   grovy.slot("header").append(topBtn);
@@ -226,7 +228,7 @@ button.gref { cursor:pointer; background:none; }
   // grovy.api, not call(): a plugin without this route (an older daemon, a git.py of your own) answers "not found",
   // which must not switch the links off too
   async function askTop(session) {
-    if (!session || !wide.matches || Date.now() < pluginOff) return;
+    if (!session || !wide.matches || isOff(session)) return;
     const seq = ++topSeq;
     let d = null;
     try { d = await grovy.api("/api/x/git/ahead?" + new URLSearchParams({session})); }
@@ -320,7 +322,8 @@ button.gref { cursor:pointer; background:none; }
     try { d = await call(`graph?session=${enc(session)}&limit=${limit}${ref ? "&ref=" + enc(ref) : ""}`); }
     catch (e) {
       if (!loading.isConnected) return;
-      return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, Date.now() >= pluginOff ? "Couldn't read the repository: " + e.message
+      return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, !isOff(session) ? "Couldn't read the repository: " + e.message
+        : grovy.machineOf(session) ? `The git plugin isn't running on ${grovy.machineOf(session)}: restart grovy there, and check its GROVY_PLUGINS isn't 0.`
         : "The git plugin isn't running. Restart grovy (systemctl --user restart grovy), and check GROVY_PLUGINS isn't 0."));
     }
     if (grovy.session !== session || !loading.isConnected) return;   // moved on, or closed it, while it loaded

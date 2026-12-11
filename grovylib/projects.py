@@ -5,6 +5,8 @@ import re
 import stat
 import time
 
+from . import core
+
 
 def _claude_projects():
     try:
@@ -133,6 +135,33 @@ def _trusted(path, explicit):
 def folder_trusted(path):
     """Would Claude start in `path` without stopping at the workspace-trust dialog? (rule: _trusted)"""
     return _trusted(os.path.realpath(path), _trusted_roots())
+
+
+def trust_folder(path):
+    """Record in ~/.claude.json that the workspace-trust dialog was accepted for `path` (its git root: a repo is its own
+    trust boundary), as accepting it does. Only ever called with the user's explicit say-so (the CLI's --trust or
+    its question, New project's trust). Reads the file whole and replaces it atomically, leaving every other key as it
+    was. ponytail: not locked against Claude writing the file at the same moment (a write of its in that instant is
+    lost); trust is only ever added, never removed."""
+    path = os.path.realpath(path)
+    path = _git_root(path) or path
+    f = os.path.realpath(os.path.expanduser("~/.claude.json"))   # (a symlink to a dotfiles repo stays one)
+    try:
+        with open(f) as fh:
+            data = json.load(fh)
+        mode = os.stat(f).st_mode & 0o777
+    except FileNotFoundError:
+        data, mode = {}, 0o600
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"can't read {f} ({e}): not touching it") from None
+    if not isinstance(data, dict) or not isinstance(data.get("projects", {}), dict):
+        raise RuntimeError(f"{f} isn't what grovy expects: not touching it")
+    entry = data.setdefault("projects", {}).get(path)
+    if not isinstance(entry, dict):
+        entry = data["projects"][path] = {}
+    entry["hasTrustDialogAccepted"] = True
+    core.atomic_write_json(f, data)
+    os.chmod(f, mode)
 
 
 def trusted_projects():

@@ -377,7 +377,7 @@ grovy.extension("voice", grovy => {
     if (s.state === "exited" || s.state === "error")
       return pause(s.state === "exited" ? "The session has exited." : "Claude hit an error.", true);
     if (s.state === "needs_input" && !s.pending_permissions)
-      return pause("Claude is waiting on a dialog in the terminal.", true);
+      return pause(s.kind === "sdk" ? "Claude is waiting for something that isn't shown here." : "Claude is waiting on a dialog in the terminal.", true);
     if (s.state === "unknown") return pause("Claude's state is unknown. Tap Talk when it's ready.", true);
     if (s.state === "working") return cue(s);
     // ready, with nothing queued, a while after sending: no reply is coming (the message failed, or was a command
