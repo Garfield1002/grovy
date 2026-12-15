@@ -1503,9 +1503,11 @@ function promptNode(p) {
     : p.status === "unconfirmed" && p.typed ? [2, cur && cur.kind === "sdk" ? "sent, but Claude never confirmed it" : "typed, but Claude never confirmed it: check the terminal", "warn"]
     : p.status === "unconfirmed" && cur && cur.kind === "sdk" ? [0, "not confirmed", "warn"]
     : PSTATUS[p.status] || [0, p.status, ""];
-  const cancel = p.status === "queued" ? h("button", {class: "link", onclick: async () => {
-    try { await api(`/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}); } catch (e) { say(e.message); } refresh(); }}, "cancel") : null;
-  return h("div", {class: "u pending", ctx: () => [...userCtx(p.text), ...(cancel ? [press(cancel, "Cancel sending", null, true)] : [])]}, ...userText(p.text),
+  // (an SDK session's delivered plain prompt can be withdrawn until Claude reads it; if it already has, the server says so)
+  const withdraw = p.status === "injected" && p.typed && !p.command && cur && cur.kind === "sdk";
+  const cancel = p.status === "queued" || withdraw ? h("button", {class: "link", onclick: async () => {
+    try { await api(`/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}); } catch (e) { say(e.message); } refresh(); }}, withdraw ? "withdraw" : "cancel") : null;
+  return h("div", {class: "u pending", ctx: () => [...userCtx(p.text), ...(cancel ? [press(cancel, withdraw ? "Withdraw message" : "Cancel sending", null, true)] : [])]}, ...userText(p.text),
     h("span", {class: "st " + cls}, sent(p.created), ...(n ? [ticks(n)] : []), label, p.error && p.status !== "unconfirmed" ? ": " + p.error : "", cancel));
 }
 // A side question (/btw): off the record — answered from the conversation without changing it. Rendered apart from

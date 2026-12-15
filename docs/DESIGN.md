@@ -612,7 +612,12 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   notices is one card each (`taskNotes`; limitation: only the first one's task leaves the background list, the next
   `Stop` corrects it). One with no `summary`/`status` tag falls back to the plain report view. **A `SubagentStop`
   doesn't mean the subagent is done**: it also fires when the subagent ends a turn to wait on its own background shell, and the same id later fires `SubagentStart` again (verified). Only the list or
-  the report ends it. Malformed list entries still count (never hide running work); at most `MAX_TASKS`=50 are
+  the report ends it. That list holds **background work only** (a foreground subagent, e.g. one of several parallel
+  `/code-review` reviewers, is never in it; verified in headless 2.1.335, where its `SubagentStop` carries
+  `background_tasks: []`), so a `SubagentStop` replaces ours but keeps the other subagents we saw start, until their own
+  `SubagentStop` or the turn's `Stop` (which replaces the list outright). An interrupt sends neither, only the result frame:
+  `Store.turn_ended` then drops the subagents not marked `bg` (listed by Claude Code, or launched async), which is what a
+  foreground subagent is. Malformed list entries still count (never hide running work); at most `MAX_TASKS`=50 are
   detailed. The list is cleared by `SessionStart` startup/resume and `SessionEnd`, and not shown once exited. The UI
   shows "idle · ● N running" (pill, session list and sidebar: a separate blue mark, the state dot stays green) and a collapsed strip above the message
   box; tapping it lists each task with how long it has run, its command or agent type, and the subagent's last tool.
@@ -649,6 +654,24 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   in steps. When the level is `none`, the typing indicator shows the first line of the latest text step.
   Claude Code has it; for `/compact` the UI says "compacting…"); blue ✓✓ on the chat bubble (`UserPromptSubmit`
   or `Steered`: Claude read it). `typed` is only set after a send that wasn't aborted. Bubbles show the time the user sent the message: `UserPromptSubmit` and `Steered` events from a grovy prompt carry `sent` (its `created`), since the event's own `ts` is when Claude read it; prompts typed in the terminal fall back to `ts`.
+* Once Enter is pressed (or the SDK runner has the message) a plain prompt's activity reads "prompt sent, waiting for Claude
+  to read it": Claude Code reads a message that arrives mid-turn only at a tool boundary, which can be minutes away in a
+  turn running many subagents. It is shown for every sent prompt (grovy can't tell a busy Claude from an idle one at
+  that moment), and `UserPromptSubmit` replaces it at once in the usual case.
+* **Withdrawing** (`Store.cancel_prompt`, `POST /api/prompts/ID/cancel`): a `queued` prompt is simply cancelled. An SDK
+  session's plain prompt that is `injected` and `typed` (delivered, not read) can be taken back: it was sent with
+  `uuid` = its id as a UUID, and the runner's `unsend` op asks claude `cancel_async_message` (verified headless 2.1.335:
+  `{cancelled: true}` for a message queued mid-turn, which then never runs; a message claude already read, or no such
+  message, gets `cancelled: false`, and an unwithdrawn one runs as a turn of its own after the current one). The
+  daemon answers 409 "Claude has already read it" for `false` and leaves the prompt as it was. While the runner is
+  asked, the prompt id is in `Store.withdrawing` (in memory), so a double tap gets 409 "already being withdrawn"
+  without a second ask. On success the prompt is `cancelled` whatever it became meanwhile (`unconfirmed` from the
+  reaper, `submitted` from a hook that matched its text: Claude dropped it, so it never read it); if nothing changed the session's state since the delivery (`injecting` still the prompt's), the delivery's
+  "working" is replaced by what the runner knows of claude (`session_state_changed`: `idle` → idle, `running` → working,
+  anything else → `unknown`: never guessed). Not for commands (`/compact`...: no way to take them back) and not for a TUI
+  session (typed into the terminal; nothing to withdraw). The runner is asked outside `Store.lock`. A runner started
+  before this existed answers "unknown command": the 409 says to use ⋯ → Update session (runners only pick up new code
+  when restarted).
 * Typing re-checks between chunks and before Enter. If Claude starts something on its own meanwhile (a background
   task finishing) or opens a permission request, grovy stops **without pressing Enter**, so the Enter can't answer
   a dialog, and marks the prompt failed. Part of it may be left in the terminal input.

@@ -88,12 +88,14 @@ def _forgot_marks(path):
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
             Steps, SideQueries, SdkSettings):
     def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=None, notifier=None,
-                 key=None, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run):
+                 key=None, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run, unsend=None):
         self.dir = sdir
         self.lock = threading.RLock()
         self.tmux_live = tmux_live
         self.paste = paste or self._paste_by_kind   # (name, text, command, abort=): type into the TUI, or hand to the runner
         self.key = key or self._key_by_kind         # (name, key)
+        self.unsend = unsend or self._unsend_by_kind   # (name, uuid) -> the runner's {cancelled, state}
+        self.withdrawing = set()   # ids of delivered prompts being withdrawn right now (cancel_prompt)
         self.screen = screen    # name -> the visible pane (to check a dialog before answering it)
         self.lifecycle = lifecycle or manage.Lifecycle()
         self.notifier = notifier
@@ -220,7 +222,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         with self.lock:
             return (self.sessions.get(name) or {}).get("kind") == "sdk"
 
-    def _paste_by_kind(self, name, text, command=False, abort=None):
+    def _unsend_by_kind(self, name, mid):
+        return sdkrun.command(name, {"op": "unsend", "uuid": mid})
+
+    def _paste_by_kind(self, name, text, command=False, abort=None, mid=None):
         """Deliver a prompt: typed into the TUI's pane, or, for an SDK session, written whole as one message by its
         runner (no typing, no length limit). `abort()` is asked once before the write: nothing is typed in between."""
         if not self._is_sdk(name):
@@ -228,7 +233,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         why = abort() if abort else None
         if why:
             raise tmuxctl.PasteAborted(why)
-        sdkrun.command(name, {"op": "prompt", "text": text})
+        sdkrun.command(name, {"op": "prompt", "text": text, **({"uuid": mid} if mid else {})})
 
     def _key_by_kind(self, name, key):
         if not self._is_sdk(name):
@@ -453,6 +458,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 self._record(name, "CommandResult", {"prompt": core.clip(sent["text"], 500) if sent else None,
                                                      "text": core.clip(text, 4000), "error": d.get("is_error") is True},
                              d.get("session_id") if isinstance(d.get("session_id"), str) else None)
+            self._drop_foreground_subagents(s)
             self._set(name, "idle", "interrupted" if reason == "interrupted" else
                       "command finished" if reason == "command" else "turn ended")
             self._save_state()
