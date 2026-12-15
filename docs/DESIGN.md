@@ -851,7 +851,7 @@ status pill is hidden and the header's slot buttons (usage, PR; the Git chip is 
 scrolling under the chips isn't left cluttered (not drawn over the goal banner, which the header would otherwise hide, nor on the home screen).
 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
-and does one write: pushing the current branch when the user asks (below).
+and does writes only when the user asks: pushing the current branch, and Fetch, Pull and Update main (both below).
 The built-in extension `extensions/git.js` uses it:
 * ⋯ → Git: a graph of recent commits (all branches, or one), with the current branch, its upstream (ahead/behind) and
   the number of changed files, and a link to the remote's web page when there is one (the remote the branch tracks,
@@ -972,7 +972,8 @@ Unlike the read-only routes, push runs the user's own git config and environment
 `GIT_SSH_COMMAND`/`GIT_ASKPASS`: that is how it authenticates). The repository's own config is another matter: it may
 have come with the folder (an archive, a clone's `.git/` a prompt-injected Claude edited). So a push is refused while
 the local or worktree config sets anything that would run a program, redirect the push or hand the credential to
-someone else (`core.sshCommand`, `askPass`, `gitProxy`, `credential.*`, `url.*`, `http.*` (a proxy, `sslVerify`,
+someone else (`core.sshCommand`, `askPass`, `gitProxy`, `alternateRefsCommand` (a fetch runs it through a shell for
+each repository in `objects/info/alternates`), `credential.*`, `url.*`, `http.*` (a proxy, `sslVerify`,
 `curloptResolve`), `protocol.*`, `gpg.*`, `include*`, `push.pushOption`, a remote's `receivepack`/`uploadpack`/`vcs`/
 `proxy`/`pushurl`); set those in `~/.gitconfig` instead, which is the user's. That check reads the config with the
 push's own command and environment, so it sees what the push will. A remote that is a path on this computer or
@@ -990,15 +991,23 @@ repository hooks off (`sync_git()` = `PUSH_GIT` plus no auto-gc, no submodule re
 The remote is the branch's own, else `origin`, else the only one. Fetch and prune run on the tap: they move only
 remote-tracking refs. `fetch_safety()` refuses a remote whose own `fetch` refspecs write anywhere but
 `refs/remotes/` and `refs/tags/` (`+refs/heads/*:refs/heads/*` would overwrite local branches, and `--prune` would
-delete them). **Pull** asks first, needs the session hook-confirmed `idle` (the files change under Claude) and the
-branch and commit the page showed, refuses a repository whose own config defines a `filter.*` (checking files out
-runs smudge filters), then fetches and `merge --ff-only`s the upstream: never a merge commit or a rebase, never an
-autostash; a diverged branch is refused with git's message. **Update main** (`default`: origin's default branch, as
-the badge names it) asks first, runs `git remote set-head origin -a` so a renamed default branch is noticed (refused
-if it differs from what the page showed), then `fetch origin NAME:NAME` without `+`: git itself refuses a
-non-fast-forward, and a branch checked out in any worktree (this error is shown as is; the button isn't hidden for
-that case, only when NAME is the current branch, where Pull does the job). No GitHub CLI is involved, so it works for
-any host.
+delete them). **Pull** asks first, needs the session hook-confirmed `idle` with no background task, queued prompt or
+pending request (the files change under Claude) and the branch and commit the page showed, refuses a repository whose
+own config defines a `filter.*` (checking files out runs smudge filters), then fetches and `merge --ff-only`s the
+upstream: never a merge commit or a rebase, never an autostash; a diverged branch is refused with git's message. The
+fetch can take most of the 25s, so right before the merge the quiet state and HEAD are checked again, and the merge is
+never started with under `MERGE_MIN` (10s) left: a deadline that killed it half-way would leave the files half updated
+(the fetch is kept, so the next tap only merges). **Update main** (`default`: origin's default branch, as the badge
+names it) asks first, asks the remote for its HEAD (`ls-remote --symref`, which leaves the user's `origin/HEAD`
+alone) so a renamed default branch is noticed (refused if it differs from what the page showed), then
+`fetch origin NAME:NAME` without `+`: git itself refuses a non-fast-forward, and a branch checked out in any worktree
+(this error is shown as is; the button isn't hidden for that case, only when NAME is the current branch, where Pull
+does the job). No GitHub CLI is involved, so it works for any host. The chips are drawn only when the graph's
+`fetch_from` names a remote (none: no chips, they could only fail). Pull and Update main pin the remote's URL the
+way Push does: the graph gives `pull_url` (the branch's remote) and `default_url` (origin), `git remote get-url` with
+`url.insteadOf` applied and no user name or password; the confirmation shows it and the request echoes it, and a URL
+that differs by the tap (Claude re-pointed the remote) is refused (400). Fetch and Fetch & prune don't pin it: they
+only add remote-tracking refs. A remote that is a folder on this computer is refused for all four (`fetch_url()`).
 
 Limitations: the graph keeps a lane's column for its whole length (no compaction); with many lanes they are drawn
 closer together, so the graph stays under about 180px. `--topo-order` walks the whole history unless the repo has a

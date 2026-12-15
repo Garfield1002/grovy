@@ -350,11 +350,12 @@ button.gref { cursor:pointer; background:none; }
       pick);
     const done = notice ? h("p", {class: "gg-note gg-ok"}, notice) : null;
     const again = note => showGraph(session, ref, limit, note);
-    const acts = h("div", {class: "gg-sync"},
+    // no remote to talk to (fetch_from is null): no chips, they could only fail
+    const acts = d.fetch_from ? h("div", {class: "gg-sync"},
       ...[["fetch", "Fetch", "git fetch"], ["prune", "Fetch & prune", "git fetch --prune"],
-          ...(d.upstream && d.branch ? [["pull", "Pull", "git pull --ff-only"]] : []),
-          ...(d.default && d.default !== d.branch ? [["default", `Update ${d.default}`, `git fetch origin ${d.default}:${d.default}`]] : [])]
-        .map(([op, label, title]) => h("button", {class: "chip", title, onclick: () => syncNow(session, op, d, again)}, label)));
+          ...(d.upstream && d.branch && d.pull_url ? [["pull", "Pull", "git pull --ff-only"]] : []),
+          ...(d.default && d.default_url && d.default !== d.branch ? [["default", `Update ${d.default}`, `git fetch origin ${d.default}:${d.default}`]] : [])]
+        .map(([op, label, title]) => h("button", {class: "chip", title, onclick: () => syncNow(session, op, d, again)}, label))) : null;
     if (!d.commits.length) return grovy.sheet(h("h2", {}, "Git"), head, acts, done, h("p", {class: "gg-note"}, "No commits yet."));
     const lay = layout(d.commits), g = drawGraph(lay);
     const rows = lay.rows.map(({c}) => h("button", {class: "gg-row", style: `padding-left:${g.width + 4}px`,
@@ -394,14 +395,15 @@ button.gref { cursor:pointer; background:none; }
   async function syncNow(session, op, d, back) {
     const ask = {
       pull: `Pull ${d.upstream} into ${d.branch}?\nIt fetches first, then fast-forwards: nothing is merged or rebased, and it is refused if the branch has commits of its own that the remote lacks. It also needs Claude to be idle, since the files change.`
-        + (d.behind ? `\n${plural(d.behind, "commit")} behind as of the last fetch.` : ""),
-      default: `Update ${d.default} from origin?\ngit fetch origin ${d.default}:${d.default}, fast-forward only. ${d.branch || "HEAD"} and the files are untouched.`}[op];
+        + (d.behind ? `\n${plural(d.behind, "commit")} behind as of the last fetch.` : "") + `\nFrom ${d.pull_url}`,
+      default: `Update ${d.default} from origin?\ngit fetch origin ${d.default}:${d.default}, fast-forward only. ${d.branch || "HEAD"} and the files are untouched.\nFrom ${d.default_url}`}[op];
     if (ask && !await grovy.ask(ask, op === "pull" ? "Pull" : "Update")) return back();
     const verb = {fetch: "Fetching", prune: "Fetching and pruning", pull: "Pulling", default: `Updating ${d.default}`}[op];
     const working = h("p", {class: "gg-note"}, verb + "…");
     grovy.sheet(h("h2", {}, "Git"), working);
     let r;
-    try { r = await call("sync", {session, op, branch: d.branch, head: d.head, default: d.default}); }
+    try { r = await call("sync", {session, op, branch: d.branch, head: d.head, default: d.default,
+      url: op === "default" ? d.default_url : d.pull_url}); }
     catch (e) {
       return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, `${verb.split(" ")[0]} failed: ${e.message}`),
         h("button", {class: "chip", onclick: () => back()}, "Back to Git"));

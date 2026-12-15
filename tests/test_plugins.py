@@ -723,7 +723,8 @@ class TestGitPlugin(StoreCase):
     def sync(self, op, **over):
         """As the page does: the branch and head the graph showed, and the default branch it named."""
         d = self.call("GET", "graph", {"session": "a"})[1]
-        args = {"session": "a", "op": op, "branch": d["branch"], "head": d["head"], "default": d["default"]}
+        args = {"session": "a", "op": op, "branch": d["branch"], "head": d["head"], "default": d["default"],
+                "url": d["default_url"] if op == "default" else d["pull_url"]}
         return self.call("POST", "sync", {k: v for k, v in dict(args, **over).items() if v is not None})
 
     def clone_of_origin(self):
@@ -740,6 +741,7 @@ class TestGitPlugin(StoreCase):
 
     def test_fetch_and_prune(self):
         bare, theirs = self.clone_of_origin()
+        self.assertEqual(self.call("GET", "graph", {"session": "a"})[1]["fetch_from"], "origin")   # the page offers the chips
         self.git("push", "-q", "origin", "main:gone")
         self.git("fetch", "-q")
         self.git("push", "-q", "origin", ":gone", cwd=self.other)   # from the other clone: ours keeps origin/gone
@@ -761,6 +763,13 @@ class TestGitPlugin(StoreCase):
         self.assertNotEqual(self.git("rev-parse", "HEAD"), theirs)
         with self.store.lock:
             self.store.sessions["a"]["state"] = "idle"
+            self.store.sessions["a"]["background"] = 1       # idle, but a background task may still write files
+        code, r = self.sync("pull")
+        self.assertEqual(code, 400)
+        self.assertIn("idle", r["error"])
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), theirs)
+        with self.store.lock:
+            self.store.sessions["a"]["background"] = 0
         self.assertEqual(self.sync("pull", head="0" * 40)[0], 400)    # not the commit the user saw
         code, r = self.sync("pull")
         self.assertEqual((code, r["pulled"]), (200, 1))
@@ -775,6 +784,21 @@ class TestGitPlugin(StoreCase):
         mine = self.git("rev-parse", "HEAD")
         self.assertEqual(self.sync("pull")[0], 502)
         self.assertEqual(self.git("rev-parse", "HEAD"), mine)
+
+    def test_pull_does_not_merge_when_it_ran_out_of_time(self):
+        """A deadline that killed a merge half-way would leave the files half updated: with too little time left after
+        the fetch, the pull stops before the merge (the next tap fetches nothing and merges)."""
+        bare, theirs = self.clone_of_origin()
+        with self.store.lock:
+            self.store.sessions["a"]["state"] = "idle"
+        mod = sys.modules["grovy_plugin_git"]
+        with mock.patch.object(mod, "MERGE_MIN", 10 ** 6):
+            code, r = self.sync("pull")
+        self.assertEqual(code, 502)
+        self.assertIn("too little time", r["error"])
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), theirs)
+        self.assertEqual(self.sync("pull")[1]["pulled"], 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), theirs)
 
     def test_update_default_branch(self):
         bare, theirs = self.clone_of_origin()
@@ -795,6 +819,19 @@ class TestGitPlugin(StoreCase):
         self.assertEqual(self.sync("default")[0], 502)
         self.assertEqual(self.git("rev-parse", "main"), mine)
 
+    def test_update_default_branch_leaves_origin_head_alone(self):
+        """origin/HEAD is the user's (and what the page showed): asking the remote must not move it, even when the
+        remote's default branch is another one and the update is refused."""
+        bare, theirs = self.clone_of_origin()
+        self.git("branch", "-q", "dev")
+        self.git("push", "-q", "origin", "dev")
+        self.git("remote", "set-head", "origin", "dev")
+        self.git("checkout", "-q", "-b", "work")
+        code, r = self.sync("default")
+        self.assertEqual(code, 400)
+        self.assertIn("changed", r["error"])
+        self.assertEqual(self.git("symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/dev")
+
     def test_sync_refuses_unsafe_repos(self):
         bare, theirs = self.clone_of_origin()
         # a fetch refspec that would overwrite local branches
@@ -806,6 +843,12 @@ class TestGitPlugin(StoreCase):
         self.git("config", "core.sshCommand", "touch /tmp/x")
         self.assertEqual(self.sync("fetch")[0], 400)
         self.git("config", "--unset", "core.sshCommand")
+        # a fetch runs this through a shell for each repository in objects/info/alternates
+        self.git("config", "core.alternateRefsCommand", "touch /tmp/z")
+        code, r = self.sync("fetch")
+        self.assertEqual(code, 400)
+        self.assertIn("alternaterefscommand", r["error"])
+        self.git("config", "--unset", "core.alternateRefsCommand")
         # a filter of the repository's own would run when a pull checks files out
         self.git("config", "filter.x.smudge", "touch /tmp/y")
         with self.store.lock:
@@ -818,7 +861,27 @@ class TestGitPlugin(StoreCase):
         with mock.patch.object(mod, "local_url", lambda url: True):
             self.assertEqual(self.sync("fetch")[0], 400)
 
+    def test_pull_and_update_follow_the_url_shown(self):
+        """Review: Claude could re-point origin between the graph and the tap; Pull and Update main must refuse."""
+        bare, theirs = self.clone_of_origin()
+        with self.store.lock:
+            self.store.sessions["a"]["state"] = "idle"
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual((d["pull_url"], d["default_url"]), (bare, bare))
+        evil = tempfile.mkdtemp(dir=TMP)
+        self.git("clone", "-q", "--bare", bare, evil, cwd=TMP)
+        self.git("remote", "set-url", "origin", evil)
+        for op, url in (("pull", d["pull_url"]), ("default", d["default_url"])):
+            code, r = self.call("POST", "sync", {"session": "a", "op": op, "branch": d["branch"], "head": d["head"],
+                                                  "default": d["default"], "url": url})
+            self.assertEqual(code, 400, op)
+            self.assertIn("changed", r["error"])
+        self.assertEqual(self.call("POST", "sync", {"session": "a", "op": "pull", "branch": d["branch"],
+                                                     "head": d["head"]})[0], 400)   # no url at all
+        self.assertEqual(self.git("rev-parse", "HEAD"), d["head"])
+
     def test_sync_needs_a_remote(self):
+        self.assertIsNone(self.call("GET", "graph", {"session": "a"})[1]["fetch_from"])   # so the page has no chips
         self.assertEqual(self.sync("fetch")[0], 400)
 
     def test_push_is_a_single_flight_with_sync(self):
