@@ -71,7 +71,8 @@ button.gref { cursor:pointer; background:none; }
 @media (min-width: 1000px) { #sheet.pane .gc-code { border-radius:0; margin:6px -20px 0; } }
 .gg-note { color:var(--mut); font-size:13px; margin:10px 0; } .gg-note.gg-bad { color:var(--bad); white-space:pre-wrap; }
 .gg-note.gg-ok { color:var(--ok); }
-.gg-head .gg-push { font-size:13px; }`);
+.gg-head .gg-push { font-size:13px; }
+.gg-sync { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 10px; }`);
 
   // ---- data
   // the daemon said the git plugin isn't there (code no-plugin): don't ask that machine again for a minute (it may be loading)
@@ -348,7 +349,13 @@ button.gref { cursor:pointer; background:none; }
       d.changes ? h("span", {}, `${d.changes} changed file${d.changes > 1 ? "s" : ""}`) : d.changes === 0 ? h("span", {}, "clean") : null,
       pick);
     const done = notice ? h("p", {class: "gg-note gg-ok"}, notice) : null;
-    if (!d.commits.length) return grovy.sheet(h("h2", {}, "Git"), head, done, h("p", {class: "gg-note"}, "No commits yet."));
+    const again = note => showGraph(session, ref, limit, note);
+    const acts = h("div", {class: "gg-sync"},
+      ...[["fetch", "Fetch", "git fetch"], ["prune", "Fetch & prune", "git fetch --prune"],
+          ...(d.upstream && d.branch ? [["pull", "Pull", "git pull --ff-only"]] : []),
+          ...(d.default && d.default !== d.branch ? [["default", `Update ${d.default}`, `git fetch origin ${d.default}:${d.default}`]] : [])]
+        .map(([op, label, title]) => h("button", {class: "chip", title, onclick: () => syncNow(session, op, d, again)}, label)));
+    if (!d.commits.length) return grovy.sheet(h("h2", {}, "Git"), head, acts, done, h("p", {class: "gg-note"}, "No commits yet."));
     const lay = layout(d.commits), g = drawGraph(lay);
     const rows = lay.rows.map(({c}) => h("button", {class: "gg-row", style: `padding-left:${g.width + 4}px`,
       onclick: () => showCommit(session, c.h, () => showGraph(session, ref, limit))},
@@ -356,7 +363,7 @@ button.gref { cursor:pointer; background:none; }
       h("div", {class: "m"}, h("code", {}, short(c.h)), " · ", age(c.t), " · ", c.a)));
     const more = d.commits.length >= d.limit && limit < 400
       ? h("button", {class: "chip", style: "margin-top:10px", onclick: () => showGraph(session, ref, limit * 2)}, "Show more") : null;
-    grovy.sheet(h("h2", {}, "Git"), head, done, h("div", {class: "gg"}, g.node, ...rows), more);
+    grovy.sheet(h("h2", {}, "Git"), head, acts, done, h("div", {class: "gg"}, g.node, ...rows), more);
   }
 
   // ---- push: the current branch's commits that aren't on its remote yet (as of the last fetch)
@@ -380,6 +387,29 @@ button.gref { cursor:pointer; background:none; }
     }
     if (!r.repo) return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, noRepo(r)));
     if (working.isConnected) back(`Pushed ${plural(n, "commit")} to ${r.remote}/${r.dest}.`);
+  }
+
+  // ---- fetch, fetch --prune, pull (fast-forward only) and updating origin's default branch without checking it out.
+  // Fetching moves nothing of the user's, so it runs on the tap; the other two ask first.
+  async function syncNow(session, op, d, back) {
+    const ask = {
+      pull: `Pull ${d.upstream} into ${d.branch}?\nIt fetches first, then fast-forwards: nothing is merged or rebased, and it is refused if the branch has commits of its own that the remote lacks. It also needs Claude to be idle, since the files change.`
+        + (d.behind ? `\n${plural(d.behind, "commit")} behind as of the last fetch.` : ""),
+      default: `Update ${d.default} from origin?\ngit fetch origin ${d.default}:${d.default}, fast-forward only. ${d.branch || "HEAD"} and the files are untouched.`}[op];
+    if (ask && !await grovy.ask(ask, op === "pull" ? "Pull" : "Update")) return back();
+    const verb = {fetch: "Fetching", prune: "Fetching and pruning", pull: "Pulling", default: `Updating ${d.default}`}[op];
+    const working = h("p", {class: "gg-note"}, verb + "…");
+    grovy.sheet(h("h2", {}, "Git"), working);
+    let r;
+    try { r = await call("sync", {session, op, branch: d.branch, head: d.head, default: d.default}); }
+    catch (e) {
+      return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note gg-bad"}, `${verb.split(" ")[0]} failed: ${e.message}`),
+        h("button", {class: "chip", onclick: () => back()}, "Back to Git"));
+    }
+    if (!r.repo) return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, noRepo(r)));
+    if (working.isConnected) back({fetch: `Fetched ${r.remote}.`, prune: `Fetched ${r.remote} and pruned.`,
+      pull: r.pulled ? `Pulled ${plural(r.pulled, "commit")} into ${d.branch}.` : `${d.branch} is already up to date.`,
+      default: `${r.default} is up to date with origin.`}[op]);
   }
 
   // ---- one commit

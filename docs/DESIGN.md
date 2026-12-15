@@ -983,6 +983,23 @@ aren't pushed along, nothing is signed, `GIT_TERMINAL_PROMPT=0` makes a missing 
 what is left of 25s once the checks ran (under the 30s route deadline), `user:token@` is scrubbed from any URL in an
 error (a config key included), and one push runs at a time.
 
+Fetch, Fetch & prune, Pull and Update main (the row of chips under the graph's header, `POST /api/x/git/sync`, ops
+`fetch`, `prune`, `pull`, `default`). They use push's machinery: the user's own git config and environment with
+repository hooks off (`sync_git()` = `PUSH_GIT` plus no auto-gc, no submodule recursion, no signature checks),
+`push_safety()`, the local-folder refusal, the 25s deadline, and the same lock (one push, fetch or pull at a time).
+The remote is the branch's own, else `origin`, else the only one. Fetch and prune run on the tap: they move only
+remote-tracking refs. `fetch_safety()` refuses a remote whose own `fetch` refspecs write anywhere but
+`refs/remotes/` and `refs/tags/` (`+refs/heads/*:refs/heads/*` would overwrite local branches, and `--prune` would
+delete them). **Pull** asks first, needs the session hook-confirmed `idle` (the files change under Claude) and the
+branch and commit the page showed, refuses a repository whose own config defines a `filter.*` (checking files out
+runs smudge filters), then fetches and `merge --ff-only`s the upstream: never a merge commit or a rebase, never an
+autostash; a diverged branch is refused with git's message. **Update main** (`default`: origin's default branch, as
+the badge names it) asks first, runs `git remote set-head origin -a` so a renamed default branch is noticed (refused
+if it differs from what the page showed), then `fetch origin NAME:NAME` without `+`: git itself refuses a
+non-fast-forward, and a branch checked out in any worktree (this error is shown as is; the button isn't hidden for
+that case, only when NAME is the current branch, where Pull does the job). No GitHub CLI is involved, so it works for
+any host.
+
 Limitations: the graph keeps a lane's column for its whole length (no compaction); with many lanes they are drawn
 closer together, so the graph stays under about 180px. `--topo-order` walks the whole history unless the repo has a
 commit-graph file (`git maintenance` and `gc` write one): on a very large repo without one, the graph can hit the 10s
