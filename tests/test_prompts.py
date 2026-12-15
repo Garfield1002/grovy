@@ -862,7 +862,8 @@ class TestPromptQueue(StoreCase):
             if p.get("typed"):
                 break
             time.sleep(0.01)
-        self.assertEqual(self.store.sessions["a"]["activity"], states.QUEUED_ACTIVITY)
+        with self.store.lock:
+            self.assertEqual(self.store.sessions["a"]["activity"], states.QUEUED_ACTIVITY)
         self.store.ingest("a", ev("UserPromptSubmit", prompt="hello"))
         self.assertNotEqual(self.store.sessions["a"]["activity"], states.QUEUED_ACTIVITY)
 
@@ -912,6 +913,58 @@ class TestPromptQueue(StoreCase):
         self.assertEqual(p["status"], "submitted")
         self.assertEqual(self.store.cancel_prompt(p["id"]), (409, "prompt is submitted"))
         self.assertEqual(len(self.unsent), 1)   # the second one never asked claude
+
+    def test_a_runner_that_fails_or_predates_withdrawing_leaves_the_prompt_alone(self):
+        p = self.deliver_sdk()
+        def boom(n, mid):
+            raise RuntimeError("the session's runner isn't answering: gone")
+        self.store.unsend = boom
+        self.assertEqual(self.store.cancel_prompt(p["id"]),
+                         (409, "couldn't withdraw it: the session's runner isn't answering: gone"))
+        self.assertEqual((p["status"], self.store.withdrawing), ("injected", set()))   # and can be tried again
+        def old(n, mid):
+            raise RuntimeError("unknown command 'unsend'")
+        self.store.unsend = old
+        code, msg = self.store.cancel_prompt(p["id"])
+        self.assertEqual(code, 409)
+        self.assertIn("Update session", msg)
+        self.assertNotIn("unknown command", msg)
+
+    def test_an_untyped_or_command_prompt_is_not_withdrawn(self):
+        p = self.deliver_sdk()
+        self.store.unsend = lambda *a: self.fail("asked a runner")
+        p.pop("typed")   # still being typed
+        self.assertEqual(self.store.cancel_prompt(p["id"]), (409, "prompt is injected"))
+        p["typed"] = 1
+        p["command"] = "compact"
+        self.assertEqual(self.store.cancel_prompt(p["id"]), (409, "prompt is injected"))
+
+    def withdraw_while(self, meanwhile):
+        """Withdraw a delivered prompt that becomes `meanwhile` (the reaper, or a hook that matched its text) while we ask."""
+        p = self.deliver_sdk()
+        def unsend(n, mid):
+            p["status"] = meanwhile
+            return {"ok": True, "cancelled": True, "state": "idle"}
+        self.store.unsend = unsend
+        self.assertEqual(self.store.cancel_prompt(p["id"])[0], 200)
+        self.assertEqual((p["status"], self.store.sessions["a"]["state"]), ("cancelled", "idle"))
+
+    def test_a_withdrawal_claude_accepted_counts_even_if_the_reaper_got_there_first(self):
+        self.withdraw_while("unconfirmed")
+
+    def test_a_withdrawal_claude_accepted_counts_even_if_a_hook_matched_the_prompt(self):
+        self.withdraw_while("submitted")
+
+    def test_a_second_tap_while_withdrawing_does_not_ask_claude_again(self):
+        p = self.deliver_sdk()
+        inner = []
+        def unsend(n, mid):
+            inner.append(self.store.cancel_prompt(p["id"]))   # the double tap, while the runner is being asked
+            return {"ok": True, "cancelled": True, "state": "idle"}
+        self.store.unsend = unsend
+        self.assertEqual(self.store.cancel_prompt(p["id"])[0], 200)
+        self.assertEqual(inner, [(409, "already being withdrawn")])
+        self.assertEqual(self.store.withdrawing, set())
 
     def test_only_an_sdk_sessions_plain_prompt_can_be_withdrawn(self):
         self.store.ingest("a", ev("SessionStart"))

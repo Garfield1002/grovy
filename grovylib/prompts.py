@@ -132,34 +132,43 @@ class Prompts:
             if p is None:
                 return 404, "unknown prompt"
             name = p["session"]
-            if p["status"] == "queued":
+            if pid in self.withdrawing:
+                return 409, "already being withdrawn"
+            delivered = p["status"] != "queued"
+            if not delivered:
                 p["status"], p["updated"] = "cancelled", core.now()
                 self._save_prompts()
             elif not (p["status"] == "injected" and p.get("typed") and not p.get("command") and self._is_sdk(name)):
                 return 409, f"prompt is {p['status']}"
             else:
-                p = None
-        if p is None:   # delivered: only claude knows whether it has read it, and the runner's answer is never awaited under the lock
-            p = next(x for x in self.prompts if x["id"] == pid)
+                self.withdrawing.add(pid)   # (in memory: a daemon restart forgets it, with the call)
+        if delivered:   # only claude knows whether it has read it, and the runner's answer is never awaited under the lock
             try:
                 r = self.unsend(name, str(uuid.UUID(pid)))
             except Exception as e:
+                if "unknown command" in str(e):   # a runner started before withdrawing existed
+                    e = "this session was started before withdrawing existed: use \u22ef \u2192 Update session"
                 return 409, f"couldn't withdraw it: {e}"
+            finally:
+                with self.lock:
+                    self.withdrawing.discard(pid)
             if r.get("cancelled") is not True:
                 return 409, "Claude has already read it"
             with self.lock:
-                if p["status"] == "injected":   # (not "submitted": a read prompt is never withdrawn)
+                # Claude dropped it, so whatever the prompt became while we asked (the reaper's `unconfirmed`, a hook that
+                # matched its text: `submitted`) it was not read.
+                if p["status"] in ("injected", "unconfirmed", "submitted"):
                     p["status"], p["updated"] = "cancelled", core.now()
                     self._save_prompts()
-                    s = self.sessions.get(name)
-                    # Nothing changed the state since this delivery set it (`injecting` is still ours): the delivery's
-                    # "working" is no longer true unless the runner says claude is running a turn.
-                    if s and s["state"] == "working" and s.get("injecting") == pid:
-                        st = r.get("state")
-                        self._set(name, "idle" if st == "idle" else "working" if st == "running" else "unknown",
-                                  "message withdrawn" if st in ("idle", "running") else
-                                  "message withdrawn; Claude's state is unknown")
-                        self._save_state()
+                s = self.sessions.get(name)
+                # Nothing changed the state since this delivery set it (`injecting` is still ours): the delivery's
+                # "working" is no longer true unless the runner says claude is running a turn.
+                if s and s["state"] == "working" and s.get("injecting") == pid:
+                    st = r.get("state")
+                    self._set(name, "idle" if st == "idle" else "working" if st == "running" else "unknown",
+                              "message withdrawn" if st in ("idle", "running") else
+                              "message withdrawn; Claude's state is unknown")
+                    self._save_state()
         self.publish(name)
         self.try_deliver(name)
         return 200, "cancelled"
@@ -284,7 +293,7 @@ class Prompts:
                 p["typed"] = core.now()  # Enter pressed: Claude Code has it; its hook (the read receipt) may come much later
                 cur = self.sessions.get(p["session"]) or {}
                 if not p.get("command") and cur.get("injecting") == p["id"]:
-                    # Sent, not read: if Claude is mid-turn it reads this at its next tool call. UserPromptSubmit replaces it.
+                    # Sent, not read (mid-turn, Claude reads it at its next tool call). UserPromptSubmit replaces it.
                     cur["activity"] = states.QUEUED_ACTIVITY
                 if self._no_turn(p) and not (self.sessions.get(p["session"]) or {}).get("kind") == "sdk":
                     # no hook will ever confirm it: the Enter is the receipt, go back to idle. (An SDK session's

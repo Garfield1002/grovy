@@ -57,7 +57,7 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
   comes back as an "off the record" card and nothing is added to Claude's history.
 - **Steering:** a message you send while Claude is working reaches it at its next step, so you can correct course
   without waiting or interrupting (the button turns blue). With the box empty, the same button is ■ to stop Claude.
-- **Withdraw:** in a headless session, a message that says "delivered" but that Claude hasn't read yet (it reads it at
+- **Withdraw:** in an SDK session, a message that says "delivered" but that Claude hasn't read yet (it reads it at
   its next step, which can be a while in a long turn) has a **withdraw** link. If Claude read it meanwhile, you're told
   so and nothing changes.
 - **Quote and copy:** each reply has Copy and Quote buttons; or select part of it and tap Quote selection. Tap a

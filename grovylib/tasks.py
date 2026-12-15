@@ -39,7 +39,7 @@ class Tasks:
             x = x if isinstance(x, dict) else {}   # anything listed counts, even malformed: never hide running work
             tid = str(x["id"])[:64] if isinstance(x.get("id"), (str, int)) and str(x["id"]) else f"#{i}"
             if len(new) < MAX_TASKS:
-                new[tid] = {**old.get(tid, {"since": t, "last": None, "tools": 0}), "id": tid,
+                new[tid] = {**old.get(tid, {"since": t, "last": None, "tools": 0}), "id": tid, "bg": True,   # (Claude Code's list: background)
                             "type": str(x.get("type") or "task")[:20], "status": str(x.get("status") or "")[:20],
                             "description": " ".join(str(x.get("description") or "").split())[:120],
                             "agent_type": str(x.get("agent_type") or "")[:60] or None,
@@ -63,6 +63,14 @@ class Tasks:
                       **{k: v for k, v in fields.items() if v}}
         s["background"] = len(tasks)
 
+    def _drop_foreground_subagents(self, s):
+        """The turn ended with no Stop (an interrupt) so nothing will say its foreground subagents stopped: they did.
+        Only background work (Claude Code's list, or launched async) goes on."""
+        tasks = s.get("tasks") or {}
+        for tid in [k for k, x in tasks.items() if x.get("type") == "subagent" and not x.get("bg")]:
+            del tasks[tid]
+        s["background"] = len(tasks)
+
     def _drop_task(self, s, tid):
         if (s.get("tasks") or {}).pop(tid, None) is not None:
             s["background"] = len(s["tasks"])
@@ -78,7 +86,7 @@ class Tasks:
                            command=" ".join(str(inp.get("command") or "").split())[:200] or None)
         aid = resp.get("agentId")
         if isinstance(aid, str) and aid and resp.get("isAsync") is True:
-            self._add_task(s, aid[:64], t, type="subagent",
+            self._add_task(s, aid[:64], t, type="subagent", bg=True,
                            description=" ".join(str(resp.get("description") or inp.get("description") or "").split())[:120],
                            agent_type=str(inp.get("subagent_type") or "")[:60])
 

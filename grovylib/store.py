@@ -95,6 +95,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.paste = paste or self._paste_by_kind   # (name, text, command, abort=): type into the TUI, or hand to the runner
         self.key = key or self._key_by_kind         # (name, key)
         self.unsend = unsend or self._unsend_by_kind   # (name, uuid) -> the runner's {cancelled, state}
+        self.withdrawing = set()   # ids of delivered prompts being withdrawn right now (cancel_prompt)
         self.screen = screen    # name -> the visible pane (to check a dialog before answering it)
         self.lifecycle = lifecycle or manage.Lifecycle()
         self.notifier = notifier
@@ -457,6 +458,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 self._record(name, "CommandResult", {"prompt": core.clip(sent["text"], 500) if sent else None,
                                                      "text": core.clip(text, 4000), "error": d.get("is_error") is True},
                              d.get("session_id") if isinstance(d.get("session_id"), str) else None)
+            self._drop_foreground_subagents(s)
             self._set(name, "idle", "interrupted" if reason == "interrupted" else
                       "command finished" if reason == "command" else "turn ended")
             self._save_state()

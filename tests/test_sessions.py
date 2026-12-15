@@ -242,6 +242,25 @@ class TestBackgroundTasks(StoreCase):
         self.store.ingest("a", ev("Stop", last_assistant_message="ok", background_tasks=[]))
         self.assertEqual(self.tasks(), {})                                       # the turn's Stop clears the rest
 
+    def test_an_interrupt_ends_the_foreground_subagents_but_not_background_work(self):
+        # an interrupt sends no SubagentStop and no Stop: only the result frame (turn_ended) says the turn is over
+        self.store.sessions["a"]["kind"] = "sdk"
+        self.store.ingest("a", ev("SessionStart", source="startup"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="/code-review"))
+        self.store.ingest("a", ev("PostToolUse", tool_name="Agent", tool_input={"description": "sleeper", "prompt": "p",
+                          "subagent_type": "general-purpose", "run_in_background": True},
+                          tool_response={"isAsync": True, "status": "async_launched", "agentId": "bgx", "description": "sleeper"}))
+        self.store.ingest("a", ev("PostToolUse", tool_name="Bash", tool_input={"command": "sleep 70", "run_in_background": True},
+                          tool_response={"stdout": "", "backgroundTaskId": "bre"}))
+        for i in ("r1", "r2", "r3"):
+            self.store.ingest("a", ev("SubagentStart", agent_id=i, agent_type="general-purpose"))
+        self.store.ingest("a", ev("SubagentStop", agent_id="r1", agent_type="general-purpose", background_tasks=[
+            {"id": "bgx", "type": "subagent", "status": "running"}, {"id": "bre", "type": "shell", "status": "running"}]))
+        self.assertEqual(set(self.tasks()), {"bgx", "bre", "r2", "r3"})
+        self.store.turn_ended("a", {"reason": "interrupted"})
+        self.assertEqual(set(self.tasks()), {"bgx", "bre"})
+        self.assertEqual(self.store.summary("a")["background"], 2)
+
     def test_first_seen_time_kept_and_list_cleared_on_exit(self):
         self.store.ingest("a", ev("SessionStart", source="startup"))
         self.store.ingest("a", ev("Stop", background_tasks=[self.SHELL]))
