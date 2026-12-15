@@ -29,9 +29,11 @@ class Tasks:
     # SubagentStop carries that whole list and replaces ours; between them, launches, SubagentStart and finish
     # notices keep it current. A SubagentStop alone doesn't end a subagent: it also fires when one pauses for its
     # own background work (verified), so only Claude Code's list, or the subagent's report, says it is done.
-    def _task_snapshot(self, s, tasks, t):
+    def _task_snapshot(self, s, tasks, t, keep_running=None):
         """Replace the list with Claude Code's (Stop, SubagentStop); keeps when we first saw each and what it did.
-        Returns the new list. Anything but a list (an older Claude Code sent a count) clears it, keeping the count."""
+        Claude Code's list holds background work only, so a SubagentStop passes `keep_running` (the stopping agent's
+        id): the other subagents we saw start, which that list can't mention (foreground ones, e.g. parallel
+        reviewers), stay until their own SubagentStop or the turn's Stop. Returns the new list. Anything but a list (an older Claude Code sent a count) clears it, keeping the count."""
         old, new = s.get("tasks") or {}, {}
         for i, x in enumerate(tasks if isinstance(tasks, list) else []):
             x = x if isinstance(x, dict) else {}   # anything listed counts, even malformed: never hide running work
@@ -42,8 +44,14 @@ class Tasks:
                             "description": " ".join(str(x.get("description") or "").split())[:120],
                             "agent_type": str(x.get("agent_type") or "")[:60] or None,
                             "command": " ".join(str(x.get("command") or "").split())[:200] or None}
+        kept = 0
+        if keep_running:
+            for tid, x in old.items():
+                if tid not in new and tid != keep_running and x.get("type") == "subagent" and len(new) < MAX_TASKS:
+                    new[tid] = x
+                    kept += 1
         s["tasks"] = new
-        s["background"] = _count(tasks)
+        s["background"] = _count(tasks) + kept
         return list(new.values())
 
     def _add_task(self, s, tid, t, **fields):
@@ -80,7 +88,7 @@ class Tasks:
         if ev == "SubagentStart" and aid and payload.get("agent_type"):   # (unnamed internal agents are skipped)
             self._add_task(s, aid, t, type="subagent", status="running", agent_type=str(payload["agent_type"])[:60])
         elif ev == "SubagentStop" and "background_tasks" in payload:
-            self._task_snapshot(s, payload.get("background_tasks"), t)
+            self._task_snapshot(s, payload.get("background_tasks"), t, keep_running=aid or "")
         elif ev == "PostToolUse" and aid:
             task = (s.get("tasks") or {}).get(aid)
             if task is not None:   # never re-adds one Claude Code's list has dropped (a late PostToolUse)

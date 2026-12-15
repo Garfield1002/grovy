@@ -852,6 +852,19 @@ class TestPromptQueue(StoreCase):
         self.store.ingest("a", ev("SessionStart", source="compact"))
         self.assertEqual(p["status"], "submitted")
 
+    def test_typed_prompt_says_it_waits_for_claude_to_read_it(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.enqueue("a", "hello")
+        self.wait_pasted(1)
+        p = self.store.prompts[-1]
+        for _ in range(100):
+            if p.get("typed"):
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.store.sessions["a"]["activity"], states.QUEUED_ACTIVITY)
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="hello"))
+        self.assertNotEqual(self.store.sessions["a"]["activity"], states.QUEUED_ACTIVITY)
+
     def test_aborted_paste_is_not_typed(self):
         def abort(*a, **k):
             raise tmuxctl.PasteAborted("stopped")

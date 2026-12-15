@@ -255,6 +255,10 @@ class Prompts:
         with self.lock:
             if not err and p["status"] == "injected":
                 p["typed"] = core.now()  # Enter pressed: Claude Code has it; its hook (the read receipt) may come much later
+                cur = self.sessions.get(p["session"]) or {}
+                if not p.get("command") and cur.get("injecting") == p["id"]:
+                    # Sent, not read: if Claude is mid-turn it reads this at its next tool call. UserPromptSubmit replaces it.
+                    cur["activity"] = states.QUEUED_ACTIVITY
                 if self._no_turn(p) and not (self.sessions.get(p["session"]) or {}).get("kind") == "sdk":
                     # no hook will ever confirm it: the Enter is the receipt, go back to idle. (An SDK session's
                     # runner says when the command finished: store.turn_ended.)

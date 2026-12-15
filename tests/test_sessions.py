@@ -226,6 +226,22 @@ class TestBackgroundTasks(StoreCase):
         self.store.ingest("a", ev("PostToolUse", **self.SUB, tool_name="Read", tool_input={"file_path": "/x"}))
         self.assertEqual((self.tasks(), st()), ({}, "idle"))
 
+    def test_parallel_foreground_subagents_stay_listed_until_each_stops(self):
+        # SubagentStop's background_tasks lists background work only: one reviewer finishing must not wipe the others
+        self.store.ingest("a", ev("SessionStart", source="startup"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="/code-review"))
+        for i in ("r1", "r2", "r3"):
+            self.store.ingest("a", ev("SubagentStart", agent_id=i, agent_type="general-purpose"))
+        self.store.ingest("a", ev("SubagentStop", agent_id="r1", agent_type="general-purpose", background_tasks=[]))
+        self.assertEqual(set(self.tasks()), {"r2", "r3"})
+        self.assertEqual(self.store.summary("a")["background"], 2)
+        self.store.ingest("a", ev("PostToolUse", agent_id="r2", agent_type="general-purpose", tool_name="Read",
+                                  tool_input={"file_path": "/x"}))               # still counted after r1's stop
+        self.assertEqual(self.tasks()["r2"]["tools"], 1)
+        self.store.ingest("a", ev("SubagentStop", agent_id="r2", agent_type="general-purpose", background_tasks=[]))
+        self.store.ingest("a", ev("Stop", last_assistant_message="ok", background_tasks=[]))
+        self.assertEqual(self.tasks(), {})                                       # the turn's Stop clears the rest
+
     def test_first_seen_time_kept_and_list_cleared_on_exit(self):
         self.store.ingest("a", ev("SessionStart", source="startup"))
         self.store.ingest("a", ev("Stop", background_tasks=[self.SHELL]))
