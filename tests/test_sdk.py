@@ -253,6 +253,12 @@ class TestLifecycleKind(StoreCase):
         key.assert_called_once_with("t", "Escape")
         self.assertEqual(cmd.call_args_list, [mock.call("d", {"op": "prompt", "text": "/clear"}),
                                               mock.call("d", {"op": "interrupt"})])
+        with mock.patch.object(sdkrun, "command") as cmd:   # a plain prompt carries the handle to withdraw it by
+            st.paste("d", "hi", False, abort=lambda: None, mid="11111111-1111-4111-8111-111111111111")
+            st.unsend("d", "11111111-1111-4111-8111-111111111111")
+        self.assertEqual(cmd.call_args_list, [
+            mock.call("d", {"op": "prompt", "text": "hi", "uuid": "11111111-1111-4111-8111-111111111111"}),
+            mock.call("d", {"op": "unsend", "uuid": "11111111-1111-4111-8111-111111111111"})])
 
     def test_a_result_after_a_stop_changes_nothing_and_one_without_ends_the_turn(self):
         self.store.sessions["a"]["kind"] = "sdk"
@@ -444,6 +450,26 @@ class TestRunner(SdkCase):
         self.say("and again")   # usable afterwards
         self.assertTrue(wait(lambda: "Stop" in self.types()), self.diag())
         self.assertEqual([d["reason"] for d in ended], ["interrupted"])   # a normal turn sends no turn_ended
+
+    def test_a_message_claude_has_queued_can_be_withdrawn_until_it_reads_it(self):
+        self.up()
+        gone, kept = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+        self.say("hang on")
+        self.assertTrue(wait(lambda: self.state() == "working" and "UserPromptSubmit" in self.types()), self.diag())
+        sdkrun.command(self.NAME, {"op": "prompt", "text": "withdrawn text", "uuid": gone})   # claude queues them mid-turn
+        sdkrun.command(self.NAME, {"op": "prompt", "text": "kept text", "uuid": kept})
+        r = sdkrun.command(self.NAME, {"op": "unsend", "uuid": gone})
+        self.assertEqual((r["cancelled"], r["state"]), (True, "running"))
+        self.assertFalse(sdkrun.command(self.NAME, {"op": "unsend", "uuid": gone})["cancelled"])   # nothing left to withdraw
+        with self.assertRaises(RuntimeError):
+            sdkrun.command(self.NAME, {"op": "unsend", "uuid": "not-a-uuid"})
+        self.assertEqual(self.store.interrupt(self.NAME), (200, "interrupted"))
+        # the one left alone runs as its own turn once this one ends; the withdrawn one never does
+        self.assertTrue(wait(lambda: any(r["data"].get("prompt") == "kept text" for r in self.store.events[self.NAME]
+                                         if r["type"] == "UserPromptSubmit")), self.diag())
+        self.assertTrue(wait(lambda: self.state() == "idle"), self.diag())
+        self.assertFalse(any(r["data"].get("prompt") == "withdrawn text" for r in self.store.events[self.NAME]
+                             if r["type"] == "UserPromptSubmit"))
 
     def test_a_local_command_ends_by_its_result_and_confirms_the_prompt(self):
         self.up()
@@ -859,7 +885,7 @@ class TestSdkCommandsStore(StoreCase):
         self.assertEqual(sum(r["type"] == "CommandResult" for r in st.events["a"]), 1)
 
     def test_a_delivery_failure_of_an_sdk_prompt_does_not_point_at_the_terminal(self):
-        def paste(n, t, c=False, abort=None):
+        def paste(n, t, c=False, abort=None, **k):
             raise tmuxctl.PasteAborted("Claude started something else")
         st = store.Store(tempfile.mkdtemp(dir=TMP), tmux_live=lambda: {"a": "%1"}, paste=paste)
         with mock.patch.object(sessions, "registry", lambda: {"a": {"cwd": "/a", "kind": "sdk"}}):

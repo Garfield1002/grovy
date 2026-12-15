@@ -75,6 +75,9 @@ COMMANDS = [{"name": n, "description": "the " + n + " command", "argumentHint": 
     ("usage", ""), ("my-skill", "")) ]
 
 
+HELD = {}   # user messages that arrived mid-turn (claude queues them), by uuid: cancel_async_message withdraws one
+
+
 def ctl_reply(m):
     """Answer a control request of the runner's (or the daemon's, through it)."""
     req = m["request"]
@@ -86,6 +89,8 @@ def ctl_reply(m):
                 "fast_mode_disabled_reason": "sdk_opt_in_required"}
     elif sub == "interrupt":
         body = {"still_queued": []}
+    elif sub == "cancel_async_message":
+        body = {"cancelled": HELD.pop(req["message_uuid"], None) is not None}
     elif sub == "set_model":
         body = {"model": next(x["resolvedModel"] for x in MODELS if x["value"] == req["model"])}
     elif sub == "set_permission_mode":
@@ -191,6 +196,8 @@ def turn(text):
     if "hang" in text:
         while True:
             m = recv()
+            if m.get("type") == "user":
+                HELD[m.get("uuid") or str(uuid.uuid4())] = m
             if m.get("type") == "control_request" and m["request"]["subtype"] == "interrupt":
                 ctl_reply(m)
                 return result(None, subtype="error_during_execution", is_error=True, terminal_reason="aborted_streaming")
@@ -207,3 +214,6 @@ while True:
     elif m.get("type") == "user":
         c = m["message"]["content"]
         turn(c if isinstance(c, str) else c[0]["text"])
+        while HELD:   # what was queued meanwhile, unless withdrawn, runs as turns of its own
+            c = HELD.pop(next(iter(HELD)))["message"]["content"]
+            turn(c if isinstance(c, str) else c[0]["text"])

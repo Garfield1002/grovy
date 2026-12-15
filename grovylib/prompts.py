@@ -126,17 +126,42 @@ class Prompts:
         return 200, "interrupted"
 
     def cancel_prompt(self, pid):
+        """Cancel a queued prompt, or withdraw an SDK session's delivered one that Claude has not read yet."""
         with self.lock:
-            for p in self.prompts:
-                if p["id"] == pid:
-                    if p["status"] != "queued":
-                        return 409, f"prompt is {p['status']}"
+            p = next((x for x in self.prompts if x["id"] == pid), None)
+            if p is None:
+                return 404, "unknown prompt"
+            name = p["session"]
+            if p["status"] == "queued":
+                p["status"], p["updated"] = "cancelled", core.now()
+                self._save_prompts()
+            elif not (p["status"] == "injected" and p.get("typed") and not p.get("command") and self._is_sdk(name)):
+                return 409, f"prompt is {p['status']}"
+            else:
+                p = None
+        if p is None:   # delivered: only claude knows whether it has read it, and the runner's answer is never awaited under the lock
+            p = next(x for x in self.prompts if x["id"] == pid)
+            try:
+                r = self.unsend(name, str(uuid.UUID(pid)))
+            except Exception as e:
+                return 409, f"couldn't withdraw it: {e}"
+            if r.get("cancelled") is not True:
+                return 409, "Claude has already read it"
+            with self.lock:
+                if p["status"] == "injected":   # (not "submitted": a read prompt is never withdrawn)
                     p["status"], p["updated"] = "cancelled", core.now()
                     self._save_prompts()
-                    break
-            else:
-                return 404, "unknown prompt"
-        self.publish(p["session"])
+                    s = self.sessions.get(name)
+                    # Nothing changed the state since this delivery set it (`injecting` is still ours): the delivery's
+                    # "working" is no longer true unless the runner says claude is running a turn.
+                    if s and s["state"] == "working" and s.get("injecting") == pid:
+                        st = r.get("state")
+                        self._set(name, "idle" if st == "idle" else "working" if st == "running" else "unknown",
+                                  "message withdrawn" if st in ("idle", "running") else
+                                  "message withdrawn; Claude's state is unknown")
+                        self._save_state()
+        self.publish(name)
+        self.try_deliver(name)
         return 200, "cancelled"
 
     def untake_steers(self, ids):
@@ -246,7 +271,9 @@ class Prompts:
     def _paste(self, p):
         aborted = no_turn = False
         try:
-            self.paste(p["session"], p["text"], bool(p.get("command")), abort=lambda: self._still_safe(p))
+            # An SDK session's plain prompt carries its id, the handle to withdraw it until Claude reads it (cancel_prompt).
+            mid = {} if p.get("command") or not self._is_sdk(p["session"]) else {"mid": str(uuid.UUID(p["id"]))}
+            self.paste(p["session"], p["text"], bool(p.get("command")), abort=lambda: self._still_safe(p), **mid)
             err = None
         except tmuxctl.PasteAborted as e:  # never pressed Enter; the partial text may be left in the input
             err, aborted = str(e), True

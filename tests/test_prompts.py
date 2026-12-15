@@ -1,5 +1,6 @@
 """Split out of the old test_grovy.py: the prompt queue, commands, steering and lifecycle. Shared bootstrap/fixtures are in tests/_base.py."""
 from _base import *  # noqa: F401,F403  (bootstrap env + grovy/grovylib modules + StoreCase, ev, slow, ...)
+import uuid
 from _base import StoreCase, ev, slow  # noqa: F401  explicit for readability
 
 
@@ -864,6 +865,66 @@ class TestPromptQueue(StoreCase):
         self.assertEqual(self.store.sessions["a"]["activity"], states.QUEUED_ACTIVITY)
         self.store.ingest("a", ev("UserPromptSubmit", prompt="hello"))
         self.assertNotEqual(self.store.sessions["a"]["activity"], states.QUEUED_ACTIVITY)
+
+    def deliver_sdk(self, text="hello", answer=None):
+        """An SDK session with `text` delivered (typed, not yet read); `answer` is what its runner says to an unsend."""
+        self.store.sessions["a"]["kind"] = "sdk"
+        self.store.ingest("a", ev("SessionStart"))
+        self.unsent = []
+        self.store.unsend = lambda n, mid: (self.unsent.append((n, mid)), answer)[1]
+        self.sent_kw = []
+        self.store.paste = lambda n, t, c=False, abort=None, **k: (self.sent_kw.append(k), self.pasted.append((n, t)))
+        self.store.enqueue("a", text)
+        self.wait_pasted(1)
+        p = self.store.prompts[-1]
+        for _ in range(100):
+            if p.get("typed"):
+                break
+            time.sleep(0.01)
+        self.assertTrue(p.get("typed"))
+        return p
+
+    def test_a_delivered_sdk_prompt_can_be_withdrawn_until_claude_reads_it(self):
+        p = self.deliver_sdk(answer={"ok": True, "cancelled": True, "state": "idle"})
+        self.assertEqual(self.sent_kw, [{"mid": str(uuid.UUID(p["id"]))}])   # the handle went with the prompt
+        self.assertEqual(self.store.cancel_prompt(p["id"]), (200, "cancelled"))
+        self.assertEqual(self.unsent, [("a", str(uuid.UUID(p["id"])))])
+        s = self.store.sessions["a"]
+        self.assertEqual((p["status"], s["state"], s["activity"]), ("cancelled", "idle", "message withdrawn"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="hello"))   # a late hook doesn't resurrect it
+        self.assertEqual(p["status"], "cancelled")
+
+    def test_withdrawing_while_claude_runs_a_turn_leaves_it_working(self):
+        p = self.deliver_sdk(answer={"ok": True, "cancelled": True, "state": "running"})
+        self.assertEqual(self.store.cancel_prompt(p["id"])[0], 200)
+        self.assertEqual(self.store.sessions["a"]["state"], "working")
+
+    def test_withdrawing_with_no_state_from_the_runner_is_unknown_not_idle(self):
+        p = self.deliver_sdk(answer={"ok": True, "cancelled": True, "state": None})
+        self.assertEqual(self.store.cancel_prompt(p["id"])[0], 200)
+        self.assertEqual(self.store.sessions["a"]["state"], "unknown")
+
+    def test_a_prompt_claude_has_read_is_not_withdrawn(self):
+        p = self.deliver_sdk(answer={"ok": True, "cancelled": False, "state": "running"})
+        self.assertEqual(self.store.cancel_prompt(p["id"]), (409, "Claude has already read it"))
+        self.assertEqual(p["status"], "injected")
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="hello"))
+        self.assertEqual(p["status"], "submitted")
+        self.assertEqual(self.store.cancel_prompt(p["id"]), (409, "prompt is submitted"))
+        self.assertEqual(len(self.unsent), 1)   # the second one never asked claude
+
+    def test_only_an_sdk_sessions_plain_prompt_can_be_withdrawn(self):
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.enqueue("a", "hello")   # a TUI session: typed, nothing to take back
+        self.wait_pasted(1)
+        p = self.store.prompts[-1]
+        for _ in range(100):
+            if p.get("typed"):
+                break
+            time.sleep(0.01)
+        self.store.unsend = lambda *a: self.fail("asked a runner")
+        self.assertEqual(self.store.cancel_prompt(p["id"]), (409, "prompt is injected"))
+        self.assertEqual(self.store.cancel_prompt("nope"), (404, "unknown prompt"))
 
     def test_aborted_paste_is_not_typed(self):
         def abort(*a, **k):
