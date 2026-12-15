@@ -853,7 +853,7 @@ status pill is hidden and the header's slot buttons (usage, PR; the Git chip is 
 scrolling under the chips isn't left cluttered (not drawn over the goal banner, which the header would otherwise hide, nor on the home screen).
 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
-and does one write: pushing the current branch when the user asks (below).
+and does writes only when the user asks: pushing the current branch, and Fetch, Pull and Update main (both below).
 The built-in extension `extensions/git.js` uses it:
 * ⋯ → Git: a graph of recent commits (all branches, or one), with the current branch, its upstream (ahead/behind) and
   the number of changed files, and a link to the remote's web page when there is one (the remote the branch tracks,
@@ -974,7 +974,8 @@ Unlike the read-only routes, push runs the user's own git config and environment
 `GIT_SSH_COMMAND`/`GIT_ASKPASS`: that is how it authenticates). The repository's own config is another matter: it may
 have come with the folder (an archive, a clone's `.git/` a prompt-injected Claude edited). So a push is refused while
 the local or worktree config sets anything that would run a program, redirect the push or hand the credential to
-someone else (`core.sshCommand`, `askPass`, `gitProxy`, `credential.*`, `url.*`, `http.*` (a proxy, `sslVerify`,
+someone else (`core.sshCommand`, `askPass`, `gitProxy`, `alternateRefsCommand` (a fetch runs it through a shell for
+each repository in `objects/info/alternates`), `credential.*`, `url.*`, `http.*` (a proxy, `sslVerify`,
 `curloptResolve`), `protocol.*`, `gpg.*`, `include*`, `push.pushOption`, a remote's `receivepack`/`uploadpack`/`vcs`/
 `proxy`/`pushurl`); set those in `~/.gitconfig` instead, which is the user's. That check reads the config with the
 push's own command and environment, so it sees what the push will. A remote that is a path on this computer or
@@ -984,6 +985,23 @@ Claude: that is why it is shown and must match. Repository hooks are off (`core.
 aren't pushed along, nothing is signed, `GIT_TERMINAL_PROMPT=0` makes a missing credential fail at once, the push gets
 what is left of 25s once the checks ran (under the 30s route deadline), `user:token@` is scrubbed from any URL in an
 error (a config key included), and one push runs at a time.
+
+Sync (chips under the graph header, `POST /api/x/git/sync`, ops `fetch`, `prune`, `pull`, `default`). Same machinery
+as Push: the user's git config with hooks off (`sync_git()`), `push_safety()`, the local-folder refusal, the 25s
+deadline and the one lock. The remote is the branch's own, else `origin`, else the only one; no remote, no chips
+(`fetch_from`). Never forced.
+* **Fetch, Fetch & prune** run on the tap. `fetch_safety()` refuses a remote whose fetch refspecs write outside
+  `refs/remotes/` and `refs/tags/` (`+refs/heads/*:refs/heads/*` would overwrite local branches).
+* **Pull** asks first. It needs the session hook-confirmed idle (no background task, queued prompt or pending request)
+  and the branch and commit shown, and refuses a repo whose own config has a `filter.*` (checkout runs smudge filters).
+  Then fetch and `merge --ff-only`: no merge commit, no rebase. The state is re-checked before the merge, which never
+  starts with under `MERGE_MIN` (10s) left, since a kill half-way leaves the files half updated (the fetch is kept).
+* **Update main** asks first. It asks the remote for its HEAD (`ls-remote --symref`, leaving `origin/HEAD` alone),
+  refuses if the default branch differs from the one shown, then `fetch origin NAME:NAME` without `+`. Git refuses
+  a non-fast-forward, or a branch checked out in any worktree (its error is shown); the chip is hidden only when NAME
+  is the current branch (use Pull). No GitHub CLI: any host works.
+* Pull and Update main pin the URL like Push (`pull_url`, `default_url`, from `fetch_url()`): shown, echoed back,
+  refused if Claude changed it meanwhile. Fetch doesn't need it: it only adds remote-tracking refs.
 
 Limitations: the graph keeps a lane's column for its whole length (no compaction); with many lanes they are drawn
 closer together, so the graph stays under about 180px. `--topo-order` walks the whole history unless the repo has a

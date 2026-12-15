@@ -123,6 +123,9 @@ plan and tap Quote to put it in the Reject box.
   that was never pushed goes to `origin` under the same name (never onto another branch). It never force-pushes: if
   someone else pushed meanwhile, it's refused and you pull first. A repository whose own settings could make a push run
   a program (or one whose remote is a folder on the same computer) has to be pushed from the terminal; the sheet says why.
+  Under the header, **Fetch**, **Fetch & prune**, **Pull** and **Update main** do what the names say. Fetch runs
+  at once; Pull (fast-forward only, never a merge, and only while Claude is idle) and Update main (brings your local
+  main up to date without switching to it) ask first.
 - **Document notes:** ⋯ → Document notes opens a Markdown or LaTeX (`.tex`) file in the session's folder. You highlight
   a passage and leave a comment, reply, or clear it once it's handled. Ask Claude to "review NAME.tex and leave notes"
   and its notes appear beside the text as it writes them; your own notes just wait in the file until you ask Claude to
