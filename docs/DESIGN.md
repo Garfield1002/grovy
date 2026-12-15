@@ -984,30 +984,22 @@ aren't pushed along, nothing is signed, `GIT_TERMINAL_PROMPT=0` makes a missing 
 what is left of 25s once the checks ran (under the 30s route deadline), `user:token@` is scrubbed from any URL in an
 error (a config key included), and one push runs at a time.
 
-Fetch, Fetch & prune, Pull and Update main (the row of chips under the graph's header, `POST /api/x/git/sync`, ops
-`fetch`, `prune`, `pull`, `default`). They use push's machinery: the user's own git config and environment with
-repository hooks off (`sync_git()` = `PUSH_GIT` plus no auto-gc, no submodule recursion, no signature checks),
-`push_safety()`, the local-folder refusal, the 25s deadline, and the same lock (one push, fetch or pull at a time).
-The remote is the branch's own, else `origin`, else the only one. Fetch and prune run on the tap: they move only
-remote-tracking refs. `fetch_safety()` refuses a remote whose own `fetch` refspecs write anywhere but
-`refs/remotes/` and `refs/tags/` (`+refs/heads/*:refs/heads/*` would overwrite local branches, and `--prune` would
-delete them). **Pull** asks first, needs the session hook-confirmed `idle` with no background task, queued prompt or
-pending request (the files change under Claude) and the branch and commit the page showed, refuses a repository whose
-own config defines a `filter.*` (checking files out runs smudge filters), then fetches and `merge --ff-only`s the
-upstream: never a merge commit or a rebase, never an autostash; a diverged branch is refused with git's message. The
-fetch can take most of the 25s, so right before the merge the quiet state and HEAD are checked again, and the merge is
-never started with under `MERGE_MIN` (10s) left: a deadline that killed it half-way would leave the files half updated
-(the fetch is kept, so the next tap only merges). **Update main** (`default`: origin's default branch, as the badge
-names it) asks first, asks the remote for its HEAD (`ls-remote --symref`, which leaves the user's `origin/HEAD`
-alone) so a renamed default branch is noticed (refused if it differs from what the page showed), then
-`fetch origin NAME:NAME` without `+`: git itself refuses a non-fast-forward, and a branch checked out in any worktree
-(this error is shown as is; the button isn't hidden for that case, only when NAME is the current branch, where Pull
-does the job). No GitHub CLI is involved, so it works for any host. The chips are drawn only when the graph's
-`fetch_from` names a remote (none: no chips, they could only fail). Pull and Update main pin the remote's URL the
-way Push does: the graph gives `pull_url` (the branch's remote) and `default_url` (origin), `git remote get-url` with
-`url.insteadOf` applied and no user name or password; the confirmation shows it and the request echoes it, and a URL
-that differs by the tap (Claude re-pointed the remote) is refused (400). Fetch and Fetch & prune don't pin it: they
-only add remote-tracking refs. A remote that is a folder on this computer is refused for all four (`fetch_url()`).
+Sync (chips under the graph header, `POST /api/x/git/sync`, ops `fetch`, `prune`, `pull`, `default`). Same machinery
+as Push: the user's git config with hooks off (`sync_git()`), `push_safety()`, the local-folder refusal, the 25s
+deadline and the one lock. The remote is the branch's own, else `origin`, else the only one; no remote, no chips
+(`fetch_from`). Never forced.
+* **Fetch, Fetch & prune** run on the tap. `fetch_safety()` refuses a remote whose fetch refspecs write outside
+  `refs/remotes/` and `refs/tags/` (`+refs/heads/*:refs/heads/*` would overwrite local branches).
+* **Pull** asks first. It needs the session hook-confirmed idle (no background task, queued prompt or pending request)
+  and the branch and commit shown, and refuses a repo whose own config has a `filter.*` (checkout runs smudge filters).
+  Then fetch and `merge --ff-only`: no merge commit, no rebase. The state is re-checked before the merge, which never
+  starts with under `MERGE_MIN` (10s) left, since a kill half-way leaves the files half updated (the fetch is kept).
+* **Update main** asks first. It asks the remote for its HEAD (`ls-remote --symref`, leaving `origin/HEAD` alone),
+  refuses if the default branch differs from the one shown, then `fetch origin NAME:NAME` without `+`. Git refuses
+  a non-fast-forward, or a branch checked out in any worktree (its error is shown); the chip is hidden only when NAME
+  is the current branch (use Pull). No GitHub CLI: any host works.
+* Pull and Update main pin the URL like Push (`pull_url`, `default_url`, from `fetch_url()`): shown, echoed back,
+  refused if Claude changed it meanwhile. Fetch doesn't need it: it only adds remote-tracking refs.
 
 Limitations: the graph keeps a lane's column for its whole length (no compaction); with many lanes they are drawn
 closer together, so the graph stays under about 180px. `--topo-order` walks the whole history unless the repo has a
