@@ -205,6 +205,12 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 #steps[data-level="all"] { color:var(--fg); background:var(--code); border-radius:10px; }
 @keyframes fadein { from { opacity:0; transform:translateY(3px) } to { opacity:1; transform:none } }
 .elapsed { font-size:13px; color:var(--mut); font-variant-numeric:tabular-nums; }
+/* the tool call(s) running now, whole input: collapsed under the typing line */
+#runbox { max-width:760px; margin:0 auto; width:100%; padding:0 14px 8px; }
+#runbox .run { margin:6px 0 0; font-size:12.5px; color:var(--mut); }
+#runbox .rb { max-height:40vh; overflow:auto; }
+#runbox pre { margin:3px 0 0; padding:8px 10px; background:var(--code); border-radius:8px; color:var(--fg); max-height:35vh; overflow:auto;
+  font:12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 
 /* permission card */
 .perm { border:2px solid var(--warn); border-radius:14px; padding:12px; margin:14px 0; background:var(--card);
@@ -595,6 +601,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   <span id="elapsed" class="elapsed"></span>
   <span id="says" class="says hidden"></span>
 </div>
+<div id="runbox" class="hidden"></div>
 <div id="composer" class="hidden"><button id="tobottom" class="hidden" aria-label="Scroll to the latest message"><svg viewBox="0 0 24 24"
   fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 7l6 6 6-6M6 13l6 6 6-6"/></svg></button><div class="inner">
   <div id="bg"></div>
@@ -648,6 +655,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
 // ---------------------------------------------------------------- basics
 const $ = id => document.getElementById(id);
 const main = $("main");
+let runs = [], runClocks = [], runOpen = false, runSig = "";
 let view = null, timer = null, cur = null, lastEventId = 0, first = true, turnStart = null, lastTool = "";
 let pages = {}, viewing = null;
 const pageOf = id => pages[id] || sidePages[id];   // the viewer may show another session's page (opened from the sidebar)   // this session's published pages; the one open in the viewer: {id, version}
@@ -1557,13 +1565,15 @@ async function renderDetail(name) {
     if ((e.type === "Stop" || e.type === "StopFailure" || e.type === "SessionStart") && pending.length) {
       // a turn's steps belong to the reply that ends it (text typed mid-turn doesn't end it)
       turn = e.type === "SessionStart" ? null : "s" + e.id;
+      earlierNote(turn || "x" + e.id, e.data && e.data.steps_more, pending, items);
       turns.push({key: turn || "x" + e.id, steps: pending, final: e.data && e.data.last_assistant_message, stop: turn && e.id});
       pending = [];
     }
     const n = cached("e" + e.id + (latest ? "L" : "") + (turn && e.type === "Stop" ? "S" : "") + (e.type === "Page" ? (!pages[e.data.page] ? "x" : pages[e.data.page].share ? "s" : "") : "") + (e.type === "Live" ? "r" + e.data.rev : ""), () => extend(eventNode(e, latest, e.type === "Stop" ? turn : null), e));
     if (n) items.push([e.ts, n]);
-    if (n && e.type === "Step") pending.push({n, d: e.data});
+    if (n && e.type === "Step") pending.push({n, d: e.data, ts: e.ts});
   }
+  earlierNote("live", s.steps_more, pending, items);
   if (pending.length) turns.push({key: "live", steps: pending});
   showSteps();
   const outgoing = d.prompts.filter(p => p.status !== "submitted" && p.status !== "steered" &&
@@ -1584,7 +1594,8 @@ async function renderDetail(name) {
   const lastUser = [...d.events].reverse().find(e => e.type === "UserPromptSubmit");
   turnStart = busy ? (lastUser && (!lastStop || lastUser.id > lastStop.id) ? lastUser.ts : s.last_event) : null;
   const m = (s.activity || "").match(/^ran (\S+)/);
-  const tool = busy ? (m ? m[1] : s.state === "starting" ? "starting" : "thinking") : "";
+  runs = busy ? s.running || [] : [];   // calls written and not answered (steps.running): the page's own clocks tick on them
+  const tool = busy ? (runs.length ? runs[0].tool : m ? m[1] : s.state === "starting" ? "starting" : "thinking") : "";
   const tl = $("tool");
   tl.classList.toggle("hidden", !tool);
   if (tool !== lastTool) { tl.textContent = tool; tl.classList.remove("fade"); void tl.offsetWidth; tl.classList.add("fade"); lastTool = tool; }
@@ -1592,6 +1603,7 @@ async function renderDetail(name) {
   const line = said ? (String(said.d.text).split("\n").find(l => l.trim()) || "").replace(/[*_`#>]+/g, "").trim() : "";
   $("says").textContent = line;
   $("says").classList.toggle("hidden", !line || level !== "none");
+  renderRun();
   tick();
 
   const hint = $("hint");
@@ -1649,7 +1661,14 @@ let level = (() => { try { const v = localStorage.getItem("grovy-steps"); return
 let turns = [];                // [{key, steps: [{n, d}], final, stop}], from the last render
 const turnOpen = new Map();    // turn key -> "none"/"all", overriding the default level for that turn
 const turnLevel = key => turnOpen.has(key) ? turnOpen.get(key) : level;
-const visible = (d, lvl) => lvl === "all" || (lvl === "text" && d.kind === "text");
+const visible = (d, lvl) => d.kind === "note" ? lvl !== "none" : lvl === "all" || (lvl === "text" && d.kind === "text");
+// "N earlier steps not shown": a long turn keeps only its latest steps (steps.TURN_STEPS); this heads what is left
+function earlierNote(key, n, steps, items) {
+  if (!(n > 0) || !steps.length) return;
+  const node = cached("hid" + key + "/" + n, () => h("div", {class: "stp t"}, `${n} earlier step${n > 1 ? "s" : ""} not shown`));
+  items.push([steps[0].ts - 0.001, node]);
+  steps.unshift({n: node, d: {kind: "note"}, ts: steps[0].ts});
+}
 function showSteps() {
   const sb = $("steps");
   sb.dataset.level = level;
@@ -1744,11 +1763,37 @@ async function clearGoal() {
   catch (e) { say("Not cleared: " + e.message); }
   refresh();
 }
+// The tool call(s) running now: a button, and when open each call's whole input (cut at steps.TOOL_FULL, and it says so).
+function renderRun() {
+  const box = $("runbox"), shown = runs.filter(r => r.full || r.cut);
+  const sig = runs.map(r => r.id + ":" + (r.full || "").length + ":" + r.cut).join();
+  box.classList.toggle("hidden", !shown.length);
+  if (sig === runSig) return;   // (kept as is: a refresh must not collapse the text being read or selected)
+  runSig = sig; runClocks = [];
+  if (!shown.length) return;
+  const btn = h("button", {class: "more", "aria-expanded": String(runOpen)}, "");
+  const body = h("div", {class: "rb" + (runOpen ? "" : " hidden")}, ...shown.map(r => {
+    const clock = h("span", {}, "");
+    runClocks.push([clock, r.since]);
+    return h("div", {}, h("div", {class: "run"}, h("b", {}, r.tool), " running ", clock),
+      h("pre", {}, r.full || ""),
+      ...(r.cut ? [h("div", {class: "run"}, `Cut: the first ${r.full.length} of ${r.cut} characters are shown.`)] : []));
+  }));
+  btn.textContent = runOpen ? "Hide input" : shown.length > 1 ? `Show the ${shown.length} running calls` : `Show ${shown[0].tool} input`;
+  btn.onclick = () => { runOpen = !runOpen; body.classList.toggle("hidden", !runOpen); btn.setAttribute("aria-expanded", String(runOpen));
+    btn.textContent = runOpen ? "Hide input" : shown.length > 1 ? `Show the ${shown.length} running calls` : `Show ${shown[0].tool} input`; };
+  box.replaceChildren(btn, body);
+}
 function tick() {
   for (const [x, since] of taskClocks) x.textContent = dur(serverNow() - since);
+  for (const [x, since] of runClocks) x.textContent = mmss(serverNow() - since);
   if (turnStart && !$("typing").classList.contains("hidden")) {
-    const idle = cur ? serverNow() - cur.last_event : 0;
-    $("elapsed").textContent = idle > STALL ? "quiet for " + mmss(idle) + " (a long command may still be running)" : mmss(serverNow() - turnStart);
+    const idle = cur ? serverNow() - cur.last_event : 0, turn = mmss(serverNow() - turnStart);
+    // Running calls are known from the transcript, so silence is no mystery: both clocks, labelled. Otherwise the turn's
+    // clock, and past STALL that nothing has been heard (a long command may be running that we can't tell of).
+    $("elapsed").textContent = runs.length
+      ? (runs.length > 1 ? runs.length + " tools running, longest " : "") + runs[0].tool + " " + mmss(serverNow() - runs[0].since) + " · turn " + turn
+      : idle > STALL ? "turn " + turn + " · quiet for " + mmss(idle) + " (a long command may still be running)" : turn;
   }
 }
 setInterval(tick, 1000);

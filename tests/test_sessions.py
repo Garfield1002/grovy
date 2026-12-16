@@ -336,14 +336,106 @@ class TestSteps(StoreCase):
         self.store.tail_steps()
         self.assertEqual([s["text"] for s in self.steps()], ["one", "two"])
 
-    def test_caps(self):
+    def test_text_is_clipped(self):
         self.hook("UserPromptSubmit", prompt="go")
-        self.write(self.text("x" * 5000), *[self.tool("Read", {"file_path": f"/f{i}"}) for i in range(steps.TURN_STEPS + 2)])
-        self.hook("Stop", last_assistant_message="ok")
+        self.write(self.text("x" * 5000))
+        self.store.read_steps("a")
+        self.assertTrue(self.steps()[0]["text"].startswith("x" * steps.STEP_TEXT) and "truncated" in self.steps()[0]["text"])
+
+    def test_long_turn_shows_the_latest_steps_and_counts_the_older(self):
+        n = steps.TURN_STEPS
+        self.hook("UserPromptSubmit", prompt="go")
+        self.write(*[self.tool("Read", {"file_path": f"/f{i}"}) for i in range(n + 50)])
+        self.store.read_steps("a")
         got = self.steps()
-        self.assertEqual(len(got), steps.TURN_STEPS)
-        self.assertTrue(got[0]["text"].startswith("x" * steps.STEP_TEXT) and "truncated" in got[0]["text"])
-        self.assertEqual(self.store.events["a"][-1]["data"]["steps_more"], 3)
+        self.assertEqual(len(got), n)                                   # a bound, but the newest end of the turn
+        self.assertEqual(got[-1]["arg"], f"/f{n + 49}")
+        self.assertEqual(got[0]["arg"], "/f50")
+        self.assertEqual(self.store.summary("a")["steps_more"], 50)     # said while the turn runs, not only at its Stop
+        self.write(self.tool("Read", {"file_path": "/last"}))
+        self.store.read_steps("a")
+        self.assertEqual(self.steps()[-1]["arg"], "/last")              # the 101st+ step is not dropped
+        self.assertEqual(self.store.summary("a")["steps_more"], 51)
+        self.hook("Stop", last_assistant_message="ok")
+        self.assertEqual(self.store.events["a"][-1]["data"]["steps_more"], 51)
+        self.assertEqual(self.store.summary("a")["steps_more"], 0)
+
+    def test_older_steps_stay_in_the_log_but_not_in_the_views(self):
+        self.hook("UserPromptSubmit", prompt="go")
+        self.write(*[self.tool("Read", {"file_path": f"/f{i}"}) for i in range(steps.TURN_STEPS + 5)])
+        self.hook("Stop", last_assistant_message="ok")
+        with open(self.store.log_path) as f:
+            logged = [r for r in map(json.loads, f) if r["type"] == "Step"]
+        self.assertEqual(len(logged), steps.TURN_STEPS + 5)             # the log is append-only
+        last = self.store.events["a"][-1]["id"]
+        hist = self.store.history("a", before=last + 1)
+        self.assertEqual(len([e for e in hist if e["type"] == "Step"]), steps.TURN_STEPS)
+        again = type(self.store)(self.dir)                              # a restart reads the log back
+        self.assertEqual(len([e for e in again.events["a"] if e["type"] == "Step"]), steps.TURN_STEPS)
+
+    def test_restart_mid_long_turn_and_old_state_without_new_fields(self):
+        self.hook("UserPromptSubmit", prompt="go")
+        self.write(*[self.tool("Read", {"file_path": f"/f{i}"}) for i in range(steps.TURN_STEPS + 3)])
+        self.store.read_steps("a")
+        tx = self.store.sessions["a"]["tx"]
+        self.assertEqual((tx["n"], tx["more"]), (steps.TURN_STEPS + 3, 3))
+        del tx["open"]                                                  # a state.json from before `open` existed
+        self.write(self.tool("Read", {"file_path": "/next"}))
+        self.store.read_steps("a")
+        self.assertEqual(self.store.summary("a")["steps_more"], 4)
+        self.assertEqual(self.store.summary("a")["running"], [])
+        self.write(self.tool("Read", {"file_path": "/again"}))
+        self.store.read_steps("a")
+        self.assertEqual(self.store.summary("a")["steps_more"], 5)
+
+    def test_running_call_is_one_written_and_not_answered(self):
+        def use(i, name, inp, at="2026-12-16T10:00:00Z"):
+            return {"type": "assistant", "timestamp": at,
+                    "message": {"content": [{"type": "tool_use", "id": i, "name": name, "input": inp}]}}
+        def result(*ids):
+            return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": "x"} for i in ids]}}
+        self.hook("UserPromptSubmit", prompt="go")
+        with mock.patch.object(steps.core, "now", return_value=1797415200.0 + 400):   # 2026-12-16T10:00:00Z + 400 s
+            self.write(use("t1", "Read", {"file_path": "/a"}), result("t1"),
+                       use("t2", "Bash", {"command": "sleep 900\necho done", "description": "wait"}))
+            self.store.read_steps("a")
+            run = self.store.summary("a")["running"]
+            self.assertEqual([(r["id"], r["tool"]) for r in run], [("t2", "Bash")])
+            self.assertNotIn("full", run[0])                            # the session list stays small
+            self.assertEqual(run[0]["since"], 1797415200.0)             # when it was written, not when we read it
+            full = self.store.detail("a", warm=False)["session"]["running"][0]
+            self.assertEqual((full["full"], full["cut"]), ("sleep 900\necho done", 0))
+            self.write(use("t3", "Read", {"file_path": "/b"}))            # parallel calls: both are running
+            self.store.read_steps("a")
+            self.assertEqual([r["id"] for r in self.store.summary("a")["running"]], ["t2", "t3"])
+            self.write(result("t2"))
+            self.store.read_steps("a")
+            self.assertEqual([r["id"] for r in self.store.summary("a")["running"]], ["t3"])
+            self.write({"type": "user", "message": {"content": "[Request interrupted by user]"}})   # nothing is running after it
+            self.store.read_steps("a")
+            self.assertEqual(self.store.summary("a")["running"], [])
+            self.write(use("t4", "Bash", {"command": "x"}), self.text("sub", isSidechain=True),
+                       {**use("t5", "Bash", {"command": "y"}), "isSidechain": True})   # a subagent's calls are not the main turn's
+            self.store.read_steps("a")
+            self.assertEqual([r["id"] for r in self.store.summary("a")["running"]], ["t4"])
+        self.hook("Stop", last_assistant_message="ok")
+        self.assertEqual(self.store.summary("a")["running"], [])
+
+    def test_running_call_input_is_bounded_and_says_so(self):
+        self.hook("UserPromptSubmit", prompt="go")
+        self.write({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "x" * (steps.TOOL_FULL + 10)}}]}})
+        self.store.read_steps("a")
+        full = self.store.detail("a", warm=False)["session"]["running"][0]
+        self.assertEqual((len(full["full"]), full["cut"]), (steps.TOOL_FULL, steps.TOOL_FULL + 10))
+        self.assertEqual(len(self.steps()[0]["arg"]), 118)               # the Step event itself is unchanged
+
+    def test_running_calls_are_capped(self):
+        self.hook("UserPromptSubmit", prompt="go")
+        self.write(*[{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"t{i}", "name": "Read", "input": {}}]}}
+                     for i in range(steps.MAX_OPEN + 5)])
+        self.store.read_steps("a")
+        self.assertEqual(len(self.store.summary("a")["running"]), steps.MAX_OPEN)
 
     def test_too_long_line_is_skipped_whole(self):
         self.hook("UserPromptSubmit", prompt="go")

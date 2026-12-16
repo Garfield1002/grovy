@@ -633,7 +633,36 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   and `ingest`, just before a main-agent `PostToolUse`, `Stop` or `StopFailure`, so the steps written so far come
   before that event. Only complete lines are read; each record of type `assistant` that isn't `isSidechain` gives
   `text` blocks (≤`STEP_TEXT`=4000 chars) and `tool_use` blocks (`tool_summary`) as `Step` events. Thinking, tool
-  results and other record types are skipped. After `TURN_STEPS`=100 per turn they are only counted (`Stop.steps_more`).
+  results and other record types are skipped as steps.
+  **Window.** A turn shows its latest `TURN_STEPS`=100 steps (it used to record the first 100 and only count the rest,
+  so a long turn looked frozen). Every step is still recorded and logged (`events.jsonl` is append-only and rotates at
+  50 MB; a step is ≤ `STEP_TEXT` chars). `steps.window` is the bound on every view: `read_steps` drops a turn's oldest
+  `Step`s from the in-memory events as new ones arrive (`HISTORY` is not eaten by one long turn), `history` ("Load
+  earlier") applies it to what it reads from the log, and so does the load at start-up. A turn ends at `Stop`,
+  `StopFailure` or `SessionStart`. `tx["n"]` counts the turn's steps and `tx["more"]` those beyond the window
+  (`n - 100`); it is `summary().steps_more` live and `Stop.steps_more` at the end, and the page heads the turn's steps
+  with "N earlier steps not shown" (`earlierNote`). A `state.json` from before keeps working: `n` ≤ 100 and a `more` that
+  counted the steps the old cap dropped (the newest) are carried on, so the count stays right, and a missing `open` is `{}`.
+  **Running tool calls.** The same read keeps `tx["open"]` = {tool_use id: {tool, arg, since, full, cut}}: a main-conversation
+  `tool_use` record opens one (`since` is the record's own `timestamp`, so a restart or a late read doesn't move it), a
+  `tool_result` with that `tool_use_id` closes it, and any main `user` record without a result (a new prompt, an
+  interrupt) closes all. `Stop` etc. drop `tx`, so nothing runs after a turn. Why the transcript and not a hook:
+  grovy registers no `PreToolUse` (`perms.PLAN_MOVED_ON`), and `PostToolUse` only says a call ended. Verified (2.1.340: a TUI
+  session's transcript, and headless `claude -p`): the `tool_use` record is written before the tool runs, its
+  `tool_result` after, both with `timestamp`, in both modes (an SDK session reads the same file). Assumptions: a call is
+  "running" only while written and unanswered. A background shell or async subagent is answered at once (its result
+  carries the task id), so it is the "N running" list's business, never a running call. A foreground subagent
+  (`Task`/`Agent`) is unanswered until it ends, so it counts: the main agent is waiting on it. Parallel calls are each
+  open (`MAX_OPEN`=20, the oldest forgotten beyond that). Subagents' own records are `isSidechain`, skipped. Not verified:
+  whether an Esc interrupt always writes a result or user record (if neither, the call shows until the turn's `Stop`
+  or the next prompt), and the stream-JSON *input* mode's transcript (only `-p` was checked). `summary().running` =
+  `[{id, tool, arg, since}]` (only while `working`); `detail()` adds each call's whole input as `full` (Bash: the command;
+  other tools `key: value` lines), cut at `TOOL_FULL`=4000 chars with `cut` = its real length: the session list and SSE
+  carry none of it, and the `Step` event is unchanged (`arg` ≤120). UI: while any call runs, `#elapsed` reads
+  "Bash 7:09 · turn 106:52" ("3 tools running, longest Bash 7:09 · turn …" for several) and the `#tool` chip names that tool;
+  with none known and silence past `STALL` it reads "turn 106:52 · quiet for 2:00 (a long command may still be running)",
+  else just the turn's time. Under it a "Show Bash input" button (`#runbox`, `renderRun`) opens each call's input in a
+  scrolling box, and says "Cut: the first 4000 of N characters" when cut; it isn't rebuilt while nothing changed.
   A line longer than `READ_MAX` is skipped whole. Two readers never record the same lines: each reads outside the lock,
   then applies only if `tx` and its offset are unchanged. Any main-agent hook naming another `transcript_path` (a
   `/clear`, a resume) moves `tx` to the end of the new file. `Stop`/`StopFailure`, `SessionStart` startup/resume

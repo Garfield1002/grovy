@@ -16,6 +16,7 @@ from .live import LiveCards
 from .uploads import Attachments
 from .issues import Issues
 from .newproject import NewProjects
+from . import steps
 from .steps import Steps
 from .sdkset import SdkSettings
 from . import sidequery
@@ -186,6 +187,11 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                         f.write(b"\n")
         except FileNotFoundError:
             pass
+        for q in self.events.values():   # (a long turn's older steps are in the log, but not in the views)
+            w = steps.window(list(q))
+            if len(w) != len(q):
+                q.clear()
+                q.extend(w)
         try:  # rotate only after reading, so ids keep counting up and recent history stays in memory
             if os.path.getsize(self.log_path) > 50 * 1024 * 1024:
                 os.replace(self.log_path, self.log_path + ".1")
@@ -527,12 +533,14 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             return []
         latest = {r.get("id"): r for r in out}   # a live widget appears once per logged update: keep the last
         out = [r for r in out if latest.get(r.get("id")) is r]
-        return out[::-1][:limit] if q else _last(out, limit)
+        return out[::-1][:limit] if q else _last(steps.window(out), limit)
 
     # ------------------------------------------------------------ views
     def summary(self, name):
         s = dict(self.sessions[name])
-        s.pop("tx", None)   # where the transcript is read: the daemon's business
+        tx = s.pop("tx", None)   # where the transcript is read: the daemon's business; what it says of the turn:
+        s["steps_more"] = (tx or {}).get("more", 0)   # earlier steps of this turn the page no longer has
+        s["running"] = steps.running(tx) if tx and s.get("state") == "working" else []   # calls written, not answered
         s.pop("transcript", None)   # the conversation's path (for side questions): also the daemon's business
         s.pop("injecting", None)   # which prompt is being typed right now: internal to the delivery gate
         mine = [p for p in self.prompts if p["session"] == name]
@@ -579,7 +587,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         with self.lock:
             if name not in self.sessions:
                 return None
-            return {"session": self.summary(name), "now": core.now(),   # the page corrects for its own clock's offset
+            ses = self.summary(name)
+            if ses["running"]:   # the whole input of what runs now: only here, not in the session list
+                ses["running"] = steps.running(self.sessions[name].get("tx"), full=True)
+            return {"session": ses, "now": core.now(),   # the page corrects for its own clock's offset
                     "events": _last(list(self.events.get(name, ())), limit),
                     "permissions": [perms._public(p) for p in self.perms.values()
                                     if p["session"] == name and p["status"] in ("pending", "deciding")],

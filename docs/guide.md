@@ -61,7 +61,9 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
   quote to jump back to where it came from. "Worked for 2m · 14 tool calls" under a reply lists what Claude ran.
 - **Steps:** the stacked-lines button at the top cycles how much you see on the way to each answer, live as it works:
   just the answers, or also Claude's words between tool calls, or also the tool calls themselves (the icon grows a
-  line at each step). Tap "Worked for …" under a reply to open or close just that one.
+  line at each step). Tap "Worked for …" under a reply to open or close just that one. A very long turn shows its
+  latest 100 steps ("N earlier steps not shown"). While a tool runs, the line under the chat reads like
+  "Bash 7:09 · turn 106:52" (that call's time, then the whole turn's), and "Show Bash input" opens the whole command.
 - **Long messages:** once a message outgrows the box, it takes the whole screen; the ⤢ / ⤡ button in its corner
   switches by hand.
 - **Formatting:** type markdown (`**bold**`, `*italic*`, `` `code` ``, `> quote`, lists) and the message box shows it
