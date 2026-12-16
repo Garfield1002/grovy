@@ -775,6 +775,28 @@ class TestGitPlugin(StoreCase):
         d = self.call("GET", "graph", {"session": "a", "ref": "all"})[1]
         self.assertEqual(names(d, self.first), {"v0", "old", "origin/old"})
 
+    def test_graph_auto_edge_cases(self):
+        """The remote branch of the same name shows even when the upstream is another branch; the shown refs keep their
+        labels though older than main; a git failure while working Auto out leaves everything, labels included."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("checkout", "-q", "-b", "topic", "origin/main")   # upstream: origin/main
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        self.git("push", "-q", "origin", "topic")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Local")
+        self.git("branch", "old", self.first)
+        names = lambda d, h: {r["name"] for r in d["refs"].get(h, [])}
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIn("Topic", {c["s"] for c in d["commits"]})   # via origin/topic
+        self.git("checkout", "-q", "-B", "topic", self.first)    # the current branch is older than main
+        self.assertIn("topic", names(self.call("GET", "graph", {"session": "a"})[1], self.first))
+        mod = sys.modules["grovy_plugin_git"]
+        with mock.patch.object(mod, "older_branches", side_effect=mod.GitError("boom")):
+            d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIn("old", names(d, self.first))
+        self.assertIn("Main work", {c["s"] for c in d["commits"]})
+
     def test_push_button_stays_without_a_fetched_upstream(self):
         """Review: in a single-branch clone (or once the remote branch is gone) the upstream has no remote-tracking
         ref, ahead was None, and the Push button never came back after the first push."""

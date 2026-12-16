@@ -332,8 +332,8 @@ def older_branches(cwd, all_refs, tips):
 
 
 def auto_refs(cwd, all_refs, h, branch):
-    """What Auto shows besides the tags: the current branch (HEAD when detached), its remote branch (its upstream, else
-    the same name on its remote), the local default branch and origin's. [] (= everything) when on the default branch
+    """What Auto shows besides the tags: the current branch (HEAD when detached), its remote branches (its upstream and the
+    same name on its remote), the local default branch and origin's. [] (= everything) when on the default branch
     or when there is no default branch to compare with. Also returns the default branches that exist."""
     full = default_branch(cwd)
     if not full or h is None:
@@ -343,13 +343,11 @@ def auto_refs(cwd, all_refs, h, branch):
         return [], []
     want = [f"refs/heads/{branch}" if branch else "HEAD", full, f"refs/heads/{name}"]
     if branch:
-        up = upstream_ref(cwd, branch)
-        if not up:
-            try:
-                up = f"refs/remotes/{sync_remote(cwd, branch)}/{branch}"
-            except GitError:
-                pass
-        want.append(up)
+        want.append(upstream_ref(cwd, branch))   # and the same name on its remote: the upstream may be origin/main
+        try:
+            want.append(f"refs/remotes/{sync_remote(cwd, branch)}/{branch}")
+        except GitError:
+            pass
     return [r for r in dict.fromkeys(want) if r == "HEAD" or r in all_refs], [r for r in want[1:3] if r in all_refs]
 
 
@@ -710,9 +708,10 @@ def setup(grovy):
             raise NotFound(f"no such branch or tag: {ref[:100]}")
         if not ref:
             try:
-                revs, bases = auto_refs(cwd, all_refs, h, branch)
-                if revs:   # branches that only sit in the default branch's history get no label; tags always do
-                    old = older_branches(cwd, all_refs, bases) - set(revs)
+                got, bases = auto_refs(cwd, all_refs, h, branch)
+                # branches that only sit in the default branch's history get no label; tags always do
+                old = older_branches(cwd, all_refs, bases) - set(got) if got else set()
+                revs = got   # only once both worked: a failure above leaves Auto as everything, labels included
             except GitError:   # optional like the chips below: without it, Auto shows everything rather than no graph
                 pass
         if h is None and not all_refs:
