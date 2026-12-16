@@ -2141,7 +2141,7 @@ function setFull(on) {
   if (on === isFull()) return;
   $("composer").classList.toggle("full", on);
   document.body.classList.toggle("fulledit", on);
-  for (const el of [document.querySelector("header"), $("side"), $("main"), $("typing")]) el.inert = on;   // a modal for Tab and screen readers
+  for (const el of [document.querySelector("header"), $("side"), $("main"), $("typing"), $("runbox")]) el.inert = on;   // a modal for Tab and screen readers
   $("fhead").textContent = on ? "Message to " + view : "";
   $("expand").setAttribute("aria-label", on ? "Shrink the message box" : "Full screen");
   $("expand").setAttribute("aria-expanded", String(on));
@@ -3290,6 +3290,7 @@ function route() {
   $("pill").classList.toggle("hidden", !view);
   $("composer").classList.toggle("hidden", !view);
   $("typing").classList.add("hidden");
+  $("runbox").classList.add("hidden"); runs = []; runClocks = []; runSig = "";   // (the last session's running calls must not follow you to the list)
   $("title").replaceChildren(...(view ? nameNode(view) : ["Sessions"]));
   main.replaceChildren();
   $("picker").replaceChildren(); commands = []; shrunk = false; setFull(false);

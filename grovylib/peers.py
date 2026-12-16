@@ -677,6 +677,10 @@ def _str(v):
     return v if isinstance(v, str) else None
 
 
+def _count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
 def _finite(v):
     """A number the browser can parse: json.loads also gives NaN, Infinity and integers too big for a float (for
     which math.isfinite raises OverflowError, not Malformed)."""
@@ -724,6 +728,11 @@ def rewrite_summary(peer, s):
     for k in ("accepts_input", "can_force", "outdated"):
         s[k] = s.get(k) is True
     s["tasks"] = [t for t in _list(s.get("tasks")) if isinstance(t, dict)]
+    s["steps_more"] = _count(s.get("steps_more"))   # the page draws these two (steps.py): a count, the calls running now
+    s["running"] = [{"id": _str(c.get("id")) or "", "tool": _str(c.get("tool")) or "tool", "arg": _str(c.get("arg")) or "",
+                     "since": _finite(c.get("since")) or 0,
+                     **({"full": _str(c.get("full")) or "", "cut": _count(c.get("cut"))} if "full" in c else {})}
+                    for c in _list(s.get("running"))[:20] if isinstance(c, dict)]
     m = s.get("meta")
     s["meta"] = {"limits": _limits(m.get("limits")), "model": _str(m.get("model")), "effort": _str(m.get("effort")),
                  "fast": m.get("fast") is True, "context": _num(m.get("context")), "mode": _str(m.get("mode"))} if isinstance(m, dict) else None

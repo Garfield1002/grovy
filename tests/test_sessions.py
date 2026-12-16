@@ -405,6 +405,8 @@ class TestSteps(StoreCase):
             self.assertEqual(run[0]["since"], 1797415200.0)             # when it was written, not when we read it
             full = self.store.detail("a", warm=False)["session"]["running"][0]
             self.assertEqual((full["full"], full["cut"]), ("sleep 900\necho done", 0))
+            with open(self.store.state_path) as f:                      # a command can hold a secret: never on disk
+                self.assertNotIn("\"full\"", f.read())
             self.write(use("t3", "Read", {"file_path": "/b"}))            # parallel calls: both are running
             self.store.read_steps("a")
             self.assertEqual([r["id"] for r in self.store.summary("a")["running"]], ["t2", "t3"])
@@ -436,6 +438,41 @@ class TestSteps(StoreCase):
                      for i in range(steps.MAX_OPEN + 5)])
         self.store.read_steps("a")
         self.assertEqual(len(self.store.summary("a")["running"]), steps.MAX_OPEN)
+
+    def test_injected_text_and_an_unreadable_result_do_not_end_running_calls(self):
+        def use(i):
+            return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": "Bash", "input": {"command": "sleep 9"}}]}}
+        self.hook("UserPromptSubmit", prompt="go")
+        self.write(use("t1"), use("t2"),
+                   {"type": "user", "isMeta": True, "message": {"content": [{"type": "text", "text": "Base directory for this skill: /x"}]}},
+                   {"type": "user", "message": {"content": [{"type": "tool_result", "content": "no id"}]}})
+        self.store.read_steps("a")
+        self.assertEqual([r["id"] for r in self.store.summary("a")["running"]], ["t1", "t2"])
+        self.write({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}})
+        self.store.read_steps("a")
+        self.assertEqual([r["id"] for r in self.store.summary("a")["running"]], ["t2"])
+
+    def test_window_goes_on_through_an_automatic_compaction_but_not_a_new_conversation(self):
+        def evs(source):
+            step = lambda i: {"id": i, "type": "Step", "data": {}}
+            return [step(i) for i in range(1, 121)] + [{"id": 121, "type": "SessionStart", "data": {"source": source}}] \
+                + [step(i) for i in range(122, 182)]
+        count = lambda es: len([e for e in steps.window(es) if e["type"] == "Step"])
+        self.assertEqual(count(evs("compact")), steps.TURN_STEPS)       # the same turn: read_steps keeps counting it (`more`)
+        self.assertEqual(count(evs("clear")), steps.TURN_STEPS + 60)    # a new conversation: the turn before it ended
+
+    def test_load_earlier_in_a_long_turn_leaves_out_what_the_latest_steps_already_cover(self):
+        self.hook("UserPromptSubmit", prompt="go")
+        self.write(*[self.tool("Read", {"file_path": f"/a{i}"}) for i in range(80)])
+        self.store.read_steps("a")
+        self.hook("UserPromptSubmit", prompt="also this")               # typed mid-turn: the turn goes on
+        cut = self.store.events["a"][-1]["id"]
+        self.write(*[self.tool("Read", {"file_path": f"/b{i}"}) for i in range(70)])
+        self.hook("Stop", last_assistant_message="ok")
+        kept = [e["data"]["arg"] for e in self.store.events["a"] if e["type"] == "Step"]
+        self.assertEqual(len(kept), steps.TURN_STEPS)                   # the turn's latest 100: /a50 on
+        earlier = [e["data"]["arg"] for e in self.store.history("a", before=cut) if e["type"] == "Step"]
+        self.assertEqual(earlier, [f"/a{i}" for i in range(50, 80)])    # 30 more before the cut, not all 80: 150 - 100 are hidden
 
     def test_too_long_line_is_skipped_whole(self):
         self.hook("UserPromptSubmit", prompt="go")

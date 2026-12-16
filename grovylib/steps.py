@@ -43,7 +43,7 @@ def _when(r):
 
 def parse(line):
     """One JSONL line: (steps, ops). steps: [{"kind": "text", "text"} | {"kind": "tool", "tool", "arg"}]. ops, in order:
-    ("open", {id, tool, arg, since, full, cut}) for a tool call written, ("close", id) for its result, ("close", None)
+    ("open", {id, tool, arg, since, full, cut}; read_steps keeps full and cut in memory) for a tool call written, ("close", id) for its result, ("close", None)
     for a user record that holds no result (a new prompt or an interrupt: nothing written before it is still running)."""
     try:
         r = json.loads(line)
@@ -54,9 +54,11 @@ def parse(line):
     msg = r.get("message") if isinstance(r.get("message"), dict) else {}
     content = msg.get("content")
     if r["type"] == "user":
-        res = [b.get("tool_use_id") for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
-            if isinstance(content, list) else []
-        return [], [("close", i) for i in res] if res else [("close", None)]
+        if r.get("isMeta"):   # text Claude Code injects (a skill's body, a caveat): it is not a prompt, and answers no call
+            return [], []
+        res = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(content, list) else []
+        # (a result with no readable id closes nothing: None below means "everything", a prompt or an interrupt)
+        return [], [("close", b["tool_use_id"]) for b in res if isinstance(b.get("tool_use_id"), str)] if res else [("close", None)]
     steps, ops = [], []
     for b in content if isinstance(content, list) else []:
         if not isinstance(b, dict):
@@ -72,27 +74,32 @@ def parse(line):
     return steps, ops
 
 
-def blocks(line):
-    return parse(line)[0]
+def turn_end(r):
+    """Does this event end a turn's steps? Stop, StopFailure, and a SessionStart that starts a conversation: an automatic
+    compaction (`source` compact) goes on in the same turn, and so does the transcript read (`tx`) that counts them."""
+    t = r.get("type")
+    return t in ("Stop", "StopFailure") or t == "SessionStart" and (r.get("data") or {}).get("source") != "compact"
 
 
-def window(events, keep=TURN_STEPS):
+def window(events, keep=TURN_STEPS, after=0):
     """`events` (oldest first) without each turn's older steps: only the latest `keep` Step events of a turn stay.
-    A turn ends at Stop, StopFailure or SessionStart. The event log is never rewritten: this is the view's bound."""
+    The event log is never rewritten: this is the view's bound. `after`: `events` stop in the middle of a turn whose
+    latest `after` steps come later (history() pages back from there): they use up that much of the last turn's `keep`."""
     drop, run = set(), []
     for r in events:
         if r.get("type") == "Step":
             run.append(r["id"])
-        elif r.get("type") in ("Stop", "StopFailure", "SessionStart"):
-            drop.update(run[:-keep])
+        elif turn_end(r):
+            drop.update(run[:max(len(run) - keep, 0)])
             run = []
-    drop.update(run[:-keep])
+    drop.update(run[:max(len(run) - max(keep - after, 0), 0)])
     return [r for r in events if r.get("id") not in drop] if drop else events
 
 
-def running(tx, full=False):
-    """The tool calls written and not yet answered, oldest first: [{id, tool, arg, since} (+ full, cut)]."""
-    out = [{k: v for k, v in o.items() if full or k not in ("full", "cut")}
+def running(tx, full=None):
+    """The tool calls written and not yet answered, oldest first: [{id, tool, arg, since}]. `full` ({id: (text, cut)},
+    kept in memory only: a command can hold a secret, and state.json is rewritten every poll) adds full and cut."""
+    out = [{**o, **({"full": full[o["id"]][0], "cut": full[o["id"]][1]} if full and o.get("id") in full else {})}
            for o in ((tx or {}).get("open") or {}).values() if isinstance(o, dict)]
     return sorted(out, key=lambda o: o.get("since") or 0)
 
@@ -171,9 +178,11 @@ class Steps:
                 return 0
             tx["off"], tx["skip"] = off + end, skip_next
             before = set(tx.get("open") or {})
+            fulls = self.__dict__.setdefault("_full", {}).setdefault(name, {})
             for kind, v in ops:
                 if kind == "open":
                     o = tx.setdefault("open", {})
+                    fulls[v["id"]] = (v.pop("full"), v.pop("cut"))
                     o[v["id"]] = v
                     while len(o) > MAX_OPEN:
                         del o[min(o, key=lambda k: o[k].get("since") or 0)]
@@ -192,6 +201,8 @@ class Steps:
                 if len(w) != len(q):
                     q.clear()
                     q.extend(w)
+            for k in [k for k in fulls if k not in (tx.get("open") or {})]:
+                del fulls[k]
             changed = bool(found) or before != set(tx.get("open") or {})
             self._save_state()
         if changed:

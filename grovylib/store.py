@@ -507,6 +507,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         """Older events (id < before), or prompts/replies containing q (newest first)."""
         q = q.lower() if q else None
         out = []
+        after, closed = 0, False   # steps of the turn that `before` cuts in two, which the page already has (see steps.window)
         try:
             with open(self.log_path, "rb") as f:
                 for line in f:
@@ -529,11 +530,16 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                             out.append(r)
                     elif before is not None and r.get("id", 0) < before:
                         out.append(r)
+                    elif before is not None and not closed:
+                        if steps.turn_end(r):
+                            closed = True
+                        elif r.get("type") == "Step":
+                            after += 1
         except OSError:
             return []
         latest = {r.get("id"): r for r in out}   # a live widget appears once per logged update: keep the last
         out = [r for r in out if latest.get(r.get("id")) is r]
-        return out[::-1][:limit] if q else _last(steps.window(out), limit)
+        return out[::-1][:limit] if q else _last(steps.window(out, after=after), limit)
 
     # ------------------------------------------------------------ views
     def summary(self, name):
@@ -589,7 +595,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 return None
             ses = self.summary(name)
             if ses["running"]:   # the whole input of what runs now: only here, not in the session list
-                ses["running"] = steps.running(self.sessions[name].get("tx"), full=True)
+                ses["running"] = steps.running(self.sessions[name].get("tx"), full=self.__dict__.get("_full", {}).get(name))
             return {"session": ses, "now": core.now(),   # the page corrects for its own clock's offset
                     "events": _last(list(self.events.get(name, ())), limit),
                     "permissions": [perms._public(p) for p in self.perms.values()
