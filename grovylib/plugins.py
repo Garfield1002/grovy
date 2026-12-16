@@ -243,8 +243,11 @@ class Api:
 
     def publish(self):
         """Tell every open page to fetch the session list again (what a state change does), e.g. after your own
-        data that a page shows next to it has changed."""
+        data that a page shows next to it has changed. Does nothing on a headless graft: it has no page, and its trunk
+        would take the nameless message for a reason to refetch and redraw everything."""
         self._alive("publish")
+        if core.graft() and os.environ.get("GROVY_GRAFT_UI") != "1":
+            return
         self._host.store.publish(None)
 
     def log(self, msg):

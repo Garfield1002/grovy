@@ -48,7 +48,7 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              branch from; note: what Claude is told at SessionStart. No Finish issue for it: you end it
                              with grovy.close_issue(name, idle_only=True) (refused while Claude works, by default).
                              grovy.issues() lists yours. (The github plugin's review sessions are made this way.)
-    grovy.publish()                          every open page fetches the session list again
+    grovy.publish()                          every open page fetches the session list again (not on a headless graft)
     grovy.log(text)                          a line in grovy's log (journalctl --user -u grovy)
     grovy.data_dir()                        a folder of the plugin's own for its files (private, kept across restarts)
 

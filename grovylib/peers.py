@@ -76,7 +76,7 @@ def valid_peer(name):
 def waiting(s):
     """Whether a peer's session summary needs you (a permission or question is open)."""
     n = s.get("pending_permissions")
-    return (isinstance(n, int) and n > 0) or s.get("state") == "needs_input"
+    return (isinstance(n, int) and not isinstance(n, bool) and n > 0) or s.get("state") == "needs_input"
 
 
 def join(peer, local):
@@ -583,9 +583,11 @@ class Peer:
 
     def _state_changes(self, before, after):
         """Tell the hub's plugins (grovy.on("state")) about each session whose state differs from the last list's,
-        as a local one's changes are told. A session that needs you counts as needs_input, as `_missed` reads it."""
+        as a local one's changes are told. A session that needs you counts as needs_input, as `_missed` reads it. What a
+        plugin gets is checked like what the page gets (`rewrite_summary`): a state we don't know is `unknown`."""
         def state(s):
-            return "needs_input" if waiting(s) else s.get("state")
+            st = s.get("state")
+            return "needs_input" if waiting(s) else st if isinstance(st, str) and st in states.STATE_RANK else "unknown"
         was = {s["name"]: state(s) for s in before}
         for s in after:
             n = s["name"]

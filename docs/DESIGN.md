@@ -420,7 +420,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and
     only that plugin can close them; `close_issue` refuses, by default, while Claude is mid-turn or waiting on the
     user. The GitHub plugin's review sessions are made this way.
-  * `publish()`: tell every open page to fetch the session list again (what a state change does), for a plugin whose own data a page shows beside it (Unread).
+  * `publish()`: tell every open page to fetch the session list again (what a state change does), for a plugin whose own data a page shows beside it (Unread). A no-op on a headless graft.
   * `log()`.
 
   Isolation:
@@ -1935,15 +1935,20 @@ state: `states.py`, the typing gate and the list order don't know about it. `plu
 
 * **News:** `grovy.on("state")` going to `needs_input`, `error` or `exited`, or `working`→`idle`. Nothing is marked
   while the extension is off; a first run or a damaged file starts with no marks.
-* **Read:** a visible page with the unread session open says `POST seen {name, upto}`, once per mark. The plugin drops
+* **Read:** a visible page with the unread session open says `POST seen {name, upto}`, once per mark (a call that failed is tried again at the next look). The plugin drops
   the mark only if it is not newer than `upto`, then `publish()`es so every device redraws. The field is `name`, not
   `session`: a `pc:NAME` there would route the call to that machine.
 * **Other machines:** the hub holds every mark; peers need nothing. `Peer._refresh` diffs each fresh list against the
-  last and calls `Hub.state_changed`, so changes during a link outage arrive with the first list after it (a pending
+  last and calls `Peers.state_changed`, so changes during a link outage arrive with the first list after it (a pending
   permission counts as `needs_input`). A user plugin's `on("state")` thus sees `pc:NAME` sessions too. A gateway loads
   `unread` beside `push`.
-* **Limits:** two changes between two peer refreshes show as one. A hidden page never reads. Marks of removed
-  sessions are dropped after 30 days or past 500.
+* **Idle stops** are not news: the Idle sweep's `exited` and its "Idle stop" record, in either order, leave no mark (one
+  you already had stays). A stop from the CLI or the page still marks.
+* **Traffic:** the page looks at most once per 2 s; `redraw()` draws the list only. `Api.publish()` does nothing on a
+  headless graft (its trunk would resync everything for a nameless message).
+* **Limits:** two changes between two peer refreshes show as one. A hidden page never reads. Removing a session from the
+  page clears its mark (`on("remove")`); one removed or renamed otherwise (`grovy forget`) keeps counting in the chip
+  until its mark is dropped, after 30 days or past 500. A state a peer reports that this grovy doesn't know arrives as `unknown`.
 
 ## Other machines (peers)
 
@@ -2313,8 +2318,9 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   *Machine* choice (`grovy.machineBar`, starting at `grovy.defaultMachine()`: the first online runner on a gateway, this
   computer on a trunk; no choice with one machine) and send the machine with every call (`peer=`, or `X-Grovy-Machine` on plugin routes). ⚙ → Help's topics tagged `needsSessions`
   (none today) would be left out, and ⚙ → Notifications' HTTPS hint says "this gateway's computer".
-* **Plugins.** Only the built-in `push` is loaded (`Plugins(only=("push",))`), never the user's own folder: they act on
-  local sessions. Push still gets the notifications peers send up.
+* **Plugins.** Only the built-in `push` and `unread` are loaded (`Plugins(only=("push", "unread"))`), never the user's own
+  folder: they act on local sessions. Push still gets the notifications peers send up, and Unread the state changes
+  of their sessions (see "Unread").
 * **Cost.** Measured (Python 3.14, fresh state): about 32 MB RSS and 4 threads, against 34 MB and 6 for a full daemon with
   no sessions. The saving is small: the interpreter, `http.server`/`ssl` and the page (~0.65 MB of HTML/JS held for serving)
   dominate. A running full daemon grows with session history; a gateway doesn't. Each runner adds one `sshd` connection
@@ -2403,8 +2409,8 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   * `/btw` (`POST .../side`) is proxied like the other session verbs (`SESSION_POST`), on a mixed trunk and a gateway.
   * ＋ → New issue, ＋ → New project and Report run on the machine chosen in their sheet (see `peer=NAME` above); the new-session
     empty state names the machine ("On pc, run claude once…"). ⚙ Settings (Extensions, Theme, the login link), `custom.css`/`custom.js` are the hub's.
-  * The hub's plugins see peers' sessions only through `notify`; `grovy.on("event")`,
-    `grovy.on("state")`, `grovy.sessions()`, `grovy.session()` and `grovy.send()` cover local sessions only. The hub's
+  * The hub's plugins see peers' sessions through `notify` and `grovy.on("state")` (diffed from each fresh list, see
+    "Unread"); `grovy.on("event")`, `grovy.sessions()`, `grovy.session()` and `grovy.send()` cover local sessions only. The hub's
     `grovy` command reaches a peer's sessions as `grovy attach|logs|kill|resume|forget|rename|new pc:NAME` and `grovy ls`
     (`grovylib/remote.py`, straight through the peer's socket; `attach` needs the peer's terminal consent); the
     session-side tools (`x`, `page`, ...) are local.

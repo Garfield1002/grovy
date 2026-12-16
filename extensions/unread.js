@@ -45,16 +45,26 @@ grovy.extension("unread", grovy => {
         const open = grovy.session;
         if (open && unread[open] && told[open] !== unread[open] && document.visibilityState === "visible") {
           told[open] = unread[open];
-          try { await grovy.api("/api/x/unread/seen", {name: open, upto: unread[open]}); again = true; } catch (e) {}
+          try { await grovy.api("/api/x/unread/seen", {name: open, upto: unread[open]}); again = true; }
+          catch (e) { delete told[open]; }   // not told after all: the next look tries again (not at once, so no loop)
         }
       } while (again);
     } finally { busy = false; }
   }
-  let timer = null;
-  const soon = () => { clearTimeout(timer); timer = setTimeout(sync, 250); };
+  // At most one look every 2 s (a working session sends an update per tool call): the first after 250 ms, the rest together.
+  let timer = null, cool = false, pending = false;
+  const run = () => {
+    timer = null; cool = true;
+    setTimeout(() => { cool = false; if (pending) { pending = false; soon(); } }, 2000);
+    sync();
+  };
+  const soon = () => { if (cool) pending = true; else if (!timer) timer = setTimeout(run, 250); };
   grovy.on("sessions", soon);
   grovy.on("update", soon);
   grovy.on("route", soon);
+  grovy.on("remove", gone => {   // removed from the list: its mark would count in the chip for good, and open a session that's gone
+    for (const s of gone) if (unread[s.name]) grovy.api("/api/x/unread/seen", {name: s.name, upto: unread[s.name]}).then(soon, () => {});
+  });
   document.addEventListener("visibilitychange", soon);
   soon();
 }, {about: "Mark sessions with news you haven't looked at"});

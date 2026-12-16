@@ -1881,6 +1881,17 @@ class TestRewrite(unittest.TestCase):
         d = peers.rewrite_conversations("pc", {"conversations": [{"open_in": "grovy:foo"}, {"open_in": "terminal"}]})
         self.assertEqual([c["open_in"] for c in d["conversations"]], ["grovy:pc:foo", "terminal"])
 
+    def test_the_states_a_peer_reports_reach_plugins_checked(self):
+        """What the hub's plugins get from a peer's list is as checked as what the page gets: a state this grovy doesn't know
+        (an unhashable one included) is `unknown`, a boolean is no pending permission."""
+        told = []
+        hub = types.SimpleNamespace(state_changed=lambda *a: told.append(a))
+        p = peers.Peer("pc", {}, hub)
+        p._state_changes([{"name": "a", "state": "idle"}, {"name": "b", "state": "idle"}, {"name": "c", "state": "idle"}],
+                         [{"name": "a", "state": "paused"}, {"name": "b", "state": ["x"]},
+                          {"name": "c", "state": "idle", "pending_permissions": True}])
+        self.assertEqual(told, [("pc:a", "idle", "unknown"), ("pc:b", "idle", "unknown")])
+
 
 class TestPage(unittest.TestCase):
     def test_open_in_prefix(self):

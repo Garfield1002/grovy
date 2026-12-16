@@ -18,18 +18,20 @@ const marksOf = (marks) => new Function("ext", "runExt", "FAILED", "h", html.sli
   ok("marksOf: the class and title are used", out[0].attrs.class === "xmark unread" && out[0].attrs.title === "t", JSON.stringify(out[0].attrs));
   ok("marksOf: an unsafe class is dropped", out[1].attrs.class === "xmark", JSON.stringify(out[1].attrs));
 }
-let list = {}, open = null, calls = [], redraws = 0, mark = null, handlers = {}, chip = null;
+let list = {}, open = null, calls = [], redraws = 0, mark = null, handlers = {}, chip = null, failSeen = false;
 const header = {append: n => { chip = n; }};
 global.document = {visibilityState: "visible", addEventListener(ev, fn) { handlers[ev] = fn; }};
 global.location = {hash: ""};
 const grovy = {h: mk, css() {}, slot: () => header, sessionMark: fn => { mark = fn; }, redraw: () => { redraws++; },
   on: (n, fn) => { handlers[n] = fn; }, get session() { return open; },
-  api: async (p, body) => { calls.push([p, body]); return p.endsWith("list") ? {unread: list} : {ok: true}; }};
+  api: async (p, body) => { calls.push([p, body]); if (failSeen && p.endsWith("seen")) throw new Error("no"); return p.endsWith("list") ? {unread: list} : {ok: true}; }};
 let setup;
 global.grovy = {extension: (name, fn) => { setup = fn; }};
 new Function(fs.readFileSync(path.join(__dirname, "..", "extensions", "unread.js"), "utf8"))();
 setup(grovy);
-const wait = () => new Promise(r => setTimeout(r, 400));
+const realTimeout = setTimeout;
+global.setTimeout = (fn, ms) => realTimeout(fn, ms / 20);   // the extension's 250 ms / 2 s become 12 ms / 100 ms
+const wait = () => new Promise(r => realTimeout(r, 250));
 (async () => {
   await wait();
   ok("nothing unread: no mark, chip hidden", mark({name: "a"}) === null && chip.hidden);
@@ -50,7 +52,21 @@ const wait = () => new Promise(r => setTimeout(r, 400));
   handlers.visibilitychange(); await wait();
   const seen = calls.find(c => c[0].endsWith("seen"));
   ok("a visible page reads the open one, up to what it saw", seen && seen[1].name === "a" && seen[1].upto === 10, JSON.stringify(calls));
+  calls = []; list = {};
+  for (let i = 0; i < 20; i++) handlers.update({}); await wait();
+  ok("a burst of updates is one look, not twenty", calls.filter(c => c[0].endsWith("list")).length <= 2, JSON.stringify(calls.length));
+  list = {a: 10, "pc:b": 5};
   calls = [];
   handlers.route("a"); await wait();
   ok("a mark that stays is reported once, not in a loop", !calls.some(c => c[0].endsWith("seen")), JSON.stringify(calls));
+  list = {a: 20, "pc:b": 5}; failSeen = true; calls = [];
+  handlers.route("a"); await wait();
+  ok("a read that failed was tried once, not in a loop", calls.filter(c => c[0].endsWith("seen")).length === 1, JSON.stringify(calls));
+  failSeen = false; calls = [];
+  handlers.route("a"); await wait();
+  ok("a read that failed is tried again at the next look", calls.some(c => c[0].endsWith("seen") && c[1].upto === 20), JSON.stringify(calls));
+  calls = [];
+  handlers.remove([{name: "pc:b"}, {name: "never-marked"}]); await wait();
+  const gone = calls.filter(c => c[0].endsWith("seen"));
+  ok("a session removed from the list is read at once, one with no mark isn't", gone.length === 1 && gone[0][1].name === "pc:b" && gone[0][1].upto === 5, JSON.stringify(calls));
 })().then(() => { console.log(R.join("\n")); process.exit(R.some(r => r.startsWith("FAIL")) ? 1 : 0); });

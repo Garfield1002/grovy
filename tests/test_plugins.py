@@ -47,6 +47,13 @@ class TestPlugins(StoreCase):
             time.sleep(0.01)
         return False
 
+    def test_publish_tells_the_pages_but_not_from_a_headless_graft(self):
+        host, _ = self.load({"pub.py": "def setup(grovy):\n    grovy.route('POST', 'go', lambda req: grovy.publish() or {})\n"})
+        for env, told in (({}, 1), ({"GROVY_GRAFT": "1"}, 0), ({"GROVY_GRAFT": "1", "GROVY_GRAFT_UI": "1"}, 1)):
+            with mock.patch.dict(os.environ, env), mock.patch.object(self.store, "publish") as pub:
+                host.routes[("pub", "POST", "go")](None)
+                self.assertEqual(pub.call_count, told, env)
+
     def test_load_and_skip(self):
         host, log = self.load({"good.py": GOOD_PLUGIN, "Bad Name.py": GOOD_PLUGIN, "_off.py": "raise SystemExit",
                                "broken.py": "def setup(grovy):\n    grovy.on('state', print)\n    raise RuntimeError('nope')\n",

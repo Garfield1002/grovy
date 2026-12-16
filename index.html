@@ -3558,7 +3558,7 @@ window.grovy = Object.freeze({
   // The session list: fn(session) returns {text, title?, class?} for a small mark beside the session's name (class: your own
   // styling hook), or nothing. Called for each session each time its card is drawn; grovy.redraw() draws the list again.
   sessionMark(fn) { ext.marks.push(fnArg(fn, "grovy.sessionMark")); },
-  redraw() { refresh(); refreshSide(true); },
+  redraw() { if (view === null) renderList().catch(() => {}); else refreshSide(true); },   // the list only: not the open conversation
   on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · sessions(list) · route(session) · send(text) -> text | false · remove(sessions) · quote(block, {text, who, from}) -> true if you took it
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
