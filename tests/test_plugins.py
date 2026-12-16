@@ -714,6 +714,96 @@ class TestGitPlugin(StoreCase):
         self.assertEqual([c["s"] for c in d["outgoing"]], ["Two", "One"])
         self.assertNotIn("unpushed", d)
 
+    def test_graph_auto_shows_current_default_and_remote_branches(self):
+        """Auto (no ref): everything on the default branch; else the current branch, its remote branch (upstream or
+        same name), both default branches and the tags. ref=all is everything."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        def subjects(ref=None):
+            return {c["s"] for c in self.call("GET", "graph", {"session": "a", **({"ref": ref} if ref else {})})[1]["commits"]}
+        self.git("checkout", "-q", "-b", "other", self.first)
+        self.git("commit", "-q", "--allow-empty", "-m", "Other")
+        self.git("checkout", "-q", "main")
+        self.assertIn("Other", subjects())                    # on the default branch: like all branches
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        self.git("push", "-q", "origin", "topic")             # no upstream configured: same name on origin
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Local")
+        self.git("checkout", "-q", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "Main only")
+        self.git("checkout", "-q", "topic")
+        auto = subjects()
+        self.assertTrue({"Local", "Topic", "Main only", "Main work"} <= auto, auto)
+        self.assertNotIn("Other", auto)
+        self.assertIn("Other", subjects("all"))
+        self.git("checkout", "-q", "--detach", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Detached")
+        self.assertIn("Detached", subjects())                 # HEAD, when no branch is checked out
+        self.assertNotIn("Other", subjects())
+
+    def test_graph_auto_says_which_view_it_is(self):
+        """Review: the page tells Auto (ref null) from all branches (ref "all"); with no default branch to compare
+        with, Auto is everything."""
+        self.git("checkout", "-q", "-b", "other", self.first)
+        self.git("commit", "-q", "--allow-empty", "-m", "Other")
+        self.git("checkout", "-q", "main")
+        auto = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIsNone(auto["ref"])
+        self.assertIn("Other", {c["s"] for c in auto["commits"]})   # no origin: no default branch, everything
+        every = self.call("GET", "graph", {"session": "a", "ref": "all"})[1]
+        self.assertEqual((every["ref"], every["commits"]), ("all", auto["commits"]))
+
+    def test_graph_auto_with_a_tag_named_like_the_branch(self):
+        """Review: `symbolic-ref --short` prints "heads/NAME" when a tag has the branch's name, so the branch was
+        called that, and Auto left the current branch (and its upstream) out."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("checkout", "-q", "-b", "v2")
+        self.git("commit", "-q", "--allow-empty", "-m", "V2 work")
+        self.git("tag", "v2", "main")
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual(d["branch"], "v2")
+        self.assertIn("V2 work", {c["s"] for c in d["commits"]})
+
+    def test_graph_auto_hides_branches_older_than_the_default_branch(self):
+        """Branch labels on commits behind main and origin/main are hidden in Auto, tags and main's own aren't."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("branch", "old", self.first)
+        self.git("push", "-q", "origin", "old")
+        self.git("tag", "v0", self.first)
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        names = lambda d, h: {r["name"] for r in d["refs"].get(h, [])}
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual(names(d, self.first), {"v0"})
+        self.assertEqual(names(d, self.merge), {"main", "origin/main", "v1"})
+        d = self.call("GET", "graph", {"session": "a", "ref": "all"})[1]
+        self.assertEqual(names(d, self.first), {"v0", "old", "origin/old"})
+
+    def test_graph_auto_edge_cases(self):
+        """The remote branch of the same name shows even when the upstream is another branch; the shown refs keep their
+        labels though older than main; a git failure while working Auto out leaves everything, labels included."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("checkout", "-q", "-b", "topic", "origin/main")   # upstream: origin/main
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        self.git("push", "-q", "origin", "topic")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Local")
+        self.git("branch", "old", self.first)
+        names = lambda d, h: {r["name"] for r in d["refs"].get(h, [])}
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIn("Topic", {c["s"] for c in d["commits"]})   # via origin/topic
+        self.git("checkout", "-q", "-B", "topic", self.first)    # the current branch is older than main
+        self.assertIn("topic", names(self.call("GET", "graph", {"session": "a"})[1], self.first))
+        mod = sys.modules["grovy_plugin_git"]
+        with mock.patch.object(mod, "older_branches", side_effect=mod.GitError("boom")):
+            d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIn("old", names(d, self.first))
+        self.assertIn("Main work", {c["s"] for c in d["commits"]})
+
     def test_push_button_stays_without_a_fetched_upstream(self):
         """Review: in a single-branch clone (or once the remote branch is gone) the upstream has no remote-tracking
         ref, ahead was None, and the Push button never came back after the first push."""

@@ -5,6 +5,7 @@ the current branch's commits, when the user taps Push and confirms, and Fetch, P
 Routes (behind grovy's login, called with grovy.api() from the page):
     POST /api/x/git/resolve  {session, names: [..]}  -> which names are branches, tags, commits or files of that repo
     GET  /api/x/git/graph?session=S[&ref=R][&limit=N] -> recent commits with parents and refs, HEAD, upstream, changes
+                                                        (R: none = Auto, `all` = every branch, or one full ref name)
     GET  /api/x/git/ahead?session=S                  -> HEAD's commits ahead of / behind origin/HEAD (origin's default)
     GET  /api/x/git/commit?session=S&hash=H          -> one commit: message, author, files changed, its diff (capped)
     GET  /api/x/git/file?session=S&path=P            -> the current contents of a file in that repo (capped)
@@ -319,6 +320,37 @@ def default_name(cwd):
     return full[len("refs/remotes/origin/"):] if full else None
 
 
+def older_branches(cwd, all_refs, tips):
+    """Full refs of the branches (local and remote) whose commit is strictly older than one of `tips`: reachable from it
+    but not at it. What Auto leaves unlabelled: the old branches that merely sit in main's history."""
+    old = set()
+    for tip in tips:
+        for line in git(cwd, "for-each-ref", "--format=%(refname)", f"--merged={tip}", "refs/heads", "refs/remotes").split("\n"):
+            if line in all_refs and all_refs[line]["hash"] != all_refs[tip]["hash"]:
+                old.add(line)
+    return old
+
+
+def auto_refs(cwd, all_refs, h, branch):
+    """What Auto shows besides the tags: the current branch (HEAD when detached), its remote branches (its upstream and the
+    same name on its remote), the local default branch and origin's. [] (= everything) when on the default branch
+    or when there is no default branch to compare with. Also returns the default branches that exist."""
+    full = default_branch(cwd)
+    if not full or h is None:
+        return [], []
+    name = full[len("refs/remotes/origin/"):]   # as default_name(): one lookup, not three
+    if branch == name:
+        return [], []
+    want = [f"refs/heads/{branch}" if branch else "HEAD", full, f"refs/heads/{name}"]
+    if branch:
+        want.append(upstream_ref(cwd, branch))   # and the same name on its remote: the upstream may be origin/main
+        try:
+            want.append(f"refs/remotes/{sync_remote(cwd, branch)}/{branch}")
+        except GitError:
+            pass
+    return [r for r in dict.fromkeys(want) if r == "HEAD" or r in all_refs], [r for r in want[1:3] if r in all_refs]
+
+
 def refs(cwd):
     """{full ref name: {name, kind, hash, upstream?}} for branches, remote branches and tags (peeled).
     No ahead/behind here: that walks history for every branch with an upstream (see track())."""
@@ -351,8 +383,9 @@ def track(cwd, full):
 def head(cwd):
     """(hash or None, branch name or None): None hash in a repo with no commit yet; None branch when detached."""
     h = git(cwd, "rev-parse", "--verify", "--quiet", "HEAD", ok=(0, 1)).strip() or None
-    b = git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1)).strip() or None
-    return h, b
+    # not --short: with a tag of the same name it prints "heads/NAME", which is no branch's name
+    full = git(cwd, "symbolic-ref", "--quiet", "HEAD", ok=(0, 1)).strip()
+    return h, full[len("refs/heads/"):] if full.startswith("refs/heads/") else None
 
 
 def file_names(names):
@@ -669,21 +702,32 @@ def setup(grovy):
             limit = 80
         all_refs = refs(cwd)
         h, branch = head(cwd)
-        ref = args.get("ref") or ""
-        if ref and ref not in all_refs:   # only the repo's own ref names, never a revision expression
+        ref = args.get("ref") or ""   # "": Auto, "all": every branch, else one ref
+        revs, old = [], set()
+        if ref and ref != "all" and ref not in all_refs:   # only the repo's own ref names, never a revision expression
             raise NotFound(f"no such branch or tag: {ref[:100]}")
+        if not ref:
+            try:
+                got, bases = auto_refs(cwd, all_refs, h, branch)
+                # branches that only sit in the default branch's history get no label; tags always do
+                old = older_branches(cwd, all_refs, bases) - set(got) if got else set()
+                revs = got   # only once both worked: a failure above leaves Auto as everything, labels included
+            except GitError:   # optional like the chips below: without it, Auto shows everything rather than no graph
+                pass
         if h is None and not all_refs:
             commits = []
         else:
-            what = [ref] if ref else ["--branches", "--remotes", "--tags"] + (["HEAD"] if h else [])
-            # --end-of-options can't come before --branches & co, so they come first and only `ref` after it
-            pre = what if not ref else []
-            post = ["--end-of-options", ref] if ref else []
+            one = [ref] if ref not in ("", "all") else revs
+            if one:   # --end-of-options can't come before --branches & co, so they come first and only the refs after it
+                pre, post = ["--tags"] if not ref else [], ["--end-of-options", *one]
+            else:
+                pre, post = ["--branches", "--remotes", "--tags"] + (["HEAD"] if h else []), []
             commits = parse_log(git(cwd, "log", "-z", "--topo-order", f"--max-count={limit}", LOG_FORMAT, *pre, *post,
                                     "--"))
         labels = {}
         for full, r in all_refs.items():
-            labels.setdefault(r["hash"], []).append({"name": r["name"], "kind": r["kind"], "ref": full})
+            if full not in old:
+                labels.setdefault(r["hash"], []).append({"name": r["name"], "kind": r["kind"], "ref": full})
         shown = {c["h"] for c in commits}
         local = all_refs.get(f"refs/heads/{branch}") if branch else None
         # What the Fetch, Pull and Update chips need; optional like the rest, so a failing git doesn't fail the graph
