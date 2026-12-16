@@ -319,6 +319,25 @@ def default_name(cwd):
     return full[len("refs/remotes/origin/"):] if full else None
 
 
+def auto_refs(cwd, all_refs, h, branch):
+    """What Auto shows besides the tags: the current branch (HEAD when detached), its remote branch (its upstream, else
+    the same name on its remote), the local default branch and origin's. [] (= everything) when on the default branch
+    or when there is no default branch to compare with."""
+    full = default_branch(cwd)
+    if not full or (branch and branch == default_name(cwd)) or h is None:
+        return []
+    want = [f"refs/heads/{branch}" if branch else "HEAD", full, f"refs/heads/{default_name(cwd)}"]
+    if branch:
+        up = upstream_ref(cwd, branch)
+        if not up:
+            try:
+                up = f"refs/remotes/{sync_remote(cwd, branch)}/{branch}"
+            except GitError:
+                pass
+        want.append(up)
+    return [r for r in dict.fromkeys(want) if r == "HEAD" or r in all_refs]
+
+
 def refs(cwd):
     """{full ref name: {name, kind, hash, upstream?}} for branches, remote branches and tags (peeled).
     No ahead/behind here: that walks history for every branch with an upstream (see track())."""
@@ -669,16 +688,20 @@ def setup(grovy):
             limit = 80
         all_refs = refs(cwd)
         h, branch = head(cwd)
-        ref = args.get("ref") or ""
-        if ref and ref not in all_refs:   # only the repo's own ref names, never a revision expression
+        ref = args.get("ref") or ""   # "": Auto, "all": every branch, else one ref
+        revs = []
+        if ref and ref != "all" and ref not in all_refs:   # only the repo's own ref names, never a revision expression
             raise NotFound(f"no such branch or tag: {ref[:100]}")
+        if not ref:
+            revs = auto_refs(cwd, all_refs, h, branch)
         if h is None and not all_refs:
             commits = []
         else:
-            what = [ref] if ref else ["--branches", "--remotes", "--tags"] + (["HEAD"] if h else [])
-            # --end-of-options can't come before --branches & co, so they come first and only `ref` after it
-            pre = what if not ref else []
-            post = ["--end-of-options", ref] if ref else []
+            one = [ref] if ref not in ("", "all") else revs
+            if one:   # --end-of-options can't come before --branches & co, so they come first and only the refs after it
+                pre, post = ["--tags"] if not ref else [], ["--end-of-options", *one]
+            else:
+                pre, post = ["--branches", "--remotes", "--tags"] + (["HEAD"] if h else []), []
             commits = parse_log(git(cwd, "log", "-z", "--topo-order", f"--max-count={limit}", LOG_FORMAT, *pre, *post,
                                     "--"))
         labels = {}

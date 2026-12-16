@@ -329,13 +329,14 @@ button.gref { cursor:pointer; background:none; }
     if (!d.repo) return grovy.sheet(h("h2", {}, "Git"), h("p", {class: "gg-note"}, noRepo(d)));
     if (session === topFor) soonTop();   // a push, a fetch or a commit may have moved HEAD or origin since it was asked
     const pick = h("select", {"aria-label": "Show", onchange: () => showGraph(session, pick.value, limit)},
-      h("option", {value: ""}, "All branches"),
+      h("option", {value: ""}, "Auto"),
+      h("option", {value: "all", selected: d.ref === "all"}, "All branches"),
       ...d.branches.map(b => {
         const o = h("option", {value: b.ref}, b.name);
         if (b.ref === d.ref) o.selected = true;
         return o;
       }),
-      d.ref && !d.branches.some(b => b.ref === d.ref)
+      d.ref && d.ref !== "all" && !d.branches.some(b => b.ref === d.ref)
         ? h("option", {value: d.ref, selected: ""}, d.ref.replace(/^refs\/(tags\/|heads\/|remotes\/)/, (m, k) => k === "tags/" ? "Tag " : "")) : null);
     const head = h("div", {class: "gg-head"},
       d.branch ? h("span", {}, "On ", h("b", {}, d.branch)) : d.head ? h("span", {}, "Detached at ", h("b", {}, short(d.head))) : null,

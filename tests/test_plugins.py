@@ -707,6 +707,34 @@ class TestGitPlugin(StoreCase):
         self.assertEqual([c["s"] for c in d["outgoing"]], ["Two", "One"])
         self.assertNotIn("unpushed", d)
 
+    def test_graph_auto_shows_current_default_and_remote_branches(self):
+        """Auto (no ref): everything on the default branch; else the current branch, its remote branch (upstream or
+        same name), both default branches and the tags. ref=all is everything."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        def subjects(ref=None):
+            return {c["s"] for c in self.call("GET", "graph", {"session": "a", **({"ref": ref} if ref else {})})[1]["commits"]}
+        self.git("checkout", "-q", "-b", "other", self.first)
+        self.git("commit", "-q", "--allow-empty", "-m", "Other")
+        self.git("checkout", "-q", "main")
+        self.assertIn("Other", subjects())                    # on the default branch: like all branches
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        self.git("push", "-q", "origin", "topic")             # no upstream configured: same name on origin
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Local")
+        self.git("checkout", "-q", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "Main only")
+        self.git("checkout", "-q", "topic")
+        auto = subjects()
+        self.assertTrue({"Local", "Topic", "Main only", "Main work"} <= auto, auto)
+        self.assertNotIn("Other", auto)
+        self.assertIn("Other", subjects("all"))
+        self.git("checkout", "-q", "--detach", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Detached")
+        self.assertIn("Detached", subjects())                 # HEAD, when no branch is checked out
+        self.assertNotIn("Other", subjects())
+
     def test_push_button_stays_without_a_fetched_upstream(self):
         """Review: in a single-branch clone (or once the remote branch is gone) the upstream has no remote-tracking
         ref, ahead was None, and the Push button never came back after the first push."""
