@@ -661,9 +661,15 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   "running" only while written and unanswered. A background shell or async subagent is answered at once (its result
   carries the task id), so it is the "N running" list's business, never a running call. A foreground subagent
   (`Task`/`Agent`) is unanswered until it ends, so it counts: the main agent is waiting on it. Parallel calls are each
-  open (`MAX_OPEN`=20, the oldest forgotten beyond that). Subagents' own records are `isSidechain`, skipped. Not verified:
-  whether an Esc interrupt always writes a result or user record (if neither, the call shows until the turn's `Stop`
-  or the next prompt), and the stream-JSON *input* mode's transcript (only `-p` was checked). `summary().running` =
+  open (`MAX_OPEN`=20, a bound of ours, the oldest forgotten beyond that). Subagents' own records are `isSidechain`,
+  skipped. Verified 2.1.340 with real runs: four parallel calls are all written before any result, and results follow
+  in completion order; a `run_in_background` Bash is answered ~1s later with `backgroundTaskId` (the call is not running);
+  a foreground `Agent` is answered only when the subagent ends; a background task finishing during a foreground call
+  is a `queue-operation` record, not a `user` one, so it closes nothing; Esc in the TUI during a running tool writes an
+  error `tool_result` and then a `[Request interrupted by user for tool use]` user record, and so does the SDK's
+  `interrupt` control request; stream-JSON input mode writes the same records as `-p`. Not verified: Claude Code's
+  largest parallel batch (20 is a guess), and a crash that kills Claude mid-call (the transcript then has no result:
+  the call shows until `Stop`/`SessionEnd` or the next prompt). `summary().running` =
   `[{id, tool, arg, since}]` (only while `working`); `detail()` adds each call's whole input as `full` (Bash: the command;
   other tools `key: value` lines), cut at `TOOL_FULL`=4000 chars with `cut` = its real length (kept in memory only, never in `state.json`, since a command can hold a secret and that file is rewritten every poll; after a daemon restart mid-call the clock survives but the input is gone): the session list and SSE
   carry none of it, and the `Step` event is unchanged (`arg` ≤120). UI: while any call runs, `#elapsed` reads
