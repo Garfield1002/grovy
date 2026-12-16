@@ -24,6 +24,7 @@ gives them a web page you open on your phone (or any browser) over your home net
 - **Two ways to run:** *SDK* (the default: web and phone only) or *Terminal* (the real Claude Code you can `grovy attach` to).
   Change model, effort and permission mode from the page. [guide →](docs/guide.md#sessions)
 - **Rewind:** start a new session from the conversation as it was before any of your messages ([guide](docs/guide.md)).
+- **Unread:** a blue dot on sessions with news you haven't looked at, on every machine and device ([guide](docs/customize.md)).
 - **Idle** (optional, off by default): stop sessions that have sat idle for a while ([guide](docs/customize.md)).
 - **Worktrees:** start a session in any git worktree or make one (files like `.env` copied in), with a project's sessions listed together.
   [guide →](docs/guide.md)

@@ -10,7 +10,8 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              session adds CommandResult (data: prompt, text, error: the output of a built-in command
                              such as /context, which gives no Stop) and Settings (data: model, effort or mode: changed
                              from the phone). A reply to read aloud, log or forward is still only "Stop".
-    grovy.on("state", fn)    fn(session, old, new): a session's state changed (idle, working, needs_input, ...)
+    grovy.on("state", fn)    fn(session, old, new): a session's state changed (idle, working, needs_input, ...). On a hub
+                             it also gets other machines' sessions (named "pc:NAME"), as their lists are refreshed
     grovy.on("notify", fn)   fn(session, kind, text): the moments GROVY_NOTIFY_CMD runs (kind: input, done, error)
     grovy.route(method, path, fn)   GET or POST /api/x/PLUGIN/PATH, behind grovy's login; fn(request) returns
                              something JSON-able, or (status, value). request.query (GET), request.body (POST).
@@ -47,6 +48,7 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                              branch from; note: what Claude is told at SessionStart. No Finish issue for it: you end it
                              with grovy.close_issue(name, idle_only=True) (refused while Claude works, by default).
                              grovy.issues() lists yours. (The github plugin's review sessions are made this way.)
+    grovy.publish()                          every open page fetches the session list again (not on a headless graft)
     grovy.log(text)                          a line in grovy's log (journalctl --user -u grovy)
     grovy.data_dir()                        a folder of the plugin's own for its files (private, kept across restarts)
 

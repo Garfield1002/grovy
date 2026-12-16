@@ -959,6 +959,16 @@ function orderSessions(sessions) {
   return [...blocks.filter(hot), ...blocks.filter(b => !hot(b))].flat();   // pinned blocks first, order kept otherwise
 }
 
+// What extensions (grovy.sessionMark) put beside a session's name: [{text, title?, class?}] -> small spans.
+function marksOf(s) {
+  const out = [];
+  for (const fn of ext.marks) {
+    const m = runExt("sessionMark", fn, structuredClone(s));
+    if (m && m !== FAILED && typeof m === "object")
+      out.push(h("span", {class: "xmark" + (/^[\w -]{1,60}$/.test(m.class || "") ? " " + m.class : ""), ...(m.title ? {title: String(m.title)} : {})}, String(m.text ?? "")));
+  }
+  return out;
+}
 function sessCard(s, nested, group) {   // group: what an extension's grovy.sessionGroup said (name, tag), if anything
   const open = s.name === view;
   return h("button", {class: "sess" + (nested ? " nested" : "") + (open ? " cur" : ""), "data-fk": "s:" + s.name, "data-name": s.name,
@@ -971,6 +981,7 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
           stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", role: "img", "aria-label": "Pinned"},
           sv("title", {}, "Pinned"), sv("path", {d: "M12 17v5"}),
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
+        ...marksOf(s),
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
         h("span", {class: "when"}, ago(s.last_event))),
       h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
@@ -992,6 +1003,7 @@ const warnMachines = (machines, now) => (machines || []).filter(m => m.state !==
   && (m.state !== "offline" || (m.last_seen && now - m.last_seen < OFFLINE_WARN)));
 const problemNodes = problems => (problems || []).map(t => h("div", {class: "warnline"}, problemText(t)));
 function listNodes(sessions, all, machines, problems) {
+  if (ext.on.sessions.length) emit("sessions", structuredClone(sessions));   // after any redraw an extension asks for, so it can't loop on its own
   const down = warnMachines(machines, serverNow()).map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
     m.state === "offline" ? `${m.name} is offline (last seen ${m.last_seen ? ago(m.last_seen) + (ago(m.last_seen) === "now" ? "" : " ago") : "never"})`
       + (m.error ? `: ${m.error}` : "") : m.state === "stale" ? `${m.name} isn't answering: ${m.error || "?"}`
@@ -3291,7 +3303,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: []}, named: [], off: new Set(), steps: [], groups: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3545,7 +3557,11 @@ window.grovy = Object.freeze({
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.
   sessionGroup(fn) { ext.groups.push(fnArg(fn, "grovy.sessionGroup")); },
-  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false · remove(sessions) · quote(block, {text, who, from}) -> true if you took it
+  // The session list: fn(session) returns {text, title?, class?} for a small mark beside the session's name (class: your own
+  // styling hook), or nothing. Called for each session each time its card is drawn; grovy.redraw() draws the list again.
+  sessionMark(fn) { ext.marks.push(fnArg(fn, "grovy.sessionMark")); },
+  redraw() { if (view === null) renderList().catch(() => {}); else refreshSide(true); },   // the list only: not the open conversation
+  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · sessions(list) · route(session) · send(text) -> text | false · remove(sessions) · quote(block, {text, who, from}) -> true if you took it
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
   },

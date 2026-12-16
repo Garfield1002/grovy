@@ -23,7 +23,7 @@ class TrunkStore:
         self.lock = threading.RLock()
         self.subscribers = set()
         self.sessions = {}      # always empty: callers that look a session up by name just don't find one
-        self.plugins = None     # plugins.Plugins, only push (grovyd.load_plugins)
+        self.plugins = None     # plugins.Plugins, only push and unread (grovyd.load_plugins)
         self.peers = None       # peers.Peers
 
     def publish(self, name=None):
