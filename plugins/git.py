@@ -320,16 +320,27 @@ def default_name(cwd):
     return full[len("refs/remotes/origin/"):] if full else None
 
 
+def older_branches(cwd, all_refs, tips):
+    """Full refs of the branches (local and remote) whose commit is strictly older than one of `tips`: reachable from it
+    but not at it. What Auto leaves unlabelled: the old branches that merely sit in main's history."""
+    old = set()
+    for tip in tips:
+        for line in git(cwd, "for-each-ref", "--format=%(refname)", f"--merged={tip}", "refs/heads", "refs/remotes").split("\n"):
+            if line in all_refs and all_refs[line]["hash"] != all_refs[tip]["hash"]:
+                old.add(line)
+    return old
+
+
 def auto_refs(cwd, all_refs, h, branch):
     """What Auto shows besides the tags: the current branch (HEAD when detached), its remote branch (its upstream, else
     the same name on its remote), the local default branch and origin's. [] (= everything) when on the default branch
-    or when there is no default branch to compare with."""
+    or when there is no default branch to compare with. Also returns the default branches that exist."""
     full = default_branch(cwd)
     if not full or h is None:
-        return []
+        return [], []
     name = full[len("refs/remotes/origin/"):]   # as default_name(): one lookup, not three
     if branch == name:
-        return []
+        return [], []
     want = [f"refs/heads/{branch}" if branch else "HEAD", full, f"refs/heads/{name}"]
     if branch:
         up = upstream_ref(cwd, branch)
@@ -339,7 +350,7 @@ def auto_refs(cwd, all_refs, h, branch):
             except GitError:
                 pass
         want.append(up)
-    return [r for r in dict.fromkeys(want) if r == "HEAD" or r in all_refs]
+    return [r for r in dict.fromkeys(want) if r == "HEAD" or r in all_refs], [r for r in want[1:3] if r in all_refs]
 
 
 def refs(cwd):
@@ -694,12 +705,14 @@ def setup(grovy):
         all_refs = refs(cwd)
         h, branch = head(cwd)
         ref = args.get("ref") or ""   # "": Auto, "all": every branch, else one ref
-        revs = []
+        revs, old = [], set()
         if ref and ref != "all" and ref not in all_refs:   # only the repo's own ref names, never a revision expression
             raise NotFound(f"no such branch or tag: {ref[:100]}")
         if not ref:
             try:
-                revs = auto_refs(cwd, all_refs, h, branch)
+                revs, bases = auto_refs(cwd, all_refs, h, branch)
+                if revs:   # branches that only sit in the default branch's history get no label; tags always do
+                    old = older_branches(cwd, all_refs, bases) - set(revs)
             except GitError:   # optional like the chips below: without it, Auto shows everything rather than no graph
                 pass
         if h is None and not all_refs:
@@ -714,7 +727,8 @@ def setup(grovy):
                                     "--"))
         labels = {}
         for full, r in all_refs.items():
-            labels.setdefault(r["hash"], []).append({"name": r["name"], "kind": r["kind"], "ref": full})
+            if full not in old:
+                labels.setdefault(r["hash"], []).append({"name": r["name"], "kind": r["kind"], "ref": full})
         shown = {c["h"] for c in commits}
         local = all_refs.get(f"refs/heads/{branch}") if branch else None
         # What the Fetch, Pull and Update chips need; optional like the rest, so a failing git doesn't fail the graph

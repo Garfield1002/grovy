@@ -759,6 +759,22 @@ class TestGitPlugin(StoreCase):
         self.assertEqual(d["branch"], "v2")
         self.assertIn("V2 work", {c["s"] for c in d["commits"]})
 
+    def test_graph_auto_hides_branches_older_than_the_default_branch(self):
+        """Branch labels on commits behind main and origin/main are hidden in Auto, tags and main's own aren't."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("branch", "old", self.first)
+        self.git("push", "-q", "origin", "old")
+        self.git("tag", "v0", self.first)
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        names = lambda d, h: {r["name"] for r in d["refs"].get(h, [])}
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual(names(d, self.first), {"v0"})
+        self.assertEqual(names(d, self.merge), {"main", "origin/main", "v1"})
+        d = self.call("GET", "graph", {"session": "a", "ref": "all"})[1]
+        self.assertEqual(names(d, self.first), {"v0", "old", "origin/old"})
+
     def test_push_button_stays_without_a_fetched_upstream(self):
         """Review: in a single-branch clone (or once the remote branch is gone) the upstream has no remote-tracking
         ref, ahead was None, and the Push button never came back after the first push."""
