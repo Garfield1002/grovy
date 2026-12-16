@@ -376,6 +376,10 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     * `send`: may rewrite the text, or return `false` (or blank text) to keep it from being sent. It runs before the
       check that attachments don't go with a `/` or `!` command. An `async` hook stops the
       send, since its answer would come too late.
+  * `sessionMark(fn)`: `fn(session)` returns `{text, title?, class?}` for a small span (`.xmark`, plus `class` if it is
+    plain words) beside the session's name on its card, home and sidebar alike, or nothing. `on("sessions", fn)`:
+    `fn(list)` (a copy) each time the list is drawn, and `redraw()` draws it again (the event comes from `listNodes`, so
+    an extension that redraws only when its own data changed can't loop). Unread uses all three.
   * `extension`, `disable`, `extensions`.
 
   Start-up waits for `DOMContentLoaded`, so everything the extensions register is there for the first paint. A callback
@@ -416,6 +420,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and
     only that plugin can close them; `close_issue` refuses, by default, while Claude is mid-turn or waiting on the
     user. The GitHub plugin's review sessions are made this way.
+  * `publish()`: tell every open page to fetch the session list again (what a state change does), for a plugin whose own data a page shows beside it (Unread).
   * `log()`.
 
   Isolation:
@@ -1922,6 +1927,24 @@ asks for the consent itself, only ever at the moment it is given (nothing is rem
   it; no dialog to press keys in: `accept_trust` is for `kind="tui"` only); a failure to write it starts nothing (409) and the
   project stays to try again. `grovy new` records it before the runner starts too (a start refused after that leaves the folder trusted).
 
+## Unread
+
+A blue dot on sessions with news you haven't looked at, and a top-bar chip counting the others. An overlay, never a
+state: `states.py`, the typing gate and the list order don't know about it. `plugins/unread.py` keeps the marks
+(`$STATE/plugins/unread/unread.json`, `{session: when}`); `extensions/unread.js` draws them (on by default).
+
+* **News:** `grovy.on("state")` going to `needs_input`, `error` or `exited`, or `working`→`idle`. Nothing is marked
+  while the extension is off; a first run or a damaged file starts with no marks.
+* **Read:** a visible page with the unread session open says `POST seen {name, upto}`, once per mark. The plugin drops
+  the mark only if it is not newer than `upto`, then `publish()`es so every device redraws. The field is `name`, not
+  `session`: a `pc:NAME` there would route the call to that machine.
+* **Other machines:** the hub holds every mark; peers need nothing. `Peer._refresh` diffs each fresh list against the
+  last and calls `Hub.state_changed`, so changes during a link outage arrive with the first list after it (a pending
+  permission counts as `needs_input`). A user plugin's `on("state")` thus sees `pc:NAME` sessions too. A gateway loads
+  `unread` beside `push`.
+* **Limits:** two changes between two peer refreshes show as one. A hidden page never reads. Marks of removed
+  sessions are dropped after 30 days or past 500.
+
 ## Other machines (peers)
 
 **How the CLI looks (`grovylib/tui.py`).** Commands people read (`ls`, `peer ls`, `page ls`, `doctor`, `url`, the
@@ -2270,7 +2293,7 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   no reconcile, steps-tail or update-check loop. `states.session_order` (not `store`) sorts the merged list.
 * **Refusals.** After peer proxying (a `pc:NAME` route still works), the HTTP layer answers only `TRUNK_GET` (page, session
   list, event stream, page list), `TRUNK_POST` (settings, login link, client errors, restart), canned answers for
-  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push`, so any other plugin without `X-Grovy-Machine` or a `pc:` session is `404`
+  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push` and `unread`, so any other plugin without `X-Grovy-Machine` or a `pc:` session is `404`
   with `"code": "no-plugin"`); everything else, and uploads, terminals and
   the report/issue uploads, is `403 "this is a trunk-only grovy…"`. The Unix socket answers only `status`, `peers` and `config` (`grovy config`); a hook
   or any other message gets the same refusal (never a hang). The CLI refuses `new`, `resume`, `attach`, `kill`, `rename`,

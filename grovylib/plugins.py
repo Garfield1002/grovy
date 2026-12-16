@@ -241,6 +241,12 @@ class Api:
             return {k: {f: v.get(f) for f in ("root", "base", "branch", "worktree", "start")}
                     for k, v in self._host.store.issues.items() if v.get("tag") == self.name}
 
+    def publish(self):
+        """Tell every open page to fetch the session list again (what a state change does), e.g. after your own
+        data that a page shows next to it has changed."""
+        self._alive("publish")
+        self._host.store.publish(None)
+
     def log(self, msg):
         log(f"plugin {self.name}: {msg}")
 

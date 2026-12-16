@@ -73,6 +73,12 @@ def valid_peer(name):
     return isinstance(name, str) and bool(PEER_RE.fullmatch(name))
 
 
+def waiting(s):
+    """Whether a peer's session summary needs you (a permission or question is open)."""
+    n = s.get("pending_permissions")
+    return (isinstance(n, int) and n > 0) or s.get("state") == "needs_input"
+
+
 def join(peer, local):
     return f"{peer}{SEP}{local}"
 
@@ -545,6 +551,8 @@ class Peer:
                 self.full_at = time.monotonic()
             if full or was == "stale":
                 self.state, self.error = "online", None
+        if before is not None:
+            self._state_changes(before, sessions)
         if full or was == "stale":
             if was != "online":
                 log(f"{self.name}: online")
@@ -573,14 +581,22 @@ class Peer:
                     if isinstance(got.get("features"), list) else []}
         return {"api": 0} if code in (403, 404) else None
 
+    def _state_changes(self, before, after):
+        """Tell the hub's plugins (grovy.on("state")) about each session whose state differs from the last list's,
+        as a local one's changes are told. A session that needs you counts as needs_input, as `_missed` reads it."""
+        def state(s):
+            return "needs_input" if waiting(s) else s.get("state")
+        was = {s["name"]: state(s) for s in before}
+        for s in after:
+            n = s["name"]
+            if n in was and was[n] != state(s):
+                self.hub.state_changed(join(self.name, n), was[n], state(s))
+
     def _missed(self, before, after, before_at=None):
         """After the link was down: a session that needs you now and didn't before, or that was working and has
         finished or failed since, gets the notification it would have had (its real one may have been lost with the
         link). Read from the peer's states then and now, not guessed. Not for a session and kind whose real notification
         arrived on the stream after `before` was taken (just before the link dropped): that one was told already."""
-        def waiting(s):
-            n = s.get("pending_permissions")
-            return (isinstance(n, int) and n > 0) or s.get("state") == "needs_input"
         with self.lock:
             told = {k: t for k, t in self.told.items() if before_at is not None and t > before_at}
             self.told.clear()   # a later link starts afresh
@@ -926,6 +942,10 @@ class Peers:
 
     def notify(self, name, kind, text):
         self.store._notify(name, kind, text)
+
+    def state_changed(self, name, old, new):
+        if self.store.plugins:
+            self.store.plugins.emit("state", name, old, new)
 
     # -- lists
     def merge_sessions(self, local):

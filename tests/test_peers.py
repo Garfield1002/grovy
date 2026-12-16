@@ -356,6 +356,28 @@ class TestPeerLink(PeerLink):
         self.assertEqual(self.hub.notifier.sent[0][:2], ("pc:a", "done"))
         self.assertIn(("notify", "pc:a", "done", self.hub.notifier.sent[0][2]), seen)   # plugins' notify callbacks see it
 
+    def test_a_peers_state_changes_reach_the_hubs_plugins(self):
+        seen = []
+        self.hub.plugins = mock.Mock()
+        self.hub.plugins.emit.side_effect = lambda *a, **k: seen.append(a)
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.assertTrue(wait_for(lambda: ("state", "pc:a", "idle", "working") in seen), seen)
+        self.peer.ingest("a", ev("Stop", last_assistant_message="all done"))
+        self.assertTrue(wait_for(lambda: ("state", "pc:a", "working", "idle") in seen), seen)
+        self.assertFalse([a for a in seen if a[0] == "state" and a[1] == "a"])   # only the peer's, under its hub name
+
+    def test_a_state_change_while_the_link_was_down_reaches_the_hubs_plugins_once_it_is_back(self):
+        seen = []
+        self.hub.plugins = mock.Mock()
+        self.hub.plugins.emit.side_effect = lambda *a, **k: seen.append(a)
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.assertTrue(wait_for(lambda: ("state", "pc:a", "idle", "working") in seen), seen)
+        self.fwd.stop()
+        self.assertTrue(wait_for(lambda: self.pc().status()["state"] == "offline"))
+        self.peer.ingest("a", ev("Stop", last_assistant_message="all done"))
+        self.fwd.start()
+        self.assertTrue(wait_for(lambda: ("state", "pc:a", "working", "idle") in seen, 15), seen)
+
     def test_a_followed_graft_runs_its_own_notifier_but_leaves_push_to_the_hub(self):
         """With the hub's ?notify=1 stream attached the hub pushes (the graft skips the built-in push) and tells the
         event itself, once; the graft's own notifier (explicit per-machine config) still runs, so the same command on
