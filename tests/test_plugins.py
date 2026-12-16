@@ -735,6 +735,30 @@ class TestGitPlugin(StoreCase):
         self.assertIn("Detached", subjects())                 # HEAD, when no branch is checked out
         self.assertNotIn("Other", subjects())
 
+    def test_graph_auto_says_which_view_it_is(self):
+        """Review: the page tells Auto (ref null) from all branches (ref "all"); with no default branch to compare
+        with, Auto is everything."""
+        self.git("checkout", "-q", "-b", "other", self.first)
+        self.git("commit", "-q", "--allow-empty", "-m", "Other")
+        self.git("checkout", "-q", "main")
+        auto = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIsNone(auto["ref"])
+        self.assertIn("Other", {c["s"] for c in auto["commits"]})   # no origin: no default branch, everything
+        every = self.call("GET", "graph", {"session": "a", "ref": "all"})[1]
+        self.assertEqual((every["ref"], every["commits"]), ("all", auto["commits"]))
+
+    def test_graph_auto_with_a_tag_named_like_the_branch(self):
+        """Review: `symbolic-ref --short` prints "heads/NAME" when a tag has the branch's name, so the branch was
+        called that, and Auto left the current branch (and its upstream) out."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("checkout", "-q", "-b", "v2")
+        self.git("commit", "-q", "--allow-empty", "-m", "V2 work")
+        self.git("tag", "v2", "main")
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual(d["branch"], "v2")
+        self.assertIn("V2 work", {c["s"] for c in d["commits"]})
+
     def test_push_button_stays_without_a_fetched_upstream(self):
         """Review: in a single-branch clone (or once the remote branch is gone) the upstream has no remote-tracking
         ref, ahead was None, and the Push button never came back after the first push."""

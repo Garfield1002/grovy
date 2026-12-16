@@ -5,6 +5,7 @@ the current branch's commits, when the user taps Push and confirms, and Fetch, P
 Routes (behind grovy's login, called with grovy.api() from the page):
     POST /api/x/git/resolve  {session, names: [..]}  -> which names are branches, tags, commits or files of that repo
     GET  /api/x/git/graph?session=S[&ref=R][&limit=N] -> recent commits with parents and refs, HEAD, upstream, changes
+                                                        (R: none = Auto, `all` = every branch, or one full ref name)
     GET  /api/x/git/ahead?session=S                  -> HEAD's commits ahead of / behind origin/HEAD (origin's default)
     GET  /api/x/git/commit?session=S&hash=H          -> one commit: message, author, files changed, its diff (capped)
     GET  /api/x/git/file?session=S&path=P            -> the current contents of a file in that repo (capped)
@@ -324,9 +325,12 @@ def auto_refs(cwd, all_refs, h, branch):
     the same name on its remote), the local default branch and origin's. [] (= everything) when on the default branch
     or when there is no default branch to compare with."""
     full = default_branch(cwd)
-    if not full or (branch and branch == default_name(cwd)) or h is None:
+    if not full or h is None:
         return []
-    want = [f"refs/heads/{branch}" if branch else "HEAD", full, f"refs/heads/{default_name(cwd)}"]
+    name = full[len("refs/remotes/origin/"):]   # as default_name(): one lookup, not three
+    if branch == name:
+        return []
+    want = [f"refs/heads/{branch}" if branch else "HEAD", full, f"refs/heads/{name}"]
     if branch:
         up = upstream_ref(cwd, branch)
         if not up:
@@ -370,8 +374,9 @@ def track(cwd, full):
 def head(cwd):
     """(hash or None, branch name or None): None hash in a repo with no commit yet; None branch when detached."""
     h = git(cwd, "rev-parse", "--verify", "--quiet", "HEAD", ok=(0, 1)).strip() or None
-    b = git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1)).strip() or None
-    return h, b
+    # not --short: with a tag of the same name it prints "heads/NAME", which is no branch's name
+    full = git(cwd, "symbolic-ref", "--quiet", "HEAD", ok=(0, 1)).strip()
+    return h, full[len("refs/heads/"):] if full.startswith("refs/heads/") else None
 
 
 def file_names(names):
@@ -693,7 +698,10 @@ def setup(grovy):
         if ref and ref != "all" and ref not in all_refs:   # only the repo's own ref names, never a revision expression
             raise NotFound(f"no such branch or tag: {ref[:100]}")
         if not ref:
-            revs = auto_refs(cwd, all_refs, h, branch)
+            try:
+                revs = auto_refs(cwd, all_refs, h, branch)
+            except GitError:   # optional like the chips below: without it, Auto shows everything rather than no graph
+                pass
         if h is None and not all_refs:
             commits = []
         else:

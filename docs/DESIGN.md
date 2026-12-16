@@ -855,7 +855,10 @@ scrolling under the chips isn't left cluttered (not drawn over the goal banner, 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
 and does writes only when the user asks: pushing the current branch, and Fetch, Pull and Update main (both below).
 The built-in extension `extensions/git.js` uses it:
-* ⋯ → Git: a graph of recent commits (Auto by default, all branches, or one; Auto is the current branch, its remote branch (its upstream, else the same name on its remote), the local and the remote default branch and all tags, or everything when on the default branch or when origin has no default branch; `ref` empty is Auto, `all` is everything), with the current branch, its upstream (ahead/behind) and
+* ⋯ → Git: a graph of recent commits (Auto by default, all branches, or one). `ref` empty is Auto, `all` is every
+  branch, else one full ref name. Auto is the current branch, its remote branch (its upstream, else the same name on
+  its remote), the local and the remote default branch, and all tags; or everything when on the default branch, when
+  origin has no default branch, or when git fails while working that out. It shows the current branch, its upstream (ahead/behind) and
   the number of changed files, and a link to the remote's web page when there is one (the remote the branch tracks,
   else `origin`, else the only one). ssh, scp-style and `git://` addresses become `https://HOST/PATH`, without user
   name, password or `.git`; a local path, `file://` or a host name without a dot gives no link. Whether that host

@@ -115,7 +115,8 @@ plan and tap Quote to put it in the Reject box.
 - **New projects:** ＋ → New project (or Alt+P) makes a blank repository or clones one into `~/dev` and starts Claude in it.
   For a clone, you see first which of its files Claude would load (some can run commands) and say whether to trust it.
   With several machines connected you choose which one makes it.
-- **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
+- **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits (by default your branch, its
+  remote branch, the main branch and the tags; the menu on the sheet switches to all branches or one); tap a commit for its files
   and diff. On a computer, a chip at the top says how your branch compares with the remote's main branch
   (`↑3 ↓1 origin/main`: 3 commits ahead, 1 behind, as of the last fetch); tap it for the graph. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
   a link too — tap it to read that file's current contents. When the current branch has commits that aren't on its

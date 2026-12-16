@@ -330,7 +330,7 @@ button.gref { cursor:pointer; background:none; }
     if (session === topFor) soonTop();   // a push, a fetch or a commit may have moved HEAD or origin since it was asked
     const pick = h("select", {"aria-label": "Show", onchange: () => showGraph(session, pick.value, limit)},
       h("option", {value: ""}, "Auto"),
-      h("option", {value: "all", selected: d.ref === "all"}, "All branches"),
+      h("option", {value: "all", ...(d.ref === "all" ? {selected: ""} : {})}, "All branches"),   // not selected:false, which is still the attribute
       ...d.branches.map(b => {
         const o = h("option", {value: b.ref}, b.name);
         if (b.ref === d.ref) o.selected = true;
