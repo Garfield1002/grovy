@@ -204,11 +204,13 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 #steps[data-level="text"] { color:var(--fg); }
 #steps[data-level="all"] { color:var(--fg); background:var(--code); border-radius:10px; }
 @keyframes fadein { from { opacity:0; transform:translateY(3px) } to { opacity:1; transform:none } }
-.elapsed { font-size:13px; color:var(--mut); font-variant-numeric:tabular-nums; }
+.elapsed { font-size:13px; color:var(--mut); font-variant-numeric:tabular-nums; white-space:nowrap; flex:none; }
+.tool.tap { cursor:pointer; }
+.tool.tap::after { content:" ▸"; color:var(--mut); } .tool.tap[aria-expanded="true"]::after { content:" ▾"; }
+#typing.waiting .dots { display:none; }
 /* the tool call(s) running now, whole input: collapsed under the typing line */
-#runbox { max-width:760px; margin:0 auto; width:100%; padding:0 14px 8px; }
+#runbox { max-width:760px; margin:0 auto; width:100%; padding:0 14px 8px; max-height:40vh; overflow:auto; }
 #runbox .run { margin:6px 0 0; font-size:12.5px; color:var(--mut); }
-#runbox .rb { max-height:40vh; overflow:auto; }
 #runbox pre { margin:3px 0 0; padding:8px 10px; background:var(--code); border-radius:8px; color:var(--fg); max-height:35vh; overflow:auto;
   font:12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 
@@ -1589,10 +1591,15 @@ async function renderDetail(name) {
 
   // typing indicator
   const busy = (s.state === "working" || s.state === "starting") && !d.permissions.length;
-  $("typing").classList.toggle("hidden", !busy);
+  // The turn's clock shows for as long as the turn lasts, also while it waits for you (a request or a dialog): then
+  // only the clock, without the dots and the tool.
+  const turning = busy || (!!s.turn && (s.state === "working" || s.state === "needs_input" || s.state === "unknown"));
+  $("typing").classList.toggle("hidden", !turning);
+  $("typing").classList.toggle("waiting", turning && !busy);
   $("typing").classList.toggle("stalled", stalled);
   const lastUser = [...d.events].reverse().find(e => e.type === "UserPromptSubmit");
-  turnStart = busy ? (lastUser && (!lastStop || lastUser.id > lastStop.id) ? lastUser.ts : s.last_event) : null;
+  turnStart = !turning ? null : s.turn && typeof s.turn.start === "number" ? s.turn.start
+    : lastUser && (!lastStop || lastUser.id > lastStop.id) ? lastUser.ts : s.last_event;
   const m = (s.activity || "").match(/^ran (\S+)/);
   runs = busy ? s.running || [] : [];   // calls written and not answered (steps.running): the page's own clocks tick on them
   const tool = busy ? (runs.length ? runs[0].tool : m ? m[1] : s.state === "starting" ? "starting" : "thinking") : "";
@@ -1763,37 +1770,42 @@ async function clearGoal() {
   catch (e) { say("Not cleared: " + e.message); }
   refresh();
 }
-// The tool call(s) running now: a button, and when open each call's whole input (cut at steps.TOOL_FULL, and it says so).
+// The tool call(s) running now: the tool badge opens each call's whole input (cut at steps.TOOL_FULL, and it says so).
 function renderRun() {
-  const box = $("runbox"), shown = runs.filter(r => r.full || r.cut);
+  const box = $("runbox"), tl = $("tool"), shown = runs.filter(r => r.full || r.cut);
+  if (!shown.length) runOpen = false;   // the next call starts closed
+  tl.classList.toggle("tap", shown.length > 0);
+  if (shown.length) { tl.setAttribute("role", "button"); tl.tabIndex = 0; tl.setAttribute("aria-expanded", String(runOpen)); tl.title = "Show the input"; }
+  else { tl.removeAttribute("role"); tl.removeAttribute("tabindex"); tl.removeAttribute("aria-expanded"); tl.removeAttribute("title"); }
+  box.classList.toggle("hidden", !shown.length || !runOpen);
   const sig = runs.map(r => r.id + ":" + (r.full || "").length + ":" + r.cut).join();
-  box.classList.toggle("hidden", !shown.length);
   if (sig === runSig) return;   // (kept as is: a refresh must not collapse the text being read or selected)
   runSig = sig; runClocks = [];
-  if (!shown.length) return;
-  const btn = h("button", {class: "more", "aria-expanded": String(runOpen)}, "");
-  const body = h("div", {class: "rb" + (runOpen ? "" : " hidden")}, ...shown.map(r => {
+  box.replaceChildren(...shown.map(r => {
     const clock = h("span", {}, "");
     runClocks.push([clock, r.since]);
     return h("div", {}, h("div", {class: "run"}, h("b", {}, r.tool), " running ", clock),
       h("pre", {}, r.full || ""),
       ...(r.cut ? [h("div", {class: "run"}, `Cut: the first ${r.full.length} of ${r.cut} characters are shown.`)] : []));
   }));
-  btn.textContent = runOpen ? "Hide input" : shown.length > 1 ? `Show the ${shown.length} running calls` : `Show ${shown[0].tool} input`;
-  btn.onclick = () => { runOpen = !runOpen; body.classList.toggle("hidden", !runOpen); btn.setAttribute("aria-expanded", String(runOpen));
-    btn.textContent = runOpen ? "Hide input" : shown.length > 1 ? `Show the ${shown.length} running calls` : `Show ${shown[0].tool} input`; };
-  box.replaceChildren(btn, body);
 }
+function toggleRun() {
+  if (!$("tool").classList.contains("tap")) return;
+  runOpen = !runOpen; renderRun();
+  if (runOpen) scrollTo(0, document.documentElement.scrollHeight);   // it opens below the line: bring it into view
+}
+$("tool").onclick = toggleRun;
+$("tool").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleRun(); } };
 function tick() {
   for (const [x, since] of taskClocks) x.textContent = dur(serverNow() - since);
   for (const [x, since] of runClocks) x.textContent = mmss(serverNow() - since);
   if (turnStart && !$("typing").classList.contains("hidden")) {
-    const idle = cur ? serverNow() - cur.last_event : 0, turn = mmss(serverNow() - turnStart);
-    // Running calls are known from the transcript, so silence is no mystery: both clocks, labelled. Otherwise the turn's
-    // clock, and past STALL that nothing has been heard (a long command may be running that we can't tell of).
+    const idle = cur ? serverNow() - cur.last_event : 0, turn = "turn " + mmss(serverNow() - turnStart);
+    // The turn's clock is always there. While a call runs (known from the transcript) its own clock comes first (the
+    // badge names the tool); with none known, past STALL, how long nothing has been heard.
     $("elapsed").textContent = runs.length
-      ? (runs.length > 1 ? runs.length + " tools running, longest " : "") + runs[0].tool + " " + mmss(serverNow() - runs[0].since) + " · turn " + turn
-      : idle > STALL ? "turn " + turn + " · quiet for " + mmss(idle) + " (a long command may still be running)" : turn;
+      ? (runs.length > 1 ? runs.length + " running, longest " : "") + mmss(serverNow() - runs[0].since) + " · " + turn
+      : idle > STALL && !$("typing").classList.contains("waiting") ? turn + " · quiet for " + mmss(idle) : turn;
   }
 }
 setInterval(tick, 1000);

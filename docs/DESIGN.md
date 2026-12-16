@@ -672,12 +672,14 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   the call shows until `Stop`/`SessionEnd` or the next prompt). `summary().running` =
   `[{id, tool, arg, since}]` (only while `working`); `detail()` adds each call's whole input as `full` (Bash: the command;
   other tools `key: value` lines), cut at `TOOL_FULL`=4000 chars with `cut` = its real length (kept in memory only, never in `state.json`, since a command can hold a secret and that file is rewritten every poll; after a daemon restart mid-call the clock survives but the input is gone): the session list and SSE
-  carry none of it, and the `Step` event is unchanged (`arg` ≤120). UI: while any call runs, `#elapsed` reads
-  "Bash 7:09 · turn 106:52" ("3 tools running, longest Bash 7:09 · turn …" for several) and the `#tool` chip names that tool;
-  with none known and silence past `STALL` it reads "turn 106:52 · quiet for 2:00 (a long command may still be running)",
-  else just the turn's time. Under it a "Show Bash input" button (`#runbox`, `renderRun`) opens each call's input in a
-  scrolling box, and says "Cut: the first 4000 of N characters" when cut; it isn't rebuilt while nothing changed, and
-  leaving the session (`route()`) hides it, as it does `#typing`. A peer's summary is rebuilt by `peers.rewrite_summary`
+  carry none of it, and the `Step` event is unchanged (`arg` ≤120). UI: the turn's clock (`#elapsed`, "turn 106:52") shows for as long as the turn lasts (`s.turn.start`, falling back to
+  the last prompt), also while it waits for a request or dialog (then only the clock: no dots, no tool, class `waiting`).
+  While a call runs the line starts with that call's own clock ("7:09 · turn 106:52", "3 running, longest 7:09 · turn …"
+  for several) and the `#tool` badge names the tool; with none known and silence past `STALL` it adds "· quiet for 2:00".
+  Tapping the badge (a button when a call has input; ▸/▾ shows its state) opens `#runbox` under the line, scrolled
+  into view, with each call's input in a scrolling box, "Cut: the first 4000 of N characters" when cut; it closes
+  itself when no call runs, and isn't rebuilt while nothing changed.
+  Leaving the session (`route()`) hides it, as it does `#typing`. A peer's summary is rebuilt by `peers.rewrite_summary`
   like the rest: `steps_more` a count, `running` at most 20 well-formed calls, whatever the peer sends.
   A line longer than `READ_MAX` is skipped whole. Two readers never record the same lines: each reads outside the lock,
   then applies only if `tx` and its offset are unchanged. Any main-agent hook naming another `transcript_path` (a

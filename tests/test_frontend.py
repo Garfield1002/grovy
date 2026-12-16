@@ -125,6 +125,17 @@ class TestRunBox(unittest.TestCase):
         self.assertIn('$("runbox").classList.add("hidden"); runs = []; runClocks = []; runSig = "";', route)
         self.assertIn('$("typing"), $("runbox")]) el.inert = on;', src)
 
+    def test_clock_line_and_badge(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        tick = src[src.index("function tick() {"):src.index("setInterval(tick, 1000);")]
+        self.assertNotIn("a long command may still be running", src)   # said nothing the user could use
+        self.assertNotIn("runs[0].tool", tick)                          # the badge names the tool, not the clock line
+        self.assertIn('"turn " + mmss(', tick)                           # the turn's clock is always in the line
+        self.assertIn('s.turn.start', src)                              # and it doesn't depend on the events held
+        self.assertIn('$("tool").onclick = toggleRun;', src)            # the badge opens the input
+        self.assertNotIn("Show the ${shown.length} running calls", src)  # (the old big button)
+
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestInlineMarkdown(unittest.TestCase):
