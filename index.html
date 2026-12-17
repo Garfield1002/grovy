@@ -980,8 +980,8 @@ function folderGroups(ordered) {   // [[s, nested, group]...] -> [{key, label, e
   const out = [], by = new Map();
   for (const e of ordered) {
     if (!e[1] || !out.length) {   // a block's head: its folder decides the group (the issue's root, for a lone issue)
-      const s = e[0], dir = s.issue && s.issue.root || s.cwd, key = (s.machine || "") + "\0" + dir;
-      if (!by.has(key)) { const g = {key, label: (s.machine ? s.machine + ": " : "") + base(dir), entries: []}; by.set(key, g); out.push(g); }
+      const s = e[0], dir = s.repo && s.repo.root || s.issue && s.issue.root || s.cwd, key = (s.machine || "") + "\0" + dir;
+      if (!by.has(key)) { const g = {key, dir, label: (s.machine ? s.machine + ": " : "") + base(dir), entries: []}; by.set(key, g); out.push(g); }
       out.cur = by.get(key);
     }
     out.cur.entries.push(e);
@@ -999,7 +999,7 @@ function sessionNodes(sessions) {
   if (!groupFolders()) return ordered.map(([s, nested, group]) => sessCard(s, nested, group));
   const f = foldedFolders();
   return folderGroups(ordered).flatMap(g => [folderHeader(g, f.has(g.key)),
-    ...(f.has(g.key) ? [] : g.entries.map(([s, nested, group]) => sessCard(s, nested, group)))]);
+    ...(f.has(g.key) ? [] : g.entries.map(([s, nested, group]) => sessCard(s, nested, group, g.dir)))]);
 }
 
 // What extensions (grovy.sessionMark) put beside a session's name: [{text, title?, class?}] -> small spans.
@@ -1012,7 +1012,7 @@ function marksOf(s) {
   }
   return out;
 }
-function sessCard(s, nested, group) {   // group: what an extension's grovy.sessionGroup said (name, tag), if anything
+function sessCard(s, nested, group, dir) {   // dir: the folder header it sits under, if grouped: not repeated on the card   // group: what an extension's grovy.sessionGroup said (name, tag), if anything
   const open = s.name === view;
   return h("button", {class: "sess" + (nested ? " nested" : "") + (open ? " cur" : ""), "data-fk": "s:" + s.name, "data-name": s.name,
       ctx: () => sessionEntries(s.name, s.name === view && cur ? cur : s),
@@ -1027,7 +1027,8 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
         ...marksOf(s),
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
         h("span", {class: "when"}, ago(s.last_event))),
-      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
+      h("div", {class: "sub"}, ...(dir == null ? [(group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · "]
+        : group && group.tag ? ["⎇ " + group.tag, " · "] : s.cwd === dir ? [] : [base(s.cwd), " · "]), LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
         s.meta && s.meta.context != null && s.state !== "exited" ? ` · context ${s.meta.context}%` : ""),
       s.activity ? h("div", {class: "prev"}, s.activity) : null),

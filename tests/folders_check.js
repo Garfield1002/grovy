@@ -13,5 +13,7 @@ const g = groups([[S("b1", "/x/b"), false], [S("a1", "/x/a"), false], [S("a1w", 
   [S("c1", "/x/c"), false], [S("a2", "/x/a"), false], [S("m1", "/x/a", {machine: "pc"}), false]]);
 ok("one group per folder, in first-seen order", g.map(x => x.label).join() === "b,a,c,pc: a");
 ok("a folder's blocks are gathered, children stay under their head", g[1].entries.map(e => e[0].name).join() === "a1,a1w,a2");
+const w = groups([[S("wt", "/x/r/wt", {repo: {root: "/x/r", wt: true}}), false], [S("main", "/x/r", {repo: {root: "/x/r"}}), true]]);
+ok("a repo's worktree and main sessions share one group, by repo root", w.length === 1 && w[0].dir === "/x/r");
 ok("the same folder on another machine is its own group", g[3].entries.length === 1);
 process.exit(bad);
