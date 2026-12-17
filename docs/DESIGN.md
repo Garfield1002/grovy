@@ -637,7 +637,9 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   **Window.** A turn shows its latest `TURN_STEPS`=100 steps (it used to record the first 100 and only count the rest,
   so a long turn looked frozen). Every step is still recorded and logged (`events.jsonl` is append-only and rotates at
   50 MB; a step is ≤ `STEP_TEXT` chars). `steps.window` is the bound on every view: `read_steps` drops a turn's oldest
-  `Step`s from the in-memory events as new ones arrive (`HISTORY` is not eaten by one long turn), `history` ("Load
+  `Step`s from the in-memory events as new ones arrive (`HISTORY` is not eaten by one long turn: `steps.trim` runs
+  before a step would push a full deque's oldest event out, so one read of more steps than `HISTORY`, or the start-up
+  load, which drops a turn's older steps as it reads them, keeps the conversation in memory), `history` ("Load
   earlier") applies it to what it reads from the log, and so does the load at start-up. When `before` cuts a turn in two
   (a mid-turn event is the page's first), `history` counts that turn's steps after the cut and leaves out what they
   already use up of the 100 (`window(after=)`), so the page never shows more than the turn's latest 100. A turn ends at
@@ -671,13 +673,13 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   largest parallel batch (20 is a guess), and a crash that kills Claude mid-call (the transcript then has no result:
   the call shows until `Stop`/`SessionEnd` or the next prompt). `summary().running` =
   `[{id, tool, arg, since}]` (only while `working`); `detail()` adds each call's whole input as `full` (Bash: the command;
-  other tools `key: value` lines), cut at `TOOL_FULL`=4000 chars with `cut` = its real length (kept in memory only, never in `state.json`, since a command can hold a secret and that file is rewritten every poll; after a daemon restart mid-call the clock survives but the input is gone): the session list and SSE
+  other tools `key: value` lines), cut at `TOOL_FULL`=4000 chars with `cut` = its real length (kept in memory only, `Store._full`, never in `state.json`, since a command can hold a secret and that file is rewritten every poll; it follows a rename and goes when the turn ends or the session is forgotten; after a daemon restart mid-call the clock survives but the input is gone): the session list and SSE
   carry none of it, and the `Step` event is unchanged (`arg` ≤120). UI: the turn's clock (`#elapsed`, "turn 106:52") shows for as long as the turn lasts (`s.turn.start`, falling back to
   the last prompt), also while it waits for a request or dialog (then only the clock: no dots, no tool, class `waiting`).
   While a call runs the line starts with that call's own clock ("7:09 · turn 106:52", "3 running, longest 7:09 · turn …"
   for several) and the `#tool` badge names the tool; with none known and silence past `STALL` it adds "· quiet for 2:00".
-  Tapping the badge (a button when a call has input; ▸/▾ shows its state) opens `#runbox` under the line, scrolled
-  into view, with each call's input in a scrolling box, "Cut: the first 4000 of N characters" when cut; it closes
+  Tapping the badge (a button when a call has input; only the pointer tells, so the line never shifts) opens `#runbox` under the line, scrolled
+  into view, with each call's input in a scrolling box (labelled with its tool and clock only when several run), "Cut: the first 4000 of N characters" when cut; it closes
   itself when no call runs, and isn't rebuilt while nothing changed.
   Leaving the session (`route()`) hides it, as it does `#typing`. A peer's summary is rebuilt by `peers.rewrite_summary`
   like the rest: `steps_more` a count, `running` at most 20 well-formed calls, whatever the peer sends.

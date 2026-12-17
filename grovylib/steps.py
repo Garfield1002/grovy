@@ -96,6 +96,14 @@ def window(events, keep=TURN_STEPS, after=0):
     return [r for r in events if r.get("id") not in drop] if drop else events
 
 
+def trim(q):
+    """`window`, applied in place to a session's deque of events."""
+    w = window(list(q))
+    if len(w) != len(q):
+        q.clear()
+        q.extend(w)
+
+
 def running(tx, full=None):
     """The tool calls written and not yet answered, oldest first: [{id, tool, arg, since}]. `full` ({id: (text, cut)},
     kept in memory only: a command can hold a secret, and state.json is rewritten every poll) adds full and cut."""
@@ -140,6 +148,7 @@ class Steps:
 
     def _steps_end(self, s, data=None):
         tx = s.pop("tx", None)
+        self._full.pop(s.get("name"), None)   # no call runs after a turn: its inputs (a command can hold a secret) go too
         if tx and tx.get("more") and data is not None:
             data["steps_more"] = tx["more"]
 
@@ -178,7 +187,7 @@ class Steps:
                 return 0
             tx["off"], tx["skip"] = off + end, skip_next
             before = set(tx.get("open") or {})
-            fulls = self.__dict__.setdefault("_full", {}).setdefault(name, {})
+            fulls = self._full.setdefault(name, {})
             for kind, v in ops:
                 if kind == "open":
                     o = tx.setdefault("open", {})
@@ -194,13 +203,12 @@ class Steps:
                 tx["n"] += 1
                 if tx["n"] > TURN_STEPS:   # the oldest step leaves the view: `more` counts those
                     tx["more"] = tx.get("more", 0) + 1
+                q = self.events.get(name)
+                if q is not None and len(q) == q.maxlen:   # a full deque would drop the conversation's oldest event for this
+                    trim(q)                                # step: the turn's own older steps go first (a long read, a restart)
                 self._record(name, "Step", b, s.get("claude_session_id"))
             if tx.get("more") and found:
-                q = self.events.get(name)
-                w = window(list(q))
-                if len(w) != len(q):
-                    q.clear()
-                    q.extend(w)
+                trim(self.events.get(name))
             for k in [k for k in fulls if k not in (tx.get("open") or {})]:
                 del fulls[k]
             changed = bool(found) or before != set(tx.get("open") or {})

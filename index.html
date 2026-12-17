@@ -206,7 +206,6 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 @keyframes fadein { from { opacity:0; transform:translateY(3px) } to { opacity:1; transform:none } }
 .elapsed { font-size:13px; color:var(--mut); font-variant-numeric:tabular-nums; white-space:nowrap; flex:none; }
 .tool.tap { cursor:pointer; }
-.tool.tap::after { content:" ▸"; color:var(--mut); } .tool.tap[aria-expanded="true"]::after { content:" ▾"; }
 #typing.waiting .dots { display:none; }
 /* the tool call(s) running now, whole input: collapsed under the typing line */
 #runbox { max-width:760px; margin:0 auto; width:100%; padding:0 14px 8px; max-height:40vh; overflow:auto; }
@@ -1784,7 +1783,8 @@ function renderRun() {
   box.replaceChildren(...shown.map(r => {
     const clock = h("span", {}, "");
     runClocks.push([clock, r.since]);
-    return h("div", {}, h("div", {class: "run"}, h("b", {}, r.tool), " running ", clock),
+    // (one call: the badge and the line above already say which tool and for how long; several: each is labelled)
+    return h("div", {}, ...(shown.length > 1 ? [h("div", {class: "run"}, h("b", {}, r.tool), " running ", clock)] : []),
       h("pre", {}, r.full || ""),
       ...(r.cut ? [h("div", {class: "run"}, `Cut: the first ${r.full.length} of ${r.cut} characters are shown.`)] : []));
   }));
@@ -3302,7 +3302,7 @@ function route() {
   $("pill").classList.toggle("hidden", !view);
   $("composer").classList.toggle("hidden", !view);
   $("typing").classList.add("hidden");
-  $("runbox").classList.add("hidden"); runs = []; runClocks = []; runSig = "";   // (the last session's running calls must not follow you to the list)
+  $("runbox").classList.add("hidden"); runs = []; runClocks = []; runSig = ""; runOpen = false;   // (the last session's running calls must not follow you to the list, nor its open box to the next session)
   $("title").replaceChildren(...(view ? nameNode(view) : ["Sessions"]));
   main.replaceChildren();
   $("picker").replaceChildren(); commands = []; shrunk = false; setFull(false);

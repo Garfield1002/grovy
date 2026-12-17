@@ -373,6 +373,21 @@ class TestSteps(StoreCase):
         again = type(self.store)(self.dir)                              # a restart reads the log back
         self.assertEqual(len([e for e in again.events["a"] if e["type"] == "Step"]), steps.TURN_STEPS)
 
+    def test_a_very_long_turn_does_not_push_the_conversation_out_of_memory(self):
+        prompts = lambda s: [e["data"]["prompt"] for e in s.events["a"] if e["type"] == "UserPromptSubmit"]
+        for i in range(30):
+            self.hook("UserPromptSubmit", prompt=f"p{i}")
+            self.hook("Stop", last_assistant_message=f"a{i}")
+        self.hook("UserPromptSubmit", prompt="big")
+        self.write(*[self.tool("Read", {"file_path": f"/f{i}"}) for i in range(store.HISTORY + 300)])
+        self.store.read_steps("a")                                      # one read of more steps than `events` holds
+        self.assertEqual(len(prompts(self.store)), 31)
+        self.assertEqual(len(self.steps()), steps.TURN_STEPS)
+        self.hook("Stop", last_assistant_message="ok")
+        again = type(self.store)(self.dir)                              # a restart reads the log back: the same
+        self.assertEqual(len(prompts(again)), 31)
+        self.assertEqual(len([e for e in again.events["a"] if e["type"] == "Step"]), steps.TURN_STEPS)
+
     def test_restart_mid_long_turn_and_old_state_without_new_fields(self):
         self.hook("UserPromptSubmit", prompt="go")
         self.write(*[self.tool("Read", {"file_path": f"/f{i}"}) for i in range(steps.TURN_STEPS + 3)])
@@ -431,6 +446,17 @@ class TestSteps(StoreCase):
         full = self.store.detail("a", warm=False)["session"]["running"][0]
         self.assertEqual((len(full["full"]), full["cut"]), (steps.TOOL_FULL, steps.TOOL_FULL + 10))
         self.assertEqual(len(self.steps()[0]["arg"]), 118)               # the Step event itself is unchanged
+
+    def test_running_input_follows_a_rename_and_goes_with_the_turn(self):
+        self.hook("UserPromptSubmit", prompt="go")
+        self.write({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 9"}}]}})
+        self.store.read_steps("a")
+        with mock.patch.object(self.store.lifecycle, "rename", lambda o, n: None):
+            self.assertEqual(self.store.rename("a", "c")[0], 200)
+        self.assertEqual(self.store.detail("c", warm=False)["session"]["running"][0]["full"], "sleep 9")   # still tappable
+        self.assertNotIn("a", self.store._full)                         # nothing is left under the old name
+        self.store.ingest("c", ev("Stop", transcript_path=self.tx, last_assistant_message="ok"))
+        self.assertEqual(self.store._full, {})                          # a command can hold a secret: not kept past its turn
 
     def test_running_calls_are_capped(self):
         self.hook("UserPromptSubmit", prompt="go")
