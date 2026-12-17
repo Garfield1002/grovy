@@ -1958,11 +1958,9 @@ asks for the consent itself, only ever at the moment it is given (nothing is rem
 
 ## Unread
 
-A blue dot on sessions with news you haven't looked at, in the session list only (the home screen, and the sidebar
-beside a conversation on a wide screen; never inside the conversation, so on a phone nothing shows other sessions' news
-while one is open). An overlay, never a state: `states.py`, the typing gate and the list order don't know about it.
-`plugins/unread.py` keeps the marks (`$STATE/plugins/unread/unread.json`, `{session: when}`); `extensions/unread.js`
-draws them (on by default).
+A blue dot on sessions with news you haven't looked at, in the session list only (home screen, wide-screen sidebar). An
+overlay, never a state: `states.py`, the typing gate and the list order don't know about it. `plugins/unread.py` keeps
+the marks (`$STATE/plugins/unread/unread.json`, `{session: when}`); `extensions/unread.js` draws them (on by default).
 
 * **News:** `grovy.on("state")` going to `needs_input`, `error` or `exited`, or `working`→`idle`. Nothing is marked
   while the extension is off; a first run or a damaged file starts with no marks.
