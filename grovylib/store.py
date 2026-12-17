@@ -495,9 +495,12 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         elif num(cw.get("used_percentage")) is not None:
             used = int(cw["used_percentage"])
         cu = cw.get("current_usage") if isinstance(cw.get("current_usage"), dict) else {}
-        parts = [cu.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")]
+        parts = [p for p in (cu.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+                 if num(p) is not None]
+        total = sum(parts)   # finite parts can still add up to inf (int() raises): bounded, like the window below
+        tokens = int(total) if parts and 0 <= total < 1e15 else None
         size = cw.get("context_window_size")
-        tokens = int(sum(p for p in parts if num(p) is not None)) if any(num(p) is not None for p in parts) else None
+        size = int(size) if num(size) and 0 < size < 1e15 else None
         model = d.get("model") if isinstance(d.get("model"), dict) else {}
         effort = d.get("effort") if isinstance(d.get("effort"), dict) else {}
         rl = d.get("rate_limits") if isinstance(d.get("rate_limits"), dict) else {}
@@ -511,17 +514,22 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 "fast": d.get("fast_mode") is True,
                 "context": max(0, min(100, used)) if used is not None else None,
                 # absolute size (tokens now / window), when Claude Code reports both
-                "tokens": tokens if tokens is not None and num(size) and size > 0 else None,
-                "max": int(size) if num(size) and size > 0 and tokens is not None else None}
+                "tokens": tokens if size and tokens is not None else None,
+                "max": size if size and tokens is not None else None}
         with self.lock:
             name = self._canon(name)
             s = self.sessions.get(name)
             if s and s.get("kind") == "sdk":   # the TUI has no way to say it (and a meta of its own stays as it was)
                 mode = d.get("permission_mode")
                 meta["mode"] = mode[:20] if isinstance(mode, str) and mode else None
-            if not s or s.get("meta") == meta:
+            if not s:
                 return
+            old = s.get("meta") or {}
             s["meta"] = meta
+            # tokens/max change on nearly every API call: keep them fresh in memory, but only save and notify when
+            # something else changed (they reach a browser with the next update, at most ~1% stale)
+            if all(old.get(k) == meta[k] for k in meta if k not in ("tokens", "max")) and "context" in old:
+                return
             self._save_state()
         self.publish(name)
 

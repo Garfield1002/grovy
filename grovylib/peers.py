@@ -753,7 +753,8 @@ def rewrite_summary(peer, s):
                     for c in _list(s.get("running"))[:20] if isinstance(c, dict)]
     m = s.get("meta")
     s["meta"] = {"limits": _limits(m.get("limits")), "model": _str(m.get("model")), "effort": _str(m.get("effort")),
-                 "fast": m.get("fast") is True, "context": _num(m.get("context")), "mode": _str(m.get("mode"))} if isinstance(m, dict) else None
+                 "fast": m.get("fast") is True, "context": _num(m.get("context")), "mode": _str(m.get("mode")),
+                 "tokens": _finite(m.get("tokens")), "max": _finite(m.get("max"))} if isinstance(m, dict) else None
     i = s.get("issue")
     s["issue"] = {k: _str(i.get(k)) for k in ("branch", "base", "root", "tag")} if isinstance(i, dict) else None
     r = s.get("repo")

@@ -576,6 +576,16 @@ class TestPeerLink(PeerLink):
         self.assertEqual(s["meta"]["mode"], "plan")
         self.assertIsNone(peers.rewrite_summary("pc", {"name": "a", "meta": {"mode": 5}})["meta"]["mode"])
 
+    def test_a_peers_absolute_context_size_survives_the_rewrite_checked(self):
+        m = peers.rewrite_summary("pc", {"name": "a", "meta": {"context": 60, "tokens": 243000, "max": 400000}})["meta"]
+        self.assertEqual((m["tokens"], m["max"]), (243000, 400000))
+        m = peers.rewrite_summary("pc", {"name": "a", "meta": {"tokens": "x", "max": float("nan")}})["meta"]
+        self.assertEqual((m["tokens"], m["max"]), (None, None))
+        m = peers.rewrite_summary("pc", {"name": "a", "meta": json.loads('{"tokens": 1' + "0" * 400 + ', "max": 5}')})["meta"]
+        self.assertEqual((m["tokens"], m["max"]), (None, 5))
+        m = peers.rewrite_summary("pc", {"name": "a", "meta": {"context": 3}})["meta"]   # an older peer sends neither
+        self.assertEqual((m["tokens"], m["max"]), (None, None))
+
     def test_wrong_token_is_a_readable_error(self):
         conf = {"pc": {"socket": self.sock, "token": "wrong-token-123456", "tls": False}}
         peers.write_config(conf, self.conf)
