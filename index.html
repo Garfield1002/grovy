@@ -96,6 +96,9 @@ main { flex:1; width:100%; max-width:760px; margin:0 auto; padding:6px 14px 12px
 .machines { display:flex; gap:8px; flex-wrap:wrap; margin:0 0 12px; }
 .machines .btn.sel { outline:2px solid var(--acc); }
 .sess .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
+.fold { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; color:var(--mut); font:inherit;
+  font-size:13px; font-weight:650; text-align:left; padding:14px 8px 4px; cursor:pointer; }
+.fold .n { margin-left:auto; font-weight:600; }
 .sess.nested { padding-left:22px; border-left:2px solid var(--line); }   /* a worktree, nested under its root project */
 .empty { text-align:center; color:var(--mut); padding:48px 10px; }
 /* the grove backdrop (from grove, the same author's tmux agent manager), only on the session list */
@@ -968,6 +971,37 @@ function orderSessions(sessions) {
   return [...blocks.filter(hot), ...blocks.filter(b => !hot(b))].flat();   // pinned blocks first, order kept otherwise
 }
 
+// ⚙ → Group sessions by folder: a header per project folder (per machine) above its sessions, tap it to fold them.
+// Per device, like pins. orderSessions' blocks (a session and its indented ones) stay whole; blocks sharing a folder
+// are gathered under the first one's place, so a pinned block lifts its whole folder.
+const groupFolders = () => { try { return localStorage.getItem("grovy-group-folders") === "1"; } catch (e) { return false; } };
+const foldedFolders = () => { try { return new Set(JSON.parse(localStorage.getItem("grovy-folded:folders") || "[]")); } catch (e) { return new Set(); } };
+function folderGroups(ordered) {   // [[s, nested, group]...] -> [{key, label, entries}...]
+  const out = [], by = new Map();
+  for (const e of ordered) {
+    if (!e[1] || !out.length) {   // a block's head: its folder decides the group (the issue's root, for a lone issue)
+      const s = e[0], dir = s.issue && s.issue.root || s.cwd, key = (s.machine || "") + "\0" + dir;
+      if (!by.has(key)) { const g = {key, label: (s.machine ? s.machine + ": " : "") + base(dir), entries: []}; by.set(key, g); out.push(g); }
+      out.cur = by.get(key);
+    }
+    out.cur.entries.push(e);
+  }
+  return out;
+}
+function folderHeader(g, folded) {
+  const flip = () => { const f = foldedFolders(); if (!f.delete(g.key)) f.add(g.key);
+    try { localStorage.setItem("grovy-folded:folders", JSON.stringify([...f])); } catch (e) {} refresh(); refreshSide(true); };
+  return h("button", {class: "fold", "data-fk": "fold:" + g.key, "aria-expanded": String(!folded), onclick: flip},
+    h("span", {class: "chev"}, folded ? "▸" : "▾"), g.label, folded ? h("span", {class: "n"}, String(g.entries.length)) : null);
+}
+function sessionNodes(sessions) {
+  const ordered = orderSessions(sessions);
+  if (!groupFolders()) return ordered.map(([s, nested, group]) => sessCard(s, nested, group));
+  const f = foldedFolders();
+  return folderGroups(ordered).flatMap(g => [folderHeader(g, f.has(g.key)),
+    ...(f.has(g.key) ? [] : g.entries.map(([s, nested, group]) => sessCard(s, nested, group)))]);
+}
+
 // What extensions (grovy.sessionMark) put beside a session's name: [{text, title?, class?}] -> small spans.
 function marksOf(s) {
   const out = [];
@@ -1023,7 +1057,7 @@ function listNodes(sessions, all, machines, problems) {
     all.length > shown.length ? h("button", {class: "earlier", onclick: () => { showAllPages = true; refresh(); refreshSide(true); }},
       `Show all ${all.length} pages`) : null] : [];
   const dead = sessions.filter(s => s.state === "exited").map(s => s.name);
-  return [...down, ...problemNodes(problems), ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
+  return [...down, ...problemNodes(problems), ...(sessions.length ? sessionNodes(sessions)
     : [h("div", {class: "empty"}, "No sessions yet. Tap ＋ to start one.")]),
     ...(dead.length > 1 ? [h("button", {class: "earlier", onclick: () => removeSessions(dead)}, `Remove all ${dead.length} ended sessions`)] : []),
     ...pageSection.flat().filter(Boolean)];
@@ -3463,6 +3497,10 @@ function normCombo(c, {display = false, who = "grovy.key"} = {}) {
 }
 const fnArg = (fn, what) => { if (typeof fn !== "function") throw new Error(what + " needs a function"); return fn; };
 const SLOTS = {composer: "slot-composer", header: "slot-header"};
+ext.menu.push({label: "Group sessions by folder", sub: "A header per project folder", section: "", where: "home", combo: "",
+    when: () => !groupFolders(), run: () => (localStorage.setItem("grovy-group-folders", "1"), refresh(), refreshSide(true))},
+    {label: "List sessions flat", sub: "No folder headers", section: "", where: "home", combo: "",
+    when: groupFolders, run: () => (localStorage.setItem("grovy-group-folders", "0"), refresh(), refreshSide(true))});
 window.grovy = Object.freeze({
   version: 1,
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
