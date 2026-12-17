@@ -175,7 +175,7 @@ class TestPlugin(unittest.TestCase):
 class TestPage(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_the_extension_in_plain_node(self):
-        """tests/unread_check.js: extensions/unread.js with a fake grovy: marks, chip, reading, no loop."""
+        """tests/unread_check.js: extensions/unread.js with a fake grovy: marks, reading, no loop."""
         r = subprocess.run(["node", os.path.join(ROOT, "tests", "unread_check.js")], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
