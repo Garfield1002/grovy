@@ -1,12 +1,11 @@
 // Unread: marks the sessions that have news you haven't looked at yet (a turn finished, a question or permission
 // waiting, an error, an ended session), local and other machines' alike. A blue dot sits beside the name in the list
-// (never on the session screen). Opening a session in a visible page reads it, on every device.
+// (home screen and wide-screen sidebar; never inside the conversation). Opening a session in a visible page reads it, on every device.
 // Only an overlay: the session's real state (idle, working, ...) is never changed.
 //
 // A built-in extension that uses only window.grovy; the marks are kept by plugins/unread.py (/api/x/unread/...) on the
 // machine whose page this is, for every session it lists.
 grovy.extension("unread", grovy => {
-  const {h} = grovy;
   grovy.css(`
 .xmark.unread { width:9px; height:9px; padding:0; border-radius:50%; background:#3b82f6; flex:none; align-self:center; font-size:0; }`);
   let unread = {};   // session -> when it became unread (the plugin's clock)

@@ -3,7 +3,7 @@
 const fs = require("fs"), path = require("path");
 const R = [];
 const ok = (name, c, extra = "") => R.push((c ? "PASS " : "FAIL ") + name + (c ? "" : " " + extra));
-const mk = (tag, attrs = {}, ...kids) => ({tag, attrs, kids: kids.flat(Infinity), setAttribute() {}, set hidden(v) { this.attrs.hidden = v; }, get hidden() { return !!this.attrs.hidden; }});
+const mk = (tag, attrs = {}, ...kids) => ({tag, attrs, kids: kids.flat(Infinity)});
 // ---- the real marksOf from index.html (the grovy.sessionMark hook): a mark's class can't smuggle anything in
 const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
 const m0 = html.indexOf("function marksOf("), m1 = html.indexOf("function sessCard(");
@@ -20,8 +20,7 @@ const marksOf = (marks) => new Function("ext", "runExt", "FAILED", "h", html.sli
 }
 let list = {}, open = null, calls = [], redraws = 0, mark = null, handlers = {}, failSeen = false;
 global.document = {visibilityState: "visible", addEventListener(ev, fn) { handlers[ev] = fn; }};
-global.location = {hash: ""};
-const grovy = {h: mk, css() {}, sessionMark: fn => { mark = fn; }, redraw: () => { redraws++; },
+const grovy = {css() {}, sessionMark: fn => { mark = fn; }, redraw: () => { redraws++; },
   on: (n, fn) => { handlers[n] = fn; }, get session() { return open; },
   api: async (p, body) => { calls.push([p, body]); if (failSeen && p.endsWith("seen")) throw new Error("no"); return p.endsWith("list") ? {unread: list} : {ok: true}; }};
 let setup;
