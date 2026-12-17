@@ -1541,3 +1541,12 @@ const now = 100000, ms = [{name: "a", state: "online"}, {name: "b", state: "offl
   {name: "e", state: "stale"}, {name: "f", state: "connecting"}];
 console.log(JSON.stringify(warnMachines(ms, now).map(m => m.name)));""")
         self.assertEqual(r, ["b", "e", "f"])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestFolderGroups(unittest.TestCase):
+    def test_sessions_group_by_folder(self):
+        """tests/folders_check.js: folderGroups gathers a folder's blocks, per machine."""
+        r = subprocess.run(["node", os.path.join(ROOT, "tests", "folders_check.js")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("FAIL", r.stdout)

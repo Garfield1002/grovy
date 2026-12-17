@@ -22,6 +22,8 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
   it stays quick with many projects. ⚙ holds grovy's own settings, and **Help** — short in-app guides to grovy's
   features, starting with the issue loop. ⋯ on a session pins it to the top of the list
   (marked with a small pin), renames or stops it; an ended session can be resumed later.
+  ⚙ → **Group sessions by folder** puts a header per project folder above its sessions (tap it to fold them);
+  **List sessions flat** undoes it. It is a per-device setting.
   The small ⟲ after the time on a message you sent (or **Rewind to here** when you right-click it) starts a new session from the conversation as it was before that
   message and gives you the message back to edit. The old session stays as it is, and files are not restored.
   To stop idle sessions automatically, switch on Idle in ⚙ → Extensions (see [customize](customize.md)). With other machines, ⚙ → Machines → NAME sets Idle and the default model of each one.

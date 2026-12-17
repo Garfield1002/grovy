@@ -1366,6 +1366,13 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   session, keeping each session's sorted order (`orderSessions` in `index.html`, matching a session's `cwd` against the
   `root` each issue's summary now carries). Several issues of one project stack under it; an issue whose root project
   has no session of its own falls to the end, still indented.
+* **Group by folder** (⚙ → *Group sessions by folder*, per device: localStorage `grovy-group-folders`) draws a header
+  per `(machine, folder)` above its sessions (`folderGroups`/`sessionNodes` in `index.html`; a lone issue counts under
+  its `issue.root`). Blocks from `orderSessions` stay whole and are gathered at their folder's first place, so a pinned
+  block lifts its folder (`orderBlocks` is `orderSessions` before its blocks are flattened, so a lone issue's block is
+  grouped by its own head). Tapping a header folds it (`grovy-folded:folders`, a list of keys); a folded header shows
+  the count and, in a warning badge, how many of its sessions wait for you (a permission request, `needs_input`), so a
+  fold never hides one. Alt+↑/↓ (`sideOrder`) steps through the list in the order it is shown. Off by default. "Remove all N ended sessions" counts only the sessions on screen (not those in folded folders). A card drops the folder name under its header, and shows an extension's group name only if it differs from the folder's.
 * **Pinning a session** (⋯ → *Pin session*, *Unpin session* once pinned) floats it to the top of the list, marked
   with a small pin glyph (a muted stroked icon, in keeping with the other header icons rather than a colour emoji). A project and its indented issues move as one block keeping their order, so pinning any session in a block
   raises the whole block (pin a nested issue and its project comes up with it). Pins are a per-device view preference,
