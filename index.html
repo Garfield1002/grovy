@@ -95,10 +95,12 @@ main { flex:1; width:100%; max-width:760px; margin:0 auto; padding:6px 14px 12px
   margin-right:6px; vertical-align:middle; font-family:var(--sans); letter-spacing:0; }
 .machines { display:flex; gap:8px; flex-wrap:wrap; margin:0 0 12px; }
 .machines .btn.sel { outline:2px solid var(--acc); }
-.sess .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
+.sess .badge, .fold .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
 .fold { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; color:var(--mut); font:inherit;
   font-size:13px; font-weight:650; text-align:left; padding:14px 8px 4px; cursor:pointer; }
-.fold .n { margin-left:auto; font-weight:600; }
+.fold .n { font-weight:600; }
+.fold .n, .fold .badge { margin-left:auto; }
+.fold .badge + .n { margin-left:0; }
 .sess.nested { padding-left:22px; border-left:2px solid var(--line); }   /* a worktree, nested under its root project */
 .empty { text-align:center; color:var(--mut); padding:48px 10px; }
 /* the grove backdrop (from grove, the same author's tmux agent manager), only on the session list */
@@ -946,7 +948,8 @@ function groupOf(s, sessions) {
   }
   return null;
 }
-function orderSessions(sessions) {
+function orderSessions(sessions) { return orderBlocks(sessions).flat(); }
+function orderBlocks(sessions) {   // the blocks of orderSessions, still apart: [[[s, false], [k, true]...]...]
   const kids = {};   // root path -> its worktree sessions
   const at = (s, path) => (s.machine || "") + "\0" + path;   // the same folder on two machines isn't one project
   const grouped = new Map(), heads = {};   // sessions an extension grouped -> their group; group key -> its block
@@ -968,7 +971,7 @@ function orderSessions(sessions) {
   }
   for (const r in kids) for (const k of kids[r]) blocks.push([[k, true]]);   // root project has no session of its own
   const pins = pinnedSessions(), hot = b => b.some(([s]) => pins.has(s.name));
-  return [...blocks.filter(hot), ...blocks.filter(b => !hot(b))].flat();   // pinned blocks first, order kept otherwise
+  return [...blocks.filter(hot), ...blocks.filter(b => !hot(b))];   // pinned blocks first, order kept otherwise
 }
 
 // ⚙ → Group sessions by folder: a header per project folder (per machine) above its sessions, tap it to fold them.
@@ -976,31 +979,45 @@ function orderSessions(sessions) {
 // are gathered under the first one's place, so a pinned block lifts its whole folder.
 const groupFolders = () => { try { return localStorage.getItem("grovy-group-folders") === "1"; } catch (e) { return false; } };
 const foldedFolders = () => { try { return new Set(JSON.parse(localStorage.getItem("grovy-folded:folders") || "[]")); } catch (e) { return new Set(); } };
-function folderGroups(ordered) {   // [[s, nested, group]...] -> [{key, label, entries}...]
+function folderGroups(blocks) {   // orderBlocks' blocks -> [{key, label, entries: [[s, nested, group]...]}...]
   const out = [], by = new Map();
-  for (const e of ordered) {
-    if (!e[1] || !out.length) {   // a block's head: its folder decides the group (the issue's root, for a lone issue)
-      const s = e[0], dir = s.repo && s.repo.root || s.issue && s.issue.root || s.cwd, key = (s.machine || "") + "\0" + dir;
-      if (!by.has(key)) { const g = {key, dir, label: (s.machine ? s.machine + ": " : "") + base(dir), entries: []}; by.set(key, g); out.push(g); }
-      out.cur = by.get(key);
-    }
-    out.cur.entries.push(e);
+  for (const b of blocks) {   // a block's head decides its folder (the issue's root, for a lone issue)
+    const s = b[0][0], dir = s.repo && s.repo.root || s.issue && s.issue.root || s.cwd, key = (s.machine || "") + "\0" + dir;
+    if (!by.has(key)) { const g = {key, dir, label: (s.machine ? s.machine + ": " : "") + base(dir), entries: []}; by.set(key, g); out.push(g); }
+    by.get(key).entries.push(...b);
   }
   return out;
 }
+// what a card says before its state: the extension's group name and tag, or the folder; under a folder header
+// (dir) the folder isn't repeated, and an extension's name only if it isn't the folder's own
+function cardWhere(s, group, dir) {
+  if (dir == null) return [(group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · "];
+  const name = group && group.name && group.name !== base(dir) ? group.name : "", tag = group && group.tag ? "⎇ " + group.tag : "";
+  if (name || tag) return [name, name && tag ? " " : "", tag, " · "];
+  return s.cwd === dir ? [] : [base(s.cwd), " · "];
+}
+// ended sessions on screen: those in folded folders are hidden, so "Remove all" must not take them
+const endedNames = (groups, folded) => groups.filter(g => !folded.has(g.key))
+  .flatMap(g => g.entries).filter(([s]) => s.state === "exited").map(([s]) => s.name);
 function folderHeader(g, folded) {
   const flip = () => { const f = foldedFolders(); if (!f.delete(g.key)) f.add(g.key);
     try { localStorage.setItem("grovy-folded:folders", JSON.stringify([...f])); } catch (e) {} refresh(); refreshSide(true); };
+  // a folded folder still says when one of its sessions waits for you: a hidden permission request would go unseen
+  const waiting = g.entries.filter(([s]) => s.pending_permissions || s.state === "needs_input").length;
   return h("button", {class: "fold", "data-fk": "fold:" + g.key, "aria-expanded": String(!folded), onclick: flip},
-    h("span", {class: "chev"}, folded ? "▸" : "▾"), g.label, folded ? h("span", {class: "n"}, String(g.entries.length)) : null);
+    h("span", {class: "chev"}, folded ? "▸" : "▾"), g.label,
+    folded && waiting ? h("span", {class: "badge"}, waiting + " waiting") : null,
+    folded ? h("span", {class: "n"}, String(g.entries.length)) : null);
 }
 function sessionNodes(sessions) {
-  const ordered = orderSessions(sessions);
-  if (!groupFolders()) return ordered.map(([s, nested, group]) => sessCard(s, nested, group));
+  const blocks = orderBlocks(sessions);
+  if (!groupFolders()) return blocks.flat().map(([s, nested, group]) => sessCard(s, nested, group));
   const f = foldedFolders();
-  return folderGroups(ordered).flatMap(g => [folderHeader(g, f.has(g.key)),
+  return folderGroups(blocks).flatMap(g => [folderHeader(g, f.has(g.key)),
     ...(f.has(g.key) ? [] : g.entries.map(([s, nested, group]) => sessCard(s, nested, group, g.dir)))]);
 }
+// the sessions in the order the list shows them (Alt+↑/↓ steps through it)
+const sideOrder = sessions => (groupFolders() ? folderGroups(orderBlocks(sessions)).flatMap(g => g.entries) : orderSessions(sessions)).map(([s]) => s);
 
 // What extensions (grovy.sessionMark) put beside a session's name: [{text, title?, class?}] -> small spans.
 function marksOf(s) {
@@ -1012,7 +1029,9 @@ function marksOf(s) {
   }
   return out;
 }
-function sessCard(s, nested, group, dir) {   // dir: the folder header it sits under, if grouped: not repeated on the card   // group: what an extension's grovy.sessionGroup said (name, tag), if anything
+// group: what an extension's grovy.sessionGroup said (name, tag), if anything; dir: the folder header it sits under, if
+// grouped by folder (not repeated on the card)
+function sessCard(s, nested, group, dir) {
   const open = s.name === view;
   return h("button", {class: "sess" + (nested ? " nested" : "") + (open ? " cur" : ""), "data-fk": "s:" + s.name, "data-name": s.name,
       ctx: () => sessionEntries(s.name, s.name === view && cur ? cur : s),
@@ -1027,8 +1046,7 @@ function sessCard(s, nested, group, dir) {   // dir: the folder header it sits u
         ...marksOf(s),
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
         h("span", {class: "when"}, ago(s.last_event))),
-      h("div", {class: "sub"}, ...(dir == null ? [(group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · "]
-        : group && group.tag ? ["⎇ " + group.tag, " · "] : s.cwd === dir ? [] : [base(s.cwd), " · "]), LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
+      h("div", {class: "sub"}, ...cardWhere(s, group, dir), LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
         s.meta && s.meta.context != null && s.state !== "exited" ? ` · context ${s.meta.context}%` : ""),
       s.activity ? h("div", {class: "prev"}, s.activity) : null),
@@ -1057,7 +1075,8 @@ function listNodes(sessions, all, machines, problems) {
     shown.map(p => pageCard(p.id, p.title, `${p.session} · v${p.version} · ${ago(p.updated)}`, true, known)),
     all.length > shown.length ? h("button", {class: "earlier", onclick: () => { showAllPages = true; refresh(); refreshSide(true); }},
       `Show all ${all.length} pages`) : null] : [];
-  const dead = sessions.filter(s => s.state === "exited").map(s => s.name);
+  const dead = groupFolders() ? endedNames(folderGroups(orderBlocks(sessions)), foldedFolders())
+    : sessions.filter(s => s.state === "exited").map(s => s.name);
   return [...down, ...problemNodes(problems), ...(sessions.length ? sessionNodes(sessions)
     : [h("div", {class: "empty"}, "No sessions yet. Tap ＋ to start one.")]),
     ...(dead.length > 1 ? [h("button", {class: "earlier", onclick: () => removeSessions(dead)}, `Remove all ${dead.length} ended sessions`)] : []),
@@ -3136,7 +3155,7 @@ async function renderSide() {
   const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
   machineList = machines || [];
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
-  sideList = orderSessions(sessions).map(([s]) => s); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
+  sideList = sideOrder(sessions); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
   if (!wide.matches) return;
   if (!view) {   // no conversation to keep pages in step with: these are every page
     pages = sidePages;
@@ -3147,7 +3166,7 @@ async function renderSide() {
 }
 function markSide() {   // highlight the open session at once, before the next fetch
   for (const r of $("slist").children) {
-    const on = r.getAttribute("data-name") === view;
+    const on = view !== null && r.getAttribute("data-name") === view;   // (at home, nothing without a name is "the open one")
     r.classList.toggle("cur", on);
     if (on) { r.setAttribute("aria-current", "page"); r.scrollIntoView({block: "nearest"}); } else r.removeAttribute("aria-current");
   }
@@ -3157,7 +3176,7 @@ $("sadd").onclick = newMenu;
 async function stepSession(d) {   // Alt+↑/↓: the previous/next session, in the list's order
   let list = sideList;
   if (!wide.matches || !list.length) {
-    try { list = sideList = orderSessions((await api("/api/sessions")).sessions).map(([s]) => s); } catch (e) { return; }
+    try { list = sideList = sideOrder((await api("/api/sessions")).sessions); } catch (e) { return; }
   }
   if (!list.length) return;
   const i = list.findIndex(s => s.name === view);
@@ -3498,10 +3517,11 @@ function normCombo(c, {display = false, who = "grovy.key"} = {}) {
 }
 const fnArg = (fn, what) => { if (typeof fn !== "function") throw new Error(what + " needs a function"); return fn; };
 const SLOTS = {composer: "slot-composer", header: "slot-header"};
+const setGroupFolders = on => { try { localStorage.setItem("grovy-group-folders", on ? "1" : "0"); } catch (e) {} refresh(); refreshSide(true); };
 ext.menu.push({label: "Group sessions by folder", sub: "A header per project folder", section: "", where: "home", combo: "",
-    when: () => !groupFolders(), run: () => (localStorage.setItem("grovy-group-folders", "1"), refresh(), refreshSide(true))},
+    when: () => !groupFolders(), run: () => setGroupFolders(true)},
     {label: "List sessions flat", sub: "No folder headers", section: "", where: "home", combo: "",
-    when: groupFolders, run: () => (localStorage.setItem("grovy-group-folders", "0"), refresh(), refreshSide(true))});
+    when: groupFolders, run: () => setGroupFolders(false)});
 window.grovy = Object.freeze({
   version: 1,
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
