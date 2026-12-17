@@ -75,16 +75,18 @@ def parse(line):
 
 
 def turn_end(r):
-    """Does this event end a turn's steps? Stop, StopFailure, and a SessionStart that starts a conversation: an automatic
-    compaction (`source` compact) goes on in the same turn, and so does the transcript read (`tx`) that counts them."""
+    """Does this event end a turn's steps? Stop, StopFailure, an `Interrupted` (■ on the phone: Esc emits no Stop, and the
+    next prompt's steps count from 0 in `tx`), and a SessionStart that starts a conversation: an automatic compaction
+    (`source` compact) goes on in the same turn, and so does the transcript read (`tx`) that counts them."""
     t = r.get("type")
-    return t in ("Stop", "StopFailure") or t == "SessionStart" and (r.get("data") or {}).get("source") != "compact"
+    return t in ("Stop", "StopFailure", "Interrupted") or t == "SessionStart" and (r.get("data") or {}).get("source") != "compact"
 
 
-def window(events, keep=TURN_STEPS, after=0):
-    """`events` (oldest first) without each turn's older steps: only the latest `keep` Step events of a turn stay.
-    The event log is never rewritten: this is the view's bound. `after`: `events` stop in the middle of a turn whose
+def window(events, keep=None, after=0):
+    """`events` (oldest first) without each turn's older steps: only the latest `keep` (TURN_STEPS) Step events of a turn
+    stay. The event log is never rewritten: this is the view's bound. `after`: `events` stop in the middle of a turn whose
     latest `after` steps come later (history() pages back from there): they use up that much of the last turn's `keep`."""
+    keep = TURN_STEPS if keep is None else keep   # (read now, like read_steps does: not frozen at import)
     drop, run = set(), []
     for r in events:
         if r.get("type") == "Step":

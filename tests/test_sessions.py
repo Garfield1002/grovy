@@ -522,6 +522,22 @@ class TestSteps(StoreCase):
         self.assertEqual(count(evs("compact")), steps.TURN_STEPS)       # the same turn: read_steps keeps counting it (`more`)
         self.assertEqual(count(evs("clear")), steps.TURN_STEPS + 60)    # a new conversation: the turn before it ended
 
+    def test_a_turn_stopped_from_the_phone_does_not_merge_with_the_next_one(self):
+        # ■ sends Esc, which emits no Stop: the next prompt's turn counts from 0 (`tx`), so the window must not pool the two
+        # either, or a restart (or "Load earlier") would drop the first turn's older steps with no "earlier steps" note
+        self.hook("UserPromptSubmit", prompt="one")
+        self.write(*[self.tool("Read", {"file_path": f"/a{i}"}) for i in range(60)])
+        self.store.read_steps("a")
+        self.store.key = lambda n, k: None
+        self.assertEqual(self.store.interrupt("a")[0], 200)
+        self.hook("UserPromptSubmit", prompt="two")
+        self.write(*[self.tool("Read", {"file_path": f"/b{i}"}) for i in range(60)])
+        self.store.read_steps("a")
+        self.assertEqual(len(self.steps()), 120)
+        again = type(self.store)(self.dir)                              # a restart reads the log back: the same
+        self.assertEqual(len([e for e in again.events["a"] if e["type"] == "Step"]), 120)
+        self.assertEqual(self.store.summary("a")["steps_more"], 0)
+
     def test_load_earlier_in_a_long_turn_leaves_out_what_the_latest_steps_already_cover(self):
         self.hook("UserPromptSubmit", prompt="go")
         self.write(*[self.tool("Read", {"file_path": f"/a{i}"}) for i in range(80)])

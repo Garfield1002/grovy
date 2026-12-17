@@ -1223,7 +1223,7 @@ function liveNode(d) {   // a widget a script in the session shows and updates i
   if (foot) node.append(h("div", {class: "lf " + (d.status || "")}, foot));
   return node;
 }
-function workedNode(d, turn) {   // "Worked for 2m 10s · 14 tools ›" in the reply's action row; tap for the turn's steps
+function workedNode(d, turn) {   // "Worked for 2m 10s · 14 tools ›" in a row above the reply; tap for the turn's steps
   const timed = typeof d.worked === "number";   // (turn: the Stop's id when the turn has steps; see showSteps)
   if (!turn && (!timed || (!d.tool_count && d.worked < 10))) return null;
   const n = d.tool_count || 0, tools = Array.isArray(d.tools) ? d.tools : [];
@@ -1271,7 +1271,8 @@ function eventNode(e, isLatestReply, turn) {
         (Array.isArray(d.background_names) ? ": " + d.background_names.join(", ") : "")));
       const copy = h("button", {onclick: () => copyText(text, copy)}, "Copy");
       const quote = h("button", {onclick: () => quoteInto(el.querySelector(".md").innerText, "Claude")}, "Quote");
-      el.append(h("div", {class: "acts"}, ...(wk ? [wk.label] : []), h("span", {class: "ar"}, copy, quote)), ...(wk && wk.list ? [wk.list] : []));
+      if (wk) el.prepend(h("div", {class: "acts"}, wk.label), ...(wk.list ? [wk.list] : []));   // above the reply, like the steps it opens
+      el.append(h("div", {class: "acts"}, h("span", {class: "ar"}, copy, quote)));
       el._ctx = () => {
         const more = el.querySelector(":scope > .more"), tools = wk && wk.list;
         return [press(copy, "Copy"), press(quote, "Quote"),

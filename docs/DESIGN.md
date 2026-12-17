@@ -632,7 +632,7 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   drawn as your message: `MACHINE` in `index.html` makes it a collapsed card headed "✉ Message from N"
   (`machineNode`), and the session list says `message from another session` (`tasks.MACHINE_PROMPT`: keep the two in
   step). Limitation: several in one prompt show as one card; the search sheet lists all three as "You".
-* "Worked for …" (in the reply's action row, before Copy and Quote; tap for the list): `UserPromptSubmit` starts `s["turn"]`; each main-agent `PostToolUse` appends `tool_summary` (tool name + its most telling argument, ≤120 chars; first `TURN_TOOLS`=100 kept, all counted); `Stop` records `worked`, `tools`, `tool_count` and ends the turn. In memory only: a daemon restart mid-turn loses that turn's list. Subagents' tools aren't listed there (they show in the background list).
+* "Worked for …" (a row above the reply, where the steps open; tap for the list): `UserPromptSubmit` starts `s["turn"]`; each main-agent `PostToolUse` appends `tool_summary` (tool name + its most telling argument, ≤120 chars; first `TURN_TOOLS`=100 kept, all counted); `Stop` records `worked`, `tools`, `tool_count` and ends the turn. In memory only: a daemon restart mid-turn loses that turn's list. Subagents' tools aren't listed there (they show in the background list).
   A turn with steps (below) folds those instead of the tool list.
 * **Steps** (`grovylib/steps.py`): what Claude writes between tool calls, and the calls, read live from Claude Code's
   own transcript, since no hook carries them. Claude Code appends one JSONL record per finished content block, so
@@ -653,8 +653,10 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   earlier") applies it to what it reads from the log, and so does the load at start-up. When `before` cuts a turn in two
   (a mid-turn event is the page's first), `history` counts that turn's steps after the cut and leaves out what they
   already use up of the 100 (`window(after=)`), so the page never shows more than the turn's latest 100. A turn ends at
-  `Stop`, `StopFailure` or a `SessionStart` that begins a conversation (`steps.turn_end`); an automatic compaction
-  (`source` compact) goes on in the same turn, as `tx` does. `tx["n"]` counts the turn's steps and `tx["more"]` those beyond the window
+  `Stop`, `StopFailure`, an `Interrupted` (■ on the phone; the next prompt's steps count from 0 in `tx` too: an Esc typed in
+  the terminal leaves no trace, so that turn and the next pool in the window, with no "earlier steps" note) or a `SessionStart`
+  that begins a conversation (`steps.turn_end`); an automatic compaction (`source` compact) goes on in the same turn, as `tx` does.
+  Interrupting a working TUI turn from the phone also drops `s["turn"]` (no `Stop` will), so the page's turn clock stops. `tx["n"]` counts the turn's steps and `tx["more"]` those beyond the window
   (`n - 100`); it is `summary().steps_more` live and `Stop.steps_more` at the end, and the page heads the turn's steps
   with "N earlier steps not shown" (`earlierNote`). A `state.json` from before keeps working: `n` ≤ 100 and a `more` that
   counted the steps the old cap dropped (the newest) are carried on, so the count stays right, and a missing `open` is `{}`.

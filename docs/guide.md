@@ -61,10 +61,10 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
   its next step, which can be a while in a long turn) has a **withdraw** link. If Claude read it meanwhile, you're told
   so and nothing changes.
 - **Quote and copy:** each reply has Copy and Quote buttons; or select part of it and tap Quote selection. Tap a
-  quote to jump back to where it came from. "Worked for 2m · 14 tool calls" under a reply lists what Claude ran.
+  quote to jump back to where it came from. "Worked for 2m · 14 tool calls" above a reply lists what Claude ran.
 - **Steps:** the stacked-lines button at the top cycles how much you see on the way to each answer, live as it works:
   just the answers, or also Claude's words between tool calls, or also the tool calls themselves (the icon grows a
-  line at each step). Tap "Worked for …" under a reply to open or close just that one. A very long turn shows its
+  line at each step). Tap "Worked for …" above a reply to open or close just that one. A very long turn shows its
   latest 100 steps ("N earlier steps not shown"). While a tool runs, the line under the chat reads like
   "7:09 · turn 106:52" (that call's time, then the whole turn's); tap the tool's name there to see the whole command.
 - **Long messages:** once a message outgrows the box, it takes the whole screen; the ⤢ / ⤡ button in its corner

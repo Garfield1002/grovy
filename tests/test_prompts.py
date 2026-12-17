@@ -547,6 +547,16 @@ class TestReviewRegressions(StoreCase):
             time.sleep(0.01)
         self.assertEqual(self.store.sessions["a"]["state"], "needs_input")   # not overwritten
 
+    def test_interrupting_a_working_turn_ends_its_clock(self):
+        # Esc emits no Stop, so nothing else would end `turn`: the page shows the turn's clock for a "working" or
+        # "unknown" session that has one, and would keep counting a turn that is over
+        self.store.ingest("a", ev("SessionStart"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.store.key = lambda n, k: None
+        self.assertEqual(self.store.interrupt("a")[0], 200)
+        s = self.store.summary("a")
+        self.assertEqual((s["state"], s.get("turn")), ("unknown", None))
+
     def test_reserved_command_names(self):
         proj = tempfile.mkdtemp(dir=TMP)
         os.makedirs(os.path.join(proj, ".claude", "skills", "evil"))

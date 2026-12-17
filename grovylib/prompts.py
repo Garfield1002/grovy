@@ -102,6 +102,8 @@ class Prompts:
                     return 409, str(e)
                 # Esc emits no hook. We pressed it, so say so instead of leaving a stale state.
                 self._record(name, "Interrupted", {})
+                if s["state"] == "working":   # no Stop will end this turn (Esc at a dialog may let it go on: keep that one)
+                    s.pop("turn", None)
                 self._set(name, "unknown", "interrupted from the phone")
                 self._save_state()
         if sdk:
