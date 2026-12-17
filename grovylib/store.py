@@ -494,6 +494,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             used = 100 - int(cw["remaining_percentage"])
         elif num(cw.get("used_percentage")) is not None:
             used = int(cw["used_percentage"])
+        cu = cw.get("current_usage") if isinstance(cw.get("current_usage"), dict) else {}
+        parts = [cu.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")]
+        size = cw.get("context_window_size")
+        tokens = int(sum(p for p in parts if num(p) is not None)) if any(num(p) is not None for p in parts) else None
         model = d.get("model") if isinstance(d.get("model"), dict) else {}
         effort = d.get("effort") if isinstance(d.get("effort"), dict) else {}
         rl = d.get("rate_limits") if isinstance(d.get("rate_limits"), dict) else {}
@@ -505,7 +509,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         meta = {"limits": limits or None, "model": str(model.get("display_name") or model.get("id") or "")[:40] or None,
                 "effort": str(effort.get("level") or "")[:20] or None,
                 "fast": d.get("fast_mode") is True,
-                "context": max(0, min(100, used)) if used is not None else None}
+                "context": max(0, min(100, used)) if used is not None else None,
+                # absolute size (tokens now / window), when Claude Code reports both
+                "tokens": tokens if tokens is not None and num(size) and size > 0 else None,
+                "max": int(size) if num(size) and size > 0 and tokens is not None else None}
         with self.lock:
             name = self._canon(name)
             s = self.sessions.get(name)

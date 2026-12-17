@@ -570,12 +570,20 @@ class TestStatusLine(StoreCase):
     SAMPLE = {"model": {"id": "claude-opus-5-5", "display_name": "Opus 5.5"}, "effort": {"level": "medium"},
               "fast_mode": False, "context_window": {"remaining_percentage": 66.4, "used_percentage": 30}}
 
+    def test_absolute_context_size(self):
+        cw = {"remaining_percentage": 40, "context_window_size": 400000,
+              "current_usage": {"input_tokens": 3000, "cache_creation_input_tokens": 40000, "cache_read_input_tokens": 200000}}
+        self.store.status("a", {**self.SAMPLE, "context_window": cw})
+        m = self.store.sessions["a"]["meta"]
+        self.assertEqual((m["tokens"], m["max"]), (243000, 400000))
+
     def test_meta_and_change_only_notifications(self):
         sent = []
         self.store.publish = lambda name=None: sent.append(name)
         self.store.status("a", self.SAMPLE)
         self.assertEqual(self.store.sessions["a"]["meta"],
-                         {"limits": None, "model": "Opus 5.5", "effort": "medium", "fast": False, "context": 34})
+                         {"limits": None, "model": "Opus 5.5", "effort": "medium", "fast": False, "context": 34,
+                          "tokens": None, "max": None})
         self.store.status("a", self.SAMPLE)                      # unchanged: no browser update
         self.assertEqual(sent, ["a"])
         self.store.status("a", {**self.SAMPLE, "context_window": {"used_percentage": 12.9}})

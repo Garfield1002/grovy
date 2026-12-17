@@ -916,7 +916,7 @@ own). A session whose registry entry is gone only because it was renamed with no
 **Status info.** Each session's status line runs `grovy statusline NAME`. It forwards model, effort, fast mode and
 context use to the daemon (shown by the built-in extension `extensions/context-bar.js` as a full-width bar just above the message box, below
 the reply chips, replacing the composer's top line, tap for details; and as "context N%" in the list), then prints your own
-configured status line, so the terminal looks the same. Your status line is looked up in your user settings and the
+configured status line, so the terminal looks the same. The details sheet (and the bar's tooltip) also shows the absolute size, e.g. "243k / 400k": `meta.tokens` is the sum of `context_window.current_usage`'s input and cache tokens, `meta.max` is `context_window_size`; both absent unless Claude Code reports them (an SDK runner fills them from `get_context_usage`'s `totalTokens`/`maxTokens`). The percentage keeps coming from Claude Code, which counts the compaction reserve, so the two need not agree exactly. Your status line is looked up in your user settings and the
 session's own project folder, never in the folder Claude happens to be in: a cloned repo's `.claude/settings.json`
 must not get its command run without Claude's trust dialog. Sessions started before this existed report it after
 their next start. The same payload's `rate_limits` (5-hour and 7-day usage with reset time; account-wide, and only present for
