@@ -115,6 +115,28 @@ class TestDialogCloseButton(unittest.TestCase):
         self.assertRegex(wide[:wide.index("\n}\n")], r"#sheet \.sm \{ margin-right:\d+px !important;")
 
 
+class TestRunBox(unittest.TestCase):
+    """The running tool calls' box (#runbox) sits outside #main, like #typing: leaving a session must clear it, or the
+    last session's "Show Bash input" stays on the session list, and a modal full-screen message box must make it inert."""
+    def test_leaving_a_session_hides_it_and_full_screen_makes_it_inert(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        route = src[src.index("function route() {"):src.index("function refresh() {")]
+        self.assertIn('$("runbox").classList.add("hidden"); runs = []; runClocks = []; runSig = "";', route)
+        self.assertIn('$("typing"), $("runbox")]) el.inert = on;', src)
+
+    def test_clock_line_and_badge(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        tick = src[src.index("function tick() {"):src.index("setInterval(tick, 1000);")]
+        self.assertNotIn("a long command may still be running", src)   # said nothing the user could use
+        self.assertNotIn("runs[0].tool", tick)                          # the badge names the tool, not the clock line
+        self.assertIn('"turn " + mmss(', tick)                           # the turn's clock is always in the line
+        self.assertIn('s.turn.start', src)                              # and it doesn't depend on the events held
+        self.assertIn('$("tool").onclick = toggleRun;', src)            # the badge opens the input
+        self.assertNotIn("Show the ${shown.length} running calls", src)  # (the old big button)
+
+
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestInlineMarkdown(unittest.TestCase):
     """index.html's inline(), run in node with h() making plain [tag, ...children] lists."""

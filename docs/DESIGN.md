@@ -643,7 +643,56 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   and `ingest`, just before a main-agent `PostToolUse`, `Stop` or `StopFailure`, so the steps written so far come
   before that event. Only complete lines are read; each record of type `assistant` that isn't `isSidechain` gives
   `text` blocks (≤`STEP_TEXT`=4000 chars) and `tool_use` blocks (`tool_summary`) as `Step` events. Thinking, tool
-  results and other record types are skipped. After `TURN_STEPS`=100 per turn they are only counted (`Stop.steps_more`).
+  results and other record types are skipped as steps.
+  **Window.** A turn shows its latest `TURN_STEPS`=100 steps (it used to record the first 100 and only count the rest,
+  so a long turn looked frozen). Every step is still recorded and logged (`events.jsonl` is append-only and rotates at
+  50 MB; a step is ≤ `STEP_TEXT` chars). `steps.window` is the bound on every view: `read_steps` drops a turn's oldest
+  `Step`s from the in-memory events as new ones arrive (`HISTORY` is not eaten by one long turn: `steps.trim` runs
+  before a step would push a full deque's oldest event out, so one read of more steps than `HISTORY`, or the start-up
+  load, which drops a turn's older steps as it reads them, keeps the conversation in memory), `history` ("Load
+  earlier") applies it to what it reads from the log, and so does the load at start-up. When `before` cuts a turn in two
+  (a mid-turn event is the page's first), `history` counts that turn's steps after the cut and leaves out what they
+  already use up of the 100 (`window(after=)`), so the page never shows more than the turn's latest 100. A turn ends at
+  `Stop`, `StopFailure` or a `SessionStart` that begins a conversation (`steps.turn_end`); an automatic compaction
+  (`source` compact) goes on in the same turn, as `tx` does. `tx["n"]` counts the turn's steps and `tx["more"]` those beyond the window
+  (`n - 100`); it is `summary().steps_more` live and `Stop.steps_more` at the end, and the page heads the turn's steps
+  with "N earlier steps not shown" (`earlierNote`). A `state.json` from before keeps working: `n` ≤ 100 and a `more` that
+  counted the steps the old cap dropped (the newest) are carried on, so the count stays right, and a missing `open` is `{}`.
+  A turn logged before the change with a `Stop.steps_more` lost its *newest* steps, yet reads "N earlier steps not shown"
+  (nothing in the log tells the two apart).
+  **Running tool calls.** The same read keeps `tx["open"]` = {tool_use id: {id, tool, arg, since}}: a main-conversation
+  `tool_use` record opens one (`since` is the record's own `timestamp`, so a restart or a late read doesn't move it), a
+  `tool_result` with that `tool_use_id` closes it (a result with no readable id closes nothing), and any main `user`
+  record without a result (a new prompt, an interrupt) closes all, except an `isMeta` one (text Claude Code injects, such
+  as a skill's body: not a prompt, it may sit between a parallel call's siblings). `Stop` etc. drop `tx`, so nothing
+  runs after a turn. `since` is when the call was *written*, so a call that waited for an approval on the phone counts that
+  wait too (the page can't tell when it began to run: no `PreToolUse`). Why the transcript and not a hook:
+  grovy registers no `PreToolUse` (`perms.PLAN_MOVED_ON`), and `PostToolUse` only says a call ended. Verified (2.1.340: a TUI
+  session's transcript, and headless `claude -p`): the `tool_use` record is written before the tool runs, its
+  `tool_result` after, both with `timestamp`, in both modes (an SDK session reads the same file). Assumptions: a call is
+  "running" only while written and unanswered. A background shell or async subagent is answered at once (its result
+  carries the task id), so it is the "N running" list's business, never a running call. A foreground subagent
+  (`Task`/`Agent`) is unanswered until it ends, so it counts: the main agent is waiting on it. Parallel calls are each
+  open (`MAX_OPEN`=20, a bound of ours, the oldest forgotten beyond that). Subagents' own records are `isSidechain`,
+  skipped. Verified 2.1.340 with real runs: four parallel calls are all written before any result, and results follow
+  in completion order; a `run_in_background` Bash is answered ~1s later with `backgroundTaskId` (the call is not running);
+  a foreground `Agent` is answered only when the subagent ends; a background task finishing during a foreground call
+  is a `queue-operation` record, not a `user` one, so it closes nothing; Esc in the TUI during a running tool writes an
+  error `tool_result` and then a `[Request interrupted by user for tool use]` user record, and so does the SDK's
+  `interrupt` control request; stream-JSON input mode writes the same records as `-p`. Not verified: Claude Code's
+  largest parallel batch (20 is a guess), and a crash that kills Claude mid-call (the transcript then has no result:
+  the call shows until `Stop`/`SessionEnd` or the next prompt). `summary().running` =
+  `[{id, tool, arg, since}]` (only while `working`); `detail()` adds each call's whole input as `full` (Bash: the command;
+  other tools `key: value` lines), cut at `TOOL_FULL`=4000 chars with `cut` = its real length (kept in memory only, `Store._full`, never in `state.json`, since a command can hold a secret and that file is rewritten every poll; it follows a rename and goes when the turn ends or the session is forgotten; after a daemon restart mid-call the clock survives but the input is gone): the session list and SSE
+  carry none of it, and the `Step` event is unchanged (`arg` ≤120). UI: the turn's clock (`#elapsed`, "turn 106:52") shows for as long as the turn lasts (`s.turn.start`, falling back to
+  the last prompt), also while it waits for a request or dialog (then only the clock: no dots, no tool, class `waiting`).
+  While a call runs the line starts with that call's own clock ("7:09 · turn 106:52", "3 running, longest 7:09 · turn …"
+  for several) and the `#tool` badge names the tool; with none known and silence past `STALL` it adds "· quiet for 2:00".
+  Tapping the badge (a button when a call has input; only the pointer tells, so the line never shifts) opens `#runbox` under the line, scrolled
+  into view, with each call's input in a scrolling box (labelled with its tool and clock only when several run), "Cut: the first 4000 of N characters" when cut; it closes
+  itself when no call runs, and isn't rebuilt while nothing changed.
+  Leaving the session (`route()`) hides it, as it does `#typing`. A peer's summary is rebuilt by `peers.rewrite_summary`
+  like the rest: `steps_more` a count, `running` at most 20 well-formed calls, whatever the peer sends.
   A line longer than `READ_MAX` is skipped whole. Two readers never record the same lines: each reads outside the lock,
   then applies only if `tx` and its offset are unchanged. Any main-agent hook naming another `transcript_path` (a
   `/clear`, a resume) moves `tx` to the end of the new file. `Stop`/`StopFailure`, `SessionStart` startup/resume

@@ -204,7 +204,14 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 #steps[data-level="text"] { color:var(--fg); }
 #steps[data-level="all"] { color:var(--fg); background:var(--code); border-radius:10px; }
 @keyframes fadein { from { opacity:0; transform:translateY(3px) } to { opacity:1; transform:none } }
-.elapsed { font-size:13px; color:var(--mut); font-variant-numeric:tabular-nums; }
+.elapsed { font-size:13px; color:var(--mut); font-variant-numeric:tabular-nums; white-space:nowrap; flex:none; }
+.tool.tap { cursor:pointer; }
+#typing.waiting .dots { display:none; }
+/* the tool call(s) running now, whole input: collapsed under the typing line */
+#runbox { max-width:760px; margin:0 auto; width:100%; padding:0 14px 8px; max-height:40vh; overflow:auto; }
+#runbox .run { margin:6px 0 0; font-size:12.5px; color:var(--mut); }
+#runbox pre { margin:3px 0 0; padding:8px 10px; background:var(--code); border-radius:8px; color:var(--fg); max-height:35vh; overflow:auto;
+  font:12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 
 /* permission card */
 .perm { border:2px solid var(--warn); border-radius:14px; padding:12px; margin:14px 0; background:var(--card);
@@ -595,6 +602,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   <span id="elapsed" class="elapsed"></span>
   <span id="says" class="says hidden"></span>
 </div>
+<div id="runbox" class="hidden"></div>
 <div id="composer" class="hidden"><button id="tobottom" class="hidden" aria-label="Scroll to the latest message"><svg viewBox="0 0 24 24"
   fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 7l6 6 6-6M6 13l6 6 6-6"/></svg></button><div class="inner">
   <div id="bg"></div>
@@ -648,6 +656,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
 // ---------------------------------------------------------------- basics
 const $ = id => document.getElementById(id);
 const main = $("main");
+let runs = [], runClocks = [], runOpen = false, runSig = "";
 let view = null, timer = null, cur = null, lastEventId = 0, first = true, turnStart = null, lastTool = "";
 let pages = {}, viewing = null;
 const pageOf = id => pages[id] || sidePages[id];   // the viewer may show another session's page (opened from the sidebar)   // this session's published pages; the one open in the viewer: {id, version}
@@ -1571,13 +1580,15 @@ async function renderDetail(name) {
     if ((e.type === "Stop" || e.type === "StopFailure" || e.type === "SessionStart") && pending.length) {
       // a turn's steps belong to the reply that ends it (text typed mid-turn doesn't end it)
       turn = e.type === "SessionStart" ? null : "s" + e.id;
+      earlierNote(turn || "x" + e.id, e.data && e.data.steps_more, pending, items);
       turns.push({key: turn || "x" + e.id, steps: pending, final: e.data && e.data.last_assistant_message, stop: turn && e.id});
       pending = [];
     }
     const n = cached("e" + e.id + (latest ? "L" : "") + (turn && e.type === "Stop" ? "S" : "") + (e.type === "Page" ? (!pages[e.data.page] ? "x" : pages[e.data.page].share ? "s" : "") : "") + (e.type === "Live" ? "r" + e.data.rev : ""), () => extend(eventNode(e, latest, e.type === "Stop" ? turn : null), e));
     if (n) items.push([e.ts, n]);
-    if (n && e.type === "Step") pending.push({n, d: e.data});
+    if (n && e.type === "Step") pending.push({n, d: e.data, ts: e.ts});
   }
+  earlierNote("live", s.steps_more, pending, items);
   if (pending.length) turns.push({key: "live", steps: pending});
   showSteps();
   const outgoing = d.prompts.filter(p => p.status !== "submitted" && p.status !== "steered" &&
@@ -1593,12 +1604,18 @@ async function renderDetail(name) {
 
   // typing indicator
   const busy = (s.state === "working" || s.state === "starting") && !d.permissions.length;
-  $("typing").classList.toggle("hidden", !busy);
+  // The turn's clock shows for as long as the turn lasts, also while it waits for you (a request or a dialog): then
+  // only the clock, without the dots and the tool.
+  const turning = busy || (!!s.turn && (s.state === "working" || s.state === "needs_input" || s.state === "unknown"));
+  $("typing").classList.toggle("hidden", !turning);
+  $("typing").classList.toggle("waiting", turning && !busy);
   $("typing").classList.toggle("stalled", stalled);
   const lastUser = [...d.events].reverse().find(e => e.type === "UserPromptSubmit");
-  turnStart = busy ? (lastUser && (!lastStop || lastUser.id > lastStop.id) ? lastUser.ts : s.last_event) : null;
+  turnStart = !turning ? null : s.turn && typeof s.turn.start === "number" ? s.turn.start
+    : lastUser && (!lastStop || lastUser.id > lastStop.id) ? lastUser.ts : s.last_event;
   const m = (s.activity || "").match(/^ran (\S+)/);
-  const tool = busy ? (m ? m[1] : s.state === "starting" ? "starting" : "thinking") : "";
+  runs = busy ? s.running || [] : [];   // calls written and not answered (steps.running): the page's own clocks tick on them
+  const tool = busy ? (runs.length ? runs[0].tool : m ? m[1] : s.state === "starting" ? "starting" : "thinking") : "";
   const tl = $("tool");
   tl.classList.toggle("hidden", !tool);
   if (tool !== lastTool) { tl.textContent = tool; tl.classList.remove("fade"); void tl.offsetWidth; tl.classList.add("fade"); lastTool = tool; }
@@ -1606,6 +1623,7 @@ async function renderDetail(name) {
   const line = said ? (String(said.d.text).split("\n").find(l => l.trim()) || "").replace(/[*_`#>]+/g, "").trim() : "";
   $("says").textContent = line;
   $("says").classList.toggle("hidden", !line || level !== "none");
+  renderRun();
   tick();
 
   const hint = $("hint");
@@ -1663,7 +1681,14 @@ let level = (() => { try { const v = localStorage.getItem("grovy-steps"); return
 let turns = [];                // [{key, steps: [{n, d}], final, stop}], from the last render
 const turnOpen = new Map();    // turn key -> "none"/"all", overriding the default level for that turn
 const turnLevel = key => turnOpen.has(key) ? turnOpen.get(key) : level;
-const visible = (d, lvl) => lvl === "all" || (lvl === "text" && d.kind === "text");
+const visible = (d, lvl) => d.kind === "note" ? lvl !== "none" : lvl === "all" || (lvl === "text" && d.kind === "text");
+// "N earlier steps not shown": a long turn keeps only its latest steps (steps.TURN_STEPS); this heads what is left
+function earlierNote(key, n, steps, items) {
+  if (!(n > 0) || !steps.length) return;
+  const node = cached("hid" + key + "/" + n, () => h("div", {class: "stp t"}, `${n} earlier step${n > 1 ? "s" : ""} not shown`));
+  items.push([steps[0].ts - 0.001, node]);
+  steps.unshift({n: node, d: {kind: "note"}, ts: steps[0].ts});
+}
 function showSteps() {
   const sb = $("steps");
   sb.dataset.level = level;
@@ -1758,11 +1783,43 @@ async function clearGoal() {
   catch (e) { say("Not cleared: " + e.message); }
   refresh();
 }
+// The tool call(s) running now: the tool badge opens each call's whole input (cut at steps.TOOL_FULL, and it says so).
+function renderRun() {
+  const box = $("runbox"), tl = $("tool"), shown = runs.filter(r => r.full || r.cut);
+  if (!shown.length) runOpen = false;   // the next call starts closed
+  tl.classList.toggle("tap", shown.length > 0);
+  if (shown.length) { tl.setAttribute("role", "button"); tl.tabIndex = 0; tl.setAttribute("aria-expanded", String(runOpen)); tl.title = "Show the input"; }
+  else { tl.removeAttribute("role"); tl.removeAttribute("tabindex"); tl.removeAttribute("aria-expanded"); tl.removeAttribute("title"); }
+  box.classList.toggle("hidden", !shown.length || !runOpen);
+  const sig = runs.map(r => r.id + ":" + (r.full || "").length + ":" + r.cut).join();
+  if (sig === runSig) return;   // (kept as is: a refresh must not collapse the text being read or selected)
+  runSig = sig; runClocks = [];
+  box.replaceChildren(...shown.map(r => {
+    const clock = h("span", {}, "");
+    runClocks.push([clock, r.since]);
+    // (one call: the badge and the line above already say which tool and for how long; several: each is labelled)
+    return h("div", {}, ...(shown.length > 1 ? [h("div", {class: "run"}, h("b", {}, r.tool), " running ", clock)] : []),
+      h("pre", {}, r.full || ""),
+      ...(r.cut ? [h("div", {class: "run"}, `Cut: the first ${r.full.length} of ${r.cut} characters are shown.`)] : []));
+  }));
+}
+function toggleRun() {
+  if (!$("tool").classList.contains("tap")) return;
+  runOpen = !runOpen; renderRun();
+  if (runOpen) scrollTo(0, document.documentElement.scrollHeight);   // it opens below the line: bring it into view
+}
+$("tool").onclick = toggleRun;
+$("tool").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleRun(); } };
 function tick() {
   for (const [x, since] of taskClocks) x.textContent = dur(serverNow() - since);
+  for (const [x, since] of runClocks) x.textContent = mmss(serverNow() - since);
   if (turnStart && !$("typing").classList.contains("hidden")) {
-    const idle = cur ? serverNow() - cur.last_event : 0;
-    $("elapsed").textContent = idle > STALL ? "quiet for " + mmss(idle) + " (a long command may still be running)" : mmss(serverNow() - turnStart);
+    const idle = cur ? serverNow() - cur.last_event : 0, turn = "turn " + mmss(serverNow() - turnStart);
+    // The turn's clock is always there. While a call runs (known from the transcript) its own clock comes first (the
+    // badge names the tool); with none known, past STALL, how long nothing has been heard.
+    $("elapsed").textContent = runs.length
+      ? (runs.length > 1 ? runs.length + " running, longest " : "") + mmss(serverNow() - runs[0].since) + " · " + turn
+      : idle > STALL && !$("typing").classList.contains("waiting") ? turn + " · quiet for " + mmss(idle) : turn;
   }
 }
 setInterval(tick, 1000);
@@ -2110,7 +2167,7 @@ function setFull(on) {
   if (on === isFull()) return;
   $("composer").classList.toggle("full", on);
   document.body.classList.toggle("fulledit", on);
-  for (const el of [document.querySelector("header"), $("side"), $("main"), $("typing")]) el.inert = on;   // a modal for Tab and screen readers
+  for (const el of [document.querySelector("header"), $("side"), $("main"), $("typing"), $("runbox")]) el.inert = on;   // a modal for Tab and screen readers
   $("fhead").textContent = on ? "Message to " + view : "";
   $("expand").setAttribute("aria-label", on ? "Shrink the message box" : "Full screen");
   $("expand").setAttribute("aria-expanded", String(on));
@@ -3259,6 +3316,7 @@ function route() {
   $("pill").classList.toggle("hidden", !view);
   $("composer").classList.toggle("hidden", !view);
   $("typing").classList.add("hidden");
+  $("runbox").classList.add("hidden"); runs = []; runClocks = []; runSig = ""; runOpen = false;   // (the last session's running calls must not follow you to the list, nor its open box to the next session)
   $("title").replaceChildren(...(view ? nameNode(view) : ["Sessions"]));
   main.replaceChildren();
   $("picker").replaceChildren(); commands = []; shrunk = false; setFull(false);

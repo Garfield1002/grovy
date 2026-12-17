@@ -1872,6 +1872,20 @@ class TestRewrite(unittest.TestCase):
         self.assertEqual(peers.rewrite_summary("pc", {"name": "x", "meta": hostile})["meta"]["limits"],
                          {"5h": {"used": 100, "resets": None}})
 
+    def test_summary_running_calls_and_step_count_are_well_formed_whatever_the_peer_sends(self):
+        call = {"id": "t1", "tool": "Bash", "arg": "ls", "since": 1.5, "full": "ls -l", "cut": 0}
+        s = peers.rewrite_summary("pc", {"name": "x", "steps_more": 7, "running": [call, {"id": "t2", "tool": "Read", "arg": "", "since": 2}]})
+        self.assertEqual((s["steps_more"], s["running"][0], s["running"][1]),
+                         (7, call, {"id": "t2", "tool": "Read", "arg": "", "since": 2}))
+        for junk in ("x", {"a": 1}, -5, None, True, [None, 3, "x"]):
+            s = peers.rewrite_summary("pc", {"name": "x", "steps_more": junk, "running": junk})
+            self.assertEqual((s["steps_more"], s["running"]), (0, []), junk)
+        s = peers.rewrite_summary("pc", {"name": "x", "running": [{"id": 5, "tool": {"a": 1}, "arg": None, "since": "now",
+                                                                    "full": 7, "cut": -1}] * 30})
+        self.assertEqual(len(s["running"]), 20)                       # bounded like steps.MAX_OPEN
+        self.assertEqual(s["running"][0], {"id": "", "tool": "tool", "arg": "", "since": 0, "full": "", "cut": 0})
+        self.assertEqual(peers.rewrite_summary("pc", {"name": "x"})["running"], [])   # an older peer sends neither
+
     def test_usage_limits_with_integers_beyond_a_float_do_not_raise(self):   # math.isfinite(10**400) is an OverflowError
         big = json.loads('{"limits": {"5h": {"used": 5, "resets": 1' + "0" * 400 + '}, "7d": {"used": 1' + "0" * 400 + '}}}')
         self.assertEqual(peers.rewrite_summary("pc", {"name": "x", "meta": big})["meta"]["limits"],

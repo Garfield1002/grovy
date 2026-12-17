@@ -16,6 +16,7 @@ from .live import LiveCards
 from .uploads import Attachments
 from .issues import Issues
 from .newproject import NewProjects
+from . import steps
 from .steps import Steps
 from .sdkset import SdkSettings
 from . import sidequery
@@ -103,6 +104,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self._oom_tries = {}       # (session, pid) -> failed shielding passes so far (manage.OOM_TRIES)
         self.sessions = {}      # name -> runtime dict
         self.events = {}        # name -> deque of event records
+        self._full = {}         # name -> {tool_use id: (a running call's whole input, its cut length)}: memory only (steps.py)
         self.perms = {}         # id -> permission dict (includes threading.Event under "_ev")
         self.prompts = []       # list of prompt dicts, persisted
         self.side_run = side_run   # how a side question is answered (sidequery.run; a fake in tests)
@@ -155,6 +157,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             if p.get("status") == "injected":  # crashed between typing and confirmation: never re-send
                 p["status"], p["error"] = "unconfirmed", "daemon restarted before confirmation"
         forgot = _forgot_marks(self.log_path)
+        runs = {}   # session -> the Step records of its turn so far, oldest first (at most TURN_STEPS)
         try:
             with open(self.log_path, "rb") as f:
                 for line in f:
@@ -177,6 +180,17 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                                     q[at] = old["rec"] = rec
                                 continue   # (an update of a card that has scrolled out of memory is dropped)
                             self.live.setdefault(rec["session"], {})[key] = {"rec": rec, "logged": 0, "dirty": False}
+                        if rec.get("type") == "Step":   # a turn's older steps leave before they can push the conversation out of `q`
+                            run = runs.setdefault(rec["session"], deque())   # (steps.window, below, only trims what is left)
+                            run.append(rec)
+                            if len(run) > steps.TURN_STEPS:
+                                gone = run.popleft()
+                                try:
+                                    q.remove(gone)
+                                except ValueError:   # already out of memory
+                                    pass
+                        elif steps.turn_end(rec):
+                            runs.pop(rec["session"], None)
                         q.append(rec)
                     except (ValueError, KeyError, TypeError):
                         continue  # truncated / corrupt record: skip it
@@ -188,6 +202,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                         f.write(b"\n")
         except FileNotFoundError:
             pass
+        for q in self.events.values():   # (a long turn's older steps are in the log, but not in the views)
+            steps.trim(q)
         try:  # rotate only after reading, so ids keep counting up and recent history stays in memory
             if os.path.getsize(self.log_path) > 50 * 1024 * 1024:
                 os.replace(self.log_path, self.log_path + ".1")
@@ -507,6 +523,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         """Older events (id < before), or prompts/replies containing q (newest first)."""
         q = q.lower() if q else None
         out = []
+        after, closed = 0, False   # steps of the turn that `before` cuts in two, which the page already has (see steps.window)
         try:
             with open(self.log_path, "rb") as f:
                 for line in f:
@@ -529,16 +546,23 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                             out.append(r)
                     elif before is not None and r.get("id", 0) < before:
                         out.append(r)
+                    elif before is not None and not closed:
+                        if steps.turn_end(r):
+                            closed = True
+                        elif r.get("type") == "Step":
+                            after += 1
         except OSError:
             return []
         latest = {r.get("id"): r for r in out}   # a live widget appears once per logged update: keep the last
         out = [r for r in out if latest.get(r.get("id")) is r]
-        return out[::-1][:limit] if q else _last(out, limit)
+        return out[::-1][:limit] if q else _last(steps.window(out, after=after), limit)
 
     # ------------------------------------------------------------ views
     def summary(self, name):
         s = dict(self.sessions[name])
-        s.pop("tx", None)   # where the transcript is read: the daemon's business
+        tx = s.pop("tx", None)   # where the transcript is read: the daemon's business; what it says of the turn:
+        s["steps_more"] = (tx or {}).get("more", 0)   # earlier steps of this turn the page no longer has
+        s["running"] = steps.running(tx) if tx and s.get("state") == "working" else []   # calls written, not answered
         s.pop("transcript", None)   # the conversation's path (for side questions): also the daemon's business
         s.pop("injecting", None)   # which prompt is being typed right now: internal to the delivery gate
         mine = [p for p in self.prompts if p["session"] == name]
@@ -585,7 +609,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         with self.lock:
             if name not in self.sessions:
                 return None
-            return {"session": self.summary(name), "now": core.now(),   # the page corrects for its own clock's offset
+            ses = self.summary(name)
+            if ses["running"]:   # the whole input of what runs now: only here, not in the session list
+                ses["running"] = steps.running(self.sessions[name].get("tx"), full=self._full.get(name))
+            return {"session": ses, "now": core.now(),   # the page corrects for its own clock's offset
                     "events": _last(list(self.events.get(name, ())), limit),
                     "permissions": [perms._public(p) for p in self.perms.values()
                                     if p["session"] == name and p["status"] in ("pending", "deciding")],
