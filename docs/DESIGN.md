@@ -2007,9 +2007,9 @@ asks for the consent itself, only ever at the moment it is given (nothing is rem
 
 ## Unread
 
-A blue dot on sessions with news you haven't looked at, and a top-bar chip counting the others. An overlay, never a
-state: `states.py`, the typing gate and the list order don't know about it. `plugins/unread.py` keeps the marks
-(`$STATE/plugins/unread/unread.json`, `{session: when}`); `extensions/unread.js` draws them (on by default).
+A blue dot on sessions with news you haven't looked at, in the session list only (home screen, wide-screen sidebar). An
+overlay, never a state: `states.py`, the typing gate and the list order don't know about it. `plugins/unread.py` keeps
+the marks (`$STATE/plugins/unread/unread.json`, `{session: when}`); `extensions/unread.js` draws them (on by default).
 
 * **News:** `grovy.on("state")` going to `needs_input`, `error` or `exited`, or `working`→`idle`. Nothing is marked
   while the extension is off; a first run or a damaged file starts with no marks.
@@ -2025,8 +2025,8 @@ state: `states.py`, the typing gate and the list order don't know about it. `plu
 * **Traffic:** the page looks at most once per 2 s; `redraw()` draws the list only. `Api.publish()` does nothing on a
   headless graft (its trunk would resync everything for a nameless message).
 * **Limits:** two changes between two peer refreshes show as one. A hidden page never reads. Removing a session from the
-  page clears its mark (`on("remove")`); one removed or renamed otherwise (`grovy forget`) keeps counting in the chip
-  until its mark is dropped, after 30 days or past 500. A state a peer reports that this grovy doesn't know arrives as `unknown`.
+  page clears its mark (`on("remove")`); one removed or renamed otherwise (`grovy forget`) keeps its mark
+  until it is dropped, after 30 days or past 500. A state a peer reports that this grovy doesn't know arrives as `unknown`.
 
 ## Other machines (peers)
 

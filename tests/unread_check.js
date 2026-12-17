@@ -1,9 +1,9 @@
 // Run by tests/test_unread.py: extensions/unread.js in plain node with a fake window.grovy and document.
-// Marks only the unread, counts the others in the chip, reads the open session only in a visible page, redraws on change.
+// Marks only the unread, reads the open session only in a visible page, redraws on change.
 const fs = require("fs"), path = require("path");
 const R = [];
 const ok = (name, c, extra = "") => R.push((c ? "PASS " : "FAIL ") + name + (c ? "" : " " + extra));
-const mk = (tag, attrs = {}, ...kids) => ({tag, attrs, kids: kids.flat(Infinity), setAttribute() {}, set hidden(v) { this.attrs.hidden = v; }, get hidden() { return !!this.attrs.hidden; }});
+const mk = (tag, attrs = {}, ...kids) => ({tag, attrs, kids: kids.flat(Infinity)});
 // ---- the real marksOf from index.html (the grovy.sessionMark hook): a mark's class can't smuggle anything in
 const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
 const m0 = html.indexOf("function marksOf("), m1 = html.indexOf("function sessCard(");
@@ -18,11 +18,9 @@ const marksOf = (marks) => new Function("ext", "runExt", "FAILED", "h", html.sli
   ok("marksOf: the class and title are used", out[0].attrs.class === "xmark unread" && out[0].attrs.title === "t", JSON.stringify(out[0].attrs));
   ok("marksOf: an unsafe class is dropped", out[1].attrs.class === "xmark", JSON.stringify(out[1].attrs));
 }
-let list = {}, open = null, calls = [], redraws = 0, mark = null, handlers = {}, chip = null, failSeen = false;
-const header = {append: n => { chip = n; }};
+let list = {}, open = null, calls = [], redraws = 0, mark = null, handlers = {}, failSeen = false;
 global.document = {visibilityState: "visible", addEventListener(ev, fn) { handlers[ev] = fn; }};
-global.location = {hash: ""};
-const grovy = {h: mk, css() {}, slot: () => header, sessionMark: fn => { mark = fn; }, redraw: () => { redraws++; },
+const grovy = {css() {}, sessionMark: fn => { mark = fn; }, redraw: () => { redraws++; },
   on: (n, fn) => { handlers[n] = fn; }, get session() { return open; },
   api: async (p, body) => { calls.push([p, body]); if (failSeen && p.endsWith("seen")) throw new Error("no"); return p.endsWith("list") ? {unread: list} : {ok: true}; }};
 let setup;
@@ -34,20 +32,16 @@ global.setTimeout = (fn, ms) => realTimeout(fn, ms / 20);   // the extension's 2
 const wait = () => new Promise(r => realTimeout(r, 250));
 (async () => {
   await wait();
-  ok("nothing unread: no mark, chip hidden", mark({name: "a"}) === null && chip.hidden);
+  ok("nothing unread: no mark", mark({name: "a"}) === null);
   list = {a: 10, "pc:b": 5};
   handlers.sessions([]); await wait();
   ok("the unread session is marked, others not", mark({name: "a"}).class === "unread" && mark({name: "c"}) === null);
   ok("a machine's session is marked by its hub name", !!mark({name: "pc:b"}));
-  ok("the chip counts them and is shown", !chip.hidden && chip.kids[1].textContent === "2", JSON.stringify(chip));
   ok("the list was redrawn", redraws === 1, redraws);
-  chip.onclick();
-  ok("the chip opens the oldest", location.hash === "#/s/pc:b", location.hash);
   calls = [];
   open = "a"; document.visibilityState = "hidden";
   handlers.route("a"); await wait();
   ok("a hidden page doesn't read it", !calls.some(c => c[0].endsWith("seen")), JSON.stringify(calls));
-  ok("the chip counts the others only", chip.kids[1].textContent === "1");
   document.visibilityState = "visible"; calls = [];
   handlers.visibilitychange(); await wait();
   const seen = calls.find(c => c[0].endsWith("seen"));
