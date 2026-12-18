@@ -281,6 +281,7 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 }
 /* a pane taken full screen (grovy.paneFull): the whole window, on any width */
 #sheet.pane.full { padding:0; }
+#sheet.pinned #sclose { display:none; }   /* a pane the page is built around (a PR in a tab of its own): nothing closes it */
 #sheet.pane.full .panel { position:fixed; inset:0; z-index:1; width:100%; max-width:none; height:100%; max-height:100%; margin:0; border-radius:0; border-width:0; animation:none; }
 @keyframes slidein { from { opacity:0; transform:translateX(28px) } to { opacity:1; transform:none } }
 .item { display:flex; align-items:center; gap:12px; width:100%; text-align:left; border:0; background:none;
@@ -2487,12 +2488,14 @@ function openSheet(...kids) { let opts = {};
   if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (!sheetOpen()) sheetReturn = document.activeElement;
   $("sheetbody").replaceChildren(...kids.flat().filter(k => k != null && k !== false));
-  const was = $("sheet").classList, stayFull = !sheetOpen() ? false : was.contains("pane") && was.contains("full");   // a redrawn pane stays as wide as it was
+  const was = $("sheet").classList, keep = sheetOpen() && was.contains("pane");   // a redrawn pane stays as wide (and as pinned) as it was
+  const stay = c => keep && was.contains(c);
   $("sheet").classList.toggle("pane", !!opts.pane); $("sheet").classList.remove("hidden");
-  $("sheet").classList.toggle("full", !!opts.pane && (opts.full !== undefined ? !!opts.full : stayFull));
+  $("sheet").classList.toggle("full", !!opts.pane && (opts.full !== undefined ? !!opts.full : stay("full")));
+  $("sheet").classList.toggle("pinned", !!opts.pane && (opts.pinned !== undefined ? !!opts.pinned : stay("pinned")));
   document.body.classList.toggle("paneopen", !!opts.pane);
   focusSheet(); }
-function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane", "full"); document.body.classList.remove("paneopen"); $("sheetbody").replaceChildren();
+function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane", "full", "pinned"); document.body.classList.remove("paneopen"); $("sheetbody").replaceChildren();
   if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (was && sheetReturn && sheetReturn.isConnected && sheetReturn !== document.body) sheetReturn.focus({preventScroll: true});
   sheetReturn = null; }
@@ -3332,7 +3335,7 @@ document.addEventListener("keydown", e => {
   if (combos.includes("Alt+S")) { e.preventDefault(); if (!e.repeat && !sheetOpen()) newSession(); return; }
   const a = document.activeElement;
   if (e.key === "Escape") {
-    if (sheetOpen()) { e.preventDefault(); return $("sheet").classList.contains("full") ? $("sheet").classList.remove("full") : closeSheet(); }   // a full-screen pane first shrinks back
+    if (sheetOpen()) { e.preventDefault(); if ($("sheet").classList.contains("pinned")) return; return $("sheet").classList.contains("full") ? $("sheet").classList.remove("full") : closeSheet(); }   // a full-screen pane first shrinks back
     if (viewing) { e.preventDefault(); return $("vclose").click(); }
     return;
   }
@@ -3573,7 +3576,7 @@ window.grovy = Object.freeze({
   onOpenMachine: fn => { machineOpener = fnArg(fn, "grovy.onOpenMachine"); },
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
-  sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead ({pane:true, full:true}: full screen)
+  sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead ({pane:true, full:true}: full screen; add pinned:true: no ✕ and Esc doesn't close it)
   // take the open reading pane full screen or back (no argument: toggle); returns whether it is full now. Esc shrinks it first.
   // (paneFull(null) only reads it.)
   paneFull(on) { const c = $("sheet").classList; if (!paneSheetOpen()) return false; if (on !== null) c.toggle("full", on === undefined ? !c.contains("full") : !!on); return c.contains("full"); },

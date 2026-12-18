@@ -1573,3 +1573,13 @@ class TestContextMenuReach(unittest.TestCase):
         self.assertTrue(self.reaches(sheet=True, pane=True, wide=False, inside=True))      # a phone: inside the sheet only
         self.assertFalse(self.reaches(sheet=True, pane=True, wide=False, inside=False))
         self.assertFalse(self.reaches(sheet=True, pane=False, wide=True, inside=False))    # a modal sheet blocks the rest
+
+
+class TestPinnedPane(unittest.TestCase):
+    """index.html: a pinned pane (a PR in a tab of its own) has no ✕ and Esc leaves it be."""
+
+    def test_pinned_pane_is_not_closable_by_the_close_button_or_escape(self):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        self.assertRegex(src, r"#sheet\.pinned #sclose \{ display:none; \}")
+        self.assertRegex(src, r'if \(sheetOpen\(\)\) \{ e\.preventDefault\(\); if \(\$\("sheet"\)\.classList\.contains\("pinned"\)\) return;')
+        self.assertIn('"pinned"', re.search(r"function closeSheet\(\).*", src).group(0))   # and it is let go when the sheet closes

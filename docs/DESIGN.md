@@ -1361,7 +1361,8 @@ review session, opens its PR.
 * **Full screen and its own tab.** The PR header has ⤢ (`grovy.paneFull()`: the pane covers the whole window; Esc leaves
   it before the next Esc closes it, and a redrawn pane stays as it was) and ↗, a link to `#/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE]`:
   a new tab loads grovy, and the extension's `route` handler opens that PR full screen (`{pane:true, full:true}`), with no
-  session behind it (so Send to Claude offers the PR's review sessions only). The hash is checked (a repository shaped
+  session behind it (so Send to Claude offers the PR's review sessions only). That pane is *pinned*
+  (`{pinned:true}`): no ✕, Esc leaves it be, and ⤢ and ↗ are not drawn, as there is nothing to close, shrink or open again. The hash is checked (a repository shaped
   `host/owner/name`) and anything else is ignored. Both buttons are hidden below 1000px (on a phone the pane is a sheet).
 * **Diff view.** The diff is coloured by file name (`grovy.highlight(path, text)`: the git extension's Prism, shared
   through `grovy.highlighter`; none without it, or for an unknown type, a file over 192 KB or a line over 5000 characters). The old

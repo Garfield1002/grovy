@@ -473,14 +473,15 @@ route(); await flush(); await flush();
 const first = opened[0][0], url = sent.filter(s => s.path.includes("/pr?")).map(s => s.path);
 const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
 const link = find2(root, n => n.tag === "a" && n.attrs.title === "Open in a new tab");
+const fs = find2(root, n => n.tag === "button" && /Full screen/.test(n.attrs.title || "")), split = find2(root, n => n.tag === "button" && /side by side/.test(n.attrs.title || ""));
 location.hash = "#/pr/not%20a%20repo/7"; opened.length = 0; route(); await flush();
 const bad = opened.length;
 location.hash = "#/pr/github.com%2Facme%2Fwidget/9/pc"; sent.length = 0; route(); await flush();
-console.log(JSON.stringify({first, url, href: link && link.attrs.href, bad, machine: sent.filter(s => s.path.includes("/pr?"))[0].opts}));
+console.log(JSON.stringify({first, url, link: !!link, fs: !!fs, split: !!split, bad, machine: sent.filter(s => s.path.includes("/pr?"))[0].opts}));
 function find2(n, f) { return n instanceof El ? (f(n) ? n : n.kids.map(k => find2(k, f)).find(Boolean)) : null; }""")
-        self.assertEqual(r["first"], {"pane": True, "full": True})
+        self.assertEqual(r["first"], {"pane": True, "full": True, "pinned": True})   # nothing closes it: it is the whole page
         self.assertIn("repo=github.com%2Facme%2Fwidget", r["url"][0])
-        self.assertEqual(r["href"], "http://x/#/pr/github.com%2Facme%2Fwidget/7")
+        self.assertEqual((r["link"], r["fs"], r["split"]), (False, False, True))   # in its own tab: no second tab, no full-screen toggle
         self.assertEqual(r["bad"], 0)   # not a repository: nothing opens
         self.assertEqual(r["machine"], {"machine": "pc"})
 
@@ -600,6 +601,15 @@ console.log(JSON.stringify({rows, unders: unders.length, first: unders[1]}));"""
         self.assertEqual(r["rows"], [["", "", "1", "n"], ["1", "a", "2", "a"], ["2", "b", "3", "b"]])   # a context line: old number left, new right
         self.assertEqual(r["unders"], 3)   # a comment row is always one whole grid row, whichever side is open
         self.assertEqual(r["first"], ["gh-under l", "gh-under r"])
+
+    def test_the_pane_in_the_app_links_to_a_tab_of_its_own(self):
+        r = self.run_js(self.PANE + r"""
+await openWith({});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const link = find(root, n => n.tag === "a" && n.attrs.title === "Open in a new tab");
+console.log(JSON.stringify({href: link.attrs.href, fs: !!find(root, n => n.tag === "button" && /Full screen/.test(n.attrs.title || ""))}));""")
+        self.assertEqual(r, {"href": "http://x/#/pr/github.com%2Facme%2Fwidget/7", "fs": True})
 
     def test_a_pr_link_with_a_bad_machine_is_ignored(self):
         r = self.run_js(self.PANE + r"""

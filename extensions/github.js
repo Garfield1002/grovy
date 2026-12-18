@@ -90,6 +90,7 @@ grovy.extension("github", grovy => {
   border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
 .gh-badge[hidden] { display:none; }
 .gh-tools { float:right; display:flex; gap:6px; margin:0 40px 0 8px; }   /* 40px: clear of the pane's ✕ */
+.gh-tools.alone { margin-right:0; }   /* (no ✕ in a tab of its own) */
 .gh-tools .gh-btn { display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box; min-width:36px; height:32px;
   padding:0 10px; font-size:14px; line-height:1; text-decoration:none; color:inherit; }
 /* a phone's pane is a sheet: no full screen, no second tab */
@@ -160,9 +161,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   // A pane that loads: its "Loading…" node stands for it. If that node is gone by the time the answer comes (the user
   // closed the pane or opened something else), the answer is dropped instead of popping up over whatever is there.
+  let alone = false;   // this page is a tab opened by ↗: the PR is all there is (full screen, nothing to close)
+  const paneOpts = full => full ? {pane: true, full: true, pinned: true} : {pane: true};   // (no `full`: the pane stays as it was)
   function loading(title, full) {
     const n = note("Loading…");
-    grovy.sheet(full ? {pane: true, full: true} : {pane: true}, title, n);   // (no `full`: the pane stays as wide as it was)
+    grovy.sheet(paneOpts(full), title, n);
     return n;
   }
   const show = (marker, ...nodes) => { if (marker.isConnected) grovy.sheet({pane: true}, ...nodes); };
@@ -384,7 +387,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   // ---- one pull request
   async function openPR(ctx, number, opts = {}) {
     const title = h("h2", {}, "#" + number);
-    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet(opts.full ? {pane: true, full: true} : {pane: true}, title, note("The GitHub plugin isn't available."),
+    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet(paneOpts(opts.full), title, note("The GitHub plugin isn't available."),
       ext(opts.url, "Open on GitHub") || "");
     const marker = loading(title, opts.full);
     let p;
@@ -456,8 +459,8 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       splitBtn.textContent = wantSplit ? "Unified" : "Split";
       painted.forEach(repaint => repaint());
     }}, wantSplit ? "Unified" : "Split");
-    const head = h("div", {class: "gh-head"}, h("div", {class: "gh-tools"}, splitBtn, fsBtn,
-      h("a", {class: "gh-btn", href: tabUrl, target: "_blank", rel: "noopener", title: "Open in a new tab"}, "↗")),
+    const head = h("div", {class: "gh-head"}, h("div", {class: "gh-tools" + (alone ? " alone" : "")}, splitBtn, ...(alone ? [] : [fsBtn,
+      h("a", {class: "gh-btn", href: tabUrl, target: "_blank", rel: "noopener", title: "Open in a new tab"}, "↗")])),
       h("h2", {}, prGlyph(p), "#" + p.number + " " + p.title),
       h("div", {class: "gh-meta"}, stateChip, reviewChip(p.review), checkChip(p.check_counts),
         p.repo.slug + " · " + (p.author || "?") + " · ", h("code", {}, (p.fork ? p.fork + ":" : "") + (p.head || "?")),
@@ -1018,8 +1021,9 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   grovy.on("route", () => {
     const m = location.hash.match(/^#\/pr\/([^/]+)\/(\d+)(?:\/([^/]+))?$/);
     let repo = "", machine = "";
+    alone = false;
     try { repo = m ? decodeURIComponent(m[1]) : ""; machine = m && m[3] ? decodeURIComponent(m[3]) : ""; } catch (e) { return; }
-    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo) && /^[\w-]{0,16}$/.test(machine)) openPR(machine ? {repo, machine} : {repo}, m[2], {full: true});
+    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo) && /^[\w-]{0,16}$/.test(machine)) { alone = true; openPR(machine ? {repo, machine} : {repo}, m[2], {full: true}); }
   });
   grovy.on("route", () => {
     badgeSeq++; lastState = null; showBadge(null); loadBadge(false);
