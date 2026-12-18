@@ -470,6 +470,8 @@ def clean_comments(comments, by=None):
         if not isinstance(c, dict):
             raise BadRequest("each comment is an object")
         path, line, side, body = c.get("path"), c.get("line"), c.get("side", "RIGHT"), c.get("body")
+        if isinstance(path, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+            raise BadRequest("a file whose name has a control character can't be commented on from here")   # it would reach Claude's prompt
         if not isinstance(path, str) or not path or len(path) > 1000 or not isinstance(line, int) \
                 or isinstance(line, bool) or line < 1 or side not in ("RIGHT", "LEFT") \
                 or not isinstance(body, str) or not body.strip() or len(body) > BODY_MAX:

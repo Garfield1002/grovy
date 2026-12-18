@@ -1367,6 +1367,9 @@ review session, opens its PR.
   string or comment over several lines is right; a file's hunks are joined as if adjacent, so a string left open across
   the gap between two hunks can bleed into the next. Rows are square (`border-radius:0 !important`): a theme's
   universal radius would otherwise cut the red and green bars into pieces.
+  Highlighting runs on the page's main thread within the size caps (192 KB, 5000-character lines) on files from a PR
+  that may be someone else's, unlike the git file pane (the user's own folder): a file crafted to be slow inside the caps
+  can stall the tab. Accepted for now; the caps are the mitigation (lower them, or highlight on open only, if it bites).
   *Unified / Split* (a button in the PR header, kept in the browser's `localStorage`, offered from 1000px wide up: a phone
   stays unified) lays a file out as a grid of number, code, number, code: a run of removed lines sits beside the run of
   added lines that follows it, a context line on both sides; the code wraps, so there is no sideways scroll. A line's

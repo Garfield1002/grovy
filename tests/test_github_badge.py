@@ -588,6 +588,26 @@ console.log(JSON.stringify({asked, before, body: sent.filter(s => s.path.endsWit
         self.assertEqual({k: r["body"][0][k] for k in ("number", "session", "version", "body")},
                          {"number": 7, "session": "a", "version": "v1", "body": "Mostly fine."})
 
+    def test_split_rows_show_each_sides_own_line_number_and_comment_rows_fill_the_grid(self):
+        diff = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,3 @@\n+n\n a\n b\n"
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); globalThis.localStorage = {getItem: () => null, setItem() {}};
+const {root, file} = await openDiff({diff: {diff: %s}});
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+const rows = find(file, n => n.attrs.class === "gh-sr" && n.kids.some(k => /\bn\b/.test(k.attrs.class || ""))).map(r => r.kids.map(text));
+const unders = find(file, n => n.attrs.class === "gh-sr-under").map(n => n.kids.map(k => k.attrs.class));
+console.log(JSON.stringify({rows, unders: unders.length, first: unders[1]}));""" % json.dumps(diff)))
+        self.assertEqual(r["rows"], [["", "", "1", "n"], ["1", "a", "2", "a"], ["2", "b", "3", "b"]])   # a context line: old number left, new right
+        self.assertEqual(r["unders"], 3)   # a comment row is always one whole grid row, whichever side is open
+        self.assertEqual(r["first"], ["gh-under l", "gh-under r"])
+
+    def test_a_pr_link_with_a_bad_machine_is_ignored(self):
+        r = self.run_js(self.PANE + r"""
+answer = p => p.startsWith("/api/x/github/pr?") ? payload({}) : {};
+location.hash = "#/pr/github.com%2Facme%2Fwidget/7/%0A"; opened.length = 0; route(); await flush();
+console.log(JSON.stringify(opened.length));""")
+        self.assertEqual(r, 0)
+
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             self.assertIn('id="slot-header"', f.read())
@@ -850,10 +870,6 @@ console.log(JSON.stringify({one, two: {warns: warns(), asked: sent.map(s => (s.o
         self.assertEqual(sorted(r["two"]["warns"]), ["nas: no answer", "pc: no answer"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestGrovyHighlight(unittest.TestCase):
     """The git extension's grovy.highlight, with the real Prism: lines of nodes, and multi-line tokens cut per line."""
@@ -881,3 +897,7 @@ console.log(JSON.stringify({n: py.length, first: py[0].map(flat), doc: [py[1].ma
         self.assertIn("string", r["doc"][1][0][0])
         self.assertIsNone(r["none"])   # no grammar: plain
         self.assertIsNone(r["big"])    # a line past the cap: plain
+
+
+if __name__ == "__main__":
+    unittest.main()

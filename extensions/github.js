@@ -78,8 +78,9 @@ grovy.extension("github", grovy => {
 .gh-ln.sel, .gh-diff.split .sel { outline:1px solid var(--acc); outline-offset:-1px; background:color-mix(in srgb, var(--acc) 22%, transparent) !important; }
 .gh-ln .n, .gh-diff.split .n { cursor:cell; }
 .gh-sr.hunk .c { grid-column:1 / -1; color:var(--busy); }
-.gh-sr .gh-under.l { grid-column:1 / 3; } .gh-sr .gh-under.r { grid-column:3 / 5; }
-.gh-sr .gh-under { padding-left:8px; }
+.gh-sr-under { grid-column:1 / -1; display:grid; grid-template-columns:1fr 1fr; }   /* always the whole row, or the next row slips beside it */
+.gh-sr-under .gh-under.l { grid-column:1; } .gh-sr-under .gh-under.r { grid-column:2; }
+.gh-sr-under .gh-under { padding-left:8px; }
 .gh-ln .n { flex:none; width:3.2em; text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
 .gh-ln .c { padding-right:10px; }
 .gh-ln.a { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
@@ -382,7 +383,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   // ---- one pull request
   async function openPR(ctx, number, opts = {}) {
     const title = h("h2", {}, "#" + number);
-    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."),
+    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet(opts.full ? {pane: true, full: true} : {pane: true}, title, note("The GitHub plugin isn't available."),
       ext(opts.url, "Open on GitHub") || "");
     const marker = loading(title, opts.full);
     let p;
@@ -444,8 +445,9 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     // full screen, or the same PR in a tab of its own (the link is read back by the route handler below)
     const tabUrl = location.origin + location.pathname + "#/pr/" + encodeURIComponent(p.repo.full) + "/" + number +
       (mach ? "/" + encodeURIComponent(mach) : "");
-    const fsBtn = h("button", {class: "gh-btn", title: "Full screen (Esc leaves it)", onclick: () => { fsBtn.textContent = grovy.paneFull() ? "⤡" : "⤢"; }},
-      grovy.paneFull(null) ? "⤡" : "⤢");
+    const fsIcon = () => { fsBtn.textContent = grovy.paneFull(null) ? "⤡" : "⤢"; };   // (Esc leaves full screen without telling us)
+    const fsBtn = h("button", {class: "gh-btn", title: "Full screen (Esc leaves it)", onmouseover: fsIcon, onfocus: fsIcon,
+      onclick: () => { fsBtn.textContent = grovy.paneFull() ? "⤡" : "⤢"; }}, grovy.paneFull(null) ? "⤡" : "⤢");
     let spl = wantSplit && canSplit();
     const splitBtn = h("button", {class: "gh-btn", title: "Show the diff side by side, or in one column", onclick: () => {
       wantSplit = !wantSplit; spl = wantSplit && canSplit();
@@ -775,8 +777,9 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       // split: every row has four cells (number, code, number, code) in a grid, so the columns line up and the code wraps
       const half = (l, kind, c, rt) => {
         if (!l) return [h("span", {class: "n e" + rt}, ""), h("span", {class: "c e"}, "")];
+        if (kind === "c") kind = "x";   // (a context line: not the code cells' class "c")
         const tap = c && tappable ? Object.assign({onclick: () => pick(c)}, drags([c])) : {};
-        const nEl = h("span", Object.assign({class: "n " + kind + rt + (tap.onclick ? " tap" : "")}, tap, tap.onclick ? {onmousedown: e => down(c, e)} : {}), String(kind === "a" ? l.n : l.o));
+        const nEl = h("span", Object.assign({class: "n " + kind + rt + (tap.onclick ? " tap" : "")}, tap, tap.onclick ? {onmousedown: e => down(c, e)} : {}), String(rt ? l.n : l.o));   // each side's own number
         const cEl = h("span", Object.assign({class: "c " + kind + (tap.onclick ? " tap" : "")}, tap), ...code(l));
         if (c) c.els = [nEl, cEl];
         return [nEl, cEl];
@@ -786,7 +789,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         const ul = cl && h("div", {class: "gh-under l", hidden: ""}, cl.marks), ur = cr && h("div", {class: "gh-under r", hidden: ""}, cr.marks);
         if (cl) cl.under = ul;
         if (cr) cr.under = ur;
-        box.append(h("div", {class: "gh-sr"}, ...half(L, L && L.k, cl, ""), ...half(R, R && R.k, cr, " rt")), h("div", {class: "gh-sr"}, ul, ur));
+        box.append(h("div", {class: "gh-sr"}, ...half(L, L && L.k, cl, ""), ...half(R, R && R.k, cr, " rt")), h("div", {class: "gh-sr-under"}, ul, ur));
       };
       let dels = [], adds = [];
       const flush = () => { for (let i = 0; i < Math.max(dels.length, adds.length); i++) pair(dels[i], adds[i]); dels = []; adds = []; };
@@ -1016,7 +1019,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const m = location.hash.match(/^#\/pr\/([^/]+)\/(\d+)(?:\/([^/]+))?$/);
     let repo = "", machine = "";
     try { repo = m ? decodeURIComponent(m[1]) : ""; machine = m && m[3] ? decodeURIComponent(m[3]) : ""; } catch (e) { return; }
-    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo)) openPR(machine ? {repo, machine} : {repo}, m[2], {full: true});
+    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo) && /^[\w-]{0,16}$/.test(machine)) openPR(machine ? {repo, machine} : {repo}, m[2], {full: true});
   });
   grovy.on("route", () => {
     badgeSeq++; lastState = null; showBadge(null); loadBadge(false);
