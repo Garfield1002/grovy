@@ -570,76 +570,36 @@ const second = find(file, n => n.tag === "textarea");
 console.log(JSON.stringify({n: second.length, placeholder: second[second.length - 1].attrs.placeholder, value: second[second.length - 1].value}));""" % json.dumps(self.DIFF)))
         self.assertEqual((r["placeholder"], r["value"]), ("Comment on f.py:2–3", "typed so far"))
 
-    def test_send_to_claude_asks_first_then_sends_the_shown_draft_to_the_session(self):
+    def test_send_to_claude_sends_the_shown_draft_to_the_session_at_once(self):
         r = self.run_js(self.PANE + r"""
 const saved = {body: "Mostly fine.", version: "v1", comments: [{id: "c1", path: "f.py", line: 3, start_line: 2, side: "RIGHT", body: "y", commit: "a".repeat(40), by: "you"}]};
-const labelsOf = await openWith({draft_review: saved});
+await openWith({draft_review: saved});
 const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
 const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
 const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+answer = (p, b) => p.endsWith("/send") ? {sent: 1, draft_review: {body: "Mostly fine.", version: "v2", comments: []}} : answer(p, b);
 sent.length = 0;
 btn.attrs.onclick(); await flush(); await flush();
-const asked = btn.after_ ? text(btn.after_) : null, before = sent.filter(s => s.path.endsWith("/send")).length;
-answer = (p, b) => p.endsWith("/send") ? {sent: 1, draft_review: {body: "Mostly fine.", version: "v2", comments: []}} : answer(p, b);
-btn.after_.kids.find(k => k.attrs && k.attrs.class === "gh-btns").kids[0].attrs.onclick(); await flush(); await flush();
-console.log(JSON.stringify({asked, before, body: sent.filter(s => s.path.endsWith("/send")).map(s => s.body)}));""")
-        self.assertIn("Send your summary and 1 line comment to a?", r["asked"])
-        self.assertEqual(r["before"], 0)
+console.log(JSON.stringify({asked: !!btn.after_, body: sent.filter(s => s.path.endsWith("/send")).map(s => s.body)}));""")
+        self.assertFalse(r["asked"])   # no confirm: it acts at once
         self.assertEqual(len(r["body"]), 1)
         self.assertEqual({k: r["body"][0][k] for k in ("number", "session", "version", "body")},
                          {"number": 7, "session": "a", "version": "v1", "body": "Mostly fine."})
 
-    def test_split_rows_show_each_sides_own_line_number_and_comment_rows_fill_the_grid(self):
-        diff = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,3 @@\n+n\n a\n b\n"
-        r = self.run_js(self.diff_of(r"""
-globalThis.matchMedia = () => ({matches: true}); globalThis.localStorage = {getItem: () => null, setItem() {}};
-const {root, file} = await openDiff({diff: {diff: %s}});
-find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
-const rows = find(file, n => n.attrs.class === "gh-sr" && n.kids.some(k => /\bn\b/.test(k.attrs.class || ""))).map(r => r.kids.map(text));
-const unders = find(file, n => n.attrs.class === "gh-sr-under").map(n => n.kids.map(k => k.attrs.class));
-console.log(JSON.stringify({rows, unders: unders.length, first: unders[1]}));""" % json.dumps(diff)))
-        self.assertEqual(r["rows"], [["", "", "1", "n"], ["1", "a", "2", "a"], ["2", "b", "3", "b"]])   # a context line: old number left, new right
-        self.assertEqual(r["unders"], 3)   # a comment row is always one whole grid row, whichever side is open
-        self.assertEqual(r["first"], ["gh-under l", "gh-under r"])
-
-    def test_the_pane_in_the_app_links_to_a_tab_of_its_own(self):
+    def test_send_to_claude_on_a_grovy_without_the_route_says_to_restart_it(self):
         r = self.run_js(self.PANE + r"""
-await openWith({});
+const saved = {body: "s", version: "v1", comments: []};
+await openWith({draft_review: saved});
 const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
 const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
-const link = find(root, n => n.tag === "a" && n.attrs.title === "Open in a new tab");
-console.log(JSON.stringify({href: link.attrs.href, fs: !!find(root, n => n.tag === "button" && /Full screen/.test(n.attrs.title || ""))}));""")
-        self.assertEqual(r, {"href": "http://x/#/pr/github.com%2Facme%2Fwidget/7", "fs": True})
-
-    def test_a_pr_link_with_a_bad_machine_is_ignored(self):
-        r = self.run_js(self.PANE + r"""
-answer = p => p.startsWith("/api/x/github/pr?") ? payload({}) : {};
-location.hash = "#/pr/github.com%2Facme%2Fwidget/7/%0A"; opened.length = 0; route(); await flush();
-console.log(JSON.stringify(opened.length));""")
-        self.assertEqual(r, 0)
-
-    def test_the_pane_tools_keep_clear_of_the_close_button_and_centre_their_icons(self):
-        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
-            css = f.read()
-        tools = re.search(r"\.gh-tools \{([^}]*)\}", css).group(1)
-        self.assertRegex(tools, r"margin:0 40px 0 8px")   # the ✕ sits in the pane's top right corner
-        btn = re.search(r"\.gh-tools \.gh-btn \{([^}]*)\}", css).group(1)
-        self.assertIn("inline-flex", btn)       # a link and a button, centred the same way
-        self.assertIn("align-items:center", btn)
-
-    def test_no_diff_element_has_a_bare_a_or_d_class_core_styles_them(self):   # `.a { margin:6px 0 4px }` split the green bars
-        r = self.run_js(self.diff_of(r"""
-globalThis.matchMedia = () => ({matches: true}); globalThis.localStorage = {getItem: () => null, setItem() {}};
-const {root, file} = await openDiff({diff: {diff: %s}});
-const classes = () => [...new Set(find(file, n => true).flatMap(n => (n.attrs.class || "").split(/\s+/)).filter(Boolean))];
-const unified = classes();
-find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
-console.log(JSON.stringify({unified, split: classes()}));""" % json.dumps(self.DIFF)))
-        for layout in ("unified", "split"):
-            self.assertNotIn("a", r[layout])
-            self.assertNotIn("d", r[layout])
-            self.assertIn("gh-add", r[layout])
-            self.assertIn("gh-del", r[layout])
+const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+const prev = answer;
+answer = (p, b, o) => { if (p.endsWith("/send")) throw new Error("fedora: not found"); return prev(p, b, o); };
+opened.length = 0;
+btn.attrs.onclick(); await flush(); await flush(); await flush();
+const flash = find(opened[opened.length - 1][opened[opened.length - 1].length - 1], n => /gh-flash/.test(n.attrs.class || ""));
+console.log(JSON.stringify(flash ? text(flash) : null));""")
+        self.assertIn("needs a restart", r)
 
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:

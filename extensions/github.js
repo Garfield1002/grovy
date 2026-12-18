@@ -592,15 +592,15 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (bodyFailed) return say("Your summary isn't saved yet, so nothing was sent: edit it to try again.", "bad");
       const n = draft.comments.length;
       if (!draft.body.trim() && !n) return say("Nothing to send yet: write a summary or comment on a line first.", "bad");
-      if (!(await confirmIn(b.parentNode, `Send your summary and ${n} line comment${n === 1 ? "" : "s"} to ${to}? ` +
-        "They leave the draft (nothing goes to GitHub)."))) return;
       say("Sending…");
       try {
         const r = await call("send", Object.assign({number}, ctx, {head: p.head_sha, version: draft.version, body: summary.value, session: to}));
         takeDraft(r.draft_review);
         say(`Sent to ${to}: ${r.sent} line comment${r.sent === 1 ? "" : "s"} and the summary.`, "ok");
       } catch (e) {
-        reload({text: e.message, tone: "bad"});   // (the plugin put the comments back, which changes the draft: show it as it is)
+        // a computer whose grovy started before "send" existed knows no such route: say what to do, not just "not found"
+        const m = /not found$/i.test(e.message) ? e.message + " — that computer's grovy needs a restart to get Send to Claude." : e.message;
+        reload({text: m, tone: "bad"});   // (the plugin put the comments back, which changes the draft: show it as it is)
       }
     }
     const targets = ctx.session ? [ctx.session] : (p.sessions || []).map(here);
