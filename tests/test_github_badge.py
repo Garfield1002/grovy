@@ -608,6 +608,15 @@ location.hash = "#/pr/github.com%2Facme%2Fwidget/7/%0A"; opened.length = 0; rout
 console.log(JSON.stringify(opened.length));""")
         self.assertEqual(r, 0)
 
+    def test_the_pane_tools_keep_clear_of_the_close_button_and_centre_their_icons(self):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            css = f.read()
+        tools = re.search(r"\.gh-tools \{([^}]*)\}", css).group(1)
+        self.assertRegex(tools, r"margin:0 40px 0 8px")   # the ✕ sits in the pane's top right corner
+        btn = re.search(r"\.gh-tools \.gh-btn \{([^}]*)\}", css).group(1)
+        self.assertIn("inline-flex", btn)       # a link and a button, centred the same way
+        self.assertIn("align-items:center", btn)
+
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             self.assertIn('id="slot-header"', f.read())

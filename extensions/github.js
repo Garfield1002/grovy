@@ -89,8 +89,9 @@ grovy.extension("github", grovy => {
 .gh-badge { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; font-size:13px; font-weight:600; padding:3px 9px 3px 7px;
   border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
 .gh-badge[hidden] { display:none; }
-.gh-tools { float:right; display:flex; gap:6px; margin-left:8px; }
-.gh-tools .gh-btn { padding:3px 10px; font-size:14px; text-decoration:none; color:inherit; }
+.gh-tools { float:right; display:flex; gap:6px; margin:0 40px 0 8px; }   /* 40px: clear of the pane's ✕ */
+.gh-tools .gh-btn { display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box; min-width:36px; height:32px;
+  padding:0 10px; font-size:14px; line-height:1; text-decoration:none; color:inherit; }
 /* a phone's pane is a sheet: no full screen, no second tab */
 @media (max-width:999px) { .gh-tools { display:none; } }
 .gh-badge .gh-pr { margin-right:2px; width:17px; height:17px; vertical-align:0; flex:none; }
