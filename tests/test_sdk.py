@@ -503,6 +503,7 @@ class TestRunner(SdkCase):
         self.assertTrue(wait(lambda: (self.store.sessions[self.NAME].get("meta") or {}).get("context") == 42), self.diag())
         meta = self.store.sessions[self.NAME]["meta"]
         self.assertEqual((meta["model"], meta["effort"], meta["fast"], meta["context"]), ("Haiku 5.5", "high", False, 42))
+        self.assertEqual((meta["tokens"], meta["max"]), (1, 400000))
         self.assertEqual(meta["limits"], {"5h": {"used": 25, "resets": 1796752800}, "7d": {"used": 50, "resets": 1797130800}})
 
     def test_the_outbox_keeps_order_across_a_daemon_restart(self):

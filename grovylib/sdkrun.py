@@ -216,6 +216,7 @@ class Runner:
         self.effort = None
         self.fast = False
         self.context = None          # percent used
+        self.context_tokens = self.context_max = None   # absolute, from the same answer
         self.limits = {}
         self.mode = None             # the permission mode: default, acceptEdits, plan, auto ... (not shown by the TUI)
         self.fast_reason = None      # why fast mode can't serve (fast_mode_disabled_reason), None when nothing blocks it
@@ -529,7 +530,9 @@ class Runner:
         data = {"model": {"id": self.model_id, "display_name": self.models.get(self.model_id) or self.model_id}
                 if self.model_id else None,
                 "effort": {"level": self.effort} if self.effort else None, "fast_mode": self.fast,
-                "context_window": {"used_percentage": used, "remaining_percentage": 100 - used}
+                "context_window": {"used_percentage": used, "remaining_percentage": 100 - used,
+                                   "context_window_size": self.context_max,
+                                   "current_usage": {"input_tokens": self.context_tokens}}
                 if used is not None else None,
                 "rate_limits": dict(self.limits) or None, "cwd": self.cwd, "session_id": self.sid,
                 "permission_mode": self.mode}
@@ -547,6 +550,7 @@ class Runner:
                 r = self.request({"subtype": "get_context_usage", "mode": "summary"}, timeout=15)
                 if isinstance(r.get("percentage"), (int, float)):
                     self.context = max(0, min(100, int(r["percentage"])))
+                    self.context_tokens, self.context_max = r.get("totalTokens"), r.get("maxTokens")
                     self.push_status()
             except RuntimeError:
                 pass

@@ -27,6 +27,7 @@ grovy.extension("context-bar", grovy => {
 .usage span { display:none; }
 @media (min-width: 1000px) { .usage span { display:inline; } }
 .ctxbar.warn b { background:var(--warn); } .ctxbar.bad b { background:var(--bad); }`);
+  const tok = n => n >= 999500 ? +(n / 1e6).toFixed(1) + "M" : Math.round(n / 1e3) + "k";   // (not "1000k")
   const level = c => c > 75 ? "bad" : c > 25 ? "warn" : "ok";
   const fill = h("b");
   const bar = h("button", {class: "ctxbar", hidden: "", onclick: () => details()}, h("i", {}, fill));
@@ -68,6 +69,7 @@ grovy.extension("context-bar", grovy => {
     bar.className = "ctxbar " + level(meta.context);
     fill.style.width = meta.context + "%";
     bar.setAttribute("aria-label", meta.context + "% of the context window used: tap for details");
+    bar.title = meta.tokens != null && meta.max ? tok(meta.tokens) + " / " + tok(meta.max) + " tokens" : "";
   });
 
   function details() {
@@ -77,7 +79,8 @@ grovy.extension("context-bar", grovy => {
       h("div", {style: "height:6px;border-radius:3px;background:var(--line);overflow:hidden"},
         h("div", {style: `height:100%;width:${m.context}%;background:var(--${level(m.context)})`})));
     grovy.sheet(h("h2", {}, "Session status"), big,
-      row("Context used", m.context == null ? null : m.context + "%"), row("Model", m.model), row("Effort", m.effort),
+      row("Context used", m.context == null ? null : m.context + "%" + (m.tokens != null && m.max ? " (" + tok(m.tokens) + " / " + tok(m.max) + ")" : "")),
+      row("Model", m.model), row("Effort", m.effort),
       row("Fast mode", m.fast ? "on" : "off"), row("Permission mode", m.mode),   // (mode: only a web session knows it)
       ...windows().map(([k, w]) => row(k == "5h" ? "5-hour usage" : "7-day usage", w.used + "%" + (w.resets ? ", resets " + resetAt(w.resets) : ""))),
       h("div", {class: "note", style: "margin-top:10px;color:var(--mut);font-size:13px"},
