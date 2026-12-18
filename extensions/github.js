@@ -63,6 +63,8 @@ grovy.extension("github", grovy => {
 .gh-diff { font:12px/1.45 ui-monospace,monospace; background:var(--code); overflow-x:auto; }
 .gh-ln { display:flex; white-space:pre; min-width:max-content; }
 .gh-ln.tap { cursor:pointer; }
+/* !important: a theme's `* { border-radius }` would round every row and break the red and green bars into pieces */
+.gh-diff .gh-ln, .gh-diff .gh-under { border-radius:0 !important; }
 .gh-ln .n { flex:none; width:3.2em; text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
 .gh-ln .c { padding-right:10px; }
 .gh-ln.a { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.d { background:color-mix(in srgb, var(--bad) 13%, transparent); }

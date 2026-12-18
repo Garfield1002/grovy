@@ -454,6 +454,10 @@ console.log(JSON.stringify(cmt.map(text)));""" % json.dumps(self.DIFF)))
         self.assertNotIn("<!--", r[0])   # the bot's hidden markers are dropped, as in the conversation
         self.assertIn("**Major** fix this", r[0])
 
+    def test_diff_rows_stay_square_whatever_the_theme(self):   # a theme's `* { border-radius !important }` cut the bars up
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"\.gh-diff \.gh-ln[^{]*\{[^}]*border-radius:0 !important")
+
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             self.assertIn('id="slot-header"', f.read())
