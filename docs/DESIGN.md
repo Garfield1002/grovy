@@ -1342,6 +1342,12 @@ review session, opens its PR.
   becomes Markdown or DOM built with `h()` (`<details>`/`<summary>` as real `details`, nested, closed unless `open`;
   `b i em s code kbd a br p h1-h6 hr li pre`, tables flattened to text). Scripts, styles and iframes are dropped, a
   link must be http(s), unknown tags and `Vec<T>` stay literal text, and code is never touched. Nothing is parsed as HTML.
+* **Diff view.** The diff is coloured by file name (`grovy.highlight(path, text)`: the git extension's Prism, shared
+  through `grovy.highlighter`; none without it, or for an unknown type, a file over 192 KB or a line over 5000 characters). The old
+  side (context and removed lines) and the new side (context and added lines) are each tokenised as one text, so a
+  string or comment over several lines is right; a file's hunks are joined as if adjacent, so a string left open across
+  the gap between two hunks can bleed into the next. Rows are square (`border-radius:0 !important`): a theme's
+  universal radius would otherwise cut the red and green bars into pieces.
 * **Links.** `#123` in Claude's replies (in a session whose folder is a GitHub clone) becomes a link to that PR, after
   one GraphQL query for the numbers in a message (owner and name passed as variables) says which are PRs. Code spans aren't
   searched, and a number starting with 0 or right after a colour word ("background #333") is taken for a colour code.

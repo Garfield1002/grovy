@@ -638,6 +638,19 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       under.append(box);
       t.focus();
     }
+    // Syntax colours, by file name (the git extension supplies them through grovy.highlight; without it, none). The old
+    // side (context and removed lines) and the new side (context and added ones) are each coloured as one text, so a
+    // string or comment that runs over several lines is right. Returns a Map: diff line -> its nodes, a copy per call.
+    // ponytail: a file's hunks are joined as if adjacent; a string left open across the gap between two can bleed.
+    function highlightFile(f) {
+      const out = new Map();
+      for (const keep of ["d", "a"]) {   // old first, then new: a context line takes the new side's colours
+        const rows = f.lines.filter(l => l.k === "c" || l.k === keep);
+        const res = rows.length && grovy.highlight(f.path, rows.map(l => l.text.slice(1)).join("\n"));
+        if (res && res.length === rows.length) rows.forEach((l, i) => out.set(l, res[i]));
+      }
+      return l => (out.get(l) || [l.text.slice(1)]).map(n => typeof n === "string" ? n : n.cloneNode(true));
+    }
     function fileNode(f) {
       const add = f.lines.filter(l => l.k === "a").length, del = f.lines.filter(l => l.k === "d").length;
       const d = h("details", {class: "gh-file"}, h("summary", {}, f.path + " ", h("span", {class: "a"}, "+" + add), " ",
@@ -646,7 +659,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         if (!d.open || d.children.length > 1) return;
         const box = h("div", {class: "gh-diff"});
         if (!f.lines.length) box.append(h("div", {class: "gh-ln h"}, h("span", {class: "c"}, " (no text changes to show: binary, renamed or mode only)")));
-        const tappable = canReview && f.commentable;
+        const tappable = canReview && f.commentable, code = highlightFile(f);
         for (const l of f.lines) {
           if (l.k === "h") { box.append(h("div", {class: "gh-ln h"}, h("span", {class: "n"}, ""), h("span", {class: "n"}, ""), h("span", {class: "c"}, l.text))); continue; }
           const line = l.side === "LEFT" ? l.o : l.n, k = f.path + ":" + l.side + ":" + line;
@@ -655,7 +668,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
           rows.set(k, marks);
           box.append(h("div", {class: "gh-ln " + l.k + (tappable ? " tap" : ""), onclick: () => tappable && composer(under, f.path, l.side, line)},
             h("span", {class: "n"}, l.o != null ? String(l.o) : ""), h("span", {class: "n"}, l.n != null ? String(l.n) : ""),
-            h("span", {class: "c"}, l.text)), under);
+            h("span", {class: "c"}, l.text[0], ...code(l))), under);
         }
         d.append(box);
         drawDiffMarks();

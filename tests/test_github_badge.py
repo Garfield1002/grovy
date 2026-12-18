@@ -3,6 +3,8 @@ badge in extensions/github.js. Uses the fake gh and the local repositories of te
 from _base import *  # noqa: F401,F403
 from _base import ev  # noqa: F401
 
+import pathlib
+
 import test_github as tg
 from test_github import gitc
 
@@ -230,7 +232,7 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
   replaceChildren(...ks) { this.kids = []; this.append(...ks); }
   setAttribute(k, v) { this.attrs[k] = v; } removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener(n, f) { (this.ls ||= {})[n] = f; } querySelector() { return null; } get children() { return this.kids; } scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
+  addEventListener(n, f) { (this.ls ||= {})[n] = f; } cloneNode() { const e = new El(this.tag, this.attrs); e.kids = this.kids.map(k => typeof k === "string" ? k : k.cloneNode()); return e; } querySelector() { return null; } get children() { return this.kids; } scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
   get parentNode() { return this; } get selectedOptions() { return [{textContent: "squash and merge"}]; } }
 const docListeners = {};
 globalThis.document = {createElementNS: (ns, t) => new El(t), createElement: t => new El(t),
@@ -481,6 +483,18 @@ function find2(n, f) { return n instanceof El ? (f(n) ? n : n.kids.map(k => find
         self.assertEqual(r["href"], "http://x/#/pr/github.com%2Facme%2Fwidget/7")
         self.assertEqual(r["bad"], 0)   # not a repository: nothing opens
         self.assertEqual(r["machine"], {"machine": "pc"})
+
+    def test_the_diff_is_coloured_per_side_and_by_file_name(self):
+        r = self.run_js(self.diff_of(r"""
+const asked = [];
+grovy.highlight = (path, text) => { asked.push([path, text]); return text.split("\n").map(t => [h("span", {class: "token kw"}, t.slice(0, 1)), t.slice(1)]); };
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = find(file, n => /gh-ln/.test(n.attrs.class || "") && !/\bh\b/.test(n.attrs.class));
+console.log(JSON.stringify({asked, rows: rows.map(r => text(r.kids[2])), spans: rows.map(r => find(r, n => n.attrs.class === "token kw").length)}));""" % json.dumps(self.DIFF)))
+        # one text per side: the old file's lines (context + removed), then the new one's (context + added)
+        self.assertEqual(r["asked"], [["f.py", "x = 1\ny = 2"], ["f.py", "x = 1\ny = 3\nz = 4"]])
+        self.assertEqual(r["rows"], [" x = 1", "-y = 2", "+y = 3", "+z = 4"])   # the +/- sign is kept, the text is the colour spans'
+        self.assertEqual(r["spans"], [1, 1, 1, 1])
 
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
@@ -746,3 +760,32 @@ console.log(JSON.stringify({one, two: {warns: warns(), asked: sent.map(s => (s.o
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestGrovyHighlight(unittest.TestCase):
+    """The git extension's grovy.highlight, with the real Prism: lines of nodes, and multi-line tokens cut per line."""
+
+    def run_js(self, body):
+        src = lambda n: pathlib.Path(ROOT, "extensions", n).read_text(encoding="utf-8")
+        js = ("globalThis.window = globalThis; window.matchMedia = () => ({matches: false, addEventListener() {}}); const h = (tag, attrs, ...kids) => ({tag, class: (attrs || {}).class, kids: kids.flat()}); let hl;\n"
+              "const grovy = new Proxy({h, css() {}, slot: () => ({append() {}}), highlighter: f => { hl = f; }, extension: (n, f) => f(grovy)}, {get: (t, k) => k in t ? t[k] : () => {}});\n"
+              + src("prism.js") + "\nglobalThis.document = {addEventListener() {}, createElement: () => ({})};\n" + src("git.js") + "\n"
+              "const flat = n => typeof n === 'string' ? n : [n.class, n.kids.map(flat)];\n" + body)
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_lines_and_languages(self):
+        r = self.run_js(r"""
+const py = hl("a.py", "x = 1  # c\n\"\"\"doc\nmore\"\"\"\ny");
+console.log(JSON.stringify({n: py.length, first: py[0].map(flat), doc: [py[1].map(flat), py[2].map(flat)],
+  none: hl("a.unknownext", "x"), big: hl("a.py", "x".repeat(6000))}));""")
+        self.assertEqual(r["n"], 4)   # one array per line of the text
+        self.assertTrue(any(isinstance(x, list) and "number" in x[0] for x in r["first"]))
+        self.assertTrue(any(isinstance(x, list) and "comment" in x[0] for x in r["first"]))
+        # a string spanning lines: each of its lines is a span of its own, same classes
+        self.assertIn("string", r["doc"][0][0][0])
+        self.assertIn("string", r["doc"][1][0][0])
+        self.assertIsNone(r["none"])   # no grammar: plain
+        self.assertIsNone(r["big"])    # a line past the cap: plain

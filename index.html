@@ -696,6 +696,7 @@ const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit",
 const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
 const machineSections = [];   // grovy.machineSettings()
+let highlighterFn = null;
 let machineOpener = null;   // grovy.openMachine: set by extensions/machines.js
 let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
 const machineHas = (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
@@ -3574,6 +3575,13 @@ window.grovy = Object.freeze({
   say: msg => say(msg),
   sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead ({pane:true, full:true}: full screen)
   // take the open reading pane full screen or back (no argument: toggle); returns whether it is full now. Esc shrinks it first.
+  // syntax highlighting, supplied by one extension (git) and used by others (github's diff). highlight(path, text) -> one
+  // array of nodes (strings and spans) per line of `text`, or null when the file's language is unknown or it is too big.
+  highlighter: fn => { highlighterFn = fnArg(fn, "grovy.highlighter"); },
+  highlight(path, text) {
+    if (!highlighterFn) return null;
+    try { const r = highlighterFn(String(path), String(text)); return Array.isArray(r) ? r : null; } catch (e) { return null; }
+  },
   // (paneFull(null) only reads it.)
   paneFull(on) { const c = $("sheet").classList; if (!paneSheetOpen()) return false; if (on !== null) c.toggle("full", on === undefined ? !c.contains("full") : !!on); return c.contains("full"); },
   // a searchable, sortable list for picking one item; returns the node to drop in a sheet (see pickList above for opts)
