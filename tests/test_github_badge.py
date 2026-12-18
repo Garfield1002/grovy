@@ -569,6 +569,25 @@ const second = find(file, n => n.tag === "textarea");
 console.log(JSON.stringify({n: second.length, placeholder: second[second.length - 1].attrs.placeholder, value: second[second.length - 1].value}));""" % json.dumps(self.DIFF)))
         self.assertEqual((r["placeholder"], r["value"]), ("Comment on f.py:2–3", "typed so far"))
 
+    def test_send_to_claude_asks_first_then_sends_the_shown_draft_to_the_session(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "Mostly fine.", version: "v1", comments: [{id: "c1", path: "f.py", line: 3, start_line: 2, side: "RIGHT", body: "y", commit: "a".repeat(40), by: "you"}]};
+const labelsOf = await openWith({draft_review: saved});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+sent.length = 0;
+btn.attrs.onclick(); await flush(); await flush();
+const asked = btn.after_ ? text(btn.after_) : null, before = sent.filter(s => s.path.endsWith("/send")).length;
+answer = (p, b) => p.endsWith("/send") ? {sent: 1, draft_review: {body: "Mostly fine.", version: "v2", comments: []}} : answer(p, b);
+btn.after_.kids.find(k => k.attrs && k.attrs.class === "gh-btns").kids[0].attrs.onclick(); await flush(); await flush();
+console.log(JSON.stringify({asked, before, body: sent.filter(s => s.path.endsWith("/send")).map(s => s.body)}));""")
+        self.assertIn("Send your summary and 1 line comment to a?", r["asked"])
+        self.assertEqual(r["before"], 0)
+        self.assertEqual(len(r["body"]), 1)
+        self.assertEqual({k: r["body"][0][k] for k in ("number", "session", "version", "body")},
+                         {"number": 7, "session": "a", "version": "v1", "body": "Mostly fine."})
+
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             self.assertIn('id="slot-header"', f.read())

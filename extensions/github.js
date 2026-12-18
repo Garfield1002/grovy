@@ -578,6 +578,25 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       }
       await reload({text: {approve: "Approved.", comment: "Review posted.", request_changes: "Changes requested."}[event], tone: "ok"});
     }
+    // Send the draft to Claude instead: to the session this pane was opened from, else to each review session of this PR
+    async function sendClaude(to, b) {
+      await flushBody();
+      if (bodyFailed) return say("Your summary isn't saved yet, so nothing was sent: edit it to try again.", "bad");
+      const n = draft.comments.length;
+      if (!draft.body.trim() && !n) return say("Nothing to send yet: write a summary or comment on a line first.", "bad");
+      if (!(await confirmIn(b.parentNode, `Send your summary and ${n} line comment${n === 1 ? "" : "s"} to ${to}? ` +
+        "They leave the draft (nothing goes to GitHub)."))) return;
+      say("Sending…");
+      try {
+        const r = await call("send", Object.assign({number}, ctx, {head: p.head_sha, version: draft.version, body: summary.value, session: to}));
+        takeDraft(r.draft_review);
+        say(`Sent to ${to}: ${r.sent} line comment${r.sent === 1 ? "" : "s"} and the summary.`, "ok");
+      } catch (e) {
+        if (/changed since you looked/.test(e.message)) return reload({text: e.message, tone: "bad"});
+        say(e.message, "bad");
+      }
+    }
+    const targets = ctx.session ? [ctx.session] : (p.sessions || []).map(here);
     const canReview = open && !!p.head_sha;
     const reviewBox = canReview ? h("div", {class: "gh-box"},
       h("div", {class: "gh-label"}, "Your review (draft until you post it)"),
@@ -586,6 +605,8 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         mine ? null : act("Approve", "ok", b => post("approve", b)),
         act("Comment", "", b => post("comment", b)),
         mine ? null : act("Request changes", "bad", b => post("request_changes", b))),
+      targets.length ? h("div", {class: "gh-btns"}, ...targets.map(to => act(targets.length > 1 ? "Send to " + to : "Send to Claude", "pri", b => sendClaude(to, b)))) : null,
+      targets.length ? null : note("To send these to Claude instead, open the PR from its session (or ask Claude to review it)."),
       mine ? note("It's your own PR: GitHub only lets you comment on it.") : null) : null;
 
     // merge

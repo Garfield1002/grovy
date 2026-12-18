@@ -150,7 +150,7 @@ plan and tap Quote to put it in the Reject box.
   of your projects' GitHub repos; ⋯ → GitHub lists the session's repo's. With several
   computers (a gateway, or a trunk with runners) the list gathers every computer's, named by computer. Open one for its checks, description,
   reviews and diff; tap a line of the diff to comment on it, or drag over the line numbers (with a mouse) to comment on several lines — on a touch screen, tap **More lines** in the comment box, then the other end. Your review is a draft until you post it — Approve,
-  Comment or Request changes. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own and in auto mode, and
+  Comment or Request changes — or **Send to Claude**, which sends the summary and line comments to the session you opened the PR from (and takes them out of the draft) so Claude can act on them. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own and in auto mode, and
   its Claude writes into that same draft (summary and line comments): you read it, change it and post it — Claude never
   posts. In that review session, once Claude is idle, **Post review** and
   **Merge** sit above the message box, each opening the PR at that step. If the PR changes files Claude Code loads and can act on (`.claude/`, `.mcp.json`, `CLAUDE.md`), you're shown

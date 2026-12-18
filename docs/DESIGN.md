@@ -1296,6 +1296,14 @@ review session, opens its PR.
   text). The range shows as `lines a–b` on the comment, which sits under its last line. `grovy x github comment` still
   takes one line. Your own PR offers
   Comment only (GitHub refuses the rest), and Merge shows only with write access.
+* **Send to Claude.** *Send to Claude* in the review box (beside Approve / Comment / Request changes) sends the draft to a
+  session instead of GitHub: `POST send` types it to the session the pane was opened from (`ctx.session`; with none, one
+  button per review session of the PR, and a note if there are none), by `Api.send`, so the phone's rules apply (queued
+  while Claude is busy, never forced). The message names the PR (number and repository, no title: a PR's text is
+  untrusted) and lists the summary, then each comment as `path:START-END (new|old side)` with its text, with no code
+  excerpt, and a line saying so when comments were written on an older commit. As with posting, only the version the page
+  showed (and the summary on screen) is sent; a confirm comes first. The comments sent leave the draft, so they can't
+  also be posted to GitHub by accident; the summary stays, and a comment added meanwhile stays too.
 * **Claude reviews; the user posts.** *Ask Claude to review* starts a fresh review session each time (an issue owned by
   the plugin, `grovy.start_issue`): the PR's head and base are fetched into the user's own clone of that repository
   (`refs/grovy/pr/N`, `refs/grovy/pr/N-base`; a trusted folder, with the user's git config, like Overleaf; hooks off),

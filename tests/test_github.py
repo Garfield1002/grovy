@@ -294,6 +294,39 @@ class TestGithubRoutes(GithubCase):
             {"path": "app.py", "line": 4, "side": "LEFT", "body": "r", "start_line": 2, "start_side": "LEFT"},
             {"path": "app.py", "line": 9, "side": "RIGHT", "body": "one"}])   # a single line has no start_*
 
+    def test_the_draft_can_be_sent_to_a_session_and_its_comments_leave_the_draft(self):
+        self.draft(op="body", body="Mostly fine.")
+        self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 5, "start_line": 3, "body": "extract\nthis"})
+        d = self.draft(op="add", commit=HEAD, comment={"path": "b.py", "line": 2, "side": "LEFT", "body": "dead code"})
+        r = self.ok("POST", "send", repo="acme/widget", number=7, head=HEAD, version=d["version"], body="Mostly fine.", session="a")
+        self.assertEqual(r["sent"], 2)
+        self.assertEqual(r["draft_review"]["comments"], [])      # sent: no longer something to post to GitHub
+        self.assertEqual(r["draft_review"]["body"], "Mostly fine.")   # the summary stays
+        self.wait_pasted(1)
+        text = "".join(t for n, t in self.pasted if n == "a")
+        self.assertEqual(text, "Review feedback on PR #7 (acme/widget), for you to address:\n\nSummary:\nMostly fine.\n\n"
+                               "Line comments:\n1. app.py:3-5 (new side)\n   extract\n   this\n2. b.py:2 (old side)\n   dead code")
+        self.assertFalse([c for c in self.calls() if c["argv"][0] == "api"])   # nothing went to GitHub
+
+    def test_sending_needs_the_version_shown_something_to_send_and_a_session(self):
+        d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 5, "body": "x"})
+        args = dict(repo="acme/widget", number=7, head=HEAD, version=d["version"], session="a")
+        self.draft(op="body", body="changed meanwhile")   # Claude or another page edits it
+        code, r = self.call("POST", "send", **args)
+        self.assertEqual(code, 409)
+        self.assertIn("changed since you looked", r["error"])
+        v = self.draft(op="remove", id=d["comments"][0]["id"])["version"]
+        self.draft(op="body", body="")
+        v = self.ok("POST", "draft", repo="acme/widget", number=7, op="body", body="")["draft_review"]["version"]
+        code, r = self.call("POST", "send", **dict(args, version=v))
+        self.assertEqual((code, "nothing to send" in r["error"]), (400, True))
+        v = self.draft(op="body", body="hi")["version"]
+        code, r = self.call("POST", "send", **dict(args, version=v, session="nosuch"))
+        self.assertEqual(code, 404)
+        code, r = self.call("POST", "send", **dict(args, version=v, session=None))
+        self.assertEqual(code, 400)
+        self.assertEqual(self.pasted, [])
+
     def test_page_and_claude_edits_dont_overwrite_each_other(self):
         """Review: the page sent its whole copy of the draft back on every keystroke, wiping comments Claude had added
         since the pane opened; and posting sent the page's stale copy."""

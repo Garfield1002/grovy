@@ -923,6 +923,49 @@ def setup(grovy):
             raise BadRequest("op must be body, add or remove")
         return {"draft_review": change_draft(key(r, n), fn)}
 
+    def feedback_text(r, n, body, comments, stale):
+        """The draft as a message to Claude: the summary, then each comment as PATH:LINES (which side) and its text."""
+        out = [f"Review feedback on PR #{n} ({r['owner']}/{r['name']}), for you to address:", ""]
+        if body.strip():
+            out += ["Summary:", body.strip(), ""]
+        if comments:
+            out.append("Line comments:")
+            for i, c in enumerate(comments, 1):
+                out.append(f"{i}. {c['path']}:{span(c)} ({'old' if c['side'] == 'LEFT' else 'new'} side)")
+                out += ["   " + x for x in c["body"].strip().split("\n")]
+        if stale:
+            out += ["", "Some comments were written on an older commit than the PR's current head: their line numbers "
+                        "may have moved."]
+        return "\n".join(out)
+
+    @grovy.route("POST", "send")
+    @lambda fn: answer(fn, light=True)
+    def send(r, args):
+        """Send the draft review to a session (`session`) as a message, with the phone's own sending rules (queued while
+        Claude is busy). What is sent is the stored draft, and only if it is the version the page showed; the comments
+        sent leave the draft (the summary stays), so they can't also be posted to GitHub by accident."""
+        n, sha, to = number(args), head(args), args.get("session")
+        if not isinstance(to, str) or not to:
+            raise BadRequest("session: the session to send to")
+        k = key(r, n)
+        d = read_draft(k)
+        if args.get("version") != (d.get("version") or 0):
+            raise Conflict("the draft changed since you looked (Claude may have added to it): check it, then send")
+        body, comments = d.get("body") or "", d.get("comments") or []
+        if args.get("body") is not None and args.get("body") != body:
+            raise Conflict("the draft changed since you looked: the summary saved isn't the one on your screen")
+        if not body.strip() and not comments:
+            raise BadRequest("nothing to send: write a summary or comment on a line first")
+        stale = any(c.get("commit") and c.get("commit") != sha for c in comments)
+        code, res = grovy.send(to, feedback_text(r, n, body, comments, stale))
+        if code != 200:
+            e = GhError(res if isinstance(res, str) else f"the session didn't take it ({code})")
+            e.status = code if code in (400, 404, 409, 413) else 502
+            raise e
+        sent = {c["id"] for c in comments}   # only what was sent: one added meanwhile stays
+        return {"sent": len(comments), "draft_review": change_draft(
+            k, lambda d: d.__setitem__("comments", [c for c in d["comments"] if c.get("id") not in sent]))}
+
     @grovy.route("POST", "review")
     @answer
     def review(r, args):
