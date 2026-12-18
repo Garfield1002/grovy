@@ -1356,6 +1356,11 @@ review session, opens its PR.
   becomes Markdown or DOM built with `h()` (`<details>`/`<summary>` as real `details`, nested, closed unless `open`;
   `b i em s code kbd a br p h1-h6 hr li pre`, tables flattened to text). Scripts, styles and iframes are dropped, a
   link must be http(s), unknown tags and `Vec<T>` stay literal text, and code is never touched. Nothing is parsed as HTML.
+* **Full screen and its own tab.** The PR header has ⤢ (`grovy.paneFull()`: the pane covers the whole window; Esc leaves
+  it before the next Esc closes it, and a redrawn pane stays as it was) and ↗, a link to `#/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE]`:
+  a new tab loads grovy, and the extension's `route` handler opens that PR full screen (`{pane:true, full:true}`), with no
+  session behind it (so Send to Claude offers the PR's review sessions only). The hash is checked (a repository shaped
+  `host/owner/name`) and anything else is ignored. Both buttons are hidden below 1000px (on a phone the pane is a sheet).
 * **Diff view.** The diff is coloured by file name (`grovy.highlight(path, text)`: the git extension's Prism, shared
   through `grovy.highlighter`; none without it, or for an unknown type, a file over 192 KB or a line over 5000 characters). The old
   side (context and removed lines) and the new side (context and added lines) are each tokenised as one text, so a
