@@ -1367,6 +1367,7 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   click() { this.attrs.onclick(); }
   get text() { return this.kids.map(k => typeof k === "string" ? k : k instanceof El ? k.text : "").join(""); } }
 const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t), addEventListener() {}};
+const location = {hash: "", origin: "http://x", pathname: "/"};
 globalThis.setInterval = () => 0; globalThis.clearInterval = () => {};   // the badge's timer must not keep node alive
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
 const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [];

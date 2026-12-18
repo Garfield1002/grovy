@@ -63,7 +63,7 @@ grovy.extension("github", grovy => {
 .gh-diff { font:12px/1.45 ui-monospace,monospace; background:var(--code); overflow-x:auto; }
 .gh-ln { display:flex; white-space:pre; min-width:max-content; }
 .gh-ln.tap { cursor:pointer; }
-/* !important: a theme's `* { border-radius }` would round every row and break the red and green bars into pieces */
+/* !important: a theme's universal border-radius rule would round every row and break the red and green bars into pieces */
 .gh-diff .gh-ln, .gh-diff .gh-under { border-radius:0 !important; }
 .gh-ln .n { flex:none; width:3.2em; text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
 .gh-ln .c { padding-right:10px; }
@@ -73,6 +73,10 @@ grovy.extension("github", grovy => {
 .gh-badge { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; font-size:13px; font-weight:600; padding:3px 9px 3px 7px;
   border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
 .gh-badge[hidden] { display:none; }
+.gh-tools { float:right; display:flex; gap:6px; margin-left:8px; }
+.gh-tools .gh-btn { padding:3px 10px; font-size:15px; text-decoration:none; color:inherit; }
+/* a phone's pane is a sheet: no full screen, no second tab */
+@media (max-width:999px) { .gh-tools { display:none; } }
 .gh-badge .gh-pr { margin-right:2px; width:17px; height:17px; vertical-align:0; flex:none; }
 a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }`);
 
@@ -139,9 +143,9 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   // A pane that loads: its "Loading…" node stands for it. If that node is gone by the time the answer comes (the user
   // closed the pane or opened something else), the answer is dropped instead of popping up over whatever is there.
-  function loading(title) {
+  function loading(title, full) {
     const n = note("Loading…");
-    grovy.sheet({pane: true}, title, n);
+    grovy.sheet(full ? {pane: true, full: true} : {pane: true}, title, n);   // (no `full`: the pane stays as wide as it was)
     return n;
   }
   const show = (marker, ...nodes) => { if (marker.isConnected) grovy.sheet({pane: true}, ...nodes); };
@@ -360,7 +364,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const title = h("h2", {}, "#" + number);
     if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."),
       ext(opts.url, "Open on GitHub") || "");
-    const marker = loading(title);
+    const marker = loading(title, opts.full);
     let p;
     try { p = await get("pr", Object.assign({number}, ctx)); }
     catch (e) { return show(marker, title, note(offMsg(e, grovy.machineOf(ctx.session) || ctx.machine), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
@@ -417,7 +421,14 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     // header
     const stateChip = p.state === "MERGED" ? chip("merged", "busy") : p.state === "CLOSED" ? chip("closed", "bad")
       : p.draft ? chip("draft") : chip("open", "ok");
-    const head = h("div", {class: "gh-head"}, h("h2", {}, prGlyph(p), "#" + p.number + " " + p.title),
+    // full screen, or the same PR in a tab of its own (the link is read back by the route handler below)
+    const tabUrl = location.origin + location.pathname + "#/pr/" + encodeURIComponent(p.repo.full) + "/" + number +
+      (mach ? "/" + encodeURIComponent(mach) : "");
+    const fsBtn = h("button", {class: "gh-btn", title: "Full screen (Esc leaves it)", onclick: () => { fsBtn.textContent = grovy.paneFull() ? "⤡" : "⤢"; }},
+      grovy.paneFull(null) ? "⤡" : "⤢");
+    const head = h("div", {class: "gh-head"}, h("div", {class: "gh-tools"}, fsBtn,
+      h("a", {class: "gh-btn", href: tabUrl, target: "_blank", rel: "noopener", title: "Open in a new tab"}, "↗")),
+      h("h2", {}, prGlyph(p), "#" + p.number + " " + p.title),
       h("div", {class: "gh-meta"}, stateChip, reviewChip(p.review), checkChip(p.check_counts),
         p.repo.slug + " · " + (p.author || "?") + " · ", h("code", {}, (p.fork ? p.fork + ":" : "") + (p.head || "?")),
         " → ", h("code", {}, p.base || "?"), " · +" + (p.additions || 0) + " −" + (p.deletions || 0) + " · ",
@@ -851,6 +862,13 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (retry && /still running/.test(e && e.message)) setTimeout(() => { if (me === badgeSeq) loadBadge(fresh, false); }, 5000);
     }
   }
+  // the tab ↗ opens: #/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE], the PR full screen (a bad one is ignored)
+  grovy.on("route", () => {
+    const m = location.hash.match(/^#\/pr\/([^/]+)\/(\d+)(?:\/([^/]+))?$/);
+    let repo = "", machine = "";
+    try { repo = m ? decodeURIComponent(m[1]) : ""; machine = m && m[3] ? decodeURIComponent(m[3]) : ""; } catch (e) { return; }
+    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo)) openPR(machine ? {repo, machine} : {repo}, m[2], {full: true});
+  });
   grovy.on("route", () => {
     badgeSeq++; lastState = null; showBadge(null); loadBadge(false);
     clearInterval(badgeTimer);

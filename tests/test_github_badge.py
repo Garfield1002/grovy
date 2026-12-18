@@ -235,7 +235,7 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
 const docListeners = {};
 globalThis.document = {createElementNS: (ns, t) => new El(t), createElement: t => new El(t),
   addEventListener: (n, f) => { (docListeners[n] ||= []).push(f); }};
-globalThis.window = globalThis; globalThis.addEventListener = () => {}; globalThis.location = {hash: ""};
+globalThis.window = globalThis; globalThis.addEventListener = () => {}; globalThis.location = {hash: "", origin: "http://x", pathname: "/"};
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat().filter(k => k !== false)); return e; };
 const slots = {header: new El("div"), composer: new El("div")}, on = {}, calls = [], opened = [], timers = new Map();   // timers: setInterval stand-ins
 let timerId = 0;
@@ -457,6 +457,30 @@ console.log(JSON.stringify(cmt.map(text)));""" % json.dumps(self.DIFF)))
     def test_diff_rows_stay_square_whatever_the_theme(self):   # a theme's `* { border-radius !important }` cut the bars up
         with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
             self.assertRegex(f.read(), r"\.gh-diff \.gh-ln[^{]*\{[^}]*border-radius:0 !important")
+
+    def test_the_extension_is_valid_javascript(self):   # its CSS sits in a template literal: a stray backtick breaks it all
+        if shutil.which("node"):
+            out = subprocess.run(["node", "--check", os.path.join(ROOT, "extensions", "github.js")], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_a_pr_link_opens_that_pr_full_screen_and_the_pane_links_back_to_it(self):
+        r = self.run_js(self.PANE + r"""
+answer = p => p.startsWith("/api/x/github/pr?") ? payload({}) : {};
+location.hash = "#/pr/github.com%2Facme%2Fwidget/7"; calls.length = 0; opened.length = 0;
+route(); await flush(); await flush();
+const first = opened[0][0], url = sent.filter(s => s.path.includes("/pr?")).map(s => s.path);
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const link = find2(root, n => n.tag === "a" && n.attrs.title === "Open in a new tab");
+location.hash = "#/pr/not%20a%20repo/7"; opened.length = 0; route(); await flush();
+const bad = opened.length;
+location.hash = "#/pr/github.com%2Facme%2Fwidget/9/pc"; sent.length = 0; route(); await flush();
+console.log(JSON.stringify({first, url, href: link && link.attrs.href, bad, machine: sent.filter(s => s.path.includes("/pr?"))[0].opts}));
+function find2(n, f) { return n instanceof El ? (f(n) ? n : n.kids.map(k => find2(k, f)).find(Boolean)) : null; }""")
+        self.assertEqual(r["first"], {"pane": True, "full": True})
+        self.assertIn("repo=github.com%2Facme%2Fwidget", r["url"][0])
+        self.assertEqual(r["href"], "http://x/#/pr/github.com%2Facme%2Fwidget/7")
+        self.assertEqual(r["bad"], 0)   # not a repository: nothing opens
+        self.assertEqual(r["machine"], {"machine": "pc"})
 
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
