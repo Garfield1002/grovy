@@ -458,7 +458,7 @@ console.log(JSON.stringify(cmt.map(text)));""" % json.dumps(self.DIFF)))
 
     def test_diff_rows_stay_square_whatever_the_theme(self):   # a theme's `* { border-radius !important }` cut the bars up
         with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
-            self.assertRegex(f.read(), r"\.gh-diff \.gh-ln[^{]*\{[^}]*border-radius:0 !important")
+            self.assertRegex(f.read(), r"\.gh-diff :is\(\.gh-ln[^{]*\{[^}]*border-radius:0 !important")
 
     def test_the_extension_is_valid_javascript(self):   # its CSS sits in a template literal: a stray backtick breaks it all
         if shutil.which("node"):
@@ -495,6 +495,21 @@ console.log(JSON.stringify({asked, rows: rows.map(r => text(r.kids[2])), spans: 
         self.assertEqual(r["asked"], [["f.py", "x = 1\ny = 2"], ["f.py", "x = 1\ny = 3\nz = 4"]])
         self.assertEqual(r["rows"], [" x = 1", "-y = 2", "+y = 3", "+z = 4"])   # the +/- sign is kept, the text is the colour spans'
         self.assertEqual(r["spans"], [1, 1, 1, 1])
+
+    def test_split_layout_pairs_removed_with_added_lines_and_is_remembered(self):
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); const store = {};
+globalThis.localStorage = {getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};
+const {root, file} = await openDiff({diff: {diff: %s}});
+const flat = () => find(file, n => n.attrs.class === "gh-sr" && n.kids.length > 1 && n.kids.some(k => /\bn\b/.test(k.attrs.class || "")))
+  .map(r => r.kids.map(text));
+const before = find(file, n => /gh-diff/.test(n.attrs.class)).map(n => n.attrs.class);
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+console.log(JSON.stringify({before, after: find(file, n => /gh-diff/.test(n.attrs.class)).map(n => n.attrs.class), rows: flat(), store}));""" % json.dumps(self.DIFF)))
+        self.assertEqual(r["before"], ["gh-diff"])
+        self.assertEqual(r["after"], ["gh-diff split"])
+        self.assertEqual(r["rows"], [["1", "x = 1", "1", "x = 1"], ["2", "y = 2", "2", "y = 3"], ["", "", "3", "z = 4"]])
+        self.assertEqual(r["store"], {"grovy-github-split": "1"})
 
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:

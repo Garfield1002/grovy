@@ -64,7 +64,20 @@ grovy.extension("github", grovy => {
 .gh-ln { display:flex; white-space:pre; min-width:max-content; }
 .gh-ln.tap { cursor:pointer; }
 /* !important: a theme's universal border-radius rule would round every row and break the red and green bars into pieces */
-.gh-diff .gh-ln, .gh-diff .gh-under { border-radius:0 !important; }
+.gh-diff :is(.gh-ln, .gh-under, .n, .c) { border-radius:0 !important; }
+/* the split layout: a grid of number, code, number, code; the code wraps, so there is no sideways scroll */
+.gh-diff.split { display:grid; grid-template-columns:3.2em minmax(0,1fr) 3.2em minmax(0,1fr); }
+.gh-sr { display:contents; }
+.gh-diff.split .n { text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
+.gh-diff.split .n.rt { border-left:1px solid var(--line); }
+.gh-diff.split .c { white-space:pre-wrap; overflow-wrap:anywhere; padding:0 6px; min-width:0; }
+.gh-diff.split .e { background:color-mix(in srgb, var(--mut) 8%, transparent); }
+.gh-diff.split .a { background:color-mix(in srgb, var(--ok) 13%, transparent); }
+.gh-diff.split .d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
+.gh-diff.split .tap { cursor:pointer; }
+.gh-sr.hunk .c { grid-column:1 / -1; color:var(--busy); }
+.gh-sr .gh-under.l { grid-column:1 / 3; } .gh-sr .gh-under.r { grid-column:3 / 5; }
+.gh-sr .gh-under { padding-left:8px; }
 .gh-ln .n { flex:none; width:3.2em; text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
 .gh-ln .c { padding-right:10px; }
 .gh-ln.a { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
@@ -74,7 +87,7 @@ grovy.extension("github", grovy => {
   border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
 .gh-badge[hidden] { display:none; }
 .gh-tools { float:right; display:flex; gap:6px; margin-left:8px; }
-.gh-tools .gh-btn { padding:3px 10px; font-size:15px; text-decoration:none; color:inherit; }
+.gh-tools .gh-btn { padding:3px 10px; font-size:14px; text-decoration:none; color:inherit; }
 /* a phone's pane is a sheet: no full screen, no second tab */
 @media (max-width:999px) { .gh-tools { display:none; } }
 .gh-badge .gh-pr { margin-right:2px; width:17px; height:17px; vertical-align:0; flex:none; }
@@ -315,6 +328,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   const ghText = src => h("div", {class: "md"}, ...ghNodes(String(src == null ? "" : src).replace(/\r\n?/g, "\n")));
 
   // ---- the diff
+  // Unified or split (side by side): one choice for every PR, kept in the browser; split only where there is room
+  const SPLIT_KEY = "grovy-github-split";
+  const canSplit = () => typeof matchMedia === "function" && matchMedia("(min-width: 1000px)").matches;
+  let wantSplit = false;
+  try { wantSplit = localStorage.getItem(SPLIT_KEY) === "1"; } catch (e) { /* no storage: unified */ }
   // A path as git prints it on a ---/+++ line or after "rename to": the tab git adds after a name with a space removed,
   // and its C-style quoting ("a/\303\251.txt") undone.
   function gitPath(t) {
@@ -426,7 +444,14 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       (mach ? "/" + encodeURIComponent(mach) : "");
     const fsBtn = h("button", {class: "gh-btn", title: "Full screen (Esc leaves it)", onclick: () => { fsBtn.textContent = grovy.paneFull() ? "⤡" : "⤢"; }},
       grovy.paneFull(null) ? "⤡" : "⤢");
-    const head = h("div", {class: "gh-head"}, h("div", {class: "gh-tools"}, fsBtn,
+    let spl = wantSplit && canSplit();
+    const splitBtn = h("button", {class: "gh-btn", title: "Show the diff side by side, or in one column", onclick: () => {
+      wantSplit = !wantSplit; spl = wantSplit && canSplit();
+      try { localStorage.setItem(SPLIT_KEY, wantSplit ? "1" : "0"); } catch (e) { /* kept for this page only */ }
+      splitBtn.textContent = wantSplit ? "Unified" : "Split";
+      painted.forEach(repaint => repaint());
+    }}, wantSplit ? "Unified" : "Split");
+    const head = h("div", {class: "gh-head"}, h("div", {class: "gh-tools"}, splitBtn, fsBtn,
       h("a", {class: "gh-btn", href: tabUrl, target: "_blank", rel: "noopener", title: "Open in a new tab"}, "↗")),
       h("h2", {}, prGlyph(p), "#" + p.number + " " + p.title),
       h("div", {class: "gh-meta"}, stateChip, reviewChip(p.review), checkChip(p.check_counts),
@@ -612,6 +637,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     for (const c of p.inline || []) { const k = c.path + ":" + c.side + ":" + c.line; if (!others.has(k)) others.set(k, []); others.get(k).push(c); }
     const diffBox = h("div", {});
     const rows = new Map();   // "path:SIDE:line" -> the marks container under that row (a composer sits beside it)
+    const painted = new Set();   // the redraw of every file shown, for when the layout changes
     function drawDiffMarks() {
       for (const [k, marks] of rows) {
         const own = draft.comments.filter(c => c.path + ":" + c.side + ":" + c.line === k && (!c.commit || c.commit === p.head_sha));
@@ -651,28 +677,65 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       }
       return l => (out.get(l) || [l.text.slice(1)]).map(n => typeof n === "string" ? n : n.cloneNode(true));
     }
+    // One file's rows, in the unified layout (one column, two number gutters) or the split one (old file left, new file
+    // right: a run of removed lines sits beside the run of added lines that follows it). A commentable line is a "cell":
+    // {side, line, under (where its comments and composer go)}; a context line has two, one per side.
+    function drawFile(f) {
+      const box = h("div", {class: "gh-diff" + (spl ? " split" : "")});
+      if (!f.lines.length) return box.append(h("div", {class: "gh-ln h"}, h("span", {class: "c"}, " (no text changes to show: binary, renamed or mode only)"))) || box;
+      const tappable = canReview && f.commentable, code = highlightFile(f);
+      const cell = (side, line) => {
+        const marks = h("div", {}), c = {side, line, marks, under: null};
+        rows.set(f.path + ":" + side + ":" + line, marks);
+        return c;
+      };
+      const underOf = (...cs) => { const u = h("div", {class: "gh-under", hidden: ""}, ...cs.map(c => c.marks)); cs.forEach(c => { c.under = u; }); return u; };
+      const pick = c => tappable && composer(c.under, f.path, c.side, c.line);
+      const num = x => h("span", {class: "n"}, x != null ? String(x) : "");
+      if (!spl) {
+        for (const l of f.lines) {
+          if (l.k === "h") { box.append(h("div", {class: "gh-ln h"}, num(), num(), h("span", {class: "c"}, l.text))); continue; }
+          const cs = l.k === "d" ? [cell("LEFT", l.o)] : l.k === "a" ? [cell("RIGHT", l.n)] : [cell("RIGHT", l.n), cell("LEFT", l.o)];
+          box.append(h("div", {class: "gh-ln " + l.k + (tappable ? " tap" : ""), onclick: () => pick(cs[0])},
+            num(l.o), num(l.n), h("span", {class: "c"}, l.text[0], ...code(l))), underOf(...cs));
+        }
+        return box;
+      }
+      // split: every row has four cells (number, code, number, code) in a grid, so the columns line up and the code wraps
+      const half = (l, kind, c, rt) => {
+        if (!l) return [h("span", {class: "n e" + rt}, ""), h("span", {class: "c e"}, "")];
+        const tap = c && tappable ? {onclick: () => pick(c)} : {};
+        return [h("span", Object.assign({class: "n " + kind + rt + (tap.onclick ? " tap" : "")}, tap), String(kind === "a" ? l.n : l.o)),
+          h("span", Object.assign({class: "c " + kind + (tap.onclick ? " tap" : "")}, tap), ...code(l))];
+      };
+      const pair = (L, R) => {
+        const cl = L && cell("LEFT", L.o), cr = R && cell("RIGHT", R.n);
+        const ul = cl && h("div", {class: "gh-under l", hidden: ""}, cl.marks), ur = cr && h("div", {class: "gh-under r", hidden: ""}, cr.marks);
+        if (cl) cl.under = ul;
+        if (cr) cr.under = ur;
+        box.append(h("div", {class: "gh-sr"}, ...half(L, L && L.k, cl, ""), ...half(R, R && R.k, cr, " rt")), h("div", {class: "gh-sr"}, ul, ur));
+      };
+      let dels = [], adds = [];
+      const flush = () => { for (let i = 0; i < Math.max(dels.length, adds.length); i++) pair(dels[i], adds[i]); dels = []; adds = []; };
+      for (const l of f.lines) {
+        if (l.k === "h") { flush(); box.append(h("div", {class: "gh-sr hunk"}, h("span", {class: "c h"}, l.text))); }
+        else if (l.k === "d") dels.push(l);
+        else if (l.k === "a") adds.push(l);
+        else { flush(); pair(l, l); }
+      }
+      flush();
+      return box;
+    }
     function fileNode(f) {
       const add = f.lines.filter(l => l.k === "a").length, del = f.lines.filter(l => l.k === "d").length;
-      const d = h("details", {class: "gh-file"}, h("summary", {}, f.path + " ", h("span", {class: "a"}, "+" + add), " ",
-        h("span", {class: "d"}, "−" + del)));
-      d.addEventListener("toggle", () => {
-        if (!d.open || d.children.length > 1) return;
-        const box = h("div", {class: "gh-diff"});
-        if (!f.lines.length) box.append(h("div", {class: "gh-ln h"}, h("span", {class: "c"}, " (no text changes to show: binary, renamed or mode only)")));
-        const tappable = canReview && f.commentable, code = highlightFile(f);
-        for (const l of f.lines) {
-          if (l.k === "h") { box.append(h("div", {class: "gh-ln h"}, h("span", {class: "n"}, ""), h("span", {class: "n"}, ""), h("span", {class: "c"}, l.text))); continue; }
-          const line = l.side === "LEFT" ? l.o : l.n, k = f.path + ":" + l.side + ":" + line;
-          const marks = h("div", {});
-          const under = h("div", {class: "gh-under", hidden: ""}, marks);
-          rows.set(k, marks);
-          box.append(h("div", {class: "gh-ln " + l.k + (tappable ? " tap" : ""), onclick: () => tappable && composer(under, f.path, l.side, line)},
-            h("span", {class: "n"}, l.o != null ? String(l.o) : ""), h("span", {class: "n"}, l.n != null ? String(l.n) : ""),
-            h("span", {class: "c"}, l.text[0], ...code(l))), under);
-        }
-        d.append(box);
+      const title = h("summary", {}, f.path + " ", h("span", {class: "a"}, "+" + add), " ", h("span", {class: "d"}, "−" + del));
+      const d = h("details", {class: "gh-file"}, title);
+      const paint = () => {
+        for (const k of [...rows.keys()]) if (k.startsWith(f.path + ":")) rows.delete(k);   // the old rows' comment spots go with them
+        d.replaceChildren(title, drawFile(f));
         drawDiffMarks();
-      });
+      };
+      d.addEventListener("toggle", () => { if (d.open && d.children.length <= 1) { paint(); painted.add(paint); } });
       const marked = [...others.keys(), ...draft.comments.map(c => c.path + ":")].some(k => k.startsWith(f.path + ":"));
       if (marked || f.lines.length < 80) d.open = true;
       return d;

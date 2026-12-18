@@ -1348,6 +1348,10 @@ review session, opens its PR.
   string or comment over several lines is right; a file's hunks are joined as if adjacent, so a string left open across
   the gap between two hunks can bleed into the next. Rows are square (`border-radius:0 !important`): a theme's
   universal radius would otherwise cut the red and green bars into pieces.
+  *Unified / Split* (a button in the PR header, kept in the browser's `localStorage`, offered from 1000px wide up: a phone
+  stays unified) lays a file out as a grid of number, code, number, code: a run of removed lines sits beside the run of
+  added lines that follows it, a context line on both sides; the code wraps, so there is no sideways scroll. A line's
+  comment spot ("cell") is the same in both layouts, so draft and others' comments show under their line either way.
 * **Links.** `#123` in Claude's replies (in a session whose folder is a GitHub clone) becomes a link to that PR, after
   one GraphQL query for the numbers in a message (owner and name passed as variables) says which are PRs. Code spans aren't
   searched, and a number starting with 0 or right after a colour word ("background #333") is taken for a colour code.
