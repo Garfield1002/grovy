@@ -1370,6 +1370,8 @@ review session, opens its PR.
   string or comment over several lines is right; a file's hunks are joined as if adjacent, so a string left open across
   the gap between two hunks can bleed into the next. Rows are square (`border-radius:0 !important`): a theme's
   universal radius would otherwise cut the red and green bars into pieces.
+  The diff's CSS classes are `gh-add` / `gh-del`, never a bare `a` or `d`: core styles `.a` (an assistant message, with
+  margins), which put a gap around every added line.
   Highlighting runs on the page's main thread within the size caps (192 KB, 5000-character lines) on files from a PR
   that may be someone else's, unlike the git file pane (the user's own folder): a file crafted to be slow inside the caps
   can stall the tab. Accepted for now; the caps are the mitigation (lower them, or highlight on open only, if it bites).

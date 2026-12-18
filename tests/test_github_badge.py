@@ -627,6 +627,20 @@ console.log(JSON.stringify(opened.length));""")
         self.assertIn("inline-flex", btn)       # a link and a button, centred the same way
         self.assertIn("align-items:center", btn)
 
+    def test_no_diff_element_has_a_bare_a_or_d_class_core_styles_them(self):   # `.a { margin:6px 0 4px }` split the green bars
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); globalThis.localStorage = {getItem: () => null, setItem() {}};
+const {root, file} = await openDiff({diff: {diff: %s}});
+const classes = () => [...new Set(find(file, n => true).flatMap(n => (n.attrs.class || "").split(/\s+/)).filter(Boolean))];
+const unified = classes();
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+console.log(JSON.stringify({unified, split: classes()}));""" % json.dumps(self.DIFF)))
+        for layout in ("unified", "split"):
+            self.assertNotIn("a", r[layout])
+            self.assertNotIn("d", r[layout])
+            self.assertIn("gh-add", r[layout])
+            self.assertIn("gh-del", r[layout])
+
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             self.assertIn('id="slot-header"', f.read())

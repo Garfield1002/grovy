@@ -59,7 +59,7 @@ grovy.extension("github", grovy => {
 .gh-cmt .x { float:right; border:0; background:none; color:var(--mut); font-size:14px; padding:0 4px; }
 .gh-file { border:1px solid var(--line); border-radius:8px; margin:6px 0; overflow:hidden; }
 .gh-file > summary { font:12.5px ui-monospace,monospace; padding:6px 8px; cursor:pointer; overflow-wrap:anywhere; background:var(--card); }
-.gh-file > summary .a { color:var(--ok); } .gh-file > summary .d { color:var(--bad); }
+.gh-file > summary .gh-add { color:var(--ok); } .gh-file > summary .gh-del { color:var(--bad); }
 .gh-diff { font:12px/1.45 ui-monospace,monospace; background:var(--code); overflow-x:auto; }
 .gh-ln { display:flex; white-space:pre; min-width:max-content; }
 .gh-ln.tap { cursor:pointer; }
@@ -72,8 +72,8 @@ grovy.extension("github", grovy => {
 .gh-diff.split .n.rt { border-left:1px solid var(--line); }
 .gh-diff.split .c { white-space:pre-wrap; overflow-wrap:anywhere; padding:0 6px; min-width:0; }
 .gh-diff.split .e { background:color-mix(in srgb, var(--mut) 8%, transparent); }
-.gh-diff.split .a { background:color-mix(in srgb, var(--ok) 13%, transparent); }
-.gh-diff.split .d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
+.gh-diff.split .gh-add { background:color-mix(in srgb, var(--ok) 13%, transparent); }
+.gh-diff.split .gh-del { background:color-mix(in srgb, var(--bad) 13%, transparent); }
 .gh-diff.split .tap { cursor:pointer; }
 .gh-ln.sel, .gh-diff.split .sel { outline:1px solid var(--acc); outline-offset:-1px; background:color-mix(in srgb, var(--acc) 22%, transparent) !important; }
 .gh-ln .n, .gh-diff.split .n { cursor:cell; }
@@ -83,7 +83,7 @@ grovy.extension("github", grovy => {
 .gh-sr-under .gh-under { padding-left:8px; }
 .gh-ln .n { flex:none; width:3.2em; text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
 .gh-ln .c { padding-right:10px; }
-.gh-ln.a { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
+.gh-ln.gh-add { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.gh-del { background:color-mix(in srgb, var(--bad) 13%, transparent); }
 .gh-ln.h { color:var(--busy); }
 .gh-under { padding:2px 8px 4px 6.8em; background:var(--bg); }
 .gh-badge { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; font-size:13px; font-weight:600; padding:3px 9px 3px 7px;
@@ -336,6 +336,8 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   // ---- the diff
   // Unified or split (side by side): one choice for every PR, kept in the browser; split only where there is room
+  // a diff line's CSS class: never a bare "a" (core's `.a` is an assistant message, with margins that split the green bars)
+  const KIND = {a: "gh-add", d: "gh-del", c: "", h: "h"};
   const SPLIT_KEY = "grovy-github-split";
   const canSplit = () => typeof matchMedia === "function" && matchMedia("(min-width: 1000px)").matches;
   let wantSplit = false;
@@ -770,7 +772,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
           const cs = l.k === "d" ? [cell("LEFT", l.o)] : l.k === "a" ? [cell("RIGHT", l.n)] : [cell("RIGHT", l.n), cell("LEFT", l.o)];
           const old = cs.find(c => c.side === "LEFT"), nw = cs.find(c => c.side === "RIGHT");
           const gut = (x, c) => h("span", Object.assign({class: "n"}, c && tappable ? {onmousedown: e => down(c, e)} : {}), x != null ? String(x) : "");
-          const row = h("div", Object.assign({class: "gh-ln " + l.k + (tappable ? " tap" : ""), onclick: () => pick(cs[0])}, drags(cs)),
+          const row = h("div", Object.assign({class: "gh-ln " + KIND[l.k] + (tappable ? " tap" : ""), onclick: () => pick(cs[0])}, drags(cs)),
             gut(l.o, old), gut(l.n, nw), h("span", {class: "c"}, l.text[0], ...code(l)));
           cs.forEach(c => { c.els = [row]; });
           box.append(row, underOf(...cs));
@@ -780,7 +782,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       // split: every row has four cells (number, code, number, code) in a grid, so the columns line up and the code wraps
       const half = (l, kind, c, rt) => {
         if (!l) return [h("span", {class: "n e" + rt}, ""), h("span", {class: "c e"}, "")];
-        if (kind === "c") kind = "x";   // (a context line: not the code cells' class "c")
+        kind = KIND[kind] || "x";   // (a context line: not the code cells' class "c")
         const tap = c && tappable ? Object.assign({onclick: () => pick(c)}, drags([c])) : {};
         const nEl = h("span", Object.assign({class: "n " + kind + rt + (tap.onclick ? " tap" : "")}, tap, tap.onclick ? {onmousedown: e => down(c, e)} : {}), String(rt ? l.n : l.o));   // each side's own number
         const cEl = h("span", Object.assign({class: "c " + kind + (tap.onclick ? " tap" : "")}, tap), ...code(l));
@@ -807,7 +809,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     }
     function fileNode(f) {
       const add = f.lines.filter(l => l.k === "a").length, del = f.lines.filter(l => l.k === "d").length;
-      const title = h("summary", {}, f.path + " ", h("span", {class: "a"}, "+" + add), " ", h("span", {class: "d"}, "−" + del));
+      const title = h("summary", {}, f.path + " ", h("span", {class: "gh-add"}, "+" + add), " ", h("span", {class: "gh-del"}, "−" + del));
       const d = h("details", {class: "gh-file"}, title);
       const paint = () => {
         for (const k of [...rows.keys()]) if (k.startsWith(f.path + ":")) rows.delete(k);   // the old rows' comment spots go with them
