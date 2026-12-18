@@ -376,6 +376,10 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     * `send`: may rewrite the text, or return `false` (or blank text) to keep it from being sent. It runs before the
       check that attachments don't go with a `/` or `!` command. An `async` hook stops the
       send, since its answer would come too late.
+  * `sessionMark(fn)`: `fn(session)` returns `{text, title?, class?}` for a small span (`.xmark`, plus `class` if it is
+    plain words) beside the session's name on its card, home and sidebar alike, or nothing. `on("sessions", fn)`:
+    `fn(list)` (a copy) each time the list is drawn, and `redraw()` draws it again (the event comes from `listNodes`, so
+    an extension that redraws only when its own data changed can't loop). Unread uses all three.
   * `extension`, `disable`, `extensions`.
 
   Start-up waits for `DOMContentLoaded`, so everything the extensions register is there for the first paint. A callback
@@ -416,6 +420,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
     instead of the issue one, tagged with the plugin's name (`issue.tag`), so Finish issue and rebase refuse them and
     only that plugin can close them; `close_issue` refuses, by default, while Claude is mid-turn or waiting on the
     user. The GitHub plugin's review sessions are made this way.
+  * `publish()`: tell every open page to fetch the session list again (what a state change does), for a plugin whose own data a page shows beside it (Unread). A no-op on a headless graft.
   * `log()`.
 
   Isolation:
@@ -619,7 +624,12 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   notices is one card each (`taskNotes`; limitation: only the first one's task leaves the background list, the next
   `Stop` corrects it). One with no `summary`/`status` tag falls back to the plain report view. **A `SubagentStop`
   doesn't mean the subagent is done**: it also fires when the subagent ends a turn to wait on its own background shell, and the same id later fires `SubagentStart` again (verified). Only the list or
-  the report ends it. Malformed list entries still count (never hide running work); at most `MAX_TASKS`=50 are
+  the report ends it. That list holds **background work only** (a foreground subagent, e.g. one of several parallel
+  `/code-review` reviewers, is never in it; verified in headless 2.1.335, where its `SubagentStop` carries
+  `background_tasks: []`), so a `SubagentStop` replaces ours but keeps the other subagents we saw start, until their own
+  `SubagentStop` or the turn's `Stop` (which replaces the list outright). An interrupt sends neither, only the result frame:
+  `Store.turn_ended` then drops the subagents not marked `bg` (listed by Claude Code, or launched async), which is what a
+  foreground subagent is. Malformed list entries still count (never hide running work); at most `MAX_TASKS`=50 are
   detailed. The list is cleared by `SessionStart` startup/resume and `SessionEnd`, and not shown once exited. The UI
   shows "idle · ● N running" (pill, session list and sidebar: a separate blue mark, the state dot stays green) and a collapsed strip above the message
   box; tapping it lists each task with how long it has run, its command or agent type, and the subagent's last tool.
@@ -629,7 +639,7 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   drawn as your message: `MACHINE` in `index.html` makes it a collapsed card headed "✉ Message from N"
   (`machineNode`), and the session list says `message from another session` (`tasks.MACHINE_PROMPT`: keep the two in
   step). Limitation: several in one prompt show as one card; the search sheet lists all three as "You".
-* "Worked for …" (in the reply's action row, before Copy and Quote; tap for the list): `UserPromptSubmit` starts `s["turn"]`; each main-agent `PostToolUse` appends `tool_summary` (tool name + its most telling argument, ≤120 chars; first `TURN_TOOLS`=100 kept, all counted); `Stop` records `worked`, `tools`, `tool_count` and ends the turn. In memory only: a daemon restart mid-turn loses that turn's list. Subagents' tools aren't listed there (they show in the background list).
+* "Worked for …" (a row above the reply, where the steps open; tap for the list): `UserPromptSubmit` starts `s["turn"]`; each main-agent `PostToolUse` appends `tool_summary` (tool name + its most telling argument, ≤120 chars; first `TURN_TOOLS`=100 kept, all counted); `Stop` records `worked`, `tools`, `tool_count` and ends the turn. In memory only: a daemon restart mid-turn loses that turn's list. Subagents' tools aren't listed there (they show in the background list).
   A turn with steps (below) folds those instead of the tool list.
 * **Steps** (`grovylib/steps.py`): what Claude writes between tool calls, and the calls, read live from Claude Code's
   own transcript, since no hook carries them. Claude Code appends one JSONL record per finished content block, so
@@ -640,7 +650,58 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   and `ingest`, just before a main-agent `PostToolUse`, `Stop` or `StopFailure`, so the steps written so far come
   before that event. Only complete lines are read; each record of type `assistant` that isn't `isSidechain` gives
   `text` blocks (≤`STEP_TEXT`=4000 chars) and `tool_use` blocks (`tool_summary`) as `Step` events. Thinking, tool
-  results and other record types are skipped. After `TURN_STEPS`=100 per turn they are only counted (`Stop.steps_more`).
+  results and other record types are skipped as steps.
+  **Window.** A turn shows its latest `TURN_STEPS`=100 steps (it used to record the first 100 and only count the rest,
+  so a long turn looked frozen). Every step is still recorded and logged (`events.jsonl` is append-only and rotates at
+  50 MB; a step is ≤ `STEP_TEXT` chars). `steps.window` is the bound on every view: `read_steps` drops a turn's oldest
+  `Step`s from the in-memory events as new ones arrive (`HISTORY` is not eaten by one long turn: `steps.trim` runs
+  before a step would push a full deque's oldest event out, so one read of more steps than `HISTORY`, or the start-up
+  load, which drops a turn's older steps as it reads them, keeps the conversation in memory), `history` ("Load
+  earlier") applies it to what it reads from the log, and so does the load at start-up. When `before` cuts a turn in two
+  (a mid-turn event is the page's first), `history` counts that turn's steps after the cut and leaves out what they
+  already use up of the 100 (`window(after=)`), so the page never shows more than the turn's latest 100. A turn ends at
+  `Stop`, `StopFailure`, an `Interrupted` (■ on the phone; the next prompt's steps count from 0 in `tx` too: an Esc typed in
+  the terminal leaves no trace, so that turn and the next pool in the window, with no "earlier steps" note) or a `SessionStart`
+  that begins a conversation (`steps.turn_end`); an automatic compaction (`source` compact) goes on in the same turn, as `tx` does.
+  Interrupting a working TUI turn from the phone also drops `s["turn"]` (no `Stop` will), so the page's turn clock stops. `tx["n"]` counts the turn's steps and `tx["more"]` those beyond the window
+  (`n - 100`); it is `summary().steps_more` live and `Stop.steps_more` at the end, and the page heads the turn's steps
+  with "N earlier steps not shown" (`earlierNote`). A `state.json` from before keeps working: `n` ≤ 100 and a `more` that
+  counted the steps the old cap dropped (the newest) are carried on, so the count stays right, and a missing `open` is `{}`.
+  A turn logged before the change with a `Stop.steps_more` lost its *newest* steps, yet reads "N earlier steps not shown"
+  (nothing in the log tells the two apart).
+  **Running tool calls.** The same read keeps `tx["open"]` = {tool_use id: {id, tool, arg, since}}: a main-conversation
+  `tool_use` record opens one (`since` is the record's own `timestamp`, so a restart or a late read doesn't move it), a
+  `tool_result` with that `tool_use_id` closes it (a result with no readable id closes nothing), and any main `user`
+  record without a result (a new prompt, an interrupt) closes all, except an `isMeta` one (text Claude Code injects, such
+  as a skill's body: not a prompt, it may sit between a parallel call's siblings). `Stop` etc. drop `tx`, so nothing
+  runs after a turn. `since` is when the call was *written*, so a call that waited for an approval on the phone counts that
+  wait too (the page can't tell when it began to run: no `PreToolUse`). Why the transcript and not a hook:
+  grovy registers no `PreToolUse` (`perms.PLAN_MOVED_ON`), and `PostToolUse` only says a call ended. Verified (2.1.340: a TUI
+  session's transcript, and headless `claude -p`): the `tool_use` record is written before the tool runs, its
+  `tool_result` after, both with `timestamp`, in both modes (an SDK session reads the same file). Assumptions: a call is
+  "running" only while written and unanswered. A background shell or async subagent is answered at once (its result
+  carries the task id), so it is the "N running" list's business, never a running call. A foreground subagent
+  (`Task`/`Agent`) is unanswered until it ends, so it counts: the main agent is waiting on it. Parallel calls are each
+  open (`MAX_OPEN`=20, a bound of ours, the oldest forgotten beyond that). Subagents' own records are `isSidechain`,
+  skipped. Verified 2.1.340 with real runs: four parallel calls are all written before any result, and results follow
+  in completion order; a `run_in_background` Bash is answered ~1s later with `backgroundTaskId` (the call is not running);
+  a foreground `Agent` is answered only when the subagent ends; a background task finishing during a foreground call
+  is a `queue-operation` record, not a `user` one, so it closes nothing; Esc in the TUI during a running tool writes an
+  error `tool_result` and then a `[Request interrupted by user for tool use]` user record, and so does the SDK's
+  `interrupt` control request; stream-JSON input mode writes the same records as `-p`. Not verified: Claude Code's
+  largest parallel batch (20 is a guess), and a crash that kills Claude mid-call (the transcript then has no result:
+  the call shows until `Stop`/`SessionEnd` or the next prompt). `summary().running` =
+  `[{id, tool, arg, since}]` (only while `working`); `detail()` adds each call's whole input as `full` (Bash: the command;
+  other tools `key: value` lines), cut at `TOOL_FULL`=4000 chars with `cut` = its real length (kept in memory only, `Store._full`, never in `state.json`, since a command can hold a secret and that file is rewritten every poll; it follows a rename and goes when the turn ends or the session is forgotten; after a daemon restart mid-call the clock survives but the input is gone): the session list and SSE
+  carry none of it, and the `Step` event is unchanged (`arg` ≤120). UI: the turn's clock (`#elapsed`, "turn 106:52") shows for as long as the turn lasts (`s.turn.start`, falling back to
+  the last prompt), also while it waits for a request or dialog (then only the clock: no dots, no tool, class `waiting`).
+  While a call runs the line starts with that call's own clock ("7:09 · turn 106:52", "3 running, longest 7:09 · turn …"
+  for several) and the `#tool` badge names the tool; with none known and silence past `STALL` it adds "· quiet for 2:00".
+  Tapping the badge (a button when a call has input; only the pointer tells, so the line never shifts) opens `#runbox` under the line, scrolled
+  into view, with each call's input in a scrolling box (labelled with its tool and clock only when several run), "Cut: the first 4000 of N characters" when cut; it closes
+  itself when no call runs, and isn't rebuilt while nothing changed.
+  Leaving the session (`route()`) hides it, as it does `#typing`. A peer's summary is rebuilt by `peers.rewrite_summary`
+  like the rest: `steps_more` a count, `running` at most 20 well-formed calls, whatever the peer sends.
   A line longer than `READ_MAX` is skipped whole. Two readers never record the same lines: each reads outside the lock,
   then applies only if `tx` and its offset are unchanged. Any main-agent hook naming another `transcript_path` (a
   `/clear`, a resume) moves `tx` to the end of the new file. `Stop`/`StopFailure`, `SessionStart` startup/resume
@@ -656,6 +717,24 @@ Longer prompts take the literal bracketed-paste path, with control characters st
   in steps. When the level is `none`, the typing indicator shows the first line of the latest text step.
   Claude Code has it; for `/compact` the UI says "compacting…"); blue ✓✓ on the chat bubble (`UserPromptSubmit`
   or `Steered`: Claude read it). `typed` is only set after a send that wasn't aborted. Bubbles show the time the user sent the message: `UserPromptSubmit` and `Steered` events from a grovy prompt carry `sent` (its `created`), since the event's own `ts` is when Claude read it; prompts typed in the terminal fall back to `ts`.
+* Once Enter is pressed (or the SDK runner has the message) a plain prompt's activity reads "prompt sent, waiting for Claude
+  to read it": Claude Code reads a message that arrives mid-turn only at a tool boundary, which can be minutes away in a
+  turn running many subagents. It is shown for every sent prompt (grovy can't tell a busy Claude from an idle one at
+  that moment), and `UserPromptSubmit` replaces it at once in the usual case.
+* **Withdrawing** (`Store.cancel_prompt`, `POST /api/prompts/ID/cancel`): a `queued` prompt is simply cancelled. An SDK
+  session's plain prompt that is `injected` and `typed` (delivered, not read) can be taken back: it was sent with
+  `uuid` = its id as a UUID, and the runner's `unsend` op asks claude `cancel_async_message` (verified headless 2.1.335:
+  `{cancelled: true}` for a message queued mid-turn, which then never runs; a message claude already read, or no such
+  message, gets `cancelled: false`, and an unwithdrawn one runs as a turn of its own after the current one). The
+  daemon answers 409 "Claude has already read it" for `false` and leaves the prompt as it was. While the runner is
+  asked, the prompt id is in `Store.withdrawing` (in memory), so a double tap gets 409 "already being withdrawn"
+  without a second ask. On success the prompt is `cancelled` whatever it became meanwhile (`unconfirmed` from the
+  reaper, `submitted` from a hook that matched its text: Claude dropped it, so it never read it); if nothing changed the session's state since the delivery (`injecting` still the prompt's), the delivery's
+  "working" is replaced by what the runner knows of claude (`session_state_changed`: `idle` → idle, `running` → working,
+  anything else → `unknown`: never guessed). Not for commands (`/compact`...: no way to take them back) and not for a TUI
+  session (typed into the terminal; nothing to withdraw). The runner is asked outside `Store.lock`. A runner started
+  before this existed answers "unknown command": the 409 says to use ⋯ → Update session (runners only pick up new code
+  when restarted).
 * Typing re-checks between chunks and before Enter. If Claude starts something on its own meanwhile (a background
   task finishing) or opens a permission request, grovy stops **without pressing Enter**, so the Enter can't answer
   a dialog, and marks the prompt failed. Part of it may be left in the terminal input.
@@ -844,7 +923,7 @@ own). A session whose registry entry is gone only because it was renamed with no
 **Status info.** Each session's status line runs `grovy statusline NAME`. It forwards model, effort, fast mode and
 context use to the daemon (shown by the built-in extension `extensions/context-bar.js` as a full-width bar just above the message box, below
 the reply chips, replacing the composer's top line, tap for details; and as "context N%" in the list), then prints your own
-configured status line, so the terminal looks the same. Your status line is looked up in your user settings and the
+configured status line, so the terminal looks the same. The details sheet (and the bar's tooltip) also shows the absolute size, e.g. "243k / 400k": `meta.tokens` is the sum of `context_window.current_usage`'s input and cache tokens, `meta.max` is `context_window_size`; both `null` unless Claude Code reports them as plain finite numbers (a window of 0 or less, a negative or overflowing sum is "not reported"; an SDK runner fills them from `get_context_usage`'s `totalTokens`/`maxTokens`). A hub keeps a peer's two after `peers.rewrite_summary` checks them (like `limits` below). A change of `tokens`/`max` alone updates the meta in memory but is neither saved nor published (they move on almost every API call); the next visible change carries them. The percentage keeps coming from Claude Code, which counts the compaction reserve, so the two need not agree exactly. Your status line is looked up in your user settings and the
 session's own project folder, never in the folder Claude happens to be in: a cloned repo's `.claude/settings.json`
 must not get its command run without Claude's trust dialog. Sessions started before this existed report it after
 their next start. The same payload's `rate_limits` (5-hour and 7-day usage with reset time; account-wide, and only present for
@@ -860,10 +939,15 @@ status pill is hidden and the header's slot buttons (usage, PR; the Git chip is 
 scrolling under the chips isn't left cluttered (not drawn over the goal banner, which the header would otherwise hide, nor on the home screen).
 
 **Git.** The built-in plugin `plugins/git.py` answers read-only questions about the repository a session runs in,
-and does three writes, each only when the user taps it: pushing the current branch, fetching, and fast-forwarding the
-current branch to its upstream (below).
+and does writes only when the user asks: pushing the current branch, and Fetch, Pull and Update main (both below).
 The built-in extension `extensions/git.js` uses it:
-* ⋯ → Git: a graph of recent commits (all branches, or one), with the current branch, its upstream (ahead/behind) and
+* ⋯ → Git: a graph of recent commits (Auto by default, all branches, or one). `ref` empty is Auto, `all` is every
+  branch, else one full ref name. Auto is the current branch, its remote branches (its upstream and the same name on
+  its remote), the local and the remote default branch, and all tags; or everything when on the default branch, when
+  origin has no default branch, HEAD has no commit yet, or when git fails while working that out. Auto gives no label to a branch (local or
+  remote) whose commit is strictly older than a default branch's tip (it only sits in main's history); tags keep
+  theirs, and so do the refs Auto shows (current, its remote, the defaults). A detached HEAD shows HEAD, not the
+  branch it came from. It shows the current branch, its upstream (ahead/behind) and
   the number of changed files, and a link to the remote's web page when there is one (the remote the branch tracks,
   else `origin`, else the only one). ssh, scp-style and `git://` addresses become `https://HOST/PATH`, without user
   name, password or `.git`; a local path, `file://` or a host name without a dot gives no link. Whether that host
@@ -982,29 +1066,14 @@ branch only, and `push.followTags`/`push.pushOption` are pinned off (`-c`), even
 options (GitLab's `merge_request.merge_when_pipeline_succeeds`) the user didn't confirm. Never `--force` of any kind:
 if the remote moved on, git rejects it and its message is shown (502).
 
-Fetch and Pull (⋯ → Git, `POST /api/x/git/fetch`, `POST /api/x/git/pull`). Nothing fetches by itself, so every count
-above is "as of the last fetch" (a chip showing `= origin/main` while origin had moved on was reported as wrong). The
-header shows **⟳ Fetch · 3d** (with the age of the last fetch) when the repository has a remote; it fetches the current
-branch's remote and `origin` (the chip's), no confirmation (it only writes remote-tracking refs), then redraws. It runs
-with the same command and checks as a push (`SYNC_GIT`: `PUSH_GIT` plus no submodules and no signature checks; the
-repository's own unsafe config refused; a remote that is a folder on this computer refused, since fetching from one
-runs `git-upload-pack` there). The refspec is explicit, `+refs/heads/*:refs/remotes/NAME/*` with `--refmap=` and
-`--prune`: the repository's own `remote.NAME.fetch` (which could map onto a local branch) maps nothing, and only
-`refs/remotes/NAME/` is written. A remote whose name doesn't fit a refspec as it is isn't fetched.
-When the current branch is behind its upstream and has nothing of its own on top (`incoming_n`, the newest 20 as
-`incoming`, `pull_onto`), the header shows **⬇ Pull N commits**: the page lists them (and warns when the working tree has
-changes) and asks first. The request echoes the branch, its commit and the commit it moves to; the plugin refuses (400)
-unless the branch is still checked out there, the upstream still points at that commit, and it is a fast-forward. It
-then runs `merge --ff-only` on that hash: git itself refuses when a changed file would be overwritten. A checkout runs
-smudge filters, so a pull is refused while the repository's own config defines any filter (the user's global ones,
-git-lfs, are theirs); hooks are off. When the branch and its upstream have both moved on, there is no Pull: an
-**Ask Claude to rebase** button puts that request in the message box instead. Push, fetch and pull share one lock.
+The fetch age uses the newest FETCH_HEAD across linked worktrees. Diverged branches offer a rebase prompt.
 
 Unlike the read-only routes, push runs the user's own git config and environment (credential helper, ssh,
 `GIT_SSH_COMMAND`/`GIT_ASKPASS`: that is how it authenticates). The repository's own config is another matter: it may
 have come with the folder (an archive, a clone's `.git/` a prompt-injected Claude edited). So a push is refused while
 the local or worktree config sets anything that would run a program, redirect the push or hand the credential to
-someone else (`core.sshCommand`, `askPass`, `gitProxy`, `credential.*`, `url.*`, `http.*` (a proxy, `sslVerify`,
+someone else (`core.sshCommand`, `askPass`, `gitProxy`, `alternateRefsCommand` (a fetch runs it through a shell for
+each repository in `objects/info/alternates`), `credential.*`, `url.*`, `http.*` (a proxy, `sslVerify`,
 `curloptResolve`), `protocol.*`, `gpg.*`, `include*`, `push.pushOption`, a remote's `receivepack`/`uploadpack`/`vcs`/
 `proxy`/`pushurl`); set those in `~/.gitconfig` instead, which is the user's. That check reads the config with the
 push's own command and environment, so it sees what the push will. A remote that is a path on this computer or
@@ -1014,6 +1083,23 @@ Claude: that is why it is shown and must match. Repository hooks are off (`core.
 aren't pushed along, nothing is signed, `GIT_TERMINAL_PROMPT=0` makes a missing credential fail at once, the push gets
 what is left of 25s once the checks ran (under the 30s route deadline), `user:token@` is scrubbed from any URL in an
 error (a config key included), and one push runs at a time.
+
+Sync (chips under the graph header, `POST /api/x/git/sync`, ops `fetch`, `prune`, `pull`, `default`). Same machinery
+as Push: the user's git config with hooks off (`sync_git()`), `push_safety()`, the local-folder refusal, the 25s
+deadline and the one lock. The remote is the branch's own, else `origin`, else the only one; no remote, no chips
+(`fetch_from`). Never forced.
+* **Fetch, Fetch & prune** run on the tap. `fetch_safety()` refuses a remote whose fetch refspecs write outside
+  `refs/remotes/` and `refs/tags/` (`+refs/heads/*:refs/heads/*` would overwrite local branches).
+* **Pull** asks first. It needs the session hook-confirmed idle (no background task, queued prompt or pending request)
+  and the branch and commit shown, and refuses a repo whose own config has a `filter.*` (checkout runs smudge filters).
+  Then fetch and `merge --ff-only`: no merge commit, no rebase. The state is re-checked before the merge, which never
+  starts with under `MERGE_MIN` (10s) left, since a kill half-way leaves the files half updated (the fetch is kept).
+* **Update main** asks first. It asks the remote for its HEAD (`ls-remote --symref`, leaving `origin/HEAD` alone),
+  refuses if the default branch differs from the one shown, then `fetch origin NAME:NAME` without `+`. Git refuses
+  a non-fast-forward, or a branch checked out in any worktree (its error is shown); the chip is hidden only when NAME
+  is the current branch (use Pull). No GitHub CLI: any host works.
+* Pull and Update main pin the URL like Push (`pull_url`, `default_url`, from `fetch_url()`): shown, echoed back,
+  refused if Claude changed it meanwhile. Fetch doesn't need it: it only adds remote-tracking refs.
 
 Limitations: the graph keeps a lane's column for its whole length (no compaction); with many lanes they are drawn
 closer together, so the graph stays under about 180px. `--topo-order` walks the whole history unless the repo has a
@@ -1293,6 +1379,13 @@ the `Issues` part of `Store`; the page side is the built-in extension `extension
   session, keeping each session's sorted order (`orderSessions` in `index.html`, matching a session's `cwd` against the
   `root` each issue's summary now carries). Several issues of one project stack under it; an issue whose root project
   has no session of its own falls to the end, still indented.
+* **Group by folder** (⚙ → *Group sessions by folder*, per device: localStorage `grovy-group-folders`) draws a header
+  per `(machine, folder)` above its sessions (`folderGroups`/`sessionNodes` in `index.html`; a lone issue counts under
+  its `issue.root`). Blocks from `orderSessions` stay whole and are gathered at their folder's first place, so a pinned
+  block lifts its folder (`orderBlocks` is `orderSessions` before its blocks are flattened, so a lone issue's block is
+  grouped by its own head). Tapping a header folds it (`grovy-folded:folders`, a list of keys); a folded header shows
+  the count and, in a warning badge, how many of its sessions wait for you (a permission request, `needs_input`), so a
+  fold never hides one. Alt+↑/↓ (`sideOrder`) steps through the list in the order it is shown. Off by default. "Remove all N ended sessions" counts only the sessions on screen (not those in folded folders). A card drops the folder name under its header, and shows an extension's group name only if it differs from the folder's.
 * **Pinning a session** (⋯ → *Pin session*, *Unpin session* once pinned) floats it to the top of the list, marked
   with a small pin glyph (a muted stroked icon, in keeping with the other header icons rather than a colour emoji). A project and its indented issues move as one block keeping their order, so pinning any session in a block
   raises the whole block (pin a nested issue and its project comes up with it). Pins are a per-device view preference,
@@ -1748,7 +1841,11 @@ and undo `needs_input`.
 terminal to fall back to, so the daemon gives an SDK session's request no expiry (`expires` is null, the card has
 `sdk: true`) and no `PERM_TIMEOUT` park/terminal fallback (`wait_permission`, `decide` and `choose_plan` skip the
 expiry checks): it stays until the user answers, interrupts, or the session ends, and nothing is ever auto-approved or
-auto-declined. The runner's own wait has no timeout either (`ask_permission` ignores the hook's). TUI behaviour is unchanged.
+auto-declined. The card says why claude asks: `perms._why` turns the request's `decision_reason` (text, or an object with a
+`reason`) and `blocked_path` into `why` (each part clipped on its own, so a long reason can't push the path out), shown as a
+"Why:" line on the generic Allow/Deny card, through `vis()` like the rest of it (the path comes from the tool's input);
+nothing when claude gave neither. TUI cards have none (the terminal dialog says it), nor do question cards or a plan card
+an extension draws. The runner's own wait has no timeout either (`ask_permission` ignores the hook's). TUI behaviour is unchanged.
 What ends a card early, each with a note that does not say "terminal": claude withdraws it (`control_cancel_request`: the
 runner closes the daemon's connection, the card expires; the session is then `working` until the turn's result frame ends
 it, never `unknown`, because claude is no longer blocked and the result frame is coming); the turn ends
@@ -1929,6 +2026,29 @@ asks for the consent itself, only ever at the moment it is given (nothing is rem
   it would run). `Lifecycle.trust_folder` records the trust *before* the runner starts (claude rewrites `~/.claude.json` at start-up and would race
   it; no dialog to press keys in: `accept_trust` is for `kind="tui"` only); a failure to write it starts nothing (409) and the
   project stays to try again. `grovy new` records it before the runner starts too (a start refused after that leaves the folder trusted).
+
+## Unread
+
+A blue dot on sessions with news you haven't looked at, in the session list only (home screen, wide-screen sidebar). An
+overlay, never a state: `states.py`, the typing gate and the list order don't know about it. `plugins/unread.py` keeps
+the marks (`$STATE/plugins/unread/unread.json`, `{session: when}`); `extensions/unread.js` draws them (on by default).
+
+* **News:** `grovy.on("state")` going to `needs_input`, `error` or `exited`, or `working`→`idle`. Nothing is marked
+  while the extension is off; a first run or a damaged file starts with no marks.
+* **Read:** a visible page with the unread session open says `POST seen {name, upto}`, once per mark (a call that failed is tried again at the next look). The plugin drops
+  the mark only if it is not newer than `upto`, then `publish()`es so every device redraws. The field is `name`, not
+  `session`: a `pc:NAME` there would route the call to that machine.
+* **Other machines:** the hub holds every mark; peers need nothing. `Peer._refresh` diffs each fresh list against the
+  last and calls `Peers.state_changed`, so changes during a link outage arrive with the first list after it (a pending
+  permission counts as `needs_input`). A user plugin's `on("state")` thus sees `pc:NAME` sessions too. A gateway loads
+  `unread` beside `push`.
+* **Idle stops** are not news: the Idle sweep's `exited` and its "Idle stop" record, in either order, leave no mark (one
+  you already had stays). A stop from the CLI or the page still marks.
+* **Traffic:** the page looks at most once per 2 s; `redraw()` draws the list only. `Api.publish()` does nothing on a
+  headless graft (its trunk would resync everything for a nameless message).
+* **Limits:** two changes between two peer refreshes show as one. A hidden page never reads. Removing a session from the
+  page clears its mark (`on("remove")`); one removed or renamed otherwise (`grovy forget`) keeps its mark
+  until it is dropped, after 30 days or past 500. A state a peer reports that this grovy doesn't know arrives as `unknown`.
 
 ## Other machines (peers)
 
@@ -2278,7 +2398,7 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   no reconcile, steps-tail or update-check loop. `states.session_order` (not `store`) sorts the merged list.
 * **Refusals.** After peer proxying (a `pc:NAME` route still works), the HTTP layer answers only `TRUNK_GET` (page, session
   list, event stream, page list), `TRUNK_POST` (settings, login link, client errors, restart), canned answers for
-  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push`, so any other plugin without `X-Grovy-Machine` or a `pc:` session is `404`
+  `/api/permissions` and `/api/update`, and `/api/x/…` plugin routes (a gateway loads only `push` and `unread`, so any other plugin without `X-Grovy-Machine` or a `pc:` session is `404`
   with `"code": "no-plugin"`); everything else, and uploads, terminals and
   the report/issue uploads, is `403 "this is a trunk-only grovy…"`. The Unix socket answers only `status`, `peers` and `config` (`grovy config`); a hook
   or any other message gets the same refusal (never a hang). The CLI refuses `new`, `resume`, `attach`, `kill`, `rename`,
@@ -2298,8 +2418,9 @@ A trunk with no sessions of its own, for a tiny always-on VM that only fronts ot
   *Machine* choice (`grovy.machineBar`, starting at `grovy.defaultMachine()`: the first online runner on a gateway, this
   computer on a trunk; no choice with one machine) and send the machine with every call (`peer=`, or `X-Grovy-Machine` on plugin routes). ⚙ → Help's topics tagged `needsSessions`
   (none today) would be left out, and ⚙ → Notifications' HTTPS hint says "this gateway's computer".
-* **Plugins.** Only the built-in `push` is loaded (`Plugins(only=("push",))`), never the user's own folder: they act on
-  local sessions. Push still gets the notifications peers send up.
+* **Plugins.** Only the built-in `push` and `unread` are loaded (`Plugins(only=("push", "unread"))`), never the user's own
+  folder: they act on local sessions. Push still gets the notifications peers send up, and Unread the state changes
+  of their sessions (see "Unread").
 * **Cost.** Measured (Python 3.14, fresh state): about 32 MB RSS and 4 threads, against 34 MB and 6 for a full daemon with
   no sessions. The saving is small: the interpreter, `http.server`/`ssl` and the page (~0.65 MB of HTML/JS held for serving)
   dominate. A running full daemon grows with session history; a gateway doesn't. Each runner adds one `sshd` connection
@@ -2388,8 +2509,8 @@ the machine short, oomd killed the Claude sessions, one after another, with ever
   * `/btw` (`POST .../side`) is proxied like the other session verbs (`SESSION_POST`), on a mixed trunk and a gateway.
   * ＋ → New issue, ＋ → New project and Report run on the machine chosen in their sheet (see `peer=NAME` above); the new-session
     empty state names the machine ("On pc, run claude once…"). ⚙ Settings (Extensions, Theme, the login link), `custom.css`/`custom.js` are the hub's.
-  * The hub's plugins see peers' sessions only through `notify`; `grovy.on("event")`,
-    `grovy.on("state")`, `grovy.sessions()`, `grovy.session()` and `grovy.send()` cover local sessions only. The hub's
+  * The hub's plugins see peers' sessions through `notify` and `grovy.on("state")` (diffed from each fresh list, see
+    "Unread"); `grovy.on("event")`, `grovy.sessions()`, `grovy.session()` and `grovy.send()` cover local sessions only. The hub's
     `grovy` command reaches a peer's sessions as `grovy attach|logs|kill|resume|forget|rename|new pc:NAME` and `grovy ls`
     (`grovylib/remote.py`, straight through the peer's socket; `attach` needs the peer's terminal consent); the
     session-side tools (`x`, `page`, ...) are local.

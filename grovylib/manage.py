@@ -146,6 +146,8 @@ class SessionLifecycle:
                     self.events[new] = q
                 if old in self.live:
                     self.live[new] = self.live.pop(old)
+                if old in self._full:
+                    self._full[new] = self._full.pop(old)
                 for p in self.prompts + self.sidequeries + list(self.perms.values()) + list(self.pages.values()):
                     if p["session"] == old:
                         p["session"] = new
@@ -258,6 +260,7 @@ class SessionLifecycle:
         names = {name, *aliases, *(a for a, n in self.aliases.items() if n == name)}
         self._record(name, "Forgot", {"names": sorted(names)})
         self.events.pop(name, None)
+        self._full.pop(name, None)
 
     def reconcile(self):
         changed, gone = set(), []

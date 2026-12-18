@@ -47,6 +47,13 @@ class TestPlugins(StoreCase):
             time.sleep(0.01)
         return False
 
+    def test_publish_tells_the_pages_but_not_from_a_headless_graft(self):
+        host, _ = self.load({"pub.py": "def setup(grovy):\n    grovy.route('POST', 'go', lambda req: grovy.publish() or {})\n"})
+        for env, told in (({}, 1), ({"GROVY_GRAFT": "1"}, 0), ({"GROVY_GRAFT": "1", "GROVY_GRAFT_UI": "1"}, 1)):
+            with mock.patch.dict(os.environ, env), mock.patch.object(self.store, "publish") as pub:
+                host.routes[("pub", "POST", "go")](None)
+                self.assertEqual(pub.call_count, told, env)
+
     def test_load_and_skip(self):
         host, log = self.load({"good.py": GOOD_PLUGIN, "Bad Name.py": GOOD_PLUGIN, "_off.py": "raise SystemExit",
                                "broken.py": "def setup(grovy):\n    grovy.on('state', print)\n    raise RuntimeError('nope')\n",
@@ -656,9 +663,7 @@ class TestGitPlugin(StoreCase):
         if local_ok:
             mod = sys.modules["grovy_plugin_git"]
             i = mod.PUSH_GIT.index("protocol.file.allow=never")
-            j = mod.SYNC_GIT.index("protocol.file.allow=never")
             for p in (mock.patch.object(mod, "PUSH_GIT", mod.PUSH_GIT[:i - 1] + mod.PUSH_GIT[i + 1:]),   # with its -c
-                      mock.patch.object(mod, "SYNC_GIT", mod.SYNC_GIT[:j - 1] + mod.SYNC_GIT[j + 1:]),
                       mock.patch.object(mod, "local_url", lambda url: False)):
                 p.start()
                 self.addCleanup(p.stop)
@@ -721,6 +726,96 @@ class TestGitPlugin(StoreCase):
         self.assertEqual([c["s"] for c in d["outgoing"]], ["Two", "One"])
         self.assertNotIn("unpushed", d)
 
+    def test_graph_auto_shows_current_default_and_remote_branches(self):
+        """Auto (no ref): everything on the default branch; else the current branch, its remote branch (upstream or
+        same name), both default branches and the tags. ref=all is everything."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        def subjects(ref=None):
+            return {c["s"] for c in self.call("GET", "graph", {"session": "a", **({"ref": ref} if ref else {})})[1]["commits"]}
+        self.git("checkout", "-q", "-b", "other", self.first)
+        self.git("commit", "-q", "--allow-empty", "-m", "Other")
+        self.git("checkout", "-q", "main")
+        self.assertIn("Other", subjects())                    # on the default branch: like all branches
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        self.git("push", "-q", "origin", "topic")             # no upstream configured: same name on origin
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Local")
+        self.git("checkout", "-q", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "Main only")
+        self.git("checkout", "-q", "topic")
+        auto = subjects()
+        self.assertTrue({"Local", "Topic", "Main only", "Main work"} <= auto, auto)
+        self.assertNotIn("Other", auto)
+        self.assertIn("Other", subjects("all"))
+        self.git("checkout", "-q", "--detach", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Detached")
+        self.assertIn("Detached", subjects())                 # HEAD, when no branch is checked out
+        self.assertNotIn("Other", subjects())
+
+    def test_graph_auto_says_which_view_it_is(self):
+        """Review: the page tells Auto (ref null) from all branches (ref "all"); with no default branch to compare
+        with, Auto is everything."""
+        self.git("checkout", "-q", "-b", "other", self.first)
+        self.git("commit", "-q", "--allow-empty", "-m", "Other")
+        self.git("checkout", "-q", "main")
+        auto = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIsNone(auto["ref"])
+        self.assertIn("Other", {c["s"] for c in auto["commits"]})   # no origin: no default branch, everything
+        every = self.call("GET", "graph", {"session": "a", "ref": "all"})[1]
+        self.assertEqual((every["ref"], every["commits"]), ("all", auto["commits"]))
+
+    def test_graph_auto_with_a_tag_named_like_the_branch(self):
+        """Review: `symbolic-ref --short` prints "heads/NAME" when a tag has the branch's name, so the branch was
+        called that, and Auto left the current branch (and its upstream) out."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("checkout", "-q", "-b", "v2")
+        self.git("commit", "-q", "--allow-empty", "-m", "V2 work")
+        self.git("tag", "v2", "main")
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual(d["branch"], "v2")
+        self.assertIn("V2 work", {c["s"] for c in d["commits"]})
+
+    def test_graph_auto_hides_branches_older_than_the_default_branch(self):
+        """Branch labels on commits behind main and origin/main are hidden in Auto, tags and main's own aren't."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("branch", "old", self.first)
+        self.git("push", "-q", "origin", "old")
+        self.git("tag", "v0", self.first)
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        names = lambda d, h: {r["name"] for r in d["refs"].get(h, [])}
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual(names(d, self.first), {"v0"})
+        self.assertEqual(names(d, self.merge), {"main", "origin/main", "v1"})
+        d = self.call("GET", "graph", {"session": "a", "ref": "all"})[1]
+        self.assertEqual(names(d, self.first), {"v0", "old", "origin/old"})
+
+    def test_graph_auto_edge_cases(self):
+        """The remote branch of the same name shows even when the upstream is another branch; the shown refs keep their
+        labels though older than main; a git failure while working Auto out leaves everything, labels included."""
+        self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("checkout", "-q", "-b", "topic", "origin/main")   # upstream: origin/main
+        self.git("commit", "-q", "--allow-empty", "-m", "Topic")
+        self.git("push", "-q", "origin", "topic")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("commit", "-q", "--allow-empty", "-m", "Local")
+        self.git("branch", "old", self.first)
+        names = lambda d, h: {r["name"] for r in d["refs"].get(h, [])}
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIn("Topic", {c["s"] for c in d["commits"]})   # via origin/topic
+        self.git("checkout", "-q", "-B", "topic", self.first)    # the current branch is older than main
+        self.assertIn("topic", names(self.call("GET", "graph", {"session": "a"})[1], self.first))
+        mod = sys.modules["grovy_plugin_git"]
+        with mock.patch.object(mod, "older_branches", side_effect=mod.GitError("boom")):
+            d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIn("old", names(d, self.first))
+        self.assertIn("Main work", {c["s"] for c in d["commits"]})
+
     def test_push_button_stays_without_a_fetched_upstream(self):
         """Review: in a single-branch clone (or once the remote branch is gone) the upstream has no remote-tracking
         ref, ahead was None, and the Push button never came back after the first push."""
@@ -733,6 +828,190 @@ class TestGitPlugin(StoreCase):
         self.assertNotIn("ahead", d)
         self.assertEqual(self.push()[0], 200)
         self.assertEqual(self.git("rev-parse", "main", cwd=bare), d["head"])
+
+    def sync(self, op, **over):
+        """As the page does: the branch and head the graph showed, and the default branch it named."""
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        args = {"session": "a", "op": op, "branch": d["branch"], "head": d["head"], "default": d["default"],
+                "url": d["default_url"] if op == "default" else d["pull_url"]}
+        return self.call("POST", "sync", {k: v for k, v in dict(args, **over).items() if v is not None})
+
+    def clone_of_origin(self):
+        """Push main to a new origin, and a second clone of it that pushes ahead: origin has 1 commit we lack."""
+        bare = self.add_remote()
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("remote", "set-head", "origin", "-a")
+        other = tempfile.mkdtemp(dir=TMP)
+        self.git("clone", "-q", bare, other, cwd=TMP)
+        self.git("commit", "-q", "--allow-empty", "-m", "Theirs", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        self.other = other
+        return bare, self.git("rev-parse", "HEAD", cwd=other)
+
+    def test_fetch_and_prune(self):
+        bare, theirs = self.clone_of_origin()
+        self.assertEqual(self.call("GET", "graph", {"session": "a"})[1]["fetch_from"], "origin")   # the page offers the chips
+        self.git("push", "-q", "origin", "main:gone")
+        self.git("fetch", "-q")
+        self.git("push", "-q", "origin", ":gone", cwd=self.other)   # from the other clone: ours keeps origin/gone
+        self.assertEqual(self.sync("fetch")[0], 200)                   # no confirmation, nothing local moves
+        graph = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertIsInstance(graph["fetched"], int)
+        self.assertEqual(graph["incoming"][0]["h"], theirs)
+        self.assertEqual(self.git("rev-parse", "origin/main"), theirs)
+        self.assertEqual(self.git("rev-parse", "main"), self.merge)
+        self.assertEqual(self.git("rev-parse", "--verify", "-q", "origin/gone"), self.merge)
+        self.assertEqual(self.sync("prune")[0], 200)
+        self.assertEqual(subprocess.run(["git", "rev-parse", "--verify", "-q", "origin/gone"], cwd=self.repo).returncode, 1)
+        self.assertEqual(self.sync("nope")[0], 400)
+
+    def test_pull_is_fast_forward_only_and_needs_idle(self):
+        bare, theirs = self.clone_of_origin()
+        with self.store.lock:
+            self.store.sessions["a"]["state"] = "working"
+        code, r = self.sync("pull")
+        self.assertEqual(code, 400)
+        self.assertIn("idle", r["error"])
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), theirs)
+        with self.store.lock:
+            self.store.sessions["a"]["state"] = "idle"
+            self.store.sessions["a"]["background"] = 1       # idle, but a background task may still write files
+        code, r = self.sync("pull")
+        self.assertEqual(code, 400)
+        self.assertIn("idle", r["error"])
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), theirs)
+        with self.store.lock:
+            self.store.sessions["a"]["background"] = 0
+        self.assertEqual(self.sync("pull", head="0" * 40)[0], 400)    # not the commit the user saw
+        code, r = self.sync("pull")
+        self.assertEqual((code, r["pulled"]), (200, 1))
+        self.assertEqual(self.git("rev-parse", "HEAD"), theirs)
+        self.assertEqual(self.sync("pull")[1]["pulled"], 0)           # up to date
+        # diverged: never a merge or a rebase
+        self.git("commit", "-q", "--allow-empty", "-m", "Mine")
+        other = tempfile.mkdtemp(dir=TMP)
+        self.git("clone", "-q", bare, other, cwd=TMP)
+        self.git("commit", "-q", "--allow-empty", "-m", "Theirs 2", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        mine = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.sync("pull")[0], 502)
+        self.assertEqual(self.git("rev-parse", "HEAD"), mine)
+
+    def test_pull_does_not_merge_when_it_ran_out_of_time(self):
+        """A deadline that killed a merge half-way would leave the files half updated: with too little time left after
+        the fetch, the pull stops before the merge (the next tap fetches nothing and merges)."""
+        bare, theirs = self.clone_of_origin()
+        with self.store.lock:
+            self.store.sessions["a"]["state"] = "idle"
+        mod = sys.modules["grovy_plugin_git"]
+        with mock.patch.object(mod, "MERGE_MIN", 10 ** 6):
+            code, r = self.sync("pull")
+        self.assertEqual(code, 502)
+        self.assertIn("too little time", r["error"])
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), theirs)
+        self.assertEqual(self.sync("pull")[1]["pulled"], 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), theirs)
+
+    def test_update_default_branch(self):
+        bare, theirs = self.clone_of_origin()
+        self.git("checkout", "-q", "-b", "work")
+        code, r = self.sync("default")
+        self.assertEqual((code, r["default"]), (200, "main"))
+        self.assertEqual(self.git("rev-parse", "main"), theirs)
+        self.assertEqual(self.sync("default", default="other")[0], 400)   # not the branch the user saw
+        self.git("checkout", "-q", "main")
+        code, r = self.sync("default")
+        self.assertEqual(code, 400)
+        self.assertIn("Pull", r["error"])
+        # never forced: a local main that has diverged is left alone
+        self.git("checkout", "-q", "work")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        self.git("branch", "-f", "main", "HEAD")
+        mine = self.git("rev-parse", "main")
+        self.assertEqual(self.sync("default")[0], 502)
+        self.assertEqual(self.git("rev-parse", "main"), mine)
+
+    def test_update_default_branch_leaves_origin_head_alone(self):
+        """origin/HEAD is the user's (and what the page showed): asking the remote must not move it, even when the
+        remote's default branch is another one and the update is refused."""
+        bare, theirs = self.clone_of_origin()
+        self.git("branch", "-q", "dev")
+        self.git("push", "-q", "origin", "dev")
+        self.git("remote", "set-head", "origin", "dev")
+        self.git("checkout", "-q", "-b", "work")
+        code, r = self.sync("default")
+        self.assertEqual(code, 400)
+        self.assertIn("changed", r["error"])
+        self.assertEqual(self.git("symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/dev")
+
+    def test_sync_refuses_unsafe_repos(self):
+        bare, theirs = self.clone_of_origin()
+        # a fetch refspec that would overwrite local branches
+        self.git("config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+        code, r = self.sync("fetch")
+        self.assertEqual(code, 400)
+        self.assertIn("remote-tracking", r["error"])
+        self.git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+        self.git("config", "core.sshCommand", "touch /tmp/x")
+        self.assertEqual(self.sync("fetch")[0], 400)
+        self.git("config", "--unset", "core.sshCommand")
+        # a fetch runs this through a shell for each repository in objects/info/alternates
+        self.git("config", "core.alternateRefsCommand", "touch /tmp/z")
+        code, r = self.sync("fetch")
+        self.assertEqual(code, 400)
+        self.assertIn("alternaterefscommand", r["error"])
+        self.git("config", "--unset", "core.alternateRefsCommand")
+        # a filter of the repository's own would run when a pull checks files out
+        self.git("config", "filter.x.smudge", "touch /tmp/y")
+        with self.store.lock:
+            self.store.sessions["a"]["state"] = "idle"
+        self.assertIn("filter", self.sync("pull")[1]["error"])
+        self.assertEqual(self.sync("fetch")[0], 200)
+        self.git("config", "--unset", "filter.x.smudge")
+        # a remote that is a folder on this computer
+        mod = sys.modules["grovy_plugin_git"]
+        with mock.patch.object(mod, "local_url", lambda url: True):
+            self.assertEqual(self.sync("fetch")[0], 400)
+
+    def test_pull_and_update_follow_the_url_shown(self):
+        """Review: Claude could re-point origin between the graph and the tap; Pull and Update main must refuse."""
+        bare, theirs = self.clone_of_origin()
+        with self.store.lock:
+            self.store.sessions["a"]["state"] = "idle"
+        d = self.call("GET", "graph", {"session": "a"})[1]
+        self.assertEqual((d["pull_url"], d["default_url"]), (bare, bare))
+        evil = tempfile.mkdtemp(dir=TMP)
+        self.git("clone", "-q", "--bare", bare, evil, cwd=TMP)
+        self.git("remote", "set-url", "origin", evil)
+        for op, url in (("pull", d["pull_url"]), ("default", d["default_url"])):
+            code, r = self.call("POST", "sync", {"session": "a", "op": op, "branch": d["branch"], "head": d["head"],
+                                                  "default": d["default"], "url": url})
+            self.assertEqual(code, 400, op)
+            self.assertIn("changed", r["error"])
+        self.assertEqual(self.call("POST", "sync", {"session": "a", "op": "pull", "branch": d["branch"],
+                                                     "head": d["head"]})[0], 400)   # no url at all
+        self.assertEqual(self.git("rev-parse", "HEAD"), d["head"])
+
+    def test_sync_needs_a_remote(self):
+        self.assertIsNone(self.call("GET", "graph", {"session": "a"})[1]["fetch_from"])   # so the page has no chips
+        self.assertEqual(self.sync("fetch")[0], 400)
+
+    def test_push_is_a_single_flight_with_sync(self):
+        bare, theirs = self.clone_of_origin()
+        mod = sys.modules["grovy_plugin_git"]
+        entered = threading.Event(); release = threading.Event()
+        real = mod.git
+        def slow(cwd, *a, **k):
+            if a and a[0] == "fetch":
+                entered.set(); release.wait(5)
+            return real(cwd, *a, **k)
+        with mock.patch.object(mod, "git", slow):
+            t = threading.Thread(target=lambda: self.sync("fetch")); t.start()
+            self.assertTrue(entered.wait(5))
+            code, r = self.sync("fetch")
+            release.set(); t.join()
+        self.assertEqual(code, 502)
+        self.assertIn("already running", r["error"])
 
     def test_push(self):
         bare = self.add_remote()
@@ -862,58 +1141,6 @@ class TestGitPlugin(StoreCase):
                                      prefix=mod.PUSH_GIT, env=mod._push_env()).strip(), "global\tssh")
             self.assertEqual(self.call("GET", "graph", {"session": "a"})[1]["push_to"], "origin/main")
 
-    def test_fetch_and_pull(self):
-        """Issue: the top bar's chip said "= origin/main" while origin had moved on (it never fetched), and there was no
-        way to fetch or pull from the page."""
-        bare = self.add_remote()
-        self.git("push", "-q", "-u", "origin", "main")
-        other = tempfile.mkdtemp(dir=TMP)
-        self.git("clone", "-q", bare, other, cwd=TMP)
-        self.git("commit", "-q", "--allow-empty", "-m", "Theirs", cwd=other)
-        self.git("push", "-q", "origin", "main", cwd=other)
-        theirs = self.git("rev-parse", "HEAD", cwd=other)
-        mine = self.git("rev-parse", "HEAD")
-        # before a fetch, nothing knows
-        self.assertEqual(self.call("GET", "ahead", {"session": "a"})[1]["behind"], 0)
-        d = self.call("GET", "graph", {"session": "a"})[1]
-        self.assertTrue(d["can_fetch"])
-        self.assertNotIn("pull_onto", d)
-        # a hostile remote.origin.fetch maps nothing onto a local branch
-        self.git("config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/feature/x")
-        code, r = self.call("POST", "fetch", {"session": "a"})
-        self.assertEqual((code, r["remotes"]), (200, ["origin"]), r)
-        self.assertNotEqual(self.git("rev-parse", "feature/x"), theirs)
-        self.assertEqual(self.git("rev-parse", "origin/main"), theirs)
-        self.assertEqual(self.call("GET", "ahead", {"session": "a"})[1]["behind"], 1)
-        self.assertIsInstance(self.call("GET", "ahead", {"session": "a"})[1]["fetched"], int)
-        d = self.call("GET", "graph", {"session": "a"})[1]
-        self.assertEqual((d["incoming_n"], d["pull_onto"], d["pull_from"]), (1, theirs, "origin/main"))
-        self.assertEqual([c["s"] for c in d["incoming"]], ["Theirs"])
-        pull = {"session": "a", "branch": "main", "head": mine, "onto": theirs}
-        # only what the user saw: another head, branch or target, or a non-hash, is refused and nothing moves
-        for bad in ({"head": self.first}, {"branch": "feature/x"}, {"onto": self.first}, {"onto": "origin/main"},
-                    {"head": None}):
-            self.assertEqual(self.call("POST", "pull", {k: v for k, v in dict(pull, **bad).items() if v})[0], 400, bad)
-        self.assertEqual(self.git("rev-parse", "HEAD"), mine)
-        # a filter of the repository's own would run on checkout: refused
-        self.git("config", "filter.x.smudge", "touch " + os.path.join(TMP, "smudged"))
-        self.assertEqual(self.call("POST", "pull", pull)[0], 400)
-        self.git("config", "--remove-section", "filter.x")
-        self.assertEqual(self.call("POST", "pull", pull), (200, {"ok": True, "head": theirs, "repo": True}))
-        self.assertEqual(self.git("rev-parse", "HEAD"), theirs)
-        self.assertNotIn("pull_onto", self.call("GET", "graph", {"session": "a"})[1])
-        # diverged: no Pull offered, and a pull is refused
-        self.git("commit", "-q", "--allow-empty", "-m", "Theirs 2", cwd=other)
-        self.git("push", "-q", "origin", "main", cwd=other)
-        self.git("commit", "-q", "--allow-empty", "-m", "Mine")
-        self.assertEqual(self.call("POST", "fetch", {"session": "a"})[0], 200)
-        d = self.call("GET", "graph", {"session": "a"})[1]
-        self.assertEqual((d["ahead"], d["behind"]), (1, 1))
-        self.assertNotIn("pull_onto", d)
-        code, r = self.call("POST", "pull", dict(pull, head=d["head"], onto=self.git("rev-parse", "origin/main")))
-        self.assertEqual(code, 400)
-        self.assertIn("rebase", r["error"])
-
     def test_fetched_counts_every_worktree(self):
         """Review: FETCH_HEAD is per worktree, so a fetch from the main checkout left an issue worktree's "fetched"
         age unchanged, though the remote-tracking refs it compares with had moved."""
@@ -930,19 +1157,6 @@ class TestGitPlugin(StoreCase):
         with self.store.lock:
             self.store.sessions["a"]["cwd"] = os.path.join(wt, "sub")  # and from a subfolder of it
         self.assertIsInstance(self.call("GET", "ahead", {"session": "a"})[1]["fetched"], int)
-
-    def test_fetch_refuses_what_push_refuses(self):
-        self.assertEqual(self.call("POST", "fetch", {"session": "a"})[0], 400)      # no remote
-        self.assertFalse(self.call("GET", "graph", {"session": "a"})[1]["can_fetch"])
-        self.add_remote(local_ok=False)
-        code, r = self.call("POST", "fetch", {"session": "a"})
-        self.assertEqual(code, 400)
-        self.assertIn("folder on this computer", r["error"])
-        self.git("remote", "set-url", "origin", "https://example.invalid/x.git")
-        self.git("config", "remote.origin.uploadpack", "touch /tmp/x; git-upload-pack")
-        code, r = self.call("POST", "fetch", {"session": "a"})
-        self.assertEqual(code, 400)
-        self.assertIn("remote.origin.uploadpack", r["error"])
 
     def test_push_refuses_local_remotes(self):
         """Review: a remote that is a local path runs git-receive-pack there, with that repository's hooks; and the

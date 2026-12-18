@@ -115,6 +115,28 @@ class TestDialogCloseButton(unittest.TestCase):
         self.assertRegex(wide[:wide.index("\n}\n")], r"#sheet \.sm \{ margin-right:\d+px !important;")
 
 
+class TestRunBox(unittest.TestCase):
+    """The running tool calls' box (#runbox) sits outside #main, like #typing: leaving a session must clear it, or the
+    last session's "Show Bash input" stays on the session list, and a modal full-screen message box must make it inert."""
+    def test_leaving_a_session_hides_it_and_full_screen_makes_it_inert(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        route = src[src.index("function route() {"):src.index("function refresh() {")]
+        self.assertIn('$("runbox").classList.add("hidden"); runs = []; runClocks = []; runSig = "";', route)
+        self.assertIn('$("typing"), $("runbox")]) el.inert = on;', src)
+
+    def test_clock_line_and_badge(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        tick = src[src.index("function tick() {"):src.index("setInterval(tick, 1000);")]
+        self.assertNotIn("a long command may still be running", src)   # said nothing the user could use
+        self.assertNotIn("runs[0].tool", tick)                          # the badge names the tool, not the clock line
+        self.assertIn('"turn " + mmss(', tick)                           # the turn's clock is always in the line
+        self.assertIn('s.turn.start', src)                              # and it doesn't depend on the events held
+        self.assertIn('$("tool").onclick = toggleRun;', src)            # the badge opens the input
+        self.assertNotIn("Show the ${shown.length} running calls", src)  # (the old big button)
+
+
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestInlineMarkdown(unittest.TestCase):
     """index.html's inline(), run in node with h() making plain [tag, ...children] lists."""
@@ -932,7 +954,7 @@ const text = n => n instanceof El ? n.kids.map(text).join("") : (typeof n === "s
 const all = (n, out = []) => { if (n instanceof El) { out.push(n); n.kids.forEach(k => all(k, out)); } return out; };
 const PERM_RENDER = Object.create(null), errors = [];
 const waitingNote = () => {}, api = async () => ({}), refresh = () => {}, copyQuiet = () => {}, press = () => ({}),
-  toolBody = () => [], questionNode = () => { throw new Error("not a question"); },
+  toolBody = () => [], vis = s => "VIS[" + s + "]", questionNode = () => { throw new Error("not a question"); },
   showError = e => errors.push(e.message);
 """
 
@@ -960,6 +982,13 @@ console.log(JSON.stringify({buttons: Object.fromEntries(Object.entries(cards).ma
         self.assertTrue(r["note"])                                              # truncated: the refusal note shows
         self.assertEqual(r["custom"], "custom")                                 # a working renderer still wins
         self.assertEqual(len(r["errors"]), 1)                                   # only the throwing one is reported
+
+    def test_the_why_line_goes_through_vis_and_is_absent_without_one(self):
+        r = self.run_perm(r"""
+const base = {id: "a", tool_name: "Bash", status: "pending", tool_input: {command: "ls"}};
+console.log(JSON.stringify({with: text(permNode({...base, why: "Path: /etc/x"})), without: text(permNode(base))}));""")
+        self.assertIn("VIS[Why: Path: /etc/x]", r["with"])   # an invisible/bidi character in a path can't hide in it
+        self.assertNotIn("Why", r["without"])
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
@@ -1512,3 +1541,12 @@ const now = 100000, ms = [{name: "a", state: "online"}, {name: "b", state: "offl
   {name: "e", state: "stale"}, {name: "f", state: "connecting"}];
 console.log(JSON.stringify(warnMachines(ms, now).map(m => m.name)));""")
         self.assertEqual(r, ["b", "e", "f"])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestFolderGroups(unittest.TestCase):
+    def test_sessions_group_by_folder(self):
+        """tests/folders_check.js: folderGroups gathers a folder's blocks, per machine."""
+        r = subprocess.run(["node", os.path.join(ROOT, "tests", "folders_check.js")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("FAIL", r.stdout)

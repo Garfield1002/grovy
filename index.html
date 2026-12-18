@@ -95,7 +95,12 @@ main { flex:1; width:100%; max-width:760px; margin:0 auto; padding:6px 14px 12px
   margin-right:6px; vertical-align:middle; font-family:var(--sans); letter-spacing:0; }
 .machines { display:flex; gap:8px; flex-wrap:wrap; margin:0 0 12px; }
 .machines .btn.sel { outline:2px solid var(--acc); }
-.sess .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
+.sess .badge, .fold .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
+.fold { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; color:var(--mut); font:inherit;
+  font-size:13px; font-weight:650; text-align:left; padding:14px 8px 4px; cursor:pointer; }
+.fold .n { font-weight:600; }
+.fold .n, .fold .badge { margin-left:auto; }
+.fold .badge + .n { margin-left:0; }
 .sess.nested { padding-left:22px; border-left:2px solid var(--line); }   /* a worktree, nested under its root project */
 .empty { text-align:center; color:var(--mut); padding:48px 10px; }
 /* the grove backdrop (from grove, the same author's tmux agent manager), only on the session list */
@@ -204,7 +209,14 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
 #steps[data-level="text"] { color:var(--fg); }
 #steps[data-level="all"] { color:var(--fg); background:var(--code); border-radius:10px; }
 @keyframes fadein { from { opacity:0; transform:translateY(3px) } to { opacity:1; transform:none } }
-.elapsed { font-size:13px; color:var(--mut); font-variant-numeric:tabular-nums; }
+.elapsed { font-size:13px; color:var(--mut); font-variant-numeric:tabular-nums; white-space:nowrap; flex:none; }
+.tool.tap { cursor:pointer; }
+#typing.waiting .dots { display:none; }
+/* the tool call(s) running now, whole input: collapsed under the typing line */
+#runbox { max-width:760px; margin:0 auto; width:100%; padding:0 14px 8px; max-height:40vh; overflow:auto; }
+#runbox .run { margin:6px 0 0; font-size:12.5px; color:var(--mut); }
+#runbox pre { margin:3px 0 0; padding:8px 10px; background:var(--code); border-radius:8px; color:var(--fg); max-height:35vh; overflow:auto;
+  font:12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 
 /* permission card */
 .perm { border:2px solid var(--warn); border-radius:14px; padding:12px; margin:14px 0; background:var(--card);
@@ -595,6 +607,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   <span id="elapsed" class="elapsed"></span>
   <span id="says" class="says hidden"></span>
 </div>
+<div id="runbox" class="hidden"></div>
 <div id="composer" class="hidden"><button id="tobottom" class="hidden" aria-label="Scroll to the latest message"><svg viewBox="0 0 24 24"
   fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 7l6 6 6-6M6 13l6 6 6-6"/></svg></button><div class="inner">
   <div id="bg"></div>
@@ -648,6 +661,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
 // ---------------------------------------------------------------- basics
 const $ = id => document.getElementById(id);
 const main = $("main");
+let runs = [], runClocks = [], runOpen = false, runSig = "";
 let view = null, timer = null, cur = null, lastEventId = 0, first = true, turnStart = null, lastTool = "";
 let pages = {}, viewing = null;
 const pageOf = id => pages[id] || sidePages[id];   // the viewer may show another session's page (opened from the sidebar)   // this session's published pages; the one open in the viewer: {id, version}
@@ -934,7 +948,8 @@ function groupOf(s, sessions) {
   }
   return null;
 }
-function orderSessions(sessions) {
+function orderSessions(sessions) { return orderBlocks(sessions).flat(); }
+function orderBlocks(sessions) {   // the blocks of orderSessions, still apart: [[[s, false], [k, true]...]...]
   const kids = {};   // root path -> its worktree sessions
   const at = (s, path) => (s.machine || "") + "\0" + path;   // the same folder on two machines isn't one project
   const grouped = new Map(), heads = {};   // sessions an extension grouped -> their group; group key -> its block
@@ -956,10 +971,67 @@ function orderSessions(sessions) {
   }
   for (const r in kids) for (const k of kids[r]) blocks.push([[k, true]]);   // root project has no session of its own
   const pins = pinnedSessions(), hot = b => b.some(([s]) => pins.has(s.name));
-  return [...blocks.filter(hot), ...blocks.filter(b => !hot(b))].flat();   // pinned blocks first, order kept otherwise
+  return [...blocks.filter(hot), ...blocks.filter(b => !hot(b))];   // pinned blocks first, order kept otherwise
 }
 
-function sessCard(s, nested, group) {   // group: what an extension's grovy.sessionGroup said (name, tag), if anything
+// ⚙ → Group sessions by folder: a header per project folder (per machine) above its sessions, tap it to fold them.
+// Per device, like pins. orderSessions' blocks (a session and its indented ones) stay whole; blocks sharing a folder
+// are gathered under the first one's place, so a pinned block lifts its whole folder.
+const groupFolders = () => { try { return localStorage.getItem("grovy-group-folders") === "1"; } catch (e) { return false; } };
+const foldedFolders = () => { try { return new Set(JSON.parse(localStorage.getItem("grovy-folded:folders") || "[]")); } catch (e) { return new Set(); } };
+function folderGroups(blocks) {   // orderBlocks' blocks -> [{key, label, entries: [[s, nested, group]...]}...]
+  const out = [], by = new Map();
+  for (const b of blocks) {   // a block's head decides its folder (the issue's root, for a lone issue)
+    const s = b[0][0], dir = s.repo && s.repo.root || s.issue && s.issue.root || s.cwd, key = (s.machine || "") + "\0" + dir;
+    if (!by.has(key)) { const g = {key, dir, label: (s.machine ? s.machine + ": " : "") + base(dir), entries: []}; by.set(key, g); out.push(g); }
+    by.get(key).entries.push(...b);
+  }
+  return out;
+}
+// what a card says before its state: the extension's group name and tag, or the folder; under a folder header
+// (dir) the folder isn't repeated, and an extension's name only if it isn't the folder's own
+function cardWhere(s, group, dir) {
+  if (dir == null) return [(group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · "];
+  const name = group && group.name && group.name !== base(dir) ? group.name : "", tag = group && group.tag ? "⎇ " + group.tag : "";
+  if (name || tag) return [name, name && tag ? " " : "", tag, " · "];
+  return s.cwd === dir ? [] : [base(s.cwd), " · "];
+}
+// ended sessions on screen: those in folded folders are hidden, so "Remove all" must not take them
+const endedNames = (groups, folded) => groups.filter(g => !folded.has(g.key))
+  .flatMap(g => g.entries).filter(([s]) => s.state === "exited").map(([s]) => s.name);
+function folderHeader(g, folded) {
+  const flip = () => { const f = foldedFolders(); if (!f.delete(g.key)) f.add(g.key);
+    try { localStorage.setItem("grovy-folded:folders", JSON.stringify([...f])); } catch (e) {} refresh(); refreshSide(true); };
+  // a folded folder still says when one of its sessions waits for you: a hidden permission request would go unseen
+  const waiting = g.entries.filter(([s]) => s.pending_permissions || s.state === "needs_input").length;
+  return h("button", {class: "fold", "data-fk": "fold:" + g.key, "aria-expanded": String(!folded), onclick: flip},
+    h("span", {class: "chev"}, folded ? "▸" : "▾"), g.label,
+    folded && waiting ? h("span", {class: "badge"}, waiting + " waiting") : null,
+    folded ? h("span", {class: "n"}, String(g.entries.length)) : null);
+}
+function sessionNodes(sessions) {
+  const blocks = orderBlocks(sessions);
+  if (!groupFolders()) return blocks.flat().map(([s, nested, group]) => sessCard(s, nested, group));
+  const f = foldedFolders();
+  return folderGroups(blocks).flatMap(g => [folderHeader(g, f.has(g.key)),
+    ...(f.has(g.key) ? [] : g.entries.map(([s, nested, group]) => sessCard(s, nested, group, g.dir)))]);
+}
+// the sessions in the order the list shows them (Alt+↑/↓ steps through it)
+const sideOrder = sessions => (groupFolders() ? folderGroups(orderBlocks(sessions)).flatMap(g => g.entries) : orderSessions(sessions)).map(([s]) => s);
+
+// What extensions (grovy.sessionMark) put beside a session's name: [{text, title?, class?}] -> small spans.
+function marksOf(s) {
+  const out = [];
+  for (const fn of ext.marks) {
+    const m = runExt("sessionMark", fn, structuredClone(s));
+    if (m && m !== FAILED && typeof m === "object")
+      out.push(h("span", {class: "xmark" + (/^[\w -]{1,60}$/.test(m.class || "") ? " " + m.class : ""), ...(m.title ? {title: String(m.title)} : {})}, String(m.text ?? "")));
+  }
+  return out;
+}
+// group: what an extension's grovy.sessionGroup said (name, tag), if anything; dir: the folder header it sits under, if
+// grouped by folder (not repeated on the card)
+function sessCard(s, nested, group, dir) {
   const open = s.name === view;
   return h("button", {class: "sess" + (nested ? " nested" : "") + (open ? " cur" : ""), "data-fk": "s:" + s.name, "data-name": s.name,
       ctx: () => sessionEntries(s.name, s.name === view && cur ? cur : s),
@@ -971,9 +1043,10 @@ function sessCard(s, nested, group) {   // group: what an extension's grovy.sess
           stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", role: "img", "aria-label": "Pinned"},
           sv("title", {}, "Pinned"), sv("path", {d: "M12 17v5"}),
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
+        ...marksOf(s),
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
         h("span", {class: "when"}, ago(s.last_event))),
-      h("div", {class: "sub"}, (group && group.name) || base(s.cwd), group && group.tag ? " ⎇ " + group.tag : "", " · ", LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
+      h("div", {class: "sub"}, ...cardWhere(s, group, dir), LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
         s.meta && s.meta.context != null && s.state !== "exited" ? ` · context ${s.meta.context}%` : ""),
       s.activity ? h("div", {class: "prev"}, s.activity) : null),
@@ -992,6 +1065,7 @@ const warnMachines = (machines, now) => (machines || []).filter(m => m.state !==
   && (m.state !== "offline" || (m.last_seen && now - m.last_seen < OFFLINE_WARN)));
 const problemNodes = problems => (problems || []).map(t => h("div", {class: "warnline"}, problemText(t)));
 function listNodes(sessions, all, machines, problems) {
+  if (ext.on.sessions.length) emit("sessions", structuredClone(sessions));   // after any redraw an extension asks for, so it can't loop on its own
   const down = warnMachines(machines, serverNow()).map(m => h("div", {class: "warnline", "data-fk": "peer:" + m.name},
     m.state === "offline" ? `${m.name} is offline (last seen ${m.last_seen ? ago(m.last_seen) + (ago(m.last_seen) === "now" ? "" : " ago") : "never"})`
       + (m.error ? `: ${m.error}` : "") : m.state === "stale" ? `${m.name} isn't answering: ${m.error || "?"}`
@@ -1001,8 +1075,9 @@ function listNodes(sessions, all, machines, problems) {
     shown.map(p => pageCard(p.id, p.title, `${p.session} · v${p.version} · ${ago(p.updated)}`, true, known)),
     all.length > shown.length ? h("button", {class: "earlier", onclick: () => { showAllPages = true; refresh(); refreshSide(true); }},
       `Show all ${all.length} pages`) : null] : [];
-  const dead = sessions.filter(s => s.state === "exited").map(s => s.name);
-  return [...down, ...problemNodes(problems), ...(sessions.length ? orderSessions(sessions).map(([s, nested, group]) => sessCard(s, nested, group))
+  const dead = groupFolders() ? endedNames(folderGroups(orderBlocks(sessions)), foldedFolders())
+    : sessions.filter(s => s.state === "exited").map(s => s.name);
+  return [...down, ...problemNodes(problems), ...(sessions.length ? sessionNodes(sessions)
     : [h("div", {class: "empty"}, "No sessions yet. Tap ＋ to start one.")]),
     ...(dead.length > 1 ? [h("button", {class: "earlier", onclick: () => removeSessions(dead)}, `Remove all ${dead.length} ended sessions`)] : []),
     ...pageSection.flat().filter(Boolean)];
@@ -1202,7 +1277,7 @@ function liveNode(d) {   // a widget a script in the session shows and updates i
   if (foot) node.append(h("div", {class: "lf " + (d.status || "")}, foot));
   return node;
 }
-function workedNode(d, turn) {   // "Worked for 2m 10s · 14 tools ›" in the reply's action row; tap for the turn's steps
+function workedNode(d, turn) {   // "Worked for 2m 10s · 14 tools ›" in a row above the reply; tap for the turn's steps
   const timed = typeof d.worked === "number";   // (turn: the Stop's id when the turn has steps; see showSteps)
   if (!turn && (!timed || (!d.tool_count && d.worked < 10))) return null;
   const n = d.tool_count || 0, tools = Array.isArray(d.tools) ? d.tools : [];
@@ -1250,7 +1325,8 @@ function eventNode(e, isLatestReply, turn) {
         (Array.isArray(d.background_names) ? ": " + d.background_names.join(", ") : "")));
       const copy = h("button", {onclick: () => copyText(text, copy)}, "Copy");
       const quote = h("button", {onclick: () => quoteInto(el.querySelector(".md").innerText, "Claude")}, "Quote");
-      el.append(h("div", {class: "acts"}, ...(wk ? [wk.label] : []), h("span", {class: "ar"}, copy, quote)), ...(wk && wk.list ? [wk.list] : []));
+      if (wk) el.prepend(h("div", {class: "acts"}, wk.label), ...(wk.list ? [wk.list] : []));   // above the reply, like the steps it opens
+      el.append(h("div", {class: "acts"}, h("span", {class: "ar"}, copy, quote)));
       el._ctx = () => {
         const more = el.querySelector(":scope > .more"), tools = wk && wk.list;
         return [press(copy, "Copy"), press(quote, "Quote"),
@@ -1485,8 +1561,9 @@ function permNode(p) {
   const input = p.tool_input || {}, what = typeof input.command === "string" ? ["Copy command", input.command]
     : typeof input.file_path === "string" ? ["Copy path", input.file_path] : ["Copy input", JSON.stringify(input, null, 2)];
   return h("div", {class: "perm", ctx: () => [{label: what[0], run: () => copyQuiet(what[1])}, press(deny, "Deny", null, true),
-      press(allow, "Allow once")]}, h("div", {class: "h"}, "🔐 Claude wants to use " + p.tool_name), ...toolBody(p), note,
-    h("div", {class: "row"}, deny, allow));
+      press(allow, "Allow once")]}, h("div", {class: "h"}, "🔐 Claude wants to use " + p.tool_name),
+    ...(p.why ? [h("div", {class: "note why"}, vis("Why: " + p.why))] : []),   // (the path comes from the tool's input: vis() like the rest of the card)
+    ...toolBody(p), note, h("div", {class: "row"}, deny, allow));
 }
 // WhatsApp-style receipts: ✓ grovy has it, ✓✓ typed into Claude Code, blue ✓✓ Claude read it (its hook fired).
 // [ticks, label, class]
@@ -1502,9 +1579,11 @@ function promptNode(p) {
     : p.status === "unconfirmed" && p.typed ? [2, cur && cur.kind === "sdk" ? "sent, but Claude never confirmed it" : "typed, but Claude never confirmed it: check the terminal", "warn"]
     : p.status === "unconfirmed" && cur && cur.kind === "sdk" ? [0, "not confirmed", "warn"]
     : PSTATUS[p.status] || [0, p.status, ""];
-  const cancel = p.status === "queued" ? h("button", {class: "link", onclick: async () => {
-    try { await api(`/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}); } catch (e) { say(e.message); } refresh(); }}, "cancel") : null;
-  return h("div", {class: "u pending", ctx: () => [...userCtx(p.text), ...(cancel ? [press(cancel, "Cancel sending", null, true)] : [])]}, ...userText(p.text),
+  // (an SDK session's delivered plain prompt can be withdrawn until Claude reads it; if it already has, the server says so)
+  const withdraw = p.status === "injected" && p.typed && !p.command && cur && cur.kind === "sdk";
+  const cancel = p.status === "queued" || withdraw ? h("button", {class: "link", onclick: async () => {
+    try { await api(`/api/prompts/${encodeURIComponent(p.id)}/cancel`, {}); } catch (e) { say(e.message); } refresh(); }}, withdraw ? "withdraw" : "cancel") : null;
+  return h("div", {class: "u pending", ctx: () => [...userCtx(p.text), ...(cancel ? [press(cancel, withdraw ? "Withdraw message" : "Cancel sending", null, true)] : [])]}, ...userText(p.text),
     h("span", {class: "st " + cls}, sent(p.created), ...(n ? [ticks(n)] : []), label, p.error && p.status !== "unconfirmed" ? ": " + p.error : "", cancel));
 }
 // A side question (/btw): off the record — answered from the conversation without changing it. Rendered apart from
@@ -1556,13 +1635,15 @@ async function renderDetail(name) {
     if ((e.type === "Stop" || e.type === "StopFailure" || e.type === "SessionStart") && pending.length) {
       // a turn's steps belong to the reply that ends it (text typed mid-turn doesn't end it)
       turn = e.type === "SessionStart" ? null : "s" + e.id;
+      earlierNote(turn || "x" + e.id, e.data && e.data.steps_more, pending, items);
       turns.push({key: turn || "x" + e.id, steps: pending, final: e.data && e.data.last_assistant_message, stop: turn && e.id});
       pending = [];
     }
     const n = cached("e" + e.id + (latest ? "L" : "") + (turn && e.type === "Stop" ? "S" : "") + (e.type === "Page" ? (!pages[e.data.page] ? "x" : pages[e.data.page].share ? "s" : "") : "") + (e.type === "Live" ? "r" + e.data.rev : ""), () => extend(eventNode(e, latest, e.type === "Stop" ? turn : null), e));
     if (n) items.push([e.ts, n]);
-    if (n && e.type === "Step") pending.push({n, d: e.data});
+    if (n && e.type === "Step") pending.push({n, d: e.data, ts: e.ts});
   }
+  earlierNote("live", s.steps_more, pending, items);
   if (pending.length) turns.push({key: "live", steps: pending});
   showSteps();
   const outgoing = d.prompts.filter(p => p.status !== "submitted" && p.status !== "steered" &&
@@ -1578,12 +1659,18 @@ async function renderDetail(name) {
 
   // typing indicator
   const busy = (s.state === "working" || s.state === "starting") && !d.permissions.length;
-  $("typing").classList.toggle("hidden", !busy);
+  // The turn's clock shows for as long as the turn lasts, also while it waits for you (a request or a dialog): then
+  // only the clock, without the dots and the tool.
+  const turning = busy || (!!s.turn && (s.state === "working" || s.state === "needs_input" || s.state === "unknown"));
+  $("typing").classList.toggle("hidden", !turning);
+  $("typing").classList.toggle("waiting", turning && !busy);
   $("typing").classList.toggle("stalled", stalled);
   const lastUser = [...d.events].reverse().find(e => e.type === "UserPromptSubmit");
-  turnStart = busy ? (lastUser && (!lastStop || lastUser.id > lastStop.id) ? lastUser.ts : s.last_event) : null;
+  turnStart = !turning ? null : s.turn && typeof s.turn.start === "number" ? s.turn.start
+    : lastUser && (!lastStop || lastUser.id > lastStop.id) ? lastUser.ts : s.last_event;
   const m = (s.activity || "").match(/^ran (\S+)/);
-  const tool = busy ? (m ? m[1] : s.state === "starting" ? "starting" : "thinking") : "";
+  runs = busy ? s.running || [] : [];   // calls written and not answered (steps.running): the page's own clocks tick on them
+  const tool = busy ? (runs.length ? runs[0].tool : m ? m[1] : s.state === "starting" ? "starting" : "thinking") : "";
   const tl = $("tool");
   tl.classList.toggle("hidden", !tool);
   if (tool !== lastTool) { tl.textContent = tool; tl.classList.remove("fade"); void tl.offsetWidth; tl.classList.add("fade"); lastTool = tool; }
@@ -1591,6 +1678,7 @@ async function renderDetail(name) {
   const line = said ? (String(said.d.text).split("\n").find(l => l.trim()) || "").replace(/[*_`#>]+/g, "").trim() : "";
   $("says").textContent = line;
   $("says").classList.toggle("hidden", !line || level !== "none");
+  renderRun();
   tick();
 
   const hint = $("hint");
@@ -1648,7 +1736,14 @@ let level = (() => { try { const v = localStorage.getItem("grovy-steps"); return
 let turns = [];                // [{key, steps: [{n, d}], final, stop}], from the last render
 const turnOpen = new Map();    // turn key -> "none"/"all", overriding the default level for that turn
 const turnLevel = key => turnOpen.has(key) ? turnOpen.get(key) : level;
-const visible = (d, lvl) => lvl === "all" || (lvl === "text" && d.kind === "text");
+const visible = (d, lvl) => d.kind === "note" ? lvl !== "none" : lvl === "all" || (lvl === "text" && d.kind === "text");
+// "N earlier steps not shown": a long turn keeps only its latest steps (steps.TURN_STEPS); this heads what is left
+function earlierNote(key, n, steps, items) {
+  if (!(n > 0) || !steps.length) return;
+  const node = cached("hid" + key + "/" + n, () => h("div", {class: "stp t"}, `${n} earlier step${n > 1 ? "s" : ""} not shown`));
+  items.push([steps[0].ts - 0.001, node]);
+  steps.unshift({n: node, d: {kind: "note"}, ts: steps[0].ts});
+}
 function showSteps() {
   const sb = $("steps");
   sb.dataset.level = level;
@@ -1743,11 +1838,43 @@ async function clearGoal() {
   catch (e) { say("Not cleared: " + e.message); }
   refresh();
 }
+// The tool call(s) running now: the tool badge opens each call's whole input (cut at steps.TOOL_FULL, and it says so).
+function renderRun() {
+  const box = $("runbox"), tl = $("tool"), shown = runs.filter(r => r.full || r.cut);
+  if (!shown.length) runOpen = false;   // the next call starts closed
+  tl.classList.toggle("tap", shown.length > 0);
+  if (shown.length) { tl.setAttribute("role", "button"); tl.tabIndex = 0; tl.setAttribute("aria-expanded", String(runOpen)); tl.title = "Show the input"; }
+  else { tl.removeAttribute("role"); tl.removeAttribute("tabindex"); tl.removeAttribute("aria-expanded"); tl.removeAttribute("title"); }
+  box.classList.toggle("hidden", !shown.length || !runOpen);
+  const sig = runs.map(r => r.id + ":" + (r.full || "").length + ":" + r.cut).join();
+  if (sig === runSig) return;   // (kept as is: a refresh must not collapse the text being read or selected)
+  runSig = sig; runClocks = [];
+  box.replaceChildren(...shown.map(r => {
+    const clock = h("span", {}, "");
+    runClocks.push([clock, r.since]);
+    // (one call: the badge and the line above already say which tool and for how long; several: each is labelled)
+    return h("div", {}, ...(shown.length > 1 ? [h("div", {class: "run"}, h("b", {}, r.tool), " running ", clock)] : []),
+      h("pre", {}, r.full || ""),
+      ...(r.cut ? [h("div", {class: "run"}, `Cut: the first ${r.full.length} of ${r.cut} characters are shown.`)] : []));
+  }));
+}
+function toggleRun() {
+  if (!$("tool").classList.contains("tap")) return;
+  runOpen = !runOpen; renderRun();
+  if (runOpen) scrollTo(0, document.documentElement.scrollHeight);   // it opens below the line: bring it into view
+}
+$("tool").onclick = toggleRun;
+$("tool").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleRun(); } };
 function tick() {
   for (const [x, since] of taskClocks) x.textContent = dur(serverNow() - since);
+  for (const [x, since] of runClocks) x.textContent = mmss(serverNow() - since);
   if (turnStart && !$("typing").classList.contains("hidden")) {
-    const idle = cur ? serverNow() - cur.last_event : 0;
-    $("elapsed").textContent = idle > STALL ? "quiet for " + mmss(idle) + " (a long command may still be running)" : mmss(serverNow() - turnStart);
+    const idle = cur ? serverNow() - cur.last_event : 0, turn = "turn " + mmss(serverNow() - turnStart);
+    // The turn's clock is always there. While a call runs (known from the transcript) its own clock comes first (the
+    // badge names the tool); with none known, past STALL, how long nothing has been heard.
+    $("elapsed").textContent = runs.length
+      ? (runs.length > 1 ? runs.length + " running, longest " : "") + mmss(serverNow() - runs[0].since) + " · " + turn
+      : idle > STALL && !$("typing").classList.contains("waiting") ? turn + " · quiet for " + mmss(idle) : turn;
   }
 }
 setInterval(tick, 1000);
@@ -2095,7 +2222,7 @@ function setFull(on) {
   if (on === isFull()) return;
   $("composer").classList.toggle("full", on);
   document.body.classList.toggle("fulledit", on);
-  for (const el of [document.querySelector("header"), $("side"), $("main"), $("typing")]) el.inert = on;   // a modal for Tab and screen readers
+  for (const el of [document.querySelector("header"), $("side"), $("main"), $("typing"), $("runbox")]) el.inert = on;   // a modal for Tab and screen readers
   $("fhead").textContent = on ? "Message to " + view : "";
   $("expand").setAttribute("aria-label", on ? "Shrink the message box" : "Full screen");
   $("expand").setAttribute("aria-expanded", String(on));
@@ -3029,7 +3156,7 @@ async function renderSide() {
   const [{sessions, now: srv, peers: machines, problems}, {pages: all}] = await Promise.all([api("/api/sessions"), api("/api/pages")]);
   machineList = machines || [];
   if (typeof srv === "number") skew = srv - Date.now() / 1000;
-  sideList = orderSessions(sessions).map(([s]) => s); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
+  sideList = sideOrder(sessions); sidePages = Object.fromEntries(all.map(p => [p.id, p]));
   if (!wide.matches) return;
   if (!view) {   // no conversation to keep pages in step with: these are every page
     pages = sidePages;
@@ -3040,7 +3167,7 @@ async function renderSide() {
 }
 function markSide() {   // highlight the open session at once, before the next fetch
   for (const r of $("slist").children) {
-    const on = r.getAttribute("data-name") === view;
+    const on = view !== null && r.getAttribute("data-name") === view;   // (at home, nothing without a name is "the open one")
     r.classList.toggle("cur", on);
     if (on) { r.setAttribute("aria-current", "page"); r.scrollIntoView({block: "nearest"}); } else r.removeAttribute("aria-current");
   }
@@ -3050,7 +3177,7 @@ $("sadd").onclick = newMenu;
 async function stepSession(d) {   // Alt+↑/↓: the previous/next session, in the list's order
   let list = sideList;
   if (!wide.matches || !list.length) {
-    try { list = sideList = orderSessions((await api("/api/sessions")).sessions).map(([s]) => s); } catch (e) { return; }
+    try { list = sideList = sideOrder((await api("/api/sessions")).sessions); } catch (e) { return; }
   }
   if (!list.length) return;
   const i = list.findIndex(s => s.name === view);
@@ -3244,6 +3371,7 @@ function route() {
   $("pill").classList.toggle("hidden", !view);
   $("composer").classList.toggle("hidden", !view);
   $("typing").classList.add("hidden");
+  $("runbox").classList.add("hidden"); runs = []; runClocks = []; runSig = ""; runOpen = false;   // (the last session's running calls must not follow you to the list, nor its open box to the next session)
   $("title").replaceChildren(...(view ? nameNode(view) : ["Sessions"]));
   main.replaceChildren();
   $("picker").replaceChildren(); commands = []; shrunk = false; setFull(false);
@@ -3288,7 +3416,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: []}, named: [], off: new Set(), steps: [], groups: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3390,6 +3518,11 @@ function normCombo(c, {display = false, who = "grovy.key"} = {}) {
 }
 const fnArg = (fn, what) => { if (typeof fn !== "function") throw new Error(what + " needs a function"); return fn; };
 const SLOTS = {composer: "slot-composer", header: "slot-header"};
+const setGroupFolders = on => { try { localStorage.setItem("grovy-group-folders", on ? "1" : "0"); } catch (e) {} refresh(); refreshSide(true); };
+ext.menu.push({label: "Group sessions by folder", sub: "A header per project folder", section: "", where: "home", combo: "",
+    when: () => !groupFolders(), run: () => setGroupFolders(true)},
+    {label: "List sessions flat", sub: "No folder headers", section: "", where: "home", combo: "",
+    when: groupFolders, run: () => setGroupFolders(false)});
 window.grovy = Object.freeze({
   version: 1,
   // building blocks: h(tag, attrs, ...children) makes DOM safely; md(text) renders markdown; api(path, body) calls grovyd
@@ -3542,7 +3675,11 @@ window.grovy = Object.freeze({
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.
   sessionGroup(fn) { ext.groups.push(fnArg(fn, "grovy.sessionGroup")); },
-  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · route(session) · send(text) -> text | false · remove(sessions) · quote(block, {text, who, from}) -> true if you took it
+  // The session list: fn(session) returns {text, title?, class?} for a small mark beside the session's name (class: your own
+  // styling hook), or nothing. Called for each session each time its card is drawn; grovy.redraw() draws the list again.
+  sessionMark(fn) { ext.marks.push(fnArg(fn, "grovy.sessionMark")); },
+  redraw() { if (view === null) renderList().catch(() => {}); else refreshSide(true); },   // the list only: not the open conversation
+  on(name, fn) {   // render(node, event) · update(state, {lastEventId, events, permissions}) · sessions(list) · route(session) · send(text) -> text | false · remove(sessions) · quote(block, {text, who, from}) -> true if you took it
     if (!ext.on[name]) throw new Error(`grovy.on: unknown event "${name}" (${Object.keys(ext.on).join(", ")})`);
     ext.on[name].push(fnArg(fn, "grovy.on"));
   },

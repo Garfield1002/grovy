@@ -29,6 +29,7 @@ from . import claude, core, hook, projects, sessions
 
 
 CONTROL_TIMEOUT = 30
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 HOOK_EVENTS = tuple(e for e in claude.HOOK_EVENTS if e != "PermissionRequest")   # that one comes as can_use_tool
 EFFORT_SET = re.compile(r"Set effort level to (\w+)")   # what claude answers /effort X with
 MODEL_KEYS = ("value", "resolvedModel", "displayName", "description", "supportsEffort", "supportedEffortLevels",
@@ -203,6 +204,7 @@ class Runner:
         self.closing = False
         self.sid = None
         self.transcript = None
+        self.claude_state = None     # the last session_state_changed: running | idle | requires_action
         # Turn bookkeeping (see on_result): a result frame with no Stop before it ends the turn by itself.
         self.stopped = False         # a Stop/StopFailure (or /clear, /compact finishing) was handled this turn
         self.pending_start = False   # a prompt was written and claude hasn't said "running" for it yet
@@ -214,6 +216,7 @@ class Runner:
         self.effort = None
         self.fast = False
         self.context = None          # percent used
+        self.context_tokens = self.context_max = None   # absolute, from the same answer
         self.limits = {}
         self.mode = None             # the permission mode: default, acceptEdits, plan, auto ... (not shown by the TUI)
         self.fast_reason = None      # why fast mode can't serve (fast_mode_disabled_reason), None when nothing blocks it
@@ -316,9 +319,11 @@ class Runner:
                 self.push_status()
         elif t == "system" and sub == "commands_changed":   # /reload-plugins, a new skill on disk ...
             self.learn_commands(f.get("commands"))
-        elif t == "system" and sub == "session_state_changed" and f.get("state") == "running":
-            self.pending_start = False
-            self.stopped = False
+        elif t == "system" and sub == "session_state_changed":
+            self.claude_state = f.get("state")
+            if f.get("state") == "running":
+                self.pending_start = False
+                self.stopped = False
         elif t == "rate_limit_event":
             self.rate_limits(f.get("rate_limit_info"))
         elif t == "result":
@@ -525,7 +530,9 @@ class Runner:
         data = {"model": {"id": self.model_id, "display_name": self.models.get(self.model_id) or self.model_id}
                 if self.model_id else None,
                 "effort": {"level": self.effort} if self.effort else None, "fast_mode": self.fast,
-                "context_window": {"used_percentage": used, "remaining_percentage": 100 - used}
+                "context_window": {"used_percentage": used, "remaining_percentage": 100 - used,
+                                   "context_window_size": self.context_max,
+                                   "current_usage": {"input_tokens": self.context_tokens}}
                 if used is not None else None,
                 "rate_limits": dict(self.limits) or None, "cwd": self.cwd, "session_id": self.sid,
                 "permission_mode": self.mode}
@@ -543,6 +550,7 @@ class Runner:
                 r = self.request({"subtype": "get_context_usage", "mode": "summary"}, timeout=15)
                 if isinstance(r.get("percentage"), (int, float)):
                     self.context = max(0, min(100, int(r["percentage"])))
+                    self.context_tokens, self.context_max = r.get("totalTokens"), r.get("maxTokens")
                     self.push_status()
             except RuntimeError:
                 pass
@@ -588,13 +596,27 @@ class Runner:
                 raise RuntimeError("empty prompt")
             self.pending_start = True   # until claude says it is running (a result before that is the last turn's)
             self.cmd_turn = text.lstrip().startswith(("/compact", "/clear"))
+            mid = msg.get("uuid")   # the daemon's handle on this message, to withdraw it (op "unsend") while it is unread
+            frame = {"type": "user", "message": {"role": "user", "content": text},
+                     "parent_tool_use_id": None, "session_id": "default"}
+            if isinstance(mid, str) and UUID_RE.fullmatch(mid):
+                frame["uuid"] = mid
             try:
-                self.send({"type": "user", "message": {"role": "user", "content": text},
-                           "parent_tool_use_id": None, "session_id": "default"})
+                self.send(frame)
             except (OSError, ValueError) as e:
                 self.pending_start = False
                 raise RuntimeError(f"claude isn't accepting input: {e}")
             return {"ok": True}
+        if op == "unsend":
+            mid = msg.get("uuid")
+            if not isinstance(mid, str) or not UUID_RE.fullmatch(mid):
+                raise RuntimeError("unsend: needs the prompt's uuid")
+            # claude answers cancelled=false for a message it has already read (or never had): nothing to withdraw
+            resp = self.request({"subtype": "cancel_async_message", "message_uuid": mid}, timeout=10)
+            cancelled = resp.get("cancelled") is True
+            if cancelled:
+                self.pending_start = False   # this prompt will never start a turn
+            return {"ok": True, "cancelled": cancelled, "state": self.claude_state}
         if op == "interrupt":
             # like the TUI's Esc, end the turn only: without this an interrupt also stops running background agents
             self.request({"subtype": "interrupt", "spare_background_tasks": True}, timeout=10)

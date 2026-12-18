@@ -24,12 +24,13 @@ gives them a web page you open on your phone (or any browser) over your home net
 - **Two ways to run:** *SDK* (the default: web and phone only) or *Terminal* (the real Claude Code you can `grovy attach` to).
   Change model, effort and permission mode from the page. [guide →](docs/guide.md#sessions)
 - **Rewind:** start a new session from the conversation as it was before any of your messages ([guide](docs/guide.md)).
+- **Unread:** a blue dot on sessions with news you haven't looked at, on every machine and device ([guide](docs/customize.md)).
 - **Idle** (optional, off by default): stop sessions that have sat idle for a while ([guide](docs/customize.md)).
 - **Worktrees:** start a session in any git worktree or make one (files like `.env` copied in), with a project's sessions listed together.
   [guide →](docs/guide.md)
 - **Small fixes on the side:** an issue gets its own git worktree and branch, merged back in one tap.
 - **Review a document together:** open a Markdown or LaTeX file Claude's working on, highlight a passage and leave notes (Claude reads yours and adds its own), and edit `.tex` right there.
-- **Git:** the session's branches and commits as a graph, and how many commits are waiting to be pushed; fetch, pull and push in one tap. [guide →](docs/guide.md#projects-and-git)
+- **Git:** the session's branches and commits as a graph, and controls to fetch, pull, push and update main. [guide →](docs/guide.md#projects-and-git)
 - **PR badge:** a badge beside a session's status shows its branch's PR and state; tap it to open the PR. [guide →](docs/guide.md#projects-and-git)
 - **GitHub pull requests:** an inbox of PRs waiting on you; read the checks and diff, comment on lines, approve and merge from your phone, or have Claude draft the review for you to post. [guide →](docs/guide.md#projects-and-git)
 - **Overleaf:** sync the session's folder with an Overleaf project over git — Pull and Push from your phone, edit and review the `.tex` files; your token stays with git, never grovy.

@@ -356,6 +356,28 @@ class TestPeerLink(PeerLink):
         self.assertEqual(self.hub.notifier.sent[0][:2], ("pc:a", "done"))
         self.assertIn(("notify", "pc:a", "done", self.hub.notifier.sent[0][2]), seen)   # plugins' notify callbacks see it
 
+    def test_a_peers_state_changes_reach_the_hubs_plugins(self):
+        seen = []
+        self.hub.plugins = mock.Mock()
+        self.hub.plugins.emit.side_effect = lambda *a, **k: seen.append(a)
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.assertTrue(wait_for(lambda: ("state", "pc:a", "idle", "working") in seen), seen)
+        self.peer.ingest("a", ev("Stop", last_assistant_message="all done"))
+        self.assertTrue(wait_for(lambda: ("state", "pc:a", "working", "idle") in seen), seen)
+        self.assertFalse([a for a in seen if a[0] == "state" and a[1] == "a"])   # only the peer's, under its hub name
+
+    def test_a_state_change_while_the_link_was_down_reaches_the_hubs_plugins_once_it_is_back(self):
+        seen = []
+        self.hub.plugins = mock.Mock()
+        self.hub.plugins.emit.side_effect = lambda *a, **k: seen.append(a)
+        self.peer.ingest("a", ev("UserPromptSubmit", prompt="go"))
+        self.assertTrue(wait_for(lambda: ("state", "pc:a", "idle", "working") in seen), seen)
+        self.fwd.stop()
+        self.assertTrue(wait_for(lambda: self.pc().status()["state"] == "offline"))
+        self.peer.ingest("a", ev("Stop", last_assistant_message="all done"))
+        self.fwd.start()
+        self.assertTrue(wait_for(lambda: ("state", "pc:a", "working", "idle") in seen, 15), seen)
+
     def test_a_followed_graft_runs_its_own_notifier_but_leaves_push_to_the_hub(self):
         """With the hub's ?notify=1 stream attached the hub pushes (the graft skips the built-in push) and tells the
         event itself, once; the graft's own notifier (explicit per-machine config) still runs, so the same command on
@@ -553,6 +575,16 @@ class TestPeerLink(PeerLink):
         s = peers.rewrite_summary("pc", {"name": "a", "state": "idle", "meta": {"mode": "plan", "fast": False}})
         self.assertEqual(s["meta"]["mode"], "plan")
         self.assertIsNone(peers.rewrite_summary("pc", {"name": "a", "meta": {"mode": 5}})["meta"]["mode"])
+
+    def test_a_peers_absolute_context_size_survives_the_rewrite_checked(self):
+        m = peers.rewrite_summary("pc", {"name": "a", "meta": {"context": 60, "tokens": 243000, "max": 400000}})["meta"]
+        self.assertEqual((m["tokens"], m["max"]), (243000, 400000))
+        m = peers.rewrite_summary("pc", {"name": "a", "meta": {"tokens": "x", "max": float("nan")}})["meta"]
+        self.assertEqual((m["tokens"], m["max"]), (None, None))
+        m = peers.rewrite_summary("pc", {"name": "a", "meta": json.loads('{"tokens": 1' + "0" * 400 + ', "max": 5}')})["meta"]
+        self.assertEqual((m["tokens"], m["max"]), (None, 5))
+        m = peers.rewrite_summary("pc", {"name": "a", "meta": {"context": 3}})["meta"]   # an older peer sends neither
+        self.assertEqual((m["tokens"], m["max"]), (None, None))
 
     def test_wrong_token_is_a_readable_error(self):
         conf = {"pc": {"socket": self.sock, "token": "wrong-token-123456", "tls": False}}
@@ -1850,6 +1882,20 @@ class TestRewrite(unittest.TestCase):
         self.assertEqual(peers.rewrite_summary("pc", {"name": "x", "meta": hostile})["meta"]["limits"],
                          {"5h": {"used": 100, "resets": None}})
 
+    def test_summary_running_calls_and_step_count_are_well_formed_whatever_the_peer_sends(self):
+        call = {"id": "t1", "tool": "Bash", "arg": "ls", "since": 1.5, "full": "ls -l", "cut": 0}
+        s = peers.rewrite_summary("pc", {"name": "x", "steps_more": 7, "running": [call, {"id": "t2", "tool": "Read", "arg": "", "since": 2}]})
+        self.assertEqual((s["steps_more"], s["running"][0], s["running"][1]),
+                         (7, call, {"id": "t2", "tool": "Read", "arg": "", "since": 2}))
+        for junk in ("x", {"a": 1}, -5, None, True, [None, 3, "x"]):
+            s = peers.rewrite_summary("pc", {"name": "x", "steps_more": junk, "running": junk})
+            self.assertEqual((s["steps_more"], s["running"]), (0, []), junk)
+        s = peers.rewrite_summary("pc", {"name": "x", "running": [{"id": 5, "tool": {"a": 1}, "arg": None, "since": "now",
+                                                                    "full": 7, "cut": -1}] * 30})
+        self.assertEqual(len(s["running"]), 20)                       # bounded like steps.MAX_OPEN
+        self.assertEqual(s["running"][0], {"id": "", "tool": "tool", "arg": "", "since": 0, "full": "", "cut": 0})
+        self.assertEqual(peers.rewrite_summary("pc", {"name": "x"})["running"], [])   # an older peer sends neither
+
     def test_usage_limits_with_integers_beyond_a_float_do_not_raise(self):   # math.isfinite(10**400) is an OverflowError
         big = json.loads('{"limits": {"5h": {"used": 5, "resets": 1' + "0" * 400 + '}, "7d": {"used": 1' + "0" * 400 + '}}}')
         self.assertEqual(peers.rewrite_summary("pc", {"name": "x", "meta": big})["meta"]["limits"],
@@ -1858,6 +1904,17 @@ class TestRewrite(unittest.TestCase):
     def test_conversations(self):
         d = peers.rewrite_conversations("pc", {"conversations": [{"open_in": "grovy:foo"}, {"open_in": "terminal"}]})
         self.assertEqual([c["open_in"] for c in d["conversations"]], ["grovy:pc:foo", "terminal"])
+
+    def test_the_states_a_peer_reports_reach_plugins_checked(self):
+        """What the hub's plugins get from a peer's list is as checked as what the page gets: a state this grovy doesn't know
+        (an unhashable one included) is `unknown`, a boolean is no pending permission."""
+        told = []
+        hub = types.SimpleNamespace(state_changed=lambda *a: told.append(a))
+        p = peers.Peer("pc", {}, hub)
+        p._state_changes([{"name": "a", "state": "idle"}, {"name": "b", "state": "idle"}, {"name": "c", "state": "idle"}],
+                         [{"name": "a", "state": "paused"}, {"name": "b", "state": ["x"]},
+                          {"name": "c", "state": "idle", "pending_permissions": True}])
+        self.assertEqual(told, [("pc:a", "idle", "unknown"), ("pc:b", "idle", "unknown")])
 
 
 class TestPage(unittest.TestCase):

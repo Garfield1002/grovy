@@ -101,6 +101,9 @@
                                         returns the nodes of a step to show instead (or nothing to carry on); done(path)
                                         carries on with that folder, back() returns to New session. May be async.
                                         (The Worktrees extension asks which worktree to start in.)
+     grovy.sessionMark(fn)              the session list: fn(session) returns {text, title?, class?} for a small mark
+                                        beside the name (class: a styling hook of yours), or nothing. grovy.redraw()
+                                        draws the list again; grovy.on("sessions", list) says it was drawn.
      grovy.sessionGroup(fn)             the session list: fn(session, sessions) returns {key, name?, tag?} to list
                                         sessions with the same key together (the first at top level, the others
                                         indented; name replaces the folder name on the card, tag follows it), or

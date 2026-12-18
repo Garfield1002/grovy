@@ -6,6 +6,9 @@ Everything here lives in `~/.config/grovy/`, outside the grovy folder, so update
 
 - **Extensions:** ⚙ → Extensions on the home screen switches built-in parts on or off (math, widgets, git,
   issues, help...) for all your devices; reload to apply.
+- **Unread:** on by default (⚙ → Extensions). A blue dot marks a session when Claude finishes, asks you something, fails or
+  ends while you weren't looking (in the list of sessions only). Opening the session reads it, on all your
+  devices at once; a page that is hidden doesn't count. With other machines connected, theirs are marked too.
 - **Idle:** off until you switch it on in ⚙ → Extensions. It then stops sessions that have been idle for 30 minutes
   (change it in the home menu → Idle timeout). A session that is working, running a background command or subagent,
   or waiting for your answer is never stopped, and a stopped one can be resumed. After you switch it on, nothing is

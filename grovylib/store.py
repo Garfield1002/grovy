@@ -16,6 +16,7 @@ from .live import LiveCards
 from .uploads import Attachments
 from .issues import Issues
 from .newproject import NewProjects
+from . import steps
 from .steps import Steps
 from .sdkset import SdkSettings
 from . import sidequery
@@ -88,7 +89,7 @@ def _forgot_marks(path):
 class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Attachments, Issues, NewProjects,
             Steps, SideQueries, SdkSettings):
     def __init__(self, sdir, tmux_live=tmuxctl.tmux_managed, paste=None, notifier=None,
-                 key=None, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run,
+                 key=None, screen=tmuxctl.screen, lifecycle=None, oom=None, side_run=sidequery.run, unsend=None,
                  resubmit=tmuxctl.resubmit):
         self.dir = sdir
         self.lock = threading.RLock()
@@ -96,6 +97,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self.paste = paste or self._paste_by_kind   # (name, text, command, abort=): type into the TUI, or hand to the runner
         self.resubmit = resubmit   # presses Enter again on a prompt Claude Code dropped (Prompts._watch_submit; TUI only)
         self.key = key or self._key_by_kind         # (name, key)
+        self.unsend = unsend or self._unsend_by_kind   # (name, uuid) -> the runner's {cancelled, state}
+        self.withdrawing = set()   # ids of delivered prompts being withdrawn right now (cancel_prompt)
         self.screen = screen    # name -> the visible pane (to check a dialog before answering it)
         self.lifecycle = lifecycle or manage.Lifecycle()
         self.notifier = notifier
@@ -103,6 +106,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         self._oom_tries = {}       # (session, pid) -> failed shielding passes so far (manage.OOM_TRIES)
         self.sessions = {}      # name -> runtime dict
         self.events = {}        # name -> deque of event records
+        self._full = {}         # name -> {tool_use id: (a running call's whole input, its cut length)}: memory only (steps.py)
         self.perms = {}         # id -> permission dict (includes threading.Event under "_ev")
         self.prompts = []       # list of prompt dicts, persisted
         self.side_run = side_run   # how a side question is answered (sidequery.run; a fake in tests)
@@ -155,6 +159,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             if p.get("status") == "injected":  # crashed between typing and confirmation: never re-send
                 p["status"], p["error"] = "unconfirmed", "daemon restarted before confirmation"
         forgot = _forgot_marks(self.log_path)
+        runs = {}   # session -> the Step records of its turn so far, oldest first (at most TURN_STEPS)
         try:
             with open(self.log_path, "rb") as f:
                 for line in f:
@@ -177,6 +182,17 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                                     q[at] = old["rec"] = rec
                                 continue   # (an update of a card that has scrolled out of memory is dropped)
                             self.live.setdefault(rec["session"], {})[key] = {"rec": rec, "logged": 0, "dirty": False}
+                        if rec.get("type") == "Step":   # a turn's older steps leave before they can push the conversation out of `q`
+                            run = runs.setdefault(rec["session"], deque())   # (steps.window, below, only trims what is left)
+                            run.append(rec)
+                            if len(run) > steps.TURN_STEPS:
+                                gone = run.popleft()
+                                try:
+                                    q.remove(gone)
+                                except ValueError:   # already out of memory
+                                    pass
+                        elif steps.turn_end(rec):
+                            runs.pop(rec["session"], None)
                         q.append(rec)
                     except (ValueError, KeyError, TypeError):
                         continue  # truncated / corrupt record: skip it
@@ -188,6 +204,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                         f.write(b"\n")
         except FileNotFoundError:
             pass
+        for q in self.events.values():   # (a long turn's older steps are in the log, but not in the views)
+            steps.trim(q)
         try:  # rotate only after reading, so ids keep counting up and recent history stays in memory
             if os.path.getsize(self.log_path) > 50 * 1024 * 1024:
                 os.replace(self.log_path, self.log_path + ".1")
@@ -222,7 +240,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         with self.lock:
             return (self.sessions.get(name) or {}).get("kind") == "sdk"
 
-    def _paste_by_kind(self, name, text, command=False, abort=None):
+    def _unsend_by_kind(self, name, mid):
+        return sdkrun.command(name, {"op": "unsend", "uuid": mid})
+
+    def _paste_by_kind(self, name, text, command=False, abort=None, mid=None):
         """Deliver a prompt: typed into the TUI's pane, or, for an SDK session, written whole as one message by its
         runner (no typing, no length limit). `abort()` is asked once before the write: nothing is typed in between."""
         if not self._is_sdk(name):
@@ -230,7 +251,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         why = abort() if abort else None
         if why:
             raise tmuxctl.PasteAborted(why)
-        sdkrun.command(name, {"op": "prompt", "text": text})
+        sdkrun.command(name, {"op": "prompt", "text": text, **({"uuid": mid} if mid else {})})
 
     def _key_by_kind(self, name, key):
         if not self._is_sdk(name):
@@ -455,6 +476,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                 self._record(name, "CommandResult", {"prompt": core.clip(sent["text"], 500) if sent else None,
                                                      "text": core.clip(text, 4000), "error": d.get("is_error") is True},
                              d.get("session_id") if isinstance(d.get("session_id"), str) else None)
+            self._drop_foreground_subagents(s)
             self._set(name, "idle", "interrupted" if reason == "interrupted" else
                       "command finished" if reason == "command" else "turn ended")
             self._save_state()
@@ -474,6 +496,13 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             used = 100 - int(cw["remaining_percentage"])
         elif num(cw.get("used_percentage")) is not None:
             used = int(cw["used_percentage"])
+        cu = cw.get("current_usage") if isinstance(cw.get("current_usage"), dict) else {}
+        parts = [p for p in (cu.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+                 if num(p) is not None]
+        total = sum(parts)   # finite parts can still add up to inf (int() raises): bounded, like the window below
+        tokens = int(total) if parts and 0 <= total < 1e15 else None
+        size = cw.get("context_window_size")
+        size = int(size) if num(size) and 0 < size < 1e15 else None
         model = d.get("model") if isinstance(d.get("model"), dict) else {}
         effort = d.get("effort") if isinstance(d.get("effort"), dict) else {}
         rl = d.get("rate_limits") if isinstance(d.get("rate_limits"), dict) else {}
@@ -485,16 +514,24 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         meta = {"limits": limits or None, "model": str(model.get("display_name") or model.get("id") or "")[:40] or None,
                 "effort": str(effort.get("level") or "")[:20] or None,
                 "fast": d.get("fast_mode") is True,
-                "context": max(0, min(100, used)) if used is not None else None}
+                "context": max(0, min(100, used)) if used is not None else None,
+                # absolute size (tokens now / window), when Claude Code reports both
+                "tokens": tokens if size and tokens is not None else None,
+                "max": size if size and tokens is not None else None}
         with self.lock:
             name = self._canon(name)
             s = self.sessions.get(name)
             if s and s.get("kind") == "sdk":   # the TUI has no way to say it (and a meta of its own stays as it was)
                 mode = d.get("permission_mode")
                 meta["mode"] = mode[:20] if isinstance(mode, str) and mode else None
-            if not s or s.get("meta") == meta:
+            if not s:
                 return
+            old = s.get("meta") or {}
             s["meta"] = meta
+            # tokens/max change on nearly every API call: keep them fresh in memory, but only save and notify when
+            # something else changed (they reach a browser with the next update, at most ~1% stale)
+            if all(old.get(k) == meta[k] for k in meta if k not in ("tokens", "max")) and "context" in old:
+                return
             self._save_state()
         self.publish(name)
 
@@ -503,6 +540,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         """Older events (id < before), or prompts/replies containing q (newest first)."""
         q = q.lower() if q else None
         out = []
+        after, closed = 0, False   # steps of the turn that `before` cuts in two, which the page already has (see steps.window)
         try:
             with open(self.log_path, "rb") as f:
                 for line in f:
@@ -525,16 +563,23 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                             out.append(r)
                     elif before is not None and r.get("id", 0) < before:
                         out.append(r)
+                    elif before is not None and not closed:
+                        if steps.turn_end(r):
+                            closed = True
+                        elif r.get("type") == "Step":
+                            after += 1
         except OSError:
             return []
         latest = {r.get("id"): r for r in out}   # a live widget appears once per logged update: keep the last
         out = [r for r in out if latest.get(r.get("id")) is r]
-        return out[::-1][:limit] if q else _last(out, limit)
+        return out[::-1][:limit] if q else _last(steps.window(out, after=after), limit)
 
     # ------------------------------------------------------------ views
     def summary(self, name):
         s = dict(self.sessions[name])
-        s.pop("tx", None)   # where the transcript is read: the daemon's business
+        tx = s.pop("tx", None)   # where the transcript is read: the daemon's business; what it says of the turn:
+        s["steps_more"] = (tx or {}).get("more", 0)   # earlier steps of this turn the page no longer has
+        s["running"] = steps.running(tx) if tx and s.get("state") == "working" else []   # calls written, not answered
         s.pop("transcript", None)   # the conversation's path (for side questions): also the daemon's business
         s.pop("injecting", None)   # which prompt is being typed right now: internal to the delivery gate
         mine = [p for p in self.prompts if p["session"] == name]
@@ -581,7 +626,10 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         with self.lock:
             if name not in self.sessions:
                 return None
-            return {"session": self.summary(name), "now": core.now(),   # the page corrects for its own clock's offset
+            ses = self.summary(name)
+            if ses["running"]:   # the whole input of what runs now: only here, not in the session list
+                ses["running"] = steps.running(self.sessions[name].get("tx"), full=self._full.get(name))
+            return {"session": ses, "now": core.now(),   # the page corrects for its own clock's offset
                     "events": _last(list(self.events.get(name, ())), limit),
                     "permissions": [perms._public(p) for p in self.perms.values()
                                     if p["session"] == name and p["status"] in ("pending", "deciding")],

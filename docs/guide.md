@@ -22,6 +22,8 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
   it stays quick with many projects. ⚙ holds grovy's own settings, and **Help** — short in-app guides to grovy's
   features, starting with the issue loop. ⋯ on a session pins it to the top of the list
   (marked with a small pin), renames or stops it; an ended session can be resumed later.
+  ⚙ → **Group sessions by folder** puts a header per project folder above its sessions (tap it to fold them);
+  **List sessions flat** undoes it. It is a per-device setting.
   The small ⟲ after the time on a message you sent (or **Rewind to here** when you right-click it) starts a new session from the conversation as it was before that
   message and gives you the message back to edit. The old session stays as it is, and files are not restored.
   To stop idle sessions automatically, switch on Idle in ⚙ → Extensions (see [customize](customize.md)). With other machines, ⚙ → Machines → NAME sets Idle and the default model of each one.
@@ -57,11 +59,16 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
   comes back as an "off the record" card and nothing is added to Claude's history.
 - **Steering:** a message you send while Claude is working reaches it at its next step, so you can correct course
   without waiting or interrupting (the button turns blue). With the box empty, the same button is ■ to stop Claude.
+- **Withdraw:** in an SDK session, a message that says "delivered" but that Claude hasn't read yet (it reads it at
+  its next step, which can be a while in a long turn) has a **withdraw** link. If Claude read it meanwhile, you're told
+  so and nothing changes.
 - **Quote and copy:** each reply has Copy and Quote buttons; or select part of it and tap Quote selection. Tap a
-  quote to jump back to where it came from. "Worked for 2m · 14 tool calls" under a reply lists what Claude ran.
+  quote to jump back to where it came from. "Worked for 2m · 14 tool calls" above a reply lists what Claude ran.
 - **Steps:** the stacked-lines button at the top cycles how much you see on the way to each answer, live as it works:
   just the answers, or also Claude's words between tool calls, or also the tool calls themselves (the icon grows a
-  line at each step). Tap "Worked for …" under a reply to open or close just that one.
+  line at each step). Tap "Worked for …" above a reply to open or close just that one. A very long turn shows its
+  latest 100 steps ("N earlier steps not shown"). While a tool runs, the line under the chat reads like
+  "7:09 · turn 106:52" (that call's time, then the whole turn's); tap the tool's name there to see the whole command.
 - **Long messages:** once a message outgrows the box, it takes the whole screen; the ⤢ / ⤡ button in its corner
   switches by hand.
 - **Formatting:** type markdown (`**bold**`, `*italic*`, `` `code` ``, `> quote`, lists) and the message box shows it
@@ -77,7 +84,8 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
 
 When Claude wants to run a command or edit a file, you see the full command or diff and tap Allow or Deny.
 Questions Claude asks you show up as cards you answer with a tap. In a Terminal session, if you don't answer on the
-phone, Claude's normal question in the terminal is still there; in an SDK session the card simply waits for you, as long as it takes.
+phone, Claude's normal question in the terminal is still there; in an SDK session the card simply waits for you, as long as it takes,
+and a "Why:" line says why Claude is asking, when it says.
 
 When Claude finishes a plan (plan mode), you get a "Claude's plan" card with the plan to read. Tap Approve (auto mode, or
 review each edit) to let it go ahead, or Reject, add what should change, and Claude revises the plan. Select part of the
@@ -114,16 +122,19 @@ plan and tap Quote to put it in the Reject box.
 - **New projects:** ＋ → New project (or Alt+P) makes a blank repository or clones one into `~/dev` and starts Claude in it.
   For a clone, you see first which of its files Claude would load (some can run commands) and say whether to trust it.
   With several machines connected you choose which one makes it.
-- **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits; tap a commit for its files
+- **Git:** ⋯ → Git shows the session's repository as a graph of branches and commits (by default your branch, its
+  remote branch, the main branch and the tags; the menu on the sheet switches to all branches or one); tap a commit for its files
   and diff. On a computer, a chip at the top says how your branch compares with the remote's main branch
   (`↑3 ↓1 origin/main`: 3 commits ahead, 1 behind, as of the last fetch); tap it for the graph. Branch names and commit hashes in Claude's replies are links to them, and a file path Claude mentions is
   a link too — tap it to read that file's current contents, or download it. When the current branch has commits that aren't on its
   remote yet, the top says how many, and **⬆ Push N commits** sends them (you see the list first and confirm). A branch
   that was never pushed goes to `origin` under the same name (never onto another branch). It never force-pushes: if
-  someone else pushed meanwhile, it's refused and you pull first. **⟳ Fetch** brings the counts up to date (they're
-  as of the last fetch, whose age it shows); when you're behind and have nothing of your own on top, **⬇ Pull N commits**
-  brings them in (you see them first). If both sides moved on, **Ask Claude to rebase** puts that request in the box. A repository whose own settings could make a push run
+  someone else pushed meanwhile, it's refused and you pull first. The Fetch button shows the age of the last fetch.
+  If both sides moved on, **Ask Claude to rebase** puts that request in the box. A repository whose own settings could make a push run
   a program (or one whose remote is a folder on the same computer) has to be pushed from the terminal; the sheet says why.
+  Under the header, **Fetch**, **Fetch & prune**, **Pull** and **Update main** do what the names say. Fetch runs
+  at once; Pull (fast-forward only, never a merge, and only while Claude is idle) and Update main (brings your local
+  main up to date without switching to it) ask first.
 - **Document notes:** ⋯ → Document notes opens a Markdown or LaTeX (`.tex`) file in the session's folder. You highlight
   a passage and leave a comment, reply, or clear it once it's handled. Ask Claude to "review NAME.tex and leave notes"
   and its notes appear beside the text as it writes them; your own notes just wait in the file until you ask Claude to

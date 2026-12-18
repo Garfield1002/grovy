@@ -137,7 +137,7 @@ class TestTrunkOnly(Gateway):
                 break
             time.sleep(0.1)
         self.assertEqual((code, res["role"], res["api"]), (200, "trunk-only", 1))
-        self.assertEqual(res["plugins"], [{"name": "push", "builtin": True}])   # a gateway runs push only
+        self.assertEqual(res["plugins"], [{"name": "push", "builtin": True}, {"name": "unread", "builtin": True}])   # a gateway runs push and unread only
         self.assertEqual(res["plugins_failed"], [])
         names = [e["name"] for e in res["extensions"]]
         self.assertIn("idle", names)   # reachable from a gateway: its entry opens Machines
