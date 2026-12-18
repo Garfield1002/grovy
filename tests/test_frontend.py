@@ -1550,3 +1550,25 @@ class TestFolderGroups(unittest.TestCase):
         r = subprocess.run(["node", os.path.join(ROOT, "tests", "folders_check.js")], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestContextMenuReach(unittest.TestCase):
+    """index.html's ctxReaches: with a side pane open, the conversation beside it still gets grovy's right-click menu."""
+
+    def reaches(self, *, sheet, pane, wide, inside):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fn = re.search(r"^function ctxReaches\(own\) \{.*?\}$", src, re.M).group(0)
+        js = (f"const sheetOpen = () => {json.dumps(sheet)}, paneSheetOpen = () => {json.dumps(pane)}, "
+              f"wide = {{matches: {json.dumps(wide)}}}, $ = () => ({{contains: () => {json.dumps(inside)}}});\n"
+              + fn + "\nconsole.log(JSON.stringify(ctxReaches({})));")
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_cases(self):
+        self.assertTrue(self.reaches(sheet=False, pane=False, wide=False, inside=False))   # nothing open
+        self.assertTrue(self.reaches(sheet=True, pane=True, wide=True, inside=False))      # side pane: the conversation works
+        self.assertTrue(self.reaches(sheet=True, pane=True, wide=False, inside=True))      # a phone: inside the sheet only
+        self.assertFalse(self.reaches(sheet=True, pane=True, wide=False, inside=False))
+        self.assertFalse(self.reaches(sheet=True, pane=False, wide=True, inside=False))    # a modal sheet blocks the rest

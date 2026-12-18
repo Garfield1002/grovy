@@ -3236,6 +3236,9 @@ function ctxTitle(el) {
   if (el.classList.contains("pagecard")) return (el.querySelector("b") || {}).textContent || "page";
   return "";
 }
+// Does a right-click on `own` (an element with a menu) get grovy's menu? A modal sheet blocks everything outside it, but
+// a wide-screen side pane leaves the conversation beside it live, so there the menus work everywhere.
+function ctxReaches(own) { return !sheetOpen() || $("sheet").contains(own) || (paneSheetOpen() && wide.matches); }
 document.addEventListener("contextmenu", e => {
   if (e.shiftKey) return;   // Shift+right-click: always the browser's own
   if (e.pointerType ? e.pointerType !== "mouse" : !finePointer.matches) return;   // a long press on a touch screen: not ours
@@ -3249,7 +3252,7 @@ document.addEventListener("contextmenu", e => {
     return;
   }
   let own = t; while (own && !own._ctx) own = own.parentElement;
-  if (own && (!sheetOpen() || $("sheet").contains(own))) {
+  if (own && ctxReaches(own)) {
     const link = t.closest("a[href]"), img = t.closest("img");
     if (link && link !== own && own.contains(link)) return;           // a link in a reply: open it, copy its address
     if (img && !link && own.contains(img)) return;                    // a picture in a reply: save it
