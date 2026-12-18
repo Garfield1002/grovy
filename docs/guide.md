@@ -149,7 +149,7 @@ plan and tap Quote to put it in the Reject box.
 - **GitHub pull requests:** ⚙ → GitHub pull requests (or Alt+G) lists the PRs waiting on your review and the open PRs
   of your projects' GitHub repos; ⋯ → GitHub lists the session's repo's. With several
   computers (a gateway, or a trunk with runners) the list gathers every computer's, named by computer. Open one for its checks, description,
-  reviews and diff; tap a line of the diff to comment on it. Your review is a draft until you post it — Approve,
+  reviews and diff; tap a line of the diff to comment on it, or drag over the line numbers (with a mouse) to comment on several lines — on a touch screen, tap **More lines** in the comment box, then the other end. Your review is a draft until you post it — Approve,
   Comment or Request changes. **Ask Claude to review** starts a session at the PR's code, in a worktree of its own and in auto mode, and
   its Claude writes into that same draft (summary and line comments): you read it, change it and post it — Claude never
   posts. In that review session, once Claude is idle, **Post review** and

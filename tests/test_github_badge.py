@@ -232,7 +232,7 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
   replaceChildren(...ks) { this.kids = []; this.append(...ks); }
   setAttribute(k, v) { this.attrs[k] = v; } removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener(n, f) { (this.ls ||= {})[n] = f; } cloneNode() { const e = new El(this.tag, this.attrs); e.kids = this.kids.map(k => typeof k === "string" ? k : k.cloneNode()); return e; } querySelector() { return null; } get children() { return this.kids; } scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
+  addEventListener(n, f) { (this.ls ||= {})[n] = f; } cloneNode() { const e = new El(this.tag, this.attrs); e.kids = this.kids.map(k => typeof k === "string" ? k : k.cloneNode()); return e; } querySelector() { return null; } get classList() { const t = this; return { toggle(c, on) { const cs = new Set((t.attrs.class || "").split(/\s+/).filter(Boolean)); (on ?? !cs.has(c)) ? cs.add(c) : cs.delete(c); t.attrs.class = [...cs].join(" "); } }; } get children() { return this.kids; } scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
   get parentNode() { return this; } get selectedOptions() { return [{textContent: "squash and merge"}]; } }
 const docListeners = {};
 globalThis.document = {createElementNS: (ns, t) => new El(t), createElement: t => new El(t),
@@ -510,6 +510,64 @@ console.log(JSON.stringify({before, after: find(file, n => /gh-diff/.test(n.attr
         self.assertEqual(r["after"], ["gh-diff split"])
         self.assertEqual(r["rows"], [["1", "x = 1", "1", "x = 1"], ["2", "y = 2", "2", "y = 3"], ["", "", "3", "z = 4"]])
         self.assertEqual(r["store"], {"grovy-github-split": "1"})
+
+    TWO_HUNKS = ("diff --git a/g.py b/g.py\n--- a/g.py\n+++ b/g.py\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n"
+                 "@@ -20,2 +20,2 @@\n c\n-d\n+D\n")
+
+    DRAG = r"""
+const drafted = [];
+const catchDrafts = () => { const prev = answer;   // (after the PR is opened: that sets its own answers)
+  answer = (p, b, o) => { if (p.includes("/draft")) { drafted.push(b); return {draft_review: {body: "", comments: [], version: "v" + drafted.length}}; } return prev(p, b, o); }; };
+const ev = (extra = {}) => Object.assign({button: 0, buttons: 1, preventDefault() {}}, extra);
+const rowsOf = file => find(file, n => /\bgh-ln\b/.test(n.attrs.class || "") && !/\bh\b/.test(n.attrs.class));
+const gutter = (row, i) => row.kids[i];
+const boxOf = file => find(file, n => n.tag === "textarea")[0];
+"""
+
+    def test_dragging_over_the_line_numbers_comments_on_a_range(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}}); catchDrafts();
+const rows = rowsOf(file);                                   // ` x = 1`, `-y = 2`, `+y = 3`, `+z = 4`
+gutter(rows[2], 1).attrs.onmousedown(ev());                  // down on the new line 2 ...
+rows[1].attrs.onmouseover(ev());                             // ... over a removed line (another side: ignored) ...
+rows[3].attrs.onmouseover(ev());                             // ... up on the new line 3
+const during = rows.map(r => /\bsel\b/.test(r.attrs.class));
+rows[3].attrs.onmouseup(ev());
+const t = boxOf(file);
+t.value = "both of these";
+const btn = find(file, n => n.tag === "button" && text(n) === "Add to review")[0];
+await btn.attrs.onclick({target: {}}); await flush();
+console.log(JSON.stringify({during, after: rows.map(r => /\bsel\b/.test(r.attrs.class)), placeholder: t.attrs.placeholder, sent: drafted}));""" % json.dumps(self.DIFF)))
+        self.assertEqual(r["during"], [False, False, True, True])   # the lines being covered, only on that side
+        self.assertEqual(r["after"], [False] * 4)
+        self.assertEqual(r["placeholder"], "Comment on f.py:2–3")
+        self.assertEqual(r["sent"][0]["comment"], {"path": "f.py", "line": 3, "side": "RIGHT", "body": "both of these", "start_line": 2})
+
+    def test_a_plain_click_and_a_drag_inside_one_hunk(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = rowsOf(file);                                   // a, -b, +B | c, -d, +D
+gutter(rows[2], 1).attrs.onmousedown(ev());
+rows[5].attrs.onmouseover(ev());                             // the second hunk: not part of the range
+const covered = rows.map(r => /\bsel\b/.test(r.attrs.class));
+rows[5].attrs.onmouseup(ev());                               // up in another hunk: still the one line of the first
+const single = boxOf(file);
+gutter(rows[4], 0).attrs.onmousedown(ev()); rows[4].attrs.onmouseup(ev());   // down and up on one line: no range
+console.log(JSON.stringify({covered, placeholder: single && single.attrs.placeholder, boxes: find(file, n => n.tag === "textarea").length}));""" % json.dumps(self.TWO_HUNKS)))
+        self.assertEqual(r["covered"], [False, False, True, False, False, False])
+        self.assertEqual(r["boxes"], 0)   # a plain click is the line's own click handler's job
+
+    def test_more_lines_widens_the_comment_to_the_next_tapped_line_keeping_the_text(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = rowsOf(file);
+rows[2].attrs.onclick();                                     // tap a line: a comment box for it
+const first = boxOf(file); first.value = "typed so far";
+find(file, n => n.tag === "button" && text(n) === "More lines")[0].attrs.onclick();
+rows[3].attrs.onclick();                                     // tap the line after it
+const second = find(file, n => n.tag === "textarea");
+console.log(JSON.stringify({n: second.length, placeholder: second[second.length - 1].attrs.placeholder, value: second[second.length - 1].value}));""" % json.dumps(self.DIFF)))
+        self.assertEqual((r["placeholder"], r["value"]), ("Comment on f.py:2–3", "typed so far"))
 
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:

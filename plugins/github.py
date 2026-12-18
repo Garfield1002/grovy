@@ -452,6 +452,11 @@ def lines_in(diff):
     return out
 
 
+def span(c):
+    """A comment's lines as text: "12", or "12-15" for one over several lines."""
+    return f"{c['start_line']}-{c['line']}" if c.get("start_line") else str(c["line"])
+
+
 def login(a):
     return a.get("login") if isinstance(a, dict) else None
 
@@ -471,8 +476,14 @@ def clean_comments(comments, by=None):
             raise BadRequest("a comment needs path, line, side (RIGHT or LEFT) and some text")
         cid = c.get("id") if isinstance(c.get("id"), str) and re.fullmatch(r"[a-z0-9]{1,12}", c.get("id")) else \
             os.urandom(4).hex()
-        out.append({"id": cid, "path": path, "line": line, "side": side, "body": body,
-                    "by": c.get("by") if c.get("by") in ("you", "claude") else (by or "you")})
+        # a comment over several lines: start_line..line on one side of the file (GitHub's start_line, start_side)
+        start = c.get("start_line")
+        if start is not None and (not isinstance(start, int) or isinstance(start, bool) or not 1 <= start < line
+                                  or c.get("start_side", side) != side):
+            raise BadRequest("start_line must be an earlier line of the same side as line")
+        out.append(dict({"id": cid, "path": path, "line": line, "side": side, "body": body,
+                         "by": c.get("by") if c.get("by") in ("you", "claude") else (by or "you")},
+                        **({"start_line": start, "start_side": side} if start is not None else {})))
     return out
 
 
@@ -841,7 +852,8 @@ def setup(grovy):
                 "comments": [{"author": login(c.get("author")), "body": (c.get("body") or "")[:BODY_MAX],
                               "at": c.get("createdAt")} for c in comments[-COMMENTS_MAX:] if isinstance(c, dict)],
                 "more_comments": max(0, len(comments) - COMMENTS_MAX),
-                "inline": [{"path": c.get("path"), "line": c.get("line"), "side": c.get("side") or "RIGHT",
+                "inline": [{"path": c.get("path"), "line": c.get("line"), "start_line": c.get("start_line"),
+                            "side": c.get("side") or "RIGHT",
                             "author": login(c.get("user")), "body": (c.get("body") or "")[:BODY_MAX],
                             "at": c.get("created_at"), "reply": c.get("in_reply_to_id") is not None}
                            for c in (inline if isinstance(inline, list) else [])[:INLINE_MAX]
@@ -937,7 +949,7 @@ def setup(grovy):
         # The REST endpoint, not `gh pr review`: it takes the commit the user was shown (commit_id) and the line
         # comments. The JSON goes in on stdin (--input -), so no field of it is read as a gh flag or an @file.
         payload = {"event": event, "body": body, "commit_id": sha,
-                   "comments": [{"path": c["path"], "line": c["line"], "side": c["side"], "body": c["body"]}
+                   "comments": [{k: c[k] for k in ("path", "line", "side", "body", "start_line", "start_side") if k in c}
                                 for c in comments]}
         res = gh(None, "api", "--method", "POST", "--hostname", r["host"],
                  f"repos/{r['owner']}/{r['name']}/pulls/{n}/reviews", "--input", "-", stdin=json.dumps(payload))
@@ -1189,7 +1201,7 @@ def setup(grovy):
             lines = [f"Draft review of #{n} ({len(d['comments'])} line comment(s)):", "",
                      "Summary: " + (d["body"].strip() or "(none yet)")]
             for c in d["comments"]:
-                lines.append(f"[{c['id']}] {c['path']}:{c['line']}{' (old)' if c['side'] == 'LEFT' else ''} "
+                lines.append(f"[{c['id']}] {c['path']}:{span(c)}{' (old)' if c['side'] == 'LEFT' else ''} "
                              f"({c['by']}): {c['body']}")
             return "\n".join(lines)
 

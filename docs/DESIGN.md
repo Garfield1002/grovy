@@ -1288,7 +1288,13 @@ review session, opens its PR.
   reloads it for the user to look at first. A summary that failed to save stops the post. Each line
   comment remembers the commit its line number belongs to; comments from an older commit are flagged, and posting
   them needs the user's explicit OK. Posting clears the draft. Others' inline comments are shown under their lines
-  (read-only: no replies or resolving yet); tapping a diff line adds a comment to the draft. Your own PR offers
+  (read-only: no replies or resolving yet); tapping a diff line adds a comment to the draft. A comment may cover several
+  lines (`start_line`..`line` on one side of one file: GitHub's `start_line`/`start_side`, which the plugin checks and
+  posts): with a mouse, pressing on a line number and dragging to another line of the same side and hunk shades the lines
+  and opens the comment box on the last one (a press and release on one line is the ordinary single-line tap); the box's
+  *More lines* button does the same by touch (the next tap on the same side of the same hunk widens it, keeping the
+  text). The range shows as `lines a–b` on the comment, which sits under its last line. `grovy x github comment` still
+  takes one line. Your own PR offers
   Comment only (GitHub refuses the rest), and Merge shows only with write access.
 * **Claude reviews; the user posts.** *Ask Claude to review* starts a fresh review session each time (an issue owned by
   the plugin, `grovy.start_issue`): the PR's head and base are fetched into the user's own clone of that repository

@@ -276,6 +276,24 @@ class TestGithubRoutes(GithubCase):
         with open(os.path.join(self.state, "plugins", "github", "drafts.json")) as f:
             self.assertEqual(json.load(f), {})
 
+    def test_a_comment_over_several_lines_is_posted_as_a_range(self):
+        c = self.mod.clean_comments([{"path": "a.py", "line": 5, "start_line": 3, "body": "these"}])[0]
+        self.assertEqual((c["start_line"], c["start_side"], self.mod.span(c)), (3, "RIGHT", "3-5"))
+        self.assertEqual(self.mod.span(self.mod.clean_comments([{"path": "a.py", "line": 5, "body": "x"}])[0]), "5")
+        for bad in ({"start_line": 5}, {"start_line": 6}, {"start_line": 0}, {"start_line": True},
+                    {"start_line": 2, "start_side": "LEFT"}, {"start_line": "2"}):
+            with self.assertRaises(self.mod.BadRequest, msg=bad):
+                self.mod.clean_comments([dict({"path": "a.py", "line": 5, "body": "x"}, **bad)])
+        d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 4, "start_line": 2, "side": "LEFT", "body": "r"})
+        self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 9, "body": "one"})
+        self.rule(["api", "--method", "POST"], {"state": "COMMENTED"})
+        v = self.draft(op="body", body="s")["version"]
+        self.ok("POST", "review", repo="acme/widget", number=7, event="comment", head=HEAD, version=v, body="s")
+        payload = json.loads([c for c in self.calls() if c["argv"][0] == "api"][-1]["stdin"])
+        self.assertEqual(payload["comments"], [
+            {"path": "app.py", "line": 4, "side": "LEFT", "body": "r", "start_line": 2, "start_side": "LEFT"},
+            {"path": "app.py", "line": 9, "side": "RIGHT", "body": "one"}])   # a single line has no start_*
+
     def test_page_and_claude_edits_dont_overwrite_each_other(self):
         """Review: the page sent its whole copy of the draft back on every keystroke, wiping comments Claude had added
         since the pane opened; and posting sent the page's stale copy."""

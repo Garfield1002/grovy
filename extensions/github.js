@@ -75,6 +75,8 @@ grovy.extension("github", grovy => {
 .gh-diff.split .a { background:color-mix(in srgb, var(--ok) 13%, transparent); }
 .gh-diff.split .d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
 .gh-diff.split .tap { cursor:pointer; }
+.gh-ln.sel, .gh-diff.split .sel { outline:1px solid var(--acc); outline-offset:-1px; background:color-mix(in srgb, var(--acc) 22%, transparent) !important; }
+.gh-ln .n, .gh-diff.split .n { cursor:cell; }
 .gh-sr.hunk .c { grid-column:1 / -1; color:var(--busy); }
 .gh-sr .gh-under.l { grid-column:1 / 3; } .gh-sr .gh-under.r { grid-column:3 / 5; }
 .gh-sr .gh-under { padding-left:8px; }
@@ -550,7 +552,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       lineComments.replaceChildren(...draft.comments.map(c => h("div", {class: "gh-cmt mine"},
         open ? h("button", {class: "x", "aria-label": "Remove", onclick: () =>
           op({op: "remove", id: c.id}).catch(e => say(e.message, "bad"))}, "✕") : null,
-        h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · " + c.path + ":" + c.line +
+        h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · " + c.path + ":" + lines(c) +
           (c.side === "LEFT" ? " (old)" : "") + (c.commit && c.commit !== p.head_sha ? " · on " + short(c.commit) : "")), c.body)));
       const old = stale();
       staleBox.replaceChildren(...(old.length ? [h("p", {class: "gh-warn"}, "Some comments were written on " +
@@ -579,7 +581,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const canReview = open && !!p.head_sha;
     const reviewBox = canReview ? h("div", {class: "gh-box"},
       h("div", {class: "gh-label"}, "Your review (draft until you post it)"),
-      staleBox, summary, lineComments, note("Tap a line in the diff below to comment on it."),
+      staleBox, summary, lineComments, note("Tap a line in the diff below to comment on it; drag over the line numbers to comment on several."),
       h("div", {class: "gh-btns"},
         mine ? null : act("Approve", "ok", b => post("approve", b)),
         act("Comment", "", b => post("comment", b)),
@@ -642,26 +644,36 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       for (const [k, marks] of rows) {
         const own = draft.comments.filter(c => c.path + ":" + c.side + ":" + c.line === k && (!c.commit || c.commit === p.head_sha));
         marks.replaceChildren(...(others.get(k) || []).map(c => h("div", {class: "gh-cmt"},
-          h("span", {class: "who"}, c.author || "?"), ghText(c.body))),
-          ...own.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft"), ghText(c.body))));
+          h("span", {class: "who"}, (c.author || "?") + (c.start_line ? " · lines " + lines(c) : "")), ghText(c.body))),
+          ...own.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft" + (c.start_line ? " · lines " + lines(c) : "")), ghText(c.body))));
         marks.parentNode.hidden = !marks.parentNode.querySelector(".gh-cmt, textarea");
       }
     }
-    function composer(under, path, side, line) {
-      if (under.querySelector("textarea")) return;
-      const t = h("textarea", {class: "gh-text", placeholder: `Comment on ${path}:${line}`});
+    // A comment box under cell c (its end line); `start`: its first line, for a comment over several lines; `carry`: text
+    // already typed. "More lines" waits for a tap on another line of the same file side and widens the comment to it.
+    let extend = null;
+    const lines = c => c.start_line ? c.start_line + "–" + c.line : String(c.line);
+    function composer(c, start, carry) {
+      if (c.under.querySelector("textarea")) return;
+      const ranged = start != null && start < c.line;
+      const t = h("textarea", {class: "gh-text", placeholder: "Comment on " + c.path + ":" + lines({line: c.line, start_line: ranged && start})});
+      if (carry) t.value = carry;
       const box = h("div", {}, t, h("div", {class: "gh-btns"},
         h("button", {class: "gh-btn pri", onclick: async e => {
           if (!t.value.trim()) return;
           e.target.disabled = true;
           try {
-            await op({op: "add", commit: p.head_sha, comment: {path, line, side, body: t.value.trim()}});
-            box.remove(); drawDiffMarks();
+            await op({op: "add", commit: p.head_sha, comment: Object.assign({path: c.path, line: c.line, side: c.side, body: t.value.trim()},
+              ranged ? {start_line: start} : {})});
+            extend = null; box.remove(); drawDiffMarks();
           } catch (err) { e.target.disabled = false; say(err.message, "bad"); }
         }}, "Add to review"),
-        h("button", {class: "gh-btn", onclick: () => { box.remove(); drawDiffMarks(); }}, "Cancel")));
-      under.hidden = false;
-      under.append(box);
+        h("button", {class: "gh-btn", title: "Tap another line to include it (or drag over the line numbers)", onclick: () => {
+          extend = {c, start: ranged ? start : c.line, box, t}; say("Tap the other end of the comment, on the same side of the same file.");
+        }}, "More lines"),
+        h("button", {class: "gh-btn", onclick: () => { extend = null; box.remove(); drawDiffMarks(); }}, "Cancel")));
+      c.under.hidden = false;
+      c.under.append(box);
       t.focus();
     }
     // Syntax colours, by file name (the git extension supplies them through grovy.highlight; without it, none). The old
@@ -684,29 +696,69 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       const box = h("div", {class: "gh-diff" + (spl ? " split" : "")});
       if (!f.lines.length) return box.append(h("div", {class: "gh-ln h"}, h("span", {class: "c"}, " (no text changes to show: binary, renamed or mode only)"))) || box;
       const tappable = canReview && f.commentable, code = highlightFile(f);
+      let hunk = 0, drag = null;
+      const cells = [];   // every line that takes a comment, in order
       const cell = (side, line) => {
-        const marks = h("div", {}), c = {side, line, marks, under: null};
+        const marks = h("div", {}), c = {path: f.path, side, line, hunk, marks, under: null, els: []};
         rows.set(f.path + ":" + side + ":" + line, marks);
+        cells.push(c);
         return c;
       };
       const underOf = (...cs) => { const u = h("div", {class: "gh-under", hidden: ""}, ...cs.map(c => c.marks)); cs.forEach(c => { c.under = u; }); return u; };
-      const pick = c => tappable && composer(c.under, f.path, c.side, c.line);
+      // a tap: a comment on that line, or (after "More lines") the other end of the comment being written
+      const pick = c => {
+        if (!tappable) return;
+        const e = extend;
+        if (e && e.c.path === c.path && e.c.side === c.side && e.c.hunk === c.hunk) {
+          extend = null; say("");
+          const end = c.line >= e.c.line ? c : e.c, text = e.t.value;
+          e.box.remove(); drawDiffMarks();
+          return composer(end, Math.min(e.start, c.line), text);
+        }
+        composer(c);
+      };
+      // Dragging over the line numbers with the mouse: the lines between where it went down and where it comes up, on
+      // that side of that hunk (GitHub takes a range within one hunk), become one comment.
+      const between = (a, b) => cells.filter(x => x.side === a.side && x.hunk === a.hunk && x.line >= Math.min(a.line, b.line) && x.line <= Math.max(a.line, b.line));
+      const shade = on => { if (drag) between(drag.from, drag.to).forEach(x => x.els.forEach(e => e.classList.toggle("sel", on))); };
+      const down = (c, e) => { if (tappable && e.button === 0) { e.preventDefault(); drag = {from: c, to: c}; shade(true); } };
+      const over = (cs, e) => {
+        if (!drag) return;
+        if (e.buttons === 0) { shade(false); drag = null; return; }   // let go somewhere else: no longer dragging
+        const c = cs.find(x => x.side === drag.from.side && x.hunk === drag.from.hunk);
+        if (c && c !== drag.to) { shade(false); drag.to = c; shade(true); }
+      };
+      const up = () => {
+        if (!drag) return;
+        shade(false);
+        const {from, to} = drag; drag = null;
+        if (from === to) return;   // a plain click: the line's own click opens the comment
+        const [lo, hi] = from.line < to.line ? [from, to] : [to, from];
+        composer(hi, lo.line);
+      };
+      const drags = (cs) => ({onmouseover: e => over(cs, e), onmouseup: up});
       const num = x => h("span", {class: "n"}, x != null ? String(x) : "");
       if (!spl) {
         for (const l of f.lines) {
-          if (l.k === "h") { box.append(h("div", {class: "gh-ln h"}, num(), num(), h("span", {class: "c"}, l.text))); continue; }
+          if (l.k === "h") { hunk++; box.append(h("div", {class: "gh-ln h"}, num(), num(), h("span", {class: "c"}, l.text))); continue; }
           const cs = l.k === "d" ? [cell("LEFT", l.o)] : l.k === "a" ? [cell("RIGHT", l.n)] : [cell("RIGHT", l.n), cell("LEFT", l.o)];
-          box.append(h("div", {class: "gh-ln " + l.k + (tappable ? " tap" : ""), onclick: () => pick(cs[0])},
-            num(l.o), num(l.n), h("span", {class: "c"}, l.text[0], ...code(l))), underOf(...cs));
+          const old = cs.find(c => c.side === "LEFT"), nw = cs.find(c => c.side === "RIGHT");
+          const gut = (x, c) => h("span", Object.assign({class: "n"}, c && tappable ? {onmousedown: e => down(c, e)} : {}), x != null ? String(x) : "");
+          const row = h("div", Object.assign({class: "gh-ln " + l.k + (tappable ? " tap" : ""), onclick: () => pick(cs[0])}, drags(cs)),
+            gut(l.o, old), gut(l.n, nw), h("span", {class: "c"}, l.text[0], ...code(l)));
+          cs.forEach(c => { c.els = [row]; });
+          box.append(row, underOf(...cs));
         }
         return box;
       }
       // split: every row has four cells (number, code, number, code) in a grid, so the columns line up and the code wraps
       const half = (l, kind, c, rt) => {
         if (!l) return [h("span", {class: "n e" + rt}, ""), h("span", {class: "c e"}, "")];
-        const tap = c && tappable ? {onclick: () => pick(c)} : {};
-        return [h("span", Object.assign({class: "n " + kind + rt + (tap.onclick ? " tap" : "")}, tap), String(kind === "a" ? l.n : l.o)),
-          h("span", Object.assign({class: "c " + kind + (tap.onclick ? " tap" : "")}, tap), ...code(l))];
+        const tap = c && tappable ? Object.assign({onclick: () => pick(c)}, drags([c])) : {};
+        const nEl = h("span", Object.assign({class: "n " + kind + rt + (tap.onclick ? " tap" : "")}, tap, tap.onclick ? {onmousedown: e => down(c, e)} : {}), String(kind === "a" ? l.n : l.o));
+        const cEl = h("span", Object.assign({class: "c " + kind + (tap.onclick ? " tap" : "")}, tap), ...code(l));
+        if (c) c.els = [nEl, cEl];
+        return [nEl, cEl];
       };
       const pair = (L, R) => {
         const cl = L && cell("LEFT", L.o), cr = R && cell("RIGHT", R.n);
@@ -718,7 +770,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       let dels = [], adds = [];
       const flush = () => { for (let i = 0; i < Math.max(dels.length, adds.length); i++) pair(dels[i], adds[i]); dels = []; adds = []; };
       for (const l of f.lines) {
-        if (l.k === "h") { flush(); box.append(h("div", {class: "gh-sr hunk"}, h("span", {class: "c h"}, l.text))); }
+        if (l.k === "h") { flush(); hunk++; box.append(h("div", {class: "gh-sr hunk"}, h("span", {class: "c h"}, l.text))); }
         else if (l.k === "d") dels.push(l);
         else if (l.k === "a") adds.push(l);
         else { flush(); pair(l, l); }
