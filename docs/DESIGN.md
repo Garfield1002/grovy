@@ -1288,8 +1288,24 @@ review session, opens its PR.
   reloads it for the user to look at first. A summary that failed to save stops the post. Each line
   comment remembers the commit its line number belongs to; comments from an older commit are flagged, and posting
   them needs the user's explicit OK. Posting clears the draft. Others' inline comments are shown under their lines
-  (read-only: no replies or resolving yet); tapping a diff line adds a comment to the draft. Your own PR offers
+  (read-only: no replies or resolving yet); tapping a diff line adds a comment to the draft. A comment may cover several
+  lines (`start_line`..`line` on one side of one file: GitHub's `start_line`/`start_side`, which the plugin checks and
+  posts): with a mouse, pressing on a line number and dragging to another line of the same side and hunk shades the lines
+  and opens the comment box on the last one (a press and release on one line is the ordinary single-line tap); the box's
+  *More lines* button does the same by touch (the next tap on the same side of the same hunk widens it, keeping the
+  text). The range shows as `lines a–b` on the comment, which sits under its last line. `grovy x github comment` still
+  takes one line. Your own PR offers
   Comment only (GitHub refuses the rest), and Merge shows only with write access.
+* **Send to Claude.** *Send to Claude* in the review box (beside Approve / Comment / Request changes) sends the draft to a
+  session instead of GitHub: `POST send` types it to the session the pane was opened from (`ctx.session`; with none, one
+  button per review session of the PR, and a note if there are none), by `Api.send`, so the phone's rules apply (queued
+  while Claude is busy, never forced). The message names the PR (number and repository, no title: a PR's text is
+  untrusted) and lists the summary, then each comment as `path:START-END (new|old side)` with its text, with no code
+  excerpt, and a line saying so when comments were written on an older commit. As with posting, only the version the page
+  showed (and the summary on screen) is sent, at once (no confirm: it only types into the user's own session). The comments sent leave the draft, so they can't
+  also be posted to GitHub by accident; the summary stays, and a comment added meanwhile stays too. The comments are
+  taken out of the draft (a new version) before the message is typed and put back if that fails, so a second send of
+  the same version (another tab, a retry) is refused instead of typing the feedback twice; the page then reloads the draft.
 * **Claude reviews; the user posts.** *Ask Claude to review* starts a fresh review session each time (an issue owned by
   the plugin, `grovy.start_issue`): the PR's head and base are fetched into the user's own clone of that repository
   (`refs/grovy/pr/N`, `refs/grovy/pr/N-base`; a trusted folder, with the user's git config, like Overleaf; hooks off),
@@ -1342,6 +1358,27 @@ review session, opens its PR.
   becomes Markdown or DOM built with `h()` (`<details>`/`<summary>` as real `details`, nested, closed unless `open`;
   `b i em s code kbd a br p h1-h6 hr li pre`, tables flattened to text). Scripts, styles and iframes are dropped, a
   link must be http(s), unknown tags and `Vec<T>` stay literal text, and code is never touched. Nothing is parsed as HTML.
+* **Full screen and its own tab.** The PR header has ⤢ (`grovy.paneFull()`: the pane covers the whole window; Esc leaves
+  it before the next Esc closes it, and a redrawn pane stays as it was) and ↗, a link to `#/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE]`:
+  a new tab loads grovy, and the extension's `route` handler opens that PR full screen (`{pane:true, full:true}`), with no
+  session behind it (so Send to Claude offers the PR's review sessions only). That pane is *pinned*
+  (`{pinned:true}`): no ✕, Esc leaves it be, and ⤢ and ↗ are not drawn, as there is nothing to close, shrink or open again. The hash is checked (a repository shaped
+  `host/owner/name`) and anything else is ignored. Both buttons are hidden below 1000px (on a phone the pane is a sheet).
+* **Diff view.** The diff is coloured by file name (`grovy.highlight(path, text)`: the git extension's Prism, shared
+  through `grovy.highlighter`; none without it, or for an unknown type, a file over 192 KB or a line over 5000 characters). The old
+  side (context and removed lines) and the new side (context and added lines) are each tokenised as one text, so a
+  string or comment over several lines is right; a file's hunks are joined as if adjacent, so a string left open across
+  the gap between two hunks can bleed into the next. Rows are square (`border-radius:0 !important`): a theme's
+  universal radius would otherwise cut the red and green bars into pieces.
+  The diff's CSS classes are `gh-add` / `gh-del`, never a bare `a` or `d`: core styles `.a` (an assistant message, with
+  margins), which put a gap around every added line.
+  Highlighting runs on the page's main thread within the size caps (192 KB, 5000-character lines) on files from a PR
+  that may be someone else's, unlike the git file pane (the user's own folder): a file crafted to be slow inside the caps
+  can stall the tab. Accepted for now; the caps are the mitigation (lower them, or highlight on open only, if it bites).
+  *Unified / Split* (a button in the PR header, kept in the browser's `localStorage`, offered from 1000px wide up: a phone
+  stays unified) lays a file out as a grid of number, code, number, code: a run of removed lines sits beside the run of
+  added lines that follows it, a context line on both sides; the code wraps, so there is no sideways scroll. A line's
+  comment spot ("cell") is the same in both layouts, so draft and others' comments show under their line either way.
 * **Links.** `#123` in Claude's replies (in a session whose folder is a GitHub clone) becomes a link to that PR, after
   one GraphQL query for the numbers in a message (owner and name passed as variables) says which are PRs. Code spans aren't
   searched, and a number starting with 0 or right after a colour word ("background #333") is taken for a colour code.

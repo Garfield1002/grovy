@@ -29,6 +29,11 @@
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the
                                         conversation sits beside, rather than a modal; near-full-height on a phone)
+     grovy.paneFull(on)                 take the open reading pane full screen (on: true/false; none: toggle; null: just
+                                        read) -> whether it is full now; {pane:true, full:true} opens one that way. Esc leaves it
+     grovy.highlighter(fn)              supply syntax colours (the git extension does): fn(path, text) -> one array of
+                                        nodes per line of text, or null for a file it can't colour
+     grovy.highlight(path, text)        what the highlighter says (null: plain text)
      grovy.picker({items, title, …})    a searchable, sortable list for picking one item, to drop in a sheet;
                                         returns the node. title(x) is the main line, sub(x) the dimmed one (both
                                         strings); recent(x) a number (bigger = newer) adds a Recent ⇄ A–Z toggle

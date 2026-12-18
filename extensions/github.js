@@ -59,18 +59,42 @@ grovy.extension("github", grovy => {
 .gh-cmt .x { float:right; border:0; background:none; color:var(--mut); font-size:14px; padding:0 4px; }
 .gh-file { border:1px solid var(--line); border-radius:8px; margin:6px 0; overflow:hidden; }
 .gh-file > summary { font:12.5px ui-monospace,monospace; padding:6px 8px; cursor:pointer; overflow-wrap:anywhere; background:var(--card); }
-.gh-file > summary .a { color:var(--ok); } .gh-file > summary .d { color:var(--bad); }
+.gh-file > summary .gh-add { color:var(--ok); } .gh-file > summary .gh-del { color:var(--bad); }
 .gh-diff { font:12px/1.45 ui-monospace,monospace; background:var(--code); overflow-x:auto; }
 .gh-ln { display:flex; white-space:pre; min-width:max-content; }
 .gh-ln.tap { cursor:pointer; }
+/* !important: a theme's universal border-radius rule would round every row and break the red and green bars into pieces */
+.gh-diff :is(.gh-ln, .gh-under, .n, .c) { border-radius:0 !important; }
+/* the split layout: a grid of number, code, number, code; the code wraps, so there is no sideways scroll */
+.gh-diff.split { display:grid; grid-template-columns:3.2em minmax(0,1fr) 3.2em minmax(0,1fr); }
+.gh-sr { display:contents; }
+.gh-diff.split .n { text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
+.gh-diff.split .n.rt { border-left:1px solid var(--line); }
+.gh-diff.split .c { white-space:pre-wrap; overflow-wrap:anywhere; padding:0 6px; min-width:0; }
+.gh-diff.split .e { background:color-mix(in srgb, var(--mut) 8%, transparent); }
+.gh-diff.split .gh-add { background:color-mix(in srgb, var(--ok) 13%, transparent); }
+.gh-diff.split .gh-del { background:color-mix(in srgb, var(--bad) 13%, transparent); }
+.gh-diff.split .tap { cursor:pointer; }
+.gh-ln.sel, .gh-diff.split .sel { outline:1px solid var(--acc); outline-offset:-1px; background:color-mix(in srgb, var(--acc) 22%, transparent) !important; }
+.gh-ln .n, .gh-diff.split .n { cursor:cell; }
+.gh-sr.hunk .c { grid-column:1 / -1; color:var(--busy); }
+.gh-sr-under { grid-column:1 / -1; display:grid; grid-template-columns:1fr 1fr; }   /* always the whole row, or the next row slips beside it */
+.gh-sr-under .gh-under.l { grid-column:1; } .gh-sr-under .gh-under.r { grid-column:2; }
+.gh-sr-under .gh-under { padding-left:8px; }
 .gh-ln .n { flex:none; width:3.2em; text-align:right; padding-right:6px; color:var(--mut); opacity:.7; user-select:none; -webkit-user-select:none; }
 .gh-ln .c { padding-right:10px; }
-.gh-ln.a { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.d { background:color-mix(in srgb, var(--bad) 13%, transparent); }
+.gh-ln.gh-add { background:color-mix(in srgb, var(--ok) 13%, transparent); } .gh-ln.gh-del { background:color-mix(in srgb, var(--bad) 13%, transparent); }
 .gh-ln.h { color:var(--busy); }
 .gh-under { padding:2px 8px 4px 6.8em; background:var(--bg); }
 .gh-badge { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; font-size:13px; font-weight:600; padding:3px 9px 3px 7px;
   border-radius:99px; background:var(--card); border:1px solid var(--line); color:var(--fg); text-decoration:none; white-space:nowrap; cursor:pointer; }
 .gh-badge[hidden] { display:none; }
+.gh-tools { float:right; display:flex; gap:6px; margin:0 40px 0 8px; }   /* 40px: clear of the pane's ✕ */
+.gh-tools.alone { margin-right:0; }   /* (no ✕ in a tab of its own) */
+.gh-tools .gh-btn { display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box; min-width:36px; height:32px;
+  padding:0 10px; font-size:14px; line-height:1; text-decoration:none; color:inherit; }
+/* a phone's pane is a sheet: no full screen, no second tab */
+@media (max-width:999px) { .gh-tools { display:none; } }
 .gh-badge .gh-pr { margin-right:2px; width:17px; height:17px; vertical-align:0; flex:none; }
 a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }`);
 
@@ -137,9 +161,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   // A pane that loads: its "Loading…" node stands for it. If that node is gone by the time the answer comes (the user
   // closed the pane or opened something else), the answer is dropped instead of popping up over whatever is there.
-  function loading(title) {
+  let alone = false;   // this page is a tab opened by ↗: the PR is all there is (full screen, nothing to close)
+  const paneOpts = full => full ? {pane: true, full: true, pinned: true} : {pane: true};   // (no `full`: the pane stays as it was)
+  function loading(title, full) {
     const n = note("Loading…");
-    grovy.sheet({pane: true}, title, n);
+    grovy.sheet(paneOpts(full), title, n);
     return n;
   }
   const show = (marker, ...nodes) => { if (marker.isConnected) grovy.sheet({pane: true}, ...nodes); };
@@ -309,6 +335,13 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   const ghText = src => h("div", {class: "md"}, ...ghNodes(String(src == null ? "" : src).replace(/\r\n?/g, "\n")));
 
   // ---- the diff
+  // Unified or split (side by side): one choice for every PR, kept in the browser; split only where there is room
+  // a diff line's CSS class: never a bare "a" (core's `.a` is an assistant message, with margins that split the green bars)
+  const KIND = {a: "gh-add", d: "gh-del", c: "", h: "h"};
+  const SPLIT_KEY = "grovy-github-split";
+  const canSplit = () => typeof matchMedia === "function" && matchMedia("(min-width: 1000px)").matches;
+  let wantSplit = false;
+  try { wantSplit = localStorage.getItem(SPLIT_KEY) === "1"; } catch (e) { /* no storage: unified */ }
   // A path as git prints it on a ---/+++ line or after "rename to": the tab git adds after a name with a space removed,
   // and its C-style quoting ("a/\303\251.txt") undone.
   function gitPath(t) {
@@ -356,9 +389,9 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   // ---- one pull request
   async function openPR(ctx, number, opts = {}) {
     const title = h("h2", {}, "#" + number);
-    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet({pane: true}, title, note("The GitHub plugin isn't available."),
+    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet(paneOpts(opts.full), title, note("The GitHub plugin isn't available."),
       ext(opts.url, "Open on GitHub") || "");
-    const marker = loading(title);
+    const marker = loading(title, opts.full);
     let p;
     try { p = await get("pr", Object.assign({number}, ctx)); }
     catch (e) { return show(marker, title, note(offMsg(e, grovy.machineOf(ctx.session) || ctx.machine), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
@@ -415,7 +448,22 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     // header
     const stateChip = p.state === "MERGED" ? chip("merged", "busy") : p.state === "CLOSED" ? chip("closed", "bad")
       : p.draft ? chip("draft") : chip("open", "ok");
-    const head = h("div", {class: "gh-head"}, h("h2", {}, prGlyph(p), "#" + p.number + " " + p.title),
+    // full screen, or the same PR in a tab of its own (the link is read back by the route handler below)
+    const tabUrl = location.origin + location.pathname + "#/pr/" + encodeURIComponent(p.repo.full) + "/" + number +
+      (mach ? "/" + encodeURIComponent(mach) : "");
+    const fsIcon = () => { fsBtn.textContent = grovy.paneFull(null) ? "⤡" : "⤢"; };   // (Esc leaves full screen without telling us)
+    const fsBtn = h("button", {class: "gh-btn", title: "Full screen (Esc leaves it)", onmouseover: fsIcon, onfocus: fsIcon,
+      onclick: () => { fsBtn.textContent = grovy.paneFull() ? "⤡" : "⤢"; }}, grovy.paneFull(null) ? "⤡" : "⤢");
+    let spl = wantSplit && canSplit();
+    const splitBtn = h("button", {class: "gh-btn", title: "Show the diff side by side, or in one column", onclick: () => {
+      wantSplit = !wantSplit; spl = wantSplit && canSplit();
+      try { localStorage.setItem(SPLIT_KEY, wantSplit ? "1" : "0"); } catch (e) { /* kept for this page only */ }
+      splitBtn.textContent = wantSplit ? "Unified" : "Split";
+      painted.forEach(repaint => repaint());
+    }}, wantSplit ? "Unified" : "Split");
+    const head = h("div", {class: "gh-head"}, h("div", {class: "gh-tools" + (alone ? " alone" : "")}, splitBtn, ...(alone ? [] : [fsBtn,
+      h("a", {class: "gh-btn", href: tabUrl, target: "_blank", rel: "noopener", title: "Open in a new tab"}, "↗")])),
+      h("h2", {}, prGlyph(p), "#" + p.number + " " + p.title),
       h("div", {class: "gh-meta"}, stateChip, reviewChip(p.review), checkChip(p.check_counts),
         p.repo.slug + " · " + (p.author || "?") + " · ", h("code", {}, (p.fork ? p.fork + ":" : "") + (p.head || "?")),
         " → ", h("code", {}, p.base || "?"), " · +" + (p.additions || 0) + " −" + (p.deletions || 0) + " · ",
@@ -512,7 +560,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       lineComments.replaceChildren(...draft.comments.map(c => h("div", {class: "gh-cmt mine"},
         open ? h("button", {class: "x", "aria-label": "Remove", onclick: () =>
           op({op: "remove", id: c.id}).catch(e => say(e.message, "bad"))}, "✕") : null,
-        h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · " + c.path + ":" + c.line +
+        h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · " + c.path + ":" + lines(c) +
           (c.side === "LEFT" ? " (old)" : "") + (c.commit && c.commit !== p.head_sha ? " · on " + short(c.commit) : "")), c.body)));
       const old = stale();
       staleBox.replaceChildren(...(old.length ? [h("p", {class: "gh-warn"}, "Some comments were written on " +
@@ -538,14 +586,34 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       }
       await reload({text: {approve: "Approved.", comment: "Review posted.", request_changes: "Changes requested."}[event], tone: "ok"});
     }
+    // Send the draft to Claude instead: to the session this pane was opened from, else to each review session of this PR
+    async function sendClaude(to, b) {
+      await flushBody();
+      if (bodyFailed) return say("Your summary isn't saved yet, so nothing was sent: edit it to try again.", "bad");
+      const n = draft.comments.length;
+      if (!draft.body.trim() && !n) return say("Nothing to send yet: write a summary or comment on a line first.", "bad");
+      say("Sending…");
+      try {
+        const r = await call("send", Object.assign({number}, ctx, {head: p.head_sha, version: draft.version, body: summary.value, session: to}));
+        takeDraft(r.draft_review);
+        say(`Sent to ${to}: ${r.sent} line comment${r.sent === 1 ? "" : "s"} and the summary.`, "ok");
+      } catch (e) {
+        // a computer whose grovy started before "send" existed knows no such route: say what to do, not just "not found"
+        const m = /not found$/i.test(e.message) ? e.message + " — that computer's grovy needs a restart to get Send to Claude." : e.message;
+        reload({text: m, tone: "bad"});   // (the plugin put the comments back, which changes the draft: show it as it is)
+      }
+    }
+    const targets = ctx.session ? [ctx.session] : (p.sessions || []).map(here);
     const canReview = open && !!p.head_sha;
     const reviewBox = canReview ? h("div", {class: "gh-box"},
       h("div", {class: "gh-label"}, "Your review (draft until you post it)"),
-      staleBox, summary, lineComments, note("Tap a line in the diff below to comment on it."),
+      staleBox, summary, lineComments, note("Tap a line in the diff below to comment on it; drag over the line numbers to comment on several."),
       h("div", {class: "gh-btns"},
         mine ? null : act("Approve", "ok", b => post("approve", b)),
         act("Comment", "", b => post("comment", b)),
         mine ? null : act("Request changes", "bad", b => post("request_changes", b))),
+      targets.length ? h("div", {class: "gh-btns"}, ...targets.map(to => act(targets.length > 1 ? "Send to " + to : "Send to Claude", "pri", b => sendClaude(to, b)))) : null,
+      targets.length ? null : note("To send these to Claude instead, open the PR from its session (or ask Claude to review it)."),
       mine ? note("It's your own PR: GitHub only lets you comment on it.") : null) : null;
 
     // merge
@@ -599,54 +667,156 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     for (const c of p.inline || []) { const k = c.path + ":" + c.side + ":" + c.line; if (!others.has(k)) others.set(k, []); others.get(k).push(c); }
     const diffBox = h("div", {});
     const rows = new Map();   // "path:SIDE:line" -> the marks container under that row (a composer sits beside it)
+    const painted = new Set();   // the redraw of every file shown, for when the layout changes
     function drawDiffMarks() {
       for (const [k, marks] of rows) {
         const own = draft.comments.filter(c => c.path + ":" + c.side + ":" + c.line === k && (!c.commit || c.commit === p.head_sha));
         marks.replaceChildren(...(others.get(k) || []).map(c => h("div", {class: "gh-cmt"},
-          h("span", {class: "who"}, c.author || "?"), c.body)),
-          ...own.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft"), c.body)));
+          h("span", {class: "who"}, (c.author || "?") + (c.start_line ? " · lines " + lines(c) : "")), ghText(c.body))),
+          ...own.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft" + (c.start_line ? " · lines " + lines(c) : "")), ghText(c.body))));
         marks.parentNode.hidden = !marks.parentNode.querySelector(".gh-cmt, textarea");
       }
     }
-    function composer(under, path, side, line) {
-      if (under.querySelector("textarea")) return;
-      const t = h("textarea", {class: "gh-text", placeholder: `Comment on ${path}:${line}`});
+    // A comment box under cell c (its end line); `start`: its first line, for a comment over several lines; `carry`: text
+    // already typed. "More lines" waits for a tap on another line of the same file side and widens the comment to it.
+    let extend = null;
+    const lines = c => c.start_line ? c.start_line + "–" + c.line : String(c.line);
+    function composer(c, start, carry) {
+      if (c.under.querySelector("textarea")) return;
+      const ranged = start != null && start < c.line;
+      const t = h("textarea", {class: "gh-text", placeholder: "Comment on " + c.path + ":" + lines({line: c.line, start_line: ranged && start})});
+      if (carry) t.value = carry;
       const box = h("div", {}, t, h("div", {class: "gh-btns"},
         h("button", {class: "gh-btn pri", onclick: async e => {
           if (!t.value.trim()) return;
           e.target.disabled = true;
           try {
-            await op({op: "add", commit: p.head_sha, comment: {path, line, side, body: t.value.trim()}});
-            box.remove(); drawDiffMarks();
+            await op({op: "add", commit: p.head_sha, comment: Object.assign({path: c.path, line: c.line, side: c.side, body: t.value.trim()},
+              ranged ? {start_line: start} : {})});
+            extend = null; box.remove(); drawDiffMarks();
           } catch (err) { e.target.disabled = false; say(err.message, "bad"); }
         }}, "Add to review"),
-        h("button", {class: "gh-btn", onclick: () => { box.remove(); drawDiffMarks(); }}, "Cancel")));
-      under.hidden = false;
-      under.append(box);
+        h("button", {class: "gh-btn", title: "Tap another line to include it (or drag over the line numbers)", onclick: () => {
+          extend = {c, start: ranged ? start : c.line, box, t}; say("Tap the other end of the comment, on the same side of the same file.");
+        }}, "More lines"),
+        h("button", {class: "gh-btn", onclick: () => { extend = null; box.remove(); drawDiffMarks(); }}, "Cancel")));
+      c.under.hidden = false;
+      c.under.append(box);
       t.focus();
+    }
+    // Syntax colours, by file name (the git extension supplies them through grovy.highlight; without it, none). The old
+    // side (context and removed lines) and the new side (context and added ones) are each coloured as one text, so a
+    // string or comment that runs over several lines is right. Returns a Map: diff line -> its nodes, a copy per call.
+    // ponytail: a file's hunks are joined as if adjacent; a string left open across the gap between two can bleed.
+    function highlightFile(f) {
+      const out = new Map();
+      for (const keep of ["d", "a"]) {   // old first, then new: a context line takes the new side's colours
+        const rows = f.lines.filter(l => l.k === "c" || l.k === keep);
+        const res = rows.length && grovy.highlight(f.path, rows.map(l => l.text.slice(1)).join("\n"));
+        if (res && res.length === rows.length) rows.forEach((l, i) => out.set(l, res[i]));
+      }
+      return l => (out.get(l) || [l.text.slice(1)]).map(n => typeof n === "string" ? n : n.cloneNode(true));
+    }
+    // One file's rows, in the unified layout (one column, two number gutters) or the split one (old file left, new file
+    // right: a run of removed lines sits beside the run of added lines that follows it). A commentable line is a "cell":
+    // {side, line, under (where its comments and composer go)}; a context line has two, one per side.
+    function drawFile(f) {
+      const box = h("div", {class: "gh-diff" + (spl ? " split" : "")});
+      if (!f.lines.length) return box.append(h("div", {class: "gh-ln h"}, h("span", {class: "c"}, " (no text changes to show: binary, renamed or mode only)"))) || box;
+      const tappable = canReview && f.commentable, code = highlightFile(f);
+      let hunk = 0, drag = null;
+      const cells = [];   // every line that takes a comment, in order
+      const cell = (side, line) => {
+        const marks = h("div", {}), c = {path: f.path, side, line, hunk, marks, under: null, els: []};
+        rows.set(f.path + ":" + side + ":" + line, marks);
+        cells.push(c);
+        return c;
+      };
+      const underOf = (...cs) => { const u = h("div", {class: "gh-under", hidden: ""}, ...cs.map(c => c.marks)); cs.forEach(c => { c.under = u; }); return u; };
+      // a tap: a comment on that line, or (after "More lines") the other end of the comment being written
+      const pick = c => {
+        if (!tappable) return;
+        const e = extend;
+        if (e && e.c.path === c.path && e.c.side === c.side && e.c.hunk === c.hunk) {
+          extend = null; say("");
+          const end = c.line >= e.c.line ? c : e.c, text = e.t.value;
+          e.box.remove(); drawDiffMarks();
+          return composer(end, Math.min(e.start, c.line), text);
+        }
+        composer(c);
+      };
+      // Dragging over the line numbers with the mouse: the lines between where it went down and where it comes up, on
+      // that side of that hunk (GitHub takes a range within one hunk), become one comment.
+      const between = (a, b) => cells.filter(x => x.side === a.side && x.hunk === a.hunk && x.line >= Math.min(a.line, b.line) && x.line <= Math.max(a.line, b.line));
+      const shade = on => { if (drag) between(drag.from, drag.to).forEach(x => x.els.forEach(e => e.classList.toggle("sel", on))); };
+      const down = (c, e) => { if (tappable && e.button === 0) { e.preventDefault(); drag = {from: c, to: c}; shade(true); } };
+      const over = (cs, e) => {
+        if (!drag) return;
+        if (e.buttons === 0) { shade(false); drag = null; return; }   // let go somewhere else: no longer dragging
+        const c = cs.find(x => x.side === drag.from.side && x.hunk === drag.from.hunk);
+        if (c && c !== drag.to) { shade(false); drag.to = c; shade(true); }
+      };
+      const up = () => {
+        if (!drag) return;
+        shade(false);
+        const {from, to} = drag; drag = null;
+        if (from === to) return;   // a plain click: the line's own click opens the comment
+        const [lo, hi] = from.line < to.line ? [from, to] : [to, from];
+        composer(hi, lo.line);
+      };
+      const drags = (cs) => ({onmouseover: e => over(cs, e), onmouseup: up});
+      const num = x => h("span", {class: "n"}, x != null ? String(x) : "");
+      if (!spl) {
+        for (const l of f.lines) {
+          if (l.k === "h") { hunk++; box.append(h("div", {class: "gh-ln h"}, num(), num(), h("span", {class: "c"}, l.text))); continue; }
+          const cs = l.k === "d" ? [cell("LEFT", l.o)] : l.k === "a" ? [cell("RIGHT", l.n)] : [cell("RIGHT", l.n), cell("LEFT", l.o)];
+          const old = cs.find(c => c.side === "LEFT"), nw = cs.find(c => c.side === "RIGHT");
+          const gut = (x, c) => h("span", Object.assign({class: "n"}, c && tappable ? {onmousedown: e => down(c, e)} : {}), x != null ? String(x) : "");
+          const row = h("div", Object.assign({class: "gh-ln " + KIND[l.k] + (tappable ? " tap" : ""), onclick: () => pick(cs[0])}, drags(cs)),
+            gut(l.o, old), gut(l.n, nw), h("span", {class: "c"}, l.text[0], ...code(l)));
+          cs.forEach(c => { c.els = [row]; });
+          box.append(row, underOf(...cs));
+        }
+        return box;
+      }
+      // split: every row has four cells (number, code, number, code) in a grid, so the columns line up and the code wraps
+      const half = (l, kind, c, rt) => {
+        if (!l) return [h("span", {class: "n e" + rt}, ""), h("span", {class: "c e"}, "")];
+        kind = KIND[kind] || "x";   // (a context line: not the code cells' class "c")
+        const tap = c && tappable ? Object.assign({onclick: () => pick(c)}, drags([c])) : {};
+        const nEl = h("span", Object.assign({class: "n " + kind + rt + (tap.onclick ? " tap" : "")}, tap, tap.onclick ? {onmousedown: e => down(c, e)} : {}), String(rt ? l.n : l.o));   // each side's own number
+        const cEl = h("span", Object.assign({class: "c " + kind + (tap.onclick ? " tap" : "")}, tap), ...code(l));
+        if (c) c.els = [nEl, cEl];
+        return [nEl, cEl];
+      };
+      const pair = (L, R) => {
+        const cl = L && cell("LEFT", L.o), cr = R && cell("RIGHT", R.n);
+        const ul = cl && h("div", {class: "gh-under l", hidden: ""}, cl.marks), ur = cr && h("div", {class: "gh-under r", hidden: ""}, cr.marks);
+        if (cl) cl.under = ul;
+        if (cr) cr.under = ur;
+        box.append(h("div", {class: "gh-sr"}, ...half(L, L && L.k, cl, ""), ...half(R, R && R.k, cr, " rt")), h("div", {class: "gh-sr-under"}, ul, ur));
+      };
+      let dels = [], adds = [];
+      const flush = () => { for (let i = 0; i < Math.max(dels.length, adds.length); i++) pair(dels[i], adds[i]); dels = []; adds = []; };
+      for (const l of f.lines) {
+        if (l.k === "h") { flush(); hunk++; box.append(h("div", {class: "gh-sr hunk"}, h("span", {class: "c h"}, l.text))); }
+        else if (l.k === "d") dels.push(l);
+        else if (l.k === "a") adds.push(l);
+        else { flush(); pair(l, l); }
+      }
+      flush();
+      return box;
     }
     function fileNode(f) {
       const add = f.lines.filter(l => l.k === "a").length, del = f.lines.filter(l => l.k === "d").length;
-      const d = h("details", {class: "gh-file"}, h("summary", {}, f.path + " ", h("span", {class: "a"}, "+" + add), " ",
-        h("span", {class: "d"}, "−" + del)));
-      d.addEventListener("toggle", () => {
-        if (!d.open || d.children.length > 1) return;
-        const box = h("div", {class: "gh-diff"});
-        if (!f.lines.length) box.append(h("div", {class: "gh-ln h"}, h("span", {class: "c"}, " (no text changes to show: binary, renamed or mode only)")));
-        const tappable = canReview && f.commentable;
-        for (const l of f.lines) {
-          if (l.k === "h") { box.append(h("div", {class: "gh-ln h"}, h("span", {class: "n"}, ""), h("span", {class: "n"}, ""), h("span", {class: "c"}, l.text))); continue; }
-          const line = l.side === "LEFT" ? l.o : l.n, k = f.path + ":" + l.side + ":" + line;
-          const marks = h("div", {});
-          const under = h("div", {class: "gh-under", hidden: ""}, marks);
-          rows.set(k, marks);
-          box.append(h("div", {class: "gh-ln " + l.k + (tappable ? " tap" : ""), onclick: () => tappable && composer(under, f.path, l.side, line)},
-            h("span", {class: "n"}, l.o != null ? String(l.o) : ""), h("span", {class: "n"}, l.n != null ? String(l.n) : ""),
-            h("span", {class: "c"}, l.text)), under);
-        }
-        d.append(box);
+      const title = h("summary", {}, f.path + " ", h("span", {class: "gh-add"}, "+" + add), " ", h("span", {class: "gh-del"}, "−" + del));
+      const d = h("details", {class: "gh-file"}, title);
+      const paint = () => {
+        for (const k of [...rows.keys()]) if (k.startsWith(f.path + ":")) rows.delete(k);   // the old rows' comment spots go with them
+        d.replaceChildren(title, drawFile(f));
         drawDiffMarks();
-      });
+      };
+      d.addEventListener("toggle", () => { if (d.open && d.children.length <= 1) { paint(); painted.add(paint); } });
       const marked = [...others.keys(), ...draft.comments.map(c => c.path + ":")].some(k => k.startsWith(f.path + ":"));
       if (marked || f.lines.length < 80) d.open = true;
       return d;
@@ -849,6 +1019,14 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (retry && /still running/.test(e && e.message)) setTimeout(() => { if (me === badgeSeq) loadBadge(fresh, false); }, 5000);
     }
   }
+  // the tab ↗ opens: #/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE], the PR full screen (a bad one is ignored)
+  grovy.on("route", () => {
+    const m = location.hash.match(/^#\/pr\/([^/]+)\/(\d+)(?:\/([^/]+))?$/);
+    let repo = "", machine = "";
+    alone = false;
+    try { repo = m ? decodeURIComponent(m[1]) : ""; machine = m && m[3] ? decodeURIComponent(m[3]) : ""; } catch (e) { return; }
+    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo) && /^[\w-]{0,16}$/.test(machine)) { alone = true; openPR(machine ? {repo, machine} : {repo}, m[2], {full: true}); }
+  });
   grovy.on("route", () => {
     badgeSeq++; lastState = null; showBadge(null); loadBadge(false);
     clearInterval(badgeTimer);

@@ -1367,6 +1367,7 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   click() { this.attrs.onclick(); }
   get text() { return this.kids.map(k => typeof k === "string" ? k : k instanceof El ? k.text : "").join(""); } }
 const document = {createElement: t => new El(t), createElementNS: (ns, t) => new El(t), addEventListener() {}};
+const location = {hash: "", origin: "http://x", pathname: "/"};
 globalThis.setInterval = () => 0; globalThis.clearInterval = () => {};   // the badge's timer must not keep node alive
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat()); return e; };
 const slots = {header: new El("span"), composer: new El("div")}, on = {}, calls = [], sheets = [];
@@ -1550,3 +1551,35 @@ class TestFolderGroups(unittest.TestCase):
         r = subprocess.run(["node", os.path.join(ROOT, "tests", "folders_check.js")], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestContextMenuReach(unittest.TestCase):
+    """index.html's ctxReaches: with a side pane open, the conversation beside it still gets grovy's right-click menu."""
+
+    def reaches(self, *, sheet, pane, wide, inside):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        fn = re.search(r"^function ctxReaches\(own\) \{.*?\}$", src, re.M).group(0)
+        js = (f"const sheetOpen = () => {json.dumps(sheet)}, paneSheetOpen = () => {json.dumps(pane)}, "
+              f"wide = {{matches: {json.dumps(wide)}}}, $ = () => ({{contains: () => {json.dumps(inside)}}});\n"
+              + fn + "\nconsole.log(JSON.stringify(ctxReaches({})));")
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_cases(self):
+        self.assertTrue(self.reaches(sheet=False, pane=False, wide=False, inside=False))   # nothing open
+        self.assertTrue(self.reaches(sheet=True, pane=True, wide=True, inside=False))      # side pane: the conversation works
+        self.assertTrue(self.reaches(sheet=True, pane=True, wide=False, inside=True))      # a phone: inside the sheet only
+        self.assertFalse(self.reaches(sheet=True, pane=True, wide=False, inside=False))
+        self.assertFalse(self.reaches(sheet=True, pane=False, wide=True, inside=False))    # a modal sheet blocks the rest
+
+
+class TestPinnedPane(unittest.TestCase):
+    """index.html: a pinned pane (a PR in a tab of its own) has no ✕ and Esc leaves it be."""
+
+    def test_pinned_pane_is_not_closable_by_the_close_button_or_escape(self):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        self.assertRegex(src, r"#sheet\.pinned #sclose \{ display:none; \}")
+        self.assertRegex(src, r'if \(sheetOpen\(\)\) \{ e\.preventDefault\(\); if \(\$\("sheet"\)\.classList\.contains\("pinned"\)\) return;')
+        self.assertIn('"pinned"', re.search(r"function closeSheet\(\).*", src).group(0))   # and it is let go when the sheet closes

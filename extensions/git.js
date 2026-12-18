@@ -58,15 +58,15 @@ button.gref { cursor:pointer; background:none; }
   user-select:none; -webkit-user-select:none; background:var(--code); border-right:1px solid var(--line); }
 .gc-file { flex:none; margin:0; padding:10px 12px; font:11.5px/1.5 ui-monospace,monospace; white-space:pre; }
 /* Prism's token classes, mapped to grovy's theme colours (so highlighting follows light/dark and themes). */
-.gc-file .token { color:var(--fg); }
-.gc-file :is(.comment,.prolog,.doctype,.cdata) { color:var(--mut); font-style:italic; }
-.gc-file :is(.punctuation,.operator,.entity,.url,.variable) { color:var(--mut); }
-.gc-file :is(.string,.char,.attr-value,.regex,.inserted) { color:var(--ok); }
-.gc-file :is(.number,.boolean,.constant,.symbol) { color:var(--busy); }
-.gc-file :is(.keyword,.atrule,.rule,.important,.selector) { color:var(--acc); }
-.gc-file :is(.tag,.attr-name,.builtin,.class-name,.function,.property) { color:var(--warn); }
-.gc-file .deleted { color:var(--bad); } .gc-file .namespace { opacity:.7; }
-.gc-file .bold { font-weight:600; } .gc-file .italic { font-style:italic; }
+.gc-file .token, .gh-diff .token { color:var(--fg); }
+.gc-file :is(.comment,.prolog,.doctype,.cdata), .gh-diff :is(.comment,.prolog,.doctype,.cdata) { color:var(--mut); font-style:italic; }
+.gc-file :is(.punctuation,.operator,.entity,.url,.variable), .gh-diff :is(.punctuation,.operator,.entity,.url,.variable) { color:var(--mut); }
+.gc-file :is(.string,.char,.attr-value,.regex,.inserted), .gh-diff :is(.string,.char,.attr-value,.regex,.inserted) { color:var(--ok); }
+.gc-file :is(.number,.boolean,.constant,.symbol), .gh-diff :is(.number,.boolean,.constant,.symbol) { color:var(--busy); }
+.gc-file :is(.keyword,.atrule,.rule,.important,.selector), .gh-diff :is(.keyword,.atrule,.rule,.important,.selector) { color:var(--acc); }
+.gc-file :is(.tag,.attr-name,.builtin,.class-name,.function,.property), .gh-diff :is(.tag,.attr-name,.builtin,.class-name,.function,.property) { color:var(--warn); }
+.gc-file .deleted, .gh-diff .deleted { color:var(--bad); } .gc-file .namespace, .gh-diff .namespace { opacity:.7; }
+.gc-file .bold, .gh-diff .bold { font-weight:600; } .gc-file .italic, .gh-diff .italic { font-style:italic; }
 /* in a reading pane on a wide screen the file runs edge to edge (the body's 20px padding is cancelled) */
 @media (min-width: 1000px) { #sheet.pane .gc-code { border-radius:0; margin:6px -20px 0; } }
 .gg-note { color:var(--mut); font-size:13px; margin:10px 0; } .gg-note.gg-bad { color:var(--bad); white-space:pre-wrap; }
@@ -543,13 +543,31 @@ button.gref { cursor:pointer; background:none; }
     while ((m = TEX_ENV.exec(text))) { open += m[1] === "begin" ? 1 : -1; if (++n > 200000) break; }
     return open > 32;
   }
-  function highlight(text, grammar) {
-    if (!grammar || !window.Prism) return [text];                          // unknown language or Prism missing
-    if (text.length > MAX_HL || longestLine(text) > MAX_LINE) return [text];   // too big / too long a line: plain
-    if (grammar === window.Prism.languages.latex && texRunaway(text)) return [text];   // many unclosed envs: O(n²)
-    try { return toNodes(window.Prism.tokenize(text, grammar)); }
-    catch (e) { return [text]; }                                          // never throw: worst case unhighlighted
+  function tokensOf(text, grammar) {   // Prism's tokens, or null: unknown language, Prism missing, too big, or it threw
+    if (!grammar || !window.Prism) return null;
+    if (text.length > MAX_HL || longestLine(text) > MAX_LINE) return null;   // too big / too long a line: plain
+    if (grammar === window.Prism.languages.latex && texRunaway(text)) return null;   // many unclosed envs: O(n²)
+    try { return window.Prism.tokenize(text, grammar); }
+    catch (e) { return null; }                                            // never throw: worst case unhighlighted
   }
+  function highlight(text, grammar) { const t = tokensOf(text, grammar); return t ? toNodes(t) : [text]; }
+  // The same tokens cut into lines (a comment or string that spans lines is one span per line, same classes; a nested
+  // token's classes add to its parent's), for grovy.highlight: [[node, ...] per line], so a caller can lay them out as rows.
+  function toLines(tokens) {
+    const lines = [[]];
+    const walk = (x, cls) => {
+      if (typeof x === "string") {
+        x.split("\n").forEach((part, i) => {
+          if (i) lines.push([]);
+          if (part) lines[lines.length - 1].push(cls ? h("span", {class: cls}, part) : part);
+        });
+      } else if (Array.isArray(x)) x.forEach(y => walk(y, cls));
+      else walk(x.content, (cls ? cls + " " : "") + "token " + x.type + (x.alias ? " " + [].concat(x.alias).join(" ") : ""));
+    };
+    walk(tokens, "");
+    return lines;
+  }
+  grovy.highlighter((path, text) => { const t = tokensOf(text, langFor(path)); return t && toLines(t); });
   // The highlighted text beside a line-number gutter. A trailing newline is dropped so the visible line count
   // matches `n` (and the gutter) instead of showing an extra blank line.
   function fileBody(text, n, grammar) {

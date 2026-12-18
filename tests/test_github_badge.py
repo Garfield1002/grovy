@@ -3,6 +3,8 @@ badge in extensions/github.js. Uses the fake gh and the local repositories of te
 from _base import *  # noqa: F401,F403
 from _base import ev  # noqa: F401
 
+import pathlib
+
 import test_github as tg
 from test_github import gitc
 
@@ -230,12 +232,12 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
   replaceChildren(...ks) { this.kids = []; this.append(...ks); }
   setAttribute(k, v) { this.attrs[k] = v; } removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener() {} scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
+  addEventListener(n, f) { (this.ls ||= {})[n] = f; } cloneNode() { const e = new El(this.tag, this.attrs); e.kids = this.kids.map(k => typeof k === "string" ? k : k.cloneNode()); return e; } querySelector() { return null; } get classList() { const t = this; return { toggle(c, on) { const cs = new Set((t.attrs.class || "").split(/\s+/).filter(Boolean)); (on ?? !cs.has(c)) ? cs.add(c) : cs.delete(c); t.attrs.class = [...cs].join(" "); } }; } get children() { return this.kids; } scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
   get parentNode() { return this; } get selectedOptions() { return [{textContent: "squash and merge"}]; } }
 const docListeners = {};
 globalThis.document = {createElementNS: (ns, t) => new El(t), createElement: t => new El(t),
   addEventListener: (n, f) => { (docListeners[n] ||= []).push(f); }};
-globalThis.window = globalThis; globalThis.addEventListener = () => {}; globalThis.location = {hash: ""};
+globalThis.window = globalThis; globalThis.addEventListener = () => {}; globalThis.location = {hash: "", origin: "http://x", pathname: "/"};
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat().filter(k => k !== false)); return e; };
 const slots = {header: new El("div"), composer: new El("div")}, on = {}, calls = [], opened = [], timers = new Map();   // timers: setInterval stand-ins
 let timerId = 0;
@@ -429,6 +431,175 @@ const box = btn.after_, asked = !!box, before = calls.filter(c => c.includes("/r
 box.kids.find(k => k.attrs && k.attrs.class === "gh-btns").kids[0].attrs.onclick(); await flush(); await flush();
 console.log(JSON.stringify({asked, before, after: calls.filter(c => c.includes("/ready")).length}));""")
         self.assertEqual(r, {"asked": True, "before": 0, "after": 1})
+
+    DIFF = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,3 @@\n x = 1\n-y = 2\n+y = 3\n+z = 4\n"
+
+    def diff_of(self, extra):   # the opened PR's file nodes' rows: every El of the first file's diff box
+        return self.PANE + r"""
+const find = (n, f, out = []) => { if (n instanceof El) { if (f(n)) out.push(n); n.kids.forEach(k => find(k, f, out)); } return out; };
+const openDiff = async extra => {
+  await openWith(extra);
+  const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+  const file = find(root, n => n.attrs.class === "gh-file")[0];
+  file.open = true; file.ls.toggle();
+  return {root, file};
+};
+""" + extra
+
+    def test_inline_comments_are_rendered_like_the_rest_of_the_conversation(self):
+        r = self.run_js(self.diff_of(r"""
+const body = "<!-- coderabbit-ai-generated -->**Major** fix this";
+const {file} = await openDiff({diff: {diff: %s}, inline: [{path: "f.py", line: 3, side: "RIGHT", author: "bot", body}]});
+const cmt = find(file, n => /gh-cmt/.test(n.attrs.class || ""));
+console.log(JSON.stringify(cmt.map(text)));""" % json.dumps(self.DIFF)))
+        self.assertEqual(len(r), 1)
+        self.assertNotIn("<!--", r[0])   # the bot's hidden markers are dropped, as in the conversation
+        self.assertIn("**Major** fix this", r[0])
+
+    def test_diff_rows_stay_square_whatever_the_theme(self):   # a theme's `* { border-radius !important }` cut the bars up
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"\.gh-diff :is\(\.gh-ln[^{]*\{[^}]*border-radius:0 !important")
+
+    def test_the_extension_is_valid_javascript(self):   # its CSS sits in a template literal: a stray backtick breaks it all
+        if shutil.which("node"):
+            out = subprocess.run(["node", "--check", os.path.join(ROOT, "extensions", "github.js")], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_a_pr_link_opens_that_pr_full_screen_and_the_pane_links_back_to_it(self):
+        r = self.run_js(self.PANE + r"""
+answer = p => p.startsWith("/api/x/github/pr?") ? payload({}) : {};
+location.hash = "#/pr/github.com%2Facme%2Fwidget/7"; calls.length = 0; opened.length = 0;
+route(); await flush(); await flush();
+const first = opened[0][0], url = sent.filter(s => s.path.includes("/pr?")).map(s => s.path);
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const link = find2(root, n => n.tag === "a" && n.attrs.title === "Open in a new tab");
+const fs = find2(root, n => n.tag === "button" && /Full screen/.test(n.attrs.title || "")), split = find2(root, n => n.tag === "button" && /side by side/.test(n.attrs.title || ""));
+location.hash = "#/pr/not%20a%20repo/7"; opened.length = 0; route(); await flush();
+const bad = opened.length;
+location.hash = "#/pr/github.com%2Facme%2Fwidget/9/pc"; sent.length = 0; route(); await flush();
+console.log(JSON.stringify({first, url, link: !!link, fs: !!fs, split: !!split, bad, machine: sent.filter(s => s.path.includes("/pr?"))[0].opts}));
+function find2(n, f) { return n instanceof El ? (f(n) ? n : n.kids.map(k => find2(k, f)).find(Boolean)) : null; }""")
+        self.assertEqual(r["first"], {"pane": True, "full": True, "pinned": True})   # nothing closes it: it is the whole page
+        self.assertIn("repo=github.com%2Facme%2Fwidget", r["url"][0])
+        self.assertEqual((r["link"], r["fs"], r["split"]), (False, False, True))   # in its own tab: no second tab, no full-screen toggle
+        self.assertEqual(r["bad"], 0)   # not a repository: nothing opens
+        self.assertEqual(r["machine"], {"machine": "pc"})
+
+    def test_the_diff_is_coloured_per_side_and_by_file_name(self):
+        r = self.run_js(self.diff_of(r"""
+const asked = [];
+grovy.highlight = (path, text) => { asked.push([path, text]); return text.split("\n").map(t => [h("span", {class: "token kw"}, t.slice(0, 1)), t.slice(1)]); };
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = find(file, n => /gh-ln/.test(n.attrs.class || "") && !/\bh\b/.test(n.attrs.class));
+console.log(JSON.stringify({asked, rows: rows.map(r => text(r.kids[2])), spans: rows.map(r => find(r, n => n.attrs.class === "token kw").length)}));""" % json.dumps(self.DIFF)))
+        # one text per side: the old file's lines (context + removed), then the new one's (context + added)
+        self.assertEqual(r["asked"], [["f.py", "x = 1\ny = 2"], ["f.py", "x = 1\ny = 3\nz = 4"]])
+        self.assertEqual(r["rows"], [" x = 1", "-y = 2", "+y = 3", "+z = 4"])   # the +/- sign is kept, the text is the colour spans'
+        self.assertEqual(r["spans"], [1, 1, 1, 1])
+
+    def test_split_layout_pairs_removed_with_added_lines_and_is_remembered(self):
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); const store = {};
+globalThis.localStorage = {getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};
+const {root, file} = await openDiff({diff: {diff: %s}});
+const flat = () => find(file, n => n.attrs.class === "gh-sr" && n.kids.length > 1 && n.kids.some(k => /\bn\b/.test(k.attrs.class || "")))
+  .map(r => r.kids.map(text));
+const before = find(file, n => /gh-diff/.test(n.attrs.class)).map(n => n.attrs.class);
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+console.log(JSON.stringify({before, after: find(file, n => /gh-diff/.test(n.attrs.class)).map(n => n.attrs.class), rows: flat(), store}));""" % json.dumps(self.DIFF)))
+        self.assertEqual(r["before"], ["gh-diff"])
+        self.assertEqual(r["after"], ["gh-diff split"])
+        self.assertEqual(r["rows"], [["1", "x = 1", "1", "x = 1"], ["2", "y = 2", "2", "y = 3"], ["", "", "3", "z = 4"]])
+        self.assertEqual(r["store"], {"grovy-github-split": "1"})
+
+    TWO_HUNKS = ("diff --git a/g.py b/g.py\n--- a/g.py\n+++ b/g.py\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n"
+                 "@@ -20,2 +20,2 @@\n c\n-d\n+D\n")
+
+    DRAG = r"""
+const drafted = [];
+const catchDrafts = () => { const prev = answer;   // (after the PR is opened: that sets its own answers)
+  answer = (p, b, o) => { if (p.includes("/draft")) { drafted.push(b); return {draft_review: {body: "", comments: [], version: "v" + drafted.length}}; } return prev(p, b, o); }; };
+const ev = (extra = {}) => Object.assign({button: 0, buttons: 1, preventDefault() {}}, extra);
+const rowsOf = file => find(file, n => /\bgh-ln\b/.test(n.attrs.class || "") && !/\bh\b/.test(n.attrs.class));
+const gutter = (row, i) => row.kids[i];
+const boxOf = file => find(file, n => n.tag === "textarea")[0];
+"""
+
+    def test_dragging_over_the_line_numbers_comments_on_a_range(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}}); catchDrafts();
+const rows = rowsOf(file);                                   // ` x = 1`, `-y = 2`, `+y = 3`, `+z = 4`
+gutter(rows[2], 1).attrs.onmousedown(ev());                  // down on the new line 2 ...
+rows[1].attrs.onmouseover(ev());                             // ... over a removed line (another side: ignored) ...
+rows[3].attrs.onmouseover(ev());                             // ... up on the new line 3
+const during = rows.map(r => /\bsel\b/.test(r.attrs.class));
+rows[3].attrs.onmouseup(ev());
+const t = boxOf(file);
+t.value = "both of these";
+const btn = find(file, n => n.tag === "button" && text(n) === "Add to review")[0];
+await btn.attrs.onclick({target: {}}); await flush();
+console.log(JSON.stringify({during, after: rows.map(r => /\bsel\b/.test(r.attrs.class)), placeholder: t.attrs.placeholder, sent: drafted}));""" % json.dumps(self.DIFF)))
+        self.assertEqual(r["during"], [False, False, True, True])   # the lines being covered, only on that side
+        self.assertEqual(r["after"], [False] * 4)
+        self.assertEqual(r["placeholder"], "Comment on f.py:2–3")
+        self.assertEqual(r["sent"][0]["comment"], {"path": "f.py", "line": 3, "side": "RIGHT", "body": "both of these", "start_line": 2})
+
+    def test_a_plain_click_and_a_drag_inside_one_hunk(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = rowsOf(file);                                   // a, -b, +B | c, -d, +D
+gutter(rows[2], 1).attrs.onmousedown(ev());
+rows[5].attrs.onmouseover(ev());                             // the second hunk: not part of the range
+const covered = rows.map(r => /\bsel\b/.test(r.attrs.class));
+rows[5].attrs.onmouseup(ev());                               // up in another hunk: still the one line of the first
+const single = boxOf(file);
+gutter(rows[4], 0).attrs.onmousedown(ev()); rows[4].attrs.onmouseup(ev());   // down and up on one line: no range
+console.log(JSON.stringify({covered, placeholder: single && single.attrs.placeholder, boxes: find(file, n => n.tag === "textarea").length}));""" % json.dumps(self.TWO_HUNKS)))
+        self.assertEqual(r["covered"], [False, False, True, False, False, False])
+        self.assertEqual(r["boxes"], 0)   # a plain click is the line's own click handler's job
+
+    def test_more_lines_widens_the_comment_to_the_next_tapped_line_keeping_the_text(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = rowsOf(file);
+rows[2].attrs.onclick();                                     // tap a line: a comment box for it
+const first = boxOf(file); first.value = "typed so far";
+find(file, n => n.tag === "button" && text(n) === "More lines")[0].attrs.onclick();
+rows[3].attrs.onclick();                                     // tap the line after it
+const second = find(file, n => n.tag === "textarea");
+console.log(JSON.stringify({n: second.length, placeholder: second[second.length - 1].attrs.placeholder, value: second[second.length - 1].value}));""" % json.dumps(self.DIFF)))
+        self.assertEqual((r["placeholder"], r["value"]), ("Comment on f.py:2–3", "typed so far"))
+
+    def test_send_to_claude_sends_the_shown_draft_to_the_session_at_once(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "Mostly fine.", version: "v1", comments: [{id: "c1", path: "f.py", line: 3, start_line: 2, side: "RIGHT", body: "y", commit: "a".repeat(40), by: "you"}]};
+await openWith({draft_review: saved});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+answer = (p, b) => p.endsWith("/send") ? {sent: 1, draft_review: {body: "Mostly fine.", version: "v2", comments: []}} : answer(p, b);
+sent.length = 0;
+btn.attrs.onclick(); await flush(); await flush();
+console.log(JSON.stringify({asked: !!btn.after_, body: sent.filter(s => s.path.endsWith("/send")).map(s => s.body)}));""")
+        self.assertFalse(r["asked"])   # no confirm: it acts at once
+        self.assertEqual(len(r["body"]), 1)
+        self.assertEqual({k: r["body"][0][k] for k in ("number", "session", "version", "body")},
+                         {"number": 7, "session": "a", "version": "v1", "body": "Mostly fine."})
+
+    def test_send_to_claude_on_a_grovy_without_the_route_says_to_restart_it(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "s", version: "v1", comments: []};
+await openWith({draft_review: saved});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+const prev = answer;
+answer = (p, b, o) => { if (p.endsWith("/send")) throw new Error("fedora: not found"); return prev(p, b, o); };
+opened.length = 0;
+btn.attrs.onclick(); await flush(); await flush(); await flush();
+const flash = find(opened[opened.length - 1][opened[opened.length - 1].length - 1], n => /gh-flash/.test(n.attrs.class || ""));
+console.log(JSON.stringify(flash ? text(flash) : null));""")
+        self.assertIn("needs a restart", r)
 
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
@@ -690,6 +861,35 @@ console.log(JSON.stringify({one, two: {warns: warns(), asked: sent.map(s => (s.o
         self.assertEqual(r["one"], {"rows": 1, "warns": []})   # one machine: no page-side cut (the route has 30 s)
         self.assertEqual(sorted(r["two"]["asked"]), ["nas", "pc"])   # not "offline": asked
         self.assertEqual(sorted(r["two"]["warns"]), ["nas: no answer", "pc: no answer"])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestGrovyHighlight(unittest.TestCase):
+    """The git extension's grovy.highlight, with the real Prism: lines of nodes, and multi-line tokens cut per line."""
+
+    def run_js(self, body):
+        src = lambda n: pathlib.Path(ROOT, "extensions", n).read_text(encoding="utf-8")
+        js = ("globalThis.window = globalThis; window.matchMedia = () => ({matches: false, addEventListener() {}}); const h = (tag, attrs, ...kids) => ({tag, class: (attrs || {}).class, kids: kids.flat()}); let hl;\n"
+              "const grovy = new Proxy({h, css() {}, slot: () => ({append() {}}), highlighter: f => { hl = f; }, extension: (n, f) => f(grovy)}, {get: (t, k) => k in t ? t[k] : () => {}});\n"
+              + src("prism.js") + "\nglobalThis.document = {addEventListener() {}, createElement: () => ({})};\n" + src("git.js") + "\n"
+              "const flat = n => typeof n === 'string' ? n : [n.class, n.kids.map(flat)];\n" + body)
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_lines_and_languages(self):
+        r = self.run_js(r"""
+const py = hl("a.py", "x = 1  # c\n\"\"\"doc\nmore\"\"\"\ny");
+console.log(JSON.stringify({n: py.length, first: py[0].map(flat), doc: [py[1].map(flat), py[2].map(flat)],
+  none: hl("a.unknownext", "x"), big: hl("a.py", "x".repeat(6000))}));""")
+        self.assertEqual(r["n"], 4)   # one array per line of the text
+        self.assertTrue(any(isinstance(x, list) and "number" in x[0] for x in r["first"]))
+        self.assertTrue(any(isinstance(x, list) and "comment" in x[0] for x in r["first"]))
+        # a string spanning lines: each of its lines is a span of its own, same classes
+        self.assertIn("string", r["doc"][0][0][0])
+        self.assertIn("string", r["doc"][1][0][0])
+        self.assertIsNone(r["none"])   # no grammar: plain
+        self.assertIsNone(r["big"])    # a line past the cap: plain
 
 
 if __name__ == "__main__":
