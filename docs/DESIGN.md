@@ -1303,7 +1303,9 @@ review session, opens its PR.
   untrusted) and lists the summary, then each comment as `path:START-END (new|old side)` with its text, with no code
   excerpt, and a line saying so when comments were written on an older commit. As with posting, only the version the page
   showed (and the summary on screen) is sent; a confirm comes first. The comments sent leave the draft, so they can't
-  also be posted to GitHub by accident; the summary stays, and a comment added meanwhile stays too.
+  also be posted to GitHub by accident; the summary stays, and a comment added meanwhile stays too. The comments are
+  taken out of the draft (a new version) before the message is typed and put back if that fails, so a second send of
+  the same version (another tab, a retry) is refused instead of typing the feedback twice; the page then reloads the draft.
 * **Claude reviews; the user posts.** *Ask Claude to review* starts a fresh review session each time (an issue owned by
   the plugin, `grovy.start_issue`): the PR's head and base are fetched into the user's own clone of that repository
   (`refs/grovy/pr/N`, `refs/grovy/pr/N-base`; a trusted folder, with the user's git config, like Overleaf; hooks off),

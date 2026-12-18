@@ -310,6 +310,38 @@ class TestGithubRoutes(GithubCase):
                                "Line comments:\n1. app.py:3-5 (new side)\n   extract\n   this\n2. b.py:2 (old side)\n   dead code")
         self.assertFalse([c for c in self.calls() if c["argv"][0] == "api"])   # nothing went to GitHub
 
+    def test_a_second_send_of_the_same_draft_is_refused_and_a_failed_one_puts_the_comments_back(self):
+        d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 5, "body": "x"})
+        args = dict(repo="acme/widget", number=7, head=HEAD, version=d["version"])
+        code, r = self.call("POST", "send", session="nosuch", **args)   # not taken: nothing lost
+        self.assertEqual(code, 404)
+        self.assertEqual([c["body"] for c in self.draft(op="body", body="s")["comments"]], ["x"])
+        d = self.draft(op="body", body="s")
+        args["version"] = d["version"]
+        self.ok("POST", "send", session="a", **args)
+        code, r = self.call("POST", "send", session="a", **args)   # the same version again (a second tab, a retry)
+        self.assertEqual(code, 409)
+        self.wait_pasted(1)
+        self.assertEqual(len([1 for n, t in self.pasted if n == "a"]), 1)   # typed once
+
+    def test_two_sends_at_once_type_the_feedback_once(self):
+        d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 5, "body": "x"})
+        args = dict(repo="acme/widget", number=7, head=HEAD, version=d["version"], session="a")
+        real = self.store.enqueue
+        def slow(*a, **k):   # the first send is still typing when the second arrives
+            time.sleep(0.4)
+            return real(*a, **k)
+        codes = []
+        with mock.patch.object(self.store, "enqueue", slow):
+            ts = [threading.Thread(target=lambda: codes.append(self.call("POST", "send", **args)[0])) for _ in range(2)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(sorted(codes), [200, 409])
+        self.wait_pasted(1)
+        self.assertEqual(len([1 for n, t in self.pasted if n == "a"]), 1)
+
     def test_sending_needs_the_version_shown_something_to_send_and_a_session(self):
         d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 5, "body": "x"})
         args = dict(repo="acme/widget", number=7, head=HEAD, version=d["version"], session="a")

@@ -945,28 +945,37 @@ def setup(grovy):
     def send(r, args):
         """Send the draft review to a session (`session`) as a message, with the phone's own sending rules (queued while
         Claude is busy). What is sent is the stored draft, and only if it is the version the page showed; the comments
-        sent leave the draft (the summary stays), so they can't also be posted to GitHub by accident."""
+        sent leave the draft (the summary stays), so they can't also be posted to GitHub by accident. They are taken out
+        before the message goes (a second send of the same version is refused, not sent twice) and put back if it fails."""
         n, sha, to = number(args), head(args), args.get("session")
         if not isinstance(to, str) or not to:
             raise BadRequest("session: the session to send to")
         k = key(r, n)
-        d = read_draft(k)
-        if args.get("version") != (d.get("version") or 0):
-            raise Conflict("the draft changed since you looked (Claude may have added to it): check it, then send")
-        body, comments = d.get("body") or "", d.get("comments") or []
-        if args.get("body") is not None and args.get("body") != body:
-            raise Conflict("the draft changed since you looked: the summary saved isn't the one on your screen")
-        if not body.strip() and not comments:
-            raise BadRequest("nothing to send: write a summary or comment on a line first")
+        got = {}
+
+        def claim(d):   # under the lock, in one step with taking the comments out: a second send of this version finds it changed
+            if args.get("version") != (d.get("version") or 0):
+                raise Conflict("the draft changed since you looked (Claude may have added to it): check it, then send")
+            if args.get("body") is not None and args.get("body") != (d.get("body") or ""):
+                raise Conflict("the draft changed since you looked: the summary saved isn't the one on your screen")
+            if not (d.get("body") or "").strip() and not d["comments"]:
+                raise BadRequest("nothing to send: write a summary or comment on a line first")
+            got["body"], got["comments"] = d.get("body") or "", d["comments"]
+            d["comments"] = []
+        change_draft(k, claim)
+        body, comments = got["body"], got["comments"]
         stale = any(c.get("commit") and c.get("commit") != sha for c in comments)
-        code, res = grovy.send(to, feedback_text(r, n, body, comments, stale))
-        if code != 200:
-            e = GhError(res if isinstance(res, str) else f"the session didn't take it ({code})")
-            e.status = code if code in (400, 404, 409, 413) else 502
-            raise e
-        sent = {c["id"] for c in comments}   # only what was sent: one added meanwhile stays
-        return {"sent": len(comments), "draft_review": change_draft(
-            k, lambda d: d.__setitem__("comments", [c for c in d["comments"] if c.get("id") not in sent]))}
+        try:
+            code, res = grovy.send(to, feedback_text(r, n, body, comments, stale))
+            if code != 200:
+                e = GhError(res if isinstance(res, str) else f"the session didn't take it ({code})")
+                e.status = code if code in (400, 404, 409, 413) else 502
+                raise e
+        except BaseException:   # not sent: the comments go back (ahead of any added meanwhile)
+            ids = {c["id"] for c in comments}
+            change_draft(k, lambda d: d.__setitem__("comments", comments + [c for c in d["comments"] if c.get("id") not in ids]))
+            raise
+        return {"sent": len(comments), "draft_review": read_draft(k)}
 
     @grovy.route("POST", "review")
     @answer

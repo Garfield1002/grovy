@@ -594,8 +594,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         takeDraft(r.draft_review);
         say(`Sent to ${to}: ${r.sent} line comment${r.sent === 1 ? "" : "s"} and the summary.`, "ok");
       } catch (e) {
-        if (/changed since you looked/.test(e.message)) return reload({text: e.message, tone: "bad"});
-        say(e.message, "bad");
+        reload({text: e.message, tone: "bad"});   // (the plugin put the comments back, which changes the draft: show it as it is)
       }
     }
     const targets = ctx.session ? [ctx.session] : (p.sessions || []).map(here);
