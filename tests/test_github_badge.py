@@ -230,7 +230,7 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
   replaceChildren(...ks) { this.kids = []; this.append(...ks); }
   setAttribute(k, v) { this.attrs[k] = v; } removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener() {} scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
+  addEventListener(n, f) { (this.ls ||= {})[n] = f; } querySelector() { return null; } get children() { return this.kids; } scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
   get parentNode() { return this; } get selectedOptions() { return [{textContent: "squash and merge"}]; } }
 const docListeners = {};
 globalThis.document = {createElementNS: (ns, t) => new El(t), createElement: t => new El(t),
@@ -429,6 +429,30 @@ const box = btn.after_, asked = !!box, before = calls.filter(c => c.includes("/r
 box.kids.find(k => k.attrs && k.attrs.class === "gh-btns").kids[0].attrs.onclick(); await flush(); await flush();
 console.log(JSON.stringify({asked, before, after: calls.filter(c => c.includes("/ready")).length}));""")
         self.assertEqual(r, {"asked": True, "before": 0, "after": 1})
+
+    DIFF = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,3 @@\n x = 1\n-y = 2\n+y = 3\n+z = 4\n"
+
+    def diff_of(self, extra):   # the opened PR's file nodes' rows: every El of the first file's diff box
+        return self.PANE + r"""
+const find = (n, f, out = []) => { if (n instanceof El) { if (f(n)) out.push(n); n.kids.forEach(k => find(k, f, out)); } return out; };
+const openDiff = async extra => {
+  await openWith(extra);
+  const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+  const file = find(root, n => n.attrs.class === "gh-file")[0];
+  file.open = true; file.ls.toggle();
+  return {root, file};
+};
+""" + extra
+
+    def test_inline_comments_are_rendered_like_the_rest_of_the_conversation(self):
+        r = self.run_js(self.diff_of(r"""
+const body = "<!-- coderabbit-ai-generated -->**Major** fix this";
+const {file} = await openDiff({diff: {diff: %s}, inline: [{path: "f.py", line: 3, side: "RIGHT", author: "bot", body}]});
+const cmt = find(file, n => /gh-cmt/.test(n.attrs.class || ""));
+console.log(JSON.stringify(cmt.map(text)));""" % json.dumps(self.DIFF)))
+        self.assertEqual(len(r), 1)
+        self.assertNotIn("<!--", r[0])   # the bot's hidden markers are dropped, as in the conversation
+        self.assertIn("**Major** fix this", r[0])
 
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:

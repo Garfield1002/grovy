@@ -603,8 +603,8 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       for (const [k, marks] of rows) {
         const own = draft.comments.filter(c => c.path + ":" + c.side + ":" + c.line === k && (!c.commit || c.commit === p.head_sha));
         marks.replaceChildren(...(others.get(k) || []).map(c => h("div", {class: "gh-cmt"},
-          h("span", {class: "who"}, c.author || "?"), c.body)),
-          ...own.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft"), c.body)));
+          h("span", {class: "who"}, c.author || "?"), ghText(c.body))),
+          ...own.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft"), ghText(c.body))));
         marks.parentNode.hidden = !marks.parentNode.querySelector(".gh-cmt, textarea");
       }
     }
