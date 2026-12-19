@@ -1,5 +1,6 @@
 """Split out of the old test_grovy.py: the prompt queue, commands, steering and lifecycle. Shared bootstrap/fixtures are in tests/_base.py."""
 from _base import *  # noqa: F401,F403  (bootstrap env + grovy/grovylib modules + StoreCase, ev, slow, ...)
+import types
 import uuid
 from _base import StoreCase, ev, slow  # noqa: F401  explicit for readability
 
@@ -433,6 +434,14 @@ class TestLifecycle(StoreCase):
         self.assertEqual(started[-1], ("y", "/ok", ["--model", "claude-opus-5-5"]))
         self.assertEqual(self.store.create("z", "/ok", False, model="")[0], 200)   # "" is the default: no flag
         self.assertEqual(started[-1], ("z", "/ok", []))
+        # a plugin's session flag (grovy.session_flag), asked for by a page extension's New session tick
+        self.store.plugins = types.SimpleNamespace(session_flags={"chrome": "--chrome"})
+        self.assertEqual(self.store.create("c", "/ok", False, options=["chrome", "chrome"])[0], 200)
+        self.assertEqual(started[-1], ("c", "/ok", ["--chrome"]))
+        for bad in (["--dangerously-skip-permissions"], ["nope"], "chrome", [1]):
+            self.assertEqual(self.store.create("d", "/ok", False, options=bad)[0], 400)
+        self.store.plugins = None
+        self.assertEqual(self.store.create("e", "/ok", False, options=["chrome"])[0], 400)   # no plugin offers it
 
     def test_a_failed_start_leaves_no_session_behind(self):
         """Regression: claude dying at once ("exited immediately") raised after sessions.start_session had written the

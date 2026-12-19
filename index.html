@@ -2928,6 +2928,9 @@ async function newSession(state = {}) {
   if (picked && !name.value) name.value = unique(base(picked));   // back from an extension's step with a folder chosen
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
+  const opts = (machine ? [] : ext.options).map(o => ({...o, box: h("input", {type: "checkbox", checked: !!(state.opts || {})[o.key]})}));   // grovy.newSessionOption
+  const optsOn = () => Object.fromEntries(opts.map(o => [o.key, o.box.checked]));
+  const optKeys = () => opts.filter(o => o.box.checked).map(o => o.key);
   // Backend: SDK (headless Claude, web UI only) or Terminal (Claude Code's own UI in tmux, attachable). Not offered (and not
   // sent) for a machine that can't start an SDK session: it starts a terminal one.
   const canSdk = machineSdk(machine);
@@ -2942,7 +2945,7 @@ async function newSession(state = {}) {
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
   let convsOpen = !!state.convsOpen;   // the conversations' fold: "‹ Back" from a preview brings it back as it was
-  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen, kind: canSdk ? kind : state.kind});
+  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, opts: optsOn(), model: model.value, machine, convsOpen, kind: canSdk ? kind : state.kind});
   const valid = () => { go_.disabled = !(picked && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name.value) && !taken.has(name.value)); };
   let convsSeq = 0;   // only the latest folder's answer is drawn (a slower one for the folder picked before must not replace it)
   const loadConvs = async () => {
@@ -2987,7 +2990,7 @@ async function newSession(state = {}) {
   name.oninput = () => { delete name.dataset.auto; valid(); };
   go_.onclick = async () => {
     go_.disabled = true; note.textContent = "Starting Claude…";
-    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})});
+    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(optKeys().length ? {options: optKeys()} : {}), ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})});
           closeSheet(); go("#/s/" + full(name.value)); }
     catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
   };
@@ -3005,7 +3008,8 @@ async function newSession(state = {}) {
     startNote,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
     ...(canSdk ? [h("div", {class: "lbl"}, "Runs as"), h("div", {class: "machines"}, kindBtns), kindNote] : []),
-    h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_), convs);
+    h("label", {class: "toggle"}, ask, "Ask before running tools"),
+    ...opts.map(o => h("label", {class: "toggle"}, o.box, o.label)), note, h("div", {class: "row"}, go_), convs);
 
   // ---- preview of one past conversation, then continue / fork / jump
   function preview(c, st) {
@@ -3416,7 +3420,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], options: [], groups: [], marks: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3671,6 +3675,9 @@ window.grovy = Object.freeze({
   // Return nothing to skip it.
   // fn may be async; folder is {path, recent}; machine is null for this computer, else a peer's name.
   newSessionStep(fn) { ext.steps.push(fnArg(fn, "grovy.newSessionStep")); },
+  // ＋ → New session: a checkbox under "Ask before running tools"; ticked, the session starts with the claude flag a
+  // plugin registered for `key` (grovy.session_flag in a plugin). Not carried into "Continue a conversation".
+  newSessionOption(key, label) { ext.options.push({key: String(key), label: String(label)}); },
   // The session list: fn(session, sessions) returns {key, name?, tag?} to put a session in a group (sessions with the
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.

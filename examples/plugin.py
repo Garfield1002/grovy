@@ -37,6 +37,7 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                                             default) or "tui" (its terminal UI), instead of like's; (status, message)
     grovy.stop_if_quiet(session, seconds)   stop a session only if it is idle/error, has no background work, no pending
                                             request or prompt, and was quiet for `seconds`; (status, message)
+    grovy.session_flag(key, flag)           the claude flag (e.g. "--chrome") a page extension's grovy.newSessionOption(key, label) tick adds
     grovy.extension_on(name)                whether a page extension is switched on in ⚙ → Extensions
     grovy.setting(key)                      one of this machine's settings (⚙ → Machines, e.g. "idle.minutes")
     grovy.set_setting(key, value)           change it, validated as from ⚙ → Machines -> (status, body)

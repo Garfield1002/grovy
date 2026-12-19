@@ -88,6 +88,15 @@ class Api:
         self._register("route", lambda: self._host.routes.__setitem__((self.name, method, path), fn))
         return fn
 
+    def session_flag(self, key, flag):
+        """grovy.session_flag("chrome", "--chrome"): a page extension's grovy.newSessionOption("chrome", ...) tick
+        starts the new session with this claude flag (remembered with it, so resume/Update keep it). Only a flag a
+        plugin registered here can be asked for: the page can't pass claude arbitrary ones. Inside setup()."""
+        if not isinstance(key, str) or not isinstance(flag, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", key) \
+                or not re.fullmatch(r"--[a-z][a-z-]{0,40}", flag):
+            raise ValueError("grovy.session_flag(key, flag): key like 'chrome', flag like '--chrome' (no value)")
+        self._register("session_flag", lambda: self._host.session_flags.__setitem__(key, flag))
+
     def command(self, fn):
         """grovy.command(fn) (or @grovy.command): fn(cmd) answers `grovy x PLUGIN ...` run from inside a session, so a
         plugin can give the session's Claude a verb (the file-sharing plugin uses it: `grovy x share FILE`). cmd has
@@ -293,6 +302,7 @@ class Plugins:
         self.builtin = builtin   # grovyd passes BUILTIN_DIR; None loads only the user's (as the tests do)
         self.handlers = {e: [] for e in EVENTS}
         self.routes = {}
+        self.session_flags = {}     # key -> claude flag, from grovy.session_flag (what ＋ → New session's options may add)
         self.commands = {}          # plugin name -> its `grovy x` handler
         self.downloads = {}         # token -> {path, name, session}: files offered with grovy.download (served by grovyd)
         self.loaded, self.failed = [], {}
@@ -340,7 +350,7 @@ class Plugins:
         """Import one plugin and run its setup() on a thread of its own, with a deadline. Returns an error or None.
         A plugin that fails is removed whole: what it registered, and its module."""
         api = Api(self, name)
-        before = ({e: list(h) for e, h in self.handlers.items()}, dict(self.routes), dict(self.commands))
+        before = ({e: list(h) for e, h in self.handlers.items()}, dict(self.routes), dict(self.commands), dict(self.session_flags))
         out = {}
 
         def run():
@@ -364,7 +374,7 @@ class Plugins:
             err = out.get("err") or (f"setup() took longer than {SETUP_TIMEOUT}s" if t.is_alive() else None)
             if err:
                 api._dead = True
-                self.handlers, self.routes, self.commands = before
+                self.handlers, self.routes, self.commands, self.session_flags = before
                 with self.dl_lock:   # download() bypasses reg_lock, so its offers aren't in `before`: drop this plugin's
                     self.downloads = {t: e for t, e in self.downloads.items() if e.get("plugin") != name}
                 sys.modules.pop(modname, None)

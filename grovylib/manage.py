@@ -71,10 +71,11 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk"):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk", options=None):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
-        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
+        With options (keys a page extension offers, e.g. "chrome"), the claude flag a plugin registered for each
+        (`grovy.session_flag`), remembered like the rest. With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
         kind "sdk" (the default; every way of starting a session gives it unless told "tui"): claude runs headless under grovy's
         runner (sdkrun.py) instead of its terminal UI. Either way the folder must already be trusted: that is the consent
         (an SDK session would run the folder's hooks and MCP servers without any dialog, so it is never started elsewhere)."""
@@ -87,6 +88,11 @@ class SessionLifecycle:
         if sessions.name_in_use(sessions.registry(), name):
             return 409, f"the name {name} is taken (by a session or a renamed session's old name)"
         extra = ["--permission-mode", "default"] if ask is True else []
+        if options not in (None, []):
+            flags = self.plugins.session_flags if self.plugins else {}
+            if not isinstance(options, list) or not all(isinstance(o, str) and o in flags for o in options):
+                return 400, "unknown option"
+            extra += [flags[o] for o in dict.fromkeys(options)]
         if model not in (None, ""):
             if not isinstance(model, str) or not claude.MODEL_RE.fullmatch(model):
                 return 400, "not a model name"
