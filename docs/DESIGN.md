@@ -294,7 +294,7 @@ the repo, so updates never conflict with it. `grovy setup` installs commented te
   `grovy.newSessionOption(key, label)` (checkbox, local machine only), a plugin names the flag with
   `grovy.session_flag(key, flag)`, and `Store.create(options=[key])` appends the registered flags to the session's args
   (remembered, so resume/Update keep them). An unknown key, or none registered, is a 400: the page can never pass claude
-  an arbitrary flag. Not offered when "Continue a conversation" (only fresh starts). Unverified: that headless claude honours `--chrome`.
+  an arbitrary flag. It is sent for a fresh start and for Continue/Fork alike, and `Api.start_session(like=)` carries the like session's flags. Verified (claude 2.1.x, `claude -p --chrome --output-format stream-json`): the init message lists the `claude-in-chrome` MCP server as connected with its tools; without the flag there is none.
 * **Idle** (`extensions/idle.js` + `plugins/idle.py`, off by default on a computer with sessions) auto-stops idle sessions. While the extension is
   on, the plugin looks every 60 s and calls `Store.stop_if_quiet` for each local session (never `pc:` ones), which
   re-checks under `Store.lock`: state `idle`/`error`, no background work, no pending request or question, no prompt in

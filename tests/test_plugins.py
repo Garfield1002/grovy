@@ -252,6 +252,32 @@ class TestPlugins(StoreCase):
         self.assertIn("leak", host.failed)
         self.assertEqual(host.downloads, {})
 
+    def test_session_flag_is_checked_and_rolled_back_with_a_failed_plugin(self):
+        # grovy.session_flag names the only claude flags New session's ticks may add: a bad key or flag fails the plugin,
+        # and what a plugin that fails later registered is removed with it
+        host, _ = self.load({
+            "a_bad_key.py": "def setup(grovy):\n    grovy.session_flag('Bad Key', '--x')\n",
+            "b_bad_flag.py": "def setup(grovy):\n    grovy.session_flag('k', '--model=opus')\n",
+            "c_no_dashes.py": "def setup(grovy):\n    grovy.session_flag('k', 'chrome')\n",
+            "d_late_fail.py": "def setup(grovy):\n    grovy.session_flag('gone', '--gone')\n    raise RuntimeError('boom')\n",
+            "e_ok.py": "def setup(grovy):\n    grovy.session_flag('chrome', '--chrome')\n"})
+        self.assertEqual(host.loaded, ["e_ok"])
+        self.assertEqual(sorted(host.failed), ["a_bad_key", "b_bad_flag", "c_no_dashes", "d_late_fail"])
+        self.assertEqual(host.session_flags, {"chrome": "--chrome"})
+
+    def test_a_second_plugin_cannot_replace_a_session_flag_and_like_carries_them(self):
+        host, _ = self.load({
+            "a_first.py": "def setup(grovy):\n    grovy.session_flag('chrome', '--chrome')\n    global G\n    G = grovy\n",
+            "b_second.py": "def setup(grovy):\n    grovy.session_flag('chrome', '--other')\n"})
+        self.assertEqual((host.loaded, sorted(host.failed), host.session_flags), (["a_first"], ["b_second"], {"chrome": "--chrome"}))
+        api = sys.modules["grovy_plugin_a_first"].G
+        made = []
+        self.store.create = lambda *a, **k: made.append(k) or (200, "started")
+        with mock.patch.object(sessions, "registry", lambda: {"s": {"args": ["--model", "m", "--chrome"]}, "t": {"args": []}}):
+            api.start_session("n1", "/f", like="s")
+            api.start_session("n2", "/f", like="t")
+        self.assertEqual([k.get("options") for k in made], [["chrome"], None])
+
 
 
 class TestBuiltinPlugins(StoreCase):

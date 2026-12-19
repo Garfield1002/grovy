@@ -2928,8 +2928,9 @@ async function newSession(state = {}) {
   if (picked && !name.value) name.value = unique(base(picked));   // back from an extension's step with a folder chosen
   const convs = h("div", {});
   const ask = h("input", {type: "checkbox"}); ask.checked = !!state.ask;
-  const opts = (machine ? [] : ext.options).map(o => ({...o, box: h("input", {type: "checkbox", checked: !!(state.opts || {})[o.key]})}));   // grovy.newSessionOption
-  const optsOn = () => Object.fromEntries(opts.map(o => [o.key, o.box.checked]));
+  // grovy.newSessionOption. Ticked through the property: h() sets attributes, and any `checked` attribute (even "false") ticks the box.
+  const opts = (machine ? [] : ext.options).map(o => { const box = h("input", {type: "checkbox"}); box.checked = !!(state.opts || {})[o.key]; return {...o, box}; });
+  const optsOn = () => ({...state.opts, ...Object.fromEntries(opts.map(o => [o.key, o.box.checked]))});   // a peer shows none: what was ticked here stays for the way back
   const optKeys = () => opts.filter(o => o.box.checked).map(o => o.key);
   // Backend: SDK (headless Claude, web UI only) or Terminal (Claude Code's own UI in tmux, attachable). Not offered (and not
   // sent) for a machine that can't start an SDK session: it starts a terminal one.
@@ -2995,7 +2996,7 @@ async function newSession(state = {}) {
     catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
   };
   valid(); if (picked) loadConvs();
-  const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m, kind: canSdk ? kind : state.kind}); };
+  const pick = m => { if (m !== machine) newSession({ask: ask.checked, opts: optsOn(), model: model.value, machine: m, kind: canSdk ? kind : state.kind}); };
   const kindBtns = [["sdk", "SDK", "Headless Claude, in the web UI only"], ["tui", "Terminal", "Claude Code's terminal UI: grovy attach opens it"]].map(([k, label, tip]) =>
     h("button", {class: "btn" + (k === kind ? " sel" : ""), title: tip, onclick: ev => { kind = k; kindBtns.forEach(b => b.classList.toggle("sel", b === ev.currentTarget)); kindNote.textContent = tip; }}, label));
   const kindNote = h("div", {class: "note"}, kind === "sdk" ? "Headless Claude, in the web UI only" : "Claude Code's terminal UI: grovy attach opens it");
@@ -3016,13 +3017,14 @@ async function newSession(state = {}) {
     const nm = h("input", {class: "field", autocapitalize: "off", autocorrect: "off"});
     nm.value = st.auto || !st.name ? unique(c.title || base(st.picked)) : st.name;
     const ask2 = h("input", {type: "checkbox"}); ask2.checked = st.ask;
+    const optsSent = st.machine ? [] : ext.options.filter(o => (st.opts || {})[o.key]).map(o => o.key);   // New session's ticks carry over
     const msg = h("div", {class: "note"});
     const start = async fork => {
       const fail = t => { msg.className = "errline"; msg.textContent = t; };
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(nm.value)) return fail("Name: letters, digits, - and _ only.");
       if (taken.has(nm.value)) return fail(`A session named "${nm.value}" already exists: pick another name.`);
       msg.className = "note"; msg.textContent = fork ? "Forking…" : "Starting Claude…";
-      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
+      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(optsSent.length ? {options: optsSent} : {}), ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
       catch (e) { fail(e.message); }
     };
     const inCcs = c.open_in && c.open_in.startsWith("grovy:"), inTerm = c.open_in === "terminal";
@@ -3677,7 +3679,10 @@ window.grovy = Object.freeze({
   newSessionStep(fn) { ext.steps.push(fnArg(fn, "grovy.newSessionStep")); },
   // ＋ → New session: a checkbox under "Ask before running tools"; ticked, the session starts with the claude flag a
   // plugin registered for `key` (grovy.session_flag in a plugin). Not carried into "Continue a conversation".
-  newSessionOption(key, label) { ext.options.push({key: String(key), label: String(label)}); },
+  newSessionOption(key, label) {
+    if (typeof key !== "string" || !key || typeof label !== "string" || !label) throw new Error("grovy.newSessionOption(key, label): both are non-empty strings");
+    ext.options.push({key, label});
+  },
   // The session list: fn(session, sessions) returns {key, name?, tag?} to put a session in a group (sessions with the
   // same key are listed together, the others indented under the first), or nothing to leave it where it is. name
   // replaces the folder name on the card, tag follows it. Called for every session each time the list is drawn.

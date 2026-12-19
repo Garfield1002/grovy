@@ -273,7 +273,7 @@ class TestApi(unittest.TestCase):
         store = mock.Mock(lock=__import__("threading").RLock(), sessions={
             "a": {"transcript": "/t/x.jsonl", "cwd": "/w", "claude_session_id": "cid"}, "b": {"cwd": "/w"}})
         store.create.return_value = (200, "started")
-        api = plugins.Api(types.SimpleNamespace(store=store), "rewind")
+        api = plugins.Api(types.SimpleNamespace(store=store, session_flags={}), "rewind")
         self.assertEqual(api.conversation("a"), {"id": "cid", "path": "/t/x.jsonl", "cwd": "/w"})
         self.assertIsNone(api.conversation("b"))   # Claude hasn't said anything yet
         self.assertIsNone(api.conversation("nope"))
@@ -283,7 +283,7 @@ class TestApi(unittest.TestCase):
     def test_start_session_keeps_the_model_and_ask_first_mode_of_the_session_it_is_like(self):
         store = mock.Mock()
         store.create.return_value = (200, "started")
-        api = plugins.Api(types.SimpleNamespace(store=store), "rewind")
+        api = plugins.Api(types.SimpleNamespace(store=store, session_flags={}), "rewind")
         reg = {"a": {"args": ["--permission-mode", "default", "--model", "opus"]},
                "b": {"args": ["--permission-mode", "plan"]}, "c": {"args": ["--dangerously-skip-permissions"]}, "d": {}}
         with mock.patch.object(sessions, "registry", lambda: reg):
@@ -297,7 +297,7 @@ class TestApi(unittest.TestCase):
     def test_a_derived_session_has_the_backend_of_the_session_it_is_like(self):
         store = mock.Mock()
         store.create.return_value = (200, "started")
-        api = plugins.Api(types.SimpleNamespace(store=store), "rewind")
+        api = plugins.Api(types.SimpleNamespace(store=store, session_flags={}), "rewind")
         reg = {"s": {"kind": "sdk", "args": []}, "t": {"args": []}}
         with mock.patch.object(sessions, "registry", lambda: reg):
             for like, kind, want in (("s", None, "sdk"), ("t", None, "tui"), ("s", "tui", "tui"), ("t", "sdk", "sdk"),
@@ -310,7 +310,7 @@ class TestApi(unittest.TestCase):
         # `cwd` follows Claude's `cd`; the transcript (and so a resume of a copy of it) belongs to the start folder
         store = mock.Mock(lock=__import__("threading").RLock(), sessions={
             "a": {"transcript": "/t/x.jsonl", "cwd": "/w/src", "start_cwd": "/w", "claude_session_id": "cid"}})
-        api = plugins.Api(types.SimpleNamespace(store=store), "rewind")
+        api = plugins.Api(types.SimpleNamespace(store=store, session_flags={}), "rewind")
         self.assertEqual(api.conversation("a")["cwd"], "/w")
 
 

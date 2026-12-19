@@ -75,7 +75,8 @@ class SessionLifecycle:
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
         With options (keys a page extension offers, e.g. "chrome"), the claude flag a plugin registered for each
-        (`grovy.session_flag`), remembered like the rest. With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
+        (`grovy.session_flag`), remembered like the rest.
+        With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
         kind "sdk" (the default; every way of starting a session gives it unless told "tui"): claude runs headless under grovy's
         runner (sdkrun.py) instead of its terminal UI. Either way the folder must already be trusted: that is the consent
         (an SDK session would run the folder's hooks and MCP servers without any dialog, so it is never started elsewhere)."""
@@ -91,7 +92,7 @@ class SessionLifecycle:
         if options not in (None, []):
             flags = self.plugins.session_flags if self.plugins else {}
             if not isinstance(options, list) or not all(isinstance(o, str) and o in flags for o in options):
-                return 400, "unknown option"
+                return 400, "unknown option (is the plugin that offers it loaded? plugins may still be starting)"
             extra += [flags[o] for o in dict.fromkeys(options)]
         if model not in (None, ""):
             if not isinstance(model, str) or not claude.MODEL_RE.fullmatch(model):
