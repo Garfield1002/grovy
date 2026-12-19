@@ -88,6 +88,19 @@ class Api:
         self._register("route", lambda: self._host.routes.__setitem__((self.name, method, path), fn))
         return fn
 
+    def session_flag(self, key, flag):
+        """grovy.session_flag("chrome", "--chrome"): a page extension's grovy.newSessionOption("chrome", ...) tick
+        starts the new session with this claude flag (remembered with it, so resume/Update keep it). Only a flag a
+        plugin registered here can be asked for: the page can't pass claude arbitrary ones. Inside setup()."""
+        if not isinstance(key, str) or not isinstance(flag, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", key) \
+                or not re.fullmatch(r"--[a-z][a-z-]{0,40}", flag):
+            raise ValueError("grovy.session_flag(key, flag): key like 'chrome', flag like '--chrome' (no value)")
+        def add():
+            if key in self._host.session_flags:
+                raise ValueError(f"grovy.session_flag: {key!r} is already registered by another plugin")
+            self._host.session_flags[key] = flag
+        self._register("session_flag", add)
+
     def command(self, fn):
         """grovy.command(fn) (or @grovy.command): fn(cmd) answers `grovy x PLUGIN ...` run from inside a session, so a
         plugin can give the session's Claude a verb (the file-sharing plugin uses it: `grovy x share FILE`). cmd has
@@ -162,7 +175,7 @@ class Api:
     def start_session(self, name, folder, resume=None, like=None, kind=None):
         """Start a session in `folder` (one of trusted_projects()), as ＋ → New session does. resume: the id of a saved
         conversation of that folder to continue (it must be in the folder's Claude project dir). like: another session
-        whose model and "ask before running tools" it keeps (other permission modes are not carried over: the new
+        whose model, "ask before running tools" and registered session flags (`grovy.session_flag`) it keeps (other permission modes are not carried over: the new
         session asks nothing it wasn't asked to, never less) and its backend. kind: "sdk" or "tui" (headless
         claude, or its terminal UI); default: like's, else "sdk". (status, message)"""
         self._alive("start_session")
@@ -174,8 +187,9 @@ class Api:
             return args[args.index(f) + 1] if f in args[:-1] else None
         if kind is None:
             kind = sessions.kind_of(sessions.registry().get(like)) if like else "sdk"
+        keep = [k for k, f in self._host.session_flags.items() if f in args]   # the like session's plugin-registered flags
         return self._host.store.create(name, folder, flag("--permission-mode") == "default", resume=resume,
-                                       model=flag("--model"), kind=kind)
+                                       model=flag("--model"), kind=kind, **({"options": keep} if keep else {}))
 
     def setting(self, key):
         """The value of one of this machine's settings (grovylib/settings.py: e.g. "idle.minutes"), the same one
@@ -293,6 +307,7 @@ class Plugins:
         self.builtin = builtin   # grovyd passes BUILTIN_DIR; None loads only the user's (as the tests do)
         self.handlers = {e: [] for e in EVENTS}
         self.routes = {}
+        self.session_flags = {}     # key -> claude flag, from grovy.session_flag (what ＋ → New session's options may add)
         self.commands = {}          # plugin name -> its `grovy x` handler
         self.downloads = {}         # token -> {path, name, session}: files offered with grovy.download (served by grovyd)
         self.loaded, self.failed = [], {}
@@ -340,7 +355,7 @@ class Plugins:
         """Import one plugin and run its setup() on a thread of its own, with a deadline. Returns an error or None.
         A plugin that fails is removed whole: what it registered, and its module."""
         api = Api(self, name)
-        before = ({e: list(h) for e, h in self.handlers.items()}, dict(self.routes), dict(self.commands))
+        before = ({e: list(h) for e, h in self.handlers.items()}, dict(self.routes), dict(self.commands), dict(self.session_flags))
         out = {}
 
         def run():
@@ -364,7 +379,7 @@ class Plugins:
             err = out.get("err") or (f"setup() took longer than {SETUP_TIMEOUT}s" if t.is_alive() else None)
             if err:
                 api._dead = True
-                self.handlers, self.routes, self.commands = before
+                self.handlers, self.routes, self.commands, self.session_flags = before
                 with self.dl_lock:   # download() bypasses reg_lock, so its offers aren't in `before`: drop this plugin's
                     self.downloads = {t: e for t, e in self.downloads.items() if e.get("plugin") != name}
                 sys.modules.pop(modname, None)

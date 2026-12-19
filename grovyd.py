@@ -1049,7 +1049,7 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/sessions":
             return wrap(*store.create(body.get("name"), body.get("path"), body.get("ask"),
                                       body.get("resume"), body.get("fork"), body.get("model"),
-                                      "sdk" if body.get("kind") is None else body.get("kind")))
+                                      "sdk" if body.get("kind") is None else body.get("kind"), body.get("options")))
         if path == "/api/model":   # ⚙ → Model: what new sessions start with
             return claude.set_default_model(body.get("model"))
         if path == "/api/config":

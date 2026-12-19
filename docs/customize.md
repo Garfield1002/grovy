@@ -5,7 +5,7 @@
 Everything here lives in `~/.config/grovy/`, outside the grovy folder, so updates never overwrite it.
 
 - **Extensions:** ⚙ → Extensions on the home screen switches built-in parts on or off (math, widgets, git,
-  issues, help...) for all your devices; reload to apply.
+  issues, help, Claude in Chrome...) for all your devices; reload to apply.
 - **Unread:** on by default (⚙ → Extensions). A blue dot marks a session when Claude finishes, asks you something, fails or
   ends while you weren't looking (in the list of sessions only). Opening the session reads it, on all your
   devices at once; a page that is hidden doesn't count. With other machines connected, theirs are marked too.
