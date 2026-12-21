@@ -1942,6 +1942,8 @@ and a plan approved with `setMode`, and sends it with the status line (`permissi
 The model is known from `initialize` + the launch `--model` before the first message (claude's `system/init` comes with it).
 The page: the context-bar sheet lists the mode, and the built-in extension `extensions/sdk-settings.js` adds ⋯ -> Model and
 permissions and a quiet line above the message box with the mode, model and effort (`st.meta`, from the status line).
+The models offered are the ones claude listed at `initialize`, after any of `claude.MODELS` it didn't list (by full id): a
+Claude Code older than a model takes its id without listing it. The account may still lack such a model; then the next turn fails.
 *Fast mode.* Shown, not switchable: `fast_mode_state`/`fast_mode_disabled_reason` come back as `off`/`sdk_opt_in_required` and
 claude answers `/fast on` with "Fast mode is not available in the Agent SDK". `apply_flag_settings {"fastMode":true}` clears the
 opt-in reason, but on the account tested the reason then becomes `preference` and fast mode stays off, so a working toggle

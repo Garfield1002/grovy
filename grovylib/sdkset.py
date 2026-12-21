@@ -1,5 +1,5 @@
 """An SDK session's settings from the phone: model, effort, permission mode (the pickers). Part of Store."""
-from . import core, sdkrun
+from . import claude, core, sdkrun
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MODES = ("default", "acceptEdits", "plan", "auto")   # not dontAsk or bypassPermissions: nothing is approved unasked
@@ -8,7 +8,7 @@ MODES = ("default", "acceptEdits", "plan", "auto")   # not dontAsk or bypassPerm
 class SdkSettings:
     """Each change is a control request to the session's runner (sdkrun.py), made outside the lock (a runner can take
     seconds to answer). Claude validates only some of them (a bogus effort is accepted and ignored), so they are checked
-    here against what claude itself listed for the session."""
+    here against what claude itself listed for the session, plus grovy's own short list (claude.MODELS)."""
 
     def _sdk_target(self, name):
         with self.lock:
@@ -34,9 +34,14 @@ class SdkSettings:
         cur = next((m for m in i["models"] if m.get("resolvedModel") == i.get("model")), None)
         efforts = [e for e in EFFORTS if e in (cur or {}).get("supportedEffortLevels", EFFORTS)] \
             if cur is None or cur.get("supportsEffort") else []
-        return 200, {"models": [{"value": m["value"], "name": m.get("displayName") or m["value"],
-                                 "description": m.get("description") or "", "resolved": m.get("resolvedModel")}
-                                for m in i["models"] if m["value"] != "default"],   # (null resets to the account default, not to the launch model)
+        models = [{"value": m["value"], "name": m.get("displayName") or m["value"],
+                   "description": m.get("description") or "", "resolved": m.get("resolvedModel")}
+                  for m in i["models"] if m["value"] != "default"]   # (null resets to the account default, not to the launch model)
+        # A Claude Code older than a model doesn't list it, but takes its full id.
+        listed = {x for m in models for x in (m["value"], m["resolved"])}
+        models = [{"value": id_, "name": label, "description": "Not listed by this Claude Code version", "resolved": id_}
+                  for id_, label in claude.MODELS if id_ not in listed] + models
+        return 200, {"models": models,
                      "model": i.get("model"), "efforts": efforts, "effort": i.get("effort"),
                      "modes": [m for m in MODES if m != "auto" or cur is None or cur.get("supportsAutoMode")],
                      "mode": i.get("mode"),
