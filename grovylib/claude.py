@@ -7,7 +7,7 @@ import shlex
 import threading
 import sys
 
-from . import core, projects
+from . import accounts, core, projects
 
 
 # Events the adapter forwards. Anything else is ignored (exit 0, no output).
@@ -61,7 +61,7 @@ def set_default_model(model):
 
 
 def model_info():
-    return {"model": default_model(), "choices": [{"id": i, "label": label} for i, label in MODELS]}
+    return {"profiles": accounts.profiles(), "model": default_model(), "choices": [{"id": i, "label": label} for i, label in MODELS]}
 
 
 def model_args(extra_args):

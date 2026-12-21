@@ -2581,7 +2581,7 @@ function sessionMenu() {
   const s = cur || {}, name = view;
   openSheet(h("h2", {}, name),
     ...grouped(MENU_ORDER, "More", sessionEntries(name, s).map(ctxEntry)),
-    h("div", {class: "sub", style: "padding:10px 4px;color:var(--mut);font-size:13px"}, s.cwd || ""));
+    h("div", {class: "sub", style: "padding:10px 4px;color:var(--mut);font-size:13px"}, s.profile ? s.profile + " · " + s.cwd : s.cwd || ""));
 }
 // ＋ : things to start (New session, and extensions' where:"new" items). ⋯ : grovy's own settings. Right-click on the
 // home screen gives both, grouped. The command palette gathers whichever apply now, plus jumps to any session or page.
@@ -2939,10 +2939,16 @@ async function newSession(state = {}) {
     h("option", {value: ""}, "Default" + (machine && minfo.model === undefined ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
     ...minfo.choices.map(c => h("option", {value: c.id}, c.label)));
   model.value = state.model && [...model.options].some(o => o.value === state.model) ? state.model : "";
+  const profile = h("select", {class: "field", "aria-label": "Claude account"},
+    h("option", {value: ""}, "Default Claude login"),
+    ...(minfo.profiles || []).map(p => h("option", {value: p}, p)));
+  if (state.profile && minfo.profiles?.includes(state.profile)) profile.value = state.profile;
+  profile.onchange = () => { convs.hidden = !!profile.value; };
+  profile.onchange();
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
   let convsOpen = !!state.convsOpen;   // the conversations' fold: "‹ Back" from a preview brings it back as it was
-  const keep = () => ({picked, shut, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen, kind: canSdk ? kind : state.kind});
+  const keep = () => ({picked, shut, profile: profile.value, name: name.value, auto: !!name.dataset.auto, ask: ask.checked, model: model.value, machine, convsOpen, kind: canSdk ? kind : state.kind});
   const valid = () => { go_.disabled = !(picked && /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name.value) && !taken.has(name.value)); };
   let convsSeq = 0;   // only the latest folder's answer is drawn (a slower one for the folder picked before must not replace it)
   const loadConvs = async () => {
@@ -2987,7 +2993,7 @@ async function newSession(state = {}) {
   name.oninput = () => { delete name.dataset.auto; valid(); };
   go_.onclick = async () => {
     go_.disabled = true; note.textContent = "Starting Claude…";
-    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})});
+    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(profile.value ? {profile: profile.value} : {}), ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})});
           closeSheet(); go("#/s/" + full(name.value)); }
     catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
   };
@@ -3004,6 +3010,7 @@ async function newSession(state = {}) {
     h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
     startNote,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
+    ...(minfo.profiles?.length ? [h("div", {class: "lbl"}, "Claude account"), profile] : []),
     ...(canSdk ? [h("div", {class: "lbl"}, "Runs as"), h("div", {class: "machines"}, kindBtns), kindNote] : []),
     h("label", {class: "toggle"}, ask, "Ask before running tools"), note, h("div", {class: "row"}, go_), convs);
 

@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import cleanup, client, completion, core, hook, install, projects, remote, scriptlib, sessions, setupflow, tmuxctl, tui, update
+from . import accounts, cleanup, client, completion, core, hook, install, projects, remote, scriptlib, sessions, setupflow, tmuxctl, tui, update
 
 
 # The STATE column on a terminal: what it means for you, at a glance. Ready (green), busy (cyan), wants you (bold
@@ -417,6 +417,10 @@ def cmd_tail(a):
 def build_parser():
     p = argparse.ArgumentParser(prog="grovy", description="Minimal Claude Code session manager")
     sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("account", help="sign in to a named Claude profile for New session")
+    s.add_argument("profile")
+    s.add_argument("--email", help="prefill the Claude sign-in page")
+    s.set_defaults(fn=accounts.login)
     s = sub.add_parser("new", help="start Claude in a new tmux session: headless, for the web UI (--sdk, the default), "
                        "or its terminal UI (--tui)")
     s.add_argument("--tui", action="store_true", help="Claude Code's terminal UI, which `grovy attach` opens")

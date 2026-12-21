@@ -6,7 +6,7 @@ import shutil
 import time
 from contextlib import contextmanager
 
-from . import claude, client, core, tmuxctl
+from . import accounts, claude, client, core, tmuxctl
 
 
 # sessions.json: {name: {name, cwd, created, claude_session_id}}; shared by CLI, hook and daemon,
@@ -55,7 +55,7 @@ def kind_of(entry):
     return "sdk" if isinstance(entry, dict) and entry.get("kind") == "sdk" else "tui"
 
 
-def start_session(name, cwd, extra_args=(), kind="tui"):
+def start_session(name, cwd, extra_args=(), kind="tui", profile=None):
     """Create the tmux session running claude (kind "tui") or its SDK runner (kind "sdk": `grovy sdk-run`, which
     starts claude headless and drives it over its stream protocol). Returns pane id. Never touches other sessions."""
     if not core.valid_name(name):
@@ -72,6 +72,10 @@ def start_session(name, cwd, extra_args=(), kind="tui"):
         raise ValueError(f"{claude.claude_cmd()!r} not found on PATH (set GROVY_CLAUDE)")
     if kind not in ("tui", "sdk"):
         raise ValueError(f"unknown session kind {kind!r}")
+    profile_env = []
+    if profile is not None:
+        profile_env = ["-e", "CLAUDE_CONFIG_DIR=" + accounts.directory(profile)]
+        argv_prefix = ["env", *(arg for key in accounts.OVERRIDES for arg in ("-u", key))]
     settings = claude.hook_settings(name, kind=kind)
     # The ⚙ → Model default is added here, not remembered in the registry's args: a resume or Update then starts with
     # whatever it is at that moment. A session's own --model (picked in New session) is remembered and wins.
@@ -87,7 +91,7 @@ def start_session(name, cwd, extra_args=(), kind="tui"):
                      "-e", f"PYTHONPATH={claude.session_pythonpath()}",
                      *(["-e", f"GROVY_WIDGETS={core.env('WIDGETS')}"] if core.env("WIDGETS") is not None else []),
                      *(["-e", f"GROVY_HOME={core.home_env()}"] if core.home_env() else []),
-                     "--", *argv)
+                     *profile_env, "--", *(argv_prefix if profile_env else []), *argv)
     pane = r.stdout.strip()
     try:
         tmuxctl.tmux("set-option", "-t", "=" + tmuxctl.tmux_name(name) + ":", "@grovy_state", core.state_dir())
@@ -106,6 +110,7 @@ def start_session(name, cwd, extra_args=(), kind="tui"):
         args = [a for a in claude.split_resume(args)[0] if a != "--fork-session"]   # the session's own flags (e.g. permission mode), not which conversation
         reg[name] = {"name": name, "cwd": cwd, "created": prev.get("created", time.time()),
                      "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
+                     **({"profile": profile} if profile else {}),
                      "config": claude.session_fingerprint(name, kind),
                      **({"kind": "sdk"} if kind == "sdk" else {}),
                      "args": args if args or "args" not in prev else prev["args"]}
@@ -113,11 +118,11 @@ def start_session(name, cwd, extra_args=(), kind="tui"):
     return pane
 
 
-def transcript_exists(sid):
+def transcript_exists(sid, base=None):
     """Claude only saves a conversation after its first message; --resume on an unsaved id exits at once."""
     import glob
-    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    return bool(glob.glob(os.path.join(base, "projects", "*", glob.escape(sid) + ".jsonl")))
+    base = base or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    return bool(glob.glob(os.path.join(glob.escape(base), "projects", "*", glob.escape(sid) + ".jsonl")))
 
 
 def check_started(name, cwd, extra_args, wait=2.0, kind="tui"):
@@ -199,9 +204,11 @@ def resume_session(name, fresh=False):
         raise ValueError(f"{name} is already running")
     sid = reg.get("claude_session_id")
     note = ""
-    if not fresh and (not sid or not transcript_exists(sid)):
+    profile = reg.get("profile")
+    base = accounts.directory(profile) if profile is not None else None
+    if not fresh and (not sid or not (transcript_exists(sid, base) if base else transcript_exists(sid))):
         fresh, note = True, " (previous conversation was never saved: started a new one)"
     extra = list(reg.get("args") or []) + ([] if fresh else ["--resume", sid])
-    start_session(name, reg["cwd"], extra, kind_of(reg))
+    start_session(name, reg["cwd"], extra, kind_of(reg), **({"profile": profile} if profile else {}))
     check_started(name, reg["cwd"], extra, kind=kind_of(reg))
     return f"resumed {name}" + (" with a new conversation" if fresh else f" (conversation {sid})") + note

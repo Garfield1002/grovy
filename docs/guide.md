@@ -16,6 +16,16 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
 
 ## Sessions
 
+**Using multiple Claude accounts.** On the machine running your sessions, run
+`grovy account work --email you@example.org` and complete Claude’s browser sign-in.
+The email just prefills the form. Check which account you approve. Open **New session**
+and choose **Default Claude login** or **work** under **Claude account**.
+Each named profile has its own Claude settings and history under Grovy’s state directory.
+Terminal sessions may ask you to finish onboarding or trust a folder in `grovy attach NAME`.
+The conversation picker lists default history only. Start fresh with a named profile,
+then resume that session by name to keep using it. Existing sessions stay on their original profile.
+Signing in again under an existing profile name changes the login for that profile.
+
 - **The list:** every session with live status (working, idle, needs you), context used, and the last activity.
 - **Start, resume, rename, stop:** ＋ starts something — a session in any trusted folder (or continue or fork a past
   conversation there), a quick issue, or a new project. The folder list has a search box and a Recent ⇄ A–Z sort, so

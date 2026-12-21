@@ -1,7 +1,7 @@
 """Start, resume, rename, restart, stop and forget sessions; reconcile with tmux."""
 import sys
 
-from . import claude, commands, core, newproject, projects, sessions, states
+from . import accounts, claude, commands, core, newproject, projects, sessions, states
 
 
 OOM_TRIES = 3         # reconcile passes that try to shield one session's Claude from the OOM killer before giving up
@@ -16,8 +16,8 @@ class Lifecycle:
         return projects.trusted_projects()
 
     @staticmethod
-    def start(name, path, extra, kind="tui"):
-        sessions.start_session(name, path, extra, kind)
+    def start(name, path, extra, kind="tui", profile=None):
+        sessions.start_session(name, path, extra, kind, profile=profile)
         sessions.check_started(name, path, extra, kind=kind)
 
     @staticmethod
@@ -71,7 +71,7 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk"):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk", profile=None):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
         With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
@@ -91,6 +91,8 @@ class SessionLifecycle:
             if not isinstance(model, str) or not claude.MODEL_RE.fullmatch(model):
                 return 400, "not a model name"
             extra += ["--model", model]
+        if profile is not None and (profile not in accounts.profiles() or resume is not None):
+            return 400, "choose a known account for a fresh conversation"
         if resume is not None:
             if not isinstance(resume, str) or resume not in {c["id"] for c in self.lifecycle.conversations(path)}:
                 return 400, "unknown conversation for this folder"
@@ -101,7 +103,7 @@ class SessionLifecycle:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
         try:
-            self.lifecycle.start(name, path, extra, kind=kind)
+            self.lifecycle.start(name, path, extra, kind=kind, **({"profile": profile} if profile else {}))
         except (ValueError, RuntimeError) as e:
             # claude can die after the registry entry was written ("exited immediately"): the name was free above, so
             # whatever is held under it is this failed start, and it must not stay in the list, blocking the name.
@@ -282,6 +284,7 @@ class SessionLifecycle:
             was, self.aliases = self.aliases, {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
+                s["profile"] = reg.get(name, {}).get("profile")
                 s["kind"] = sessions.kind_of(reg.get(name) or s)   # a session predating the SDK backend is "tui"
                 if name in reg:
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")

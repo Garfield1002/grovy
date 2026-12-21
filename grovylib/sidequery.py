@@ -17,7 +17,7 @@ import tempfile
 import threading
 import uuid
 
-from . import claude, core, projects
+from . import accounts, claude, core, projects
 
 SYSTEM = "Answer only from the conversation so far. Do not use any tools. Be concise."
 TIMEOUT = 120          # seconds for the throwaway claude to answer
@@ -67,14 +67,17 @@ def _copy_transcript(src, cwd, sid, dst):
         f.write("\n".join(out) + ("\n" if out else ""))
 
 
-def run(transcript, question, timeout=TIMEOUT):
+def run(transcript, question, timeout=TIMEOUT, profile=None):
     """Answer `question` from the conversation in `transcript` (a JSONL path), returning the answer text.
     Blocking (it spawns claude): call off the lock, on a worker thread. Raises RuntimeError on any failure."""
     if not transcript or not os.path.isfile(transcript):
         raise RuntimeError("no conversation to ask about yet")
+    home = accounts.directory(profile) if profile else None
     base = os.path.realpath(tempfile.mkdtemp(prefix="grovy-side-"))   # throwaway cwd (realpath: matches what claude sees)
     sid = str(uuid.uuid4())   # a fresh session id, so the live session is never resumed or forked
     proj = _project_dir(base)
+    if home:
+        proj = os.path.join(home, "projects", os.path.basename(proj))
     try:
         os.makedirs(proj, exist_ok=True)
         try:
@@ -88,7 +91,8 @@ def run(transcript, question, timeout=TIMEOUT):
         try:
             # The question goes on stdin, never argv, so a question starting with "-" (e.g. "--help",
             # "--dangerously-skip-permissions") can't be read as a flag. Verified: stdin is the prompt under --resume.
-            r = subprocess.run(cmd, cwd=base, input=question, capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run(cmd, cwd=base, input=question, capture_output=True, text=True, timeout=timeout,
+                               **({"env": accounts.environment(home)} if home else {}))
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"timed out after {timeout}s")
         except OSError as e:
@@ -137,12 +141,12 @@ class SideQueries:
             self.sidequeries.append(q)
             self._trim_side(name)
         self.publish(name)
-        threading.Thread(target=self._run_side, args=(name, q["id"], transcript, question), daemon=True).start()
+        threading.Thread(target=self._run_side, args=(name, q["id"], transcript, question, s.get("profile")), daemon=True).start()
         return 200, q
 
-    def _run_side(self, name, qid, transcript, question):
+    def _run_side(self, name, qid, transcript, question, profile=None):
         try:
-            answer, error = self.side_run(transcript, question), None
+            answer, error = self.side_run(transcript, question, **({"profile": profile} if profile else {})), None
         except Exception as e:   # the runner never kills the daemon; the question just fails
             answer, error = None, str(e)
         with self.lock:
