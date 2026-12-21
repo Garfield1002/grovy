@@ -276,6 +276,21 @@ class TestGithubRoutes(GithubCase):
         with open(os.path.join(self.state, "plugins", "github", "drafts.json")) as f:
             self.assertEqual(json.load(f), {})
 
+    def test_a_draft_comment_can_be_edited_and_keeps_its_place(self):
+        d = self.draft(op="add", commit=HEAD, comment={"path": "a.py", "line": 5, "start_line": 3, "side": "RIGHT", "body": "old"})
+        cid = d["comments"][0]["id"]
+        d2 = self.draft(op="edit", id=cid, body="new text")
+        c = d2["comments"][0]
+        self.assertEqual((c["body"], c["id"], c["path"], c["line"], c["start_line"], c["commit"], c["by"]),
+                         ("new text", cid, "a.py", 5, 3, HEAD, "you"))
+        self.assertNotEqual(d2["version"], d["version"])   # a changed draft: a page holding the old version must look again
+        for bad in ({"body": "  "}, {"body": 7}, {"body": "x" * (self.mod.BODY_MAX + 1)}):
+            code, r = self.call("POST", "draft", repo="acme/widget", number=7, op="edit", id=cid, **bad)
+            self.assertEqual(code, 400, bad)
+        code, r = self.call("POST", "draft", repo="acme/widget", number=7, op="edit", id="gone", body="x")
+        self.assertEqual(code, 409)   # sent or removed meanwhile: not a silent no-op
+        self.assertEqual(self.draft(op="body", body="s")["comments"][0]["body"], "new text")
+
     def test_a_comment_over_several_lines_is_posted_as_a_range(self):
         c = self.mod.clean_comments([{"path": "a.py", "line": 5, "start_line": 3, "body": "these"}])[0]
         self.assertEqual((c["start_line"], c["start_side"], self.mod.span(c)), (3, "RIGHT", "3-5"))

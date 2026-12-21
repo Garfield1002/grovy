@@ -901,7 +901,8 @@ def setup(grovy):
     @lambda fn: answer(fn, light=True)
     def draft(r, args):
         """One change to the draft review: op "body" (the summary), "add" (a line comment; `commit` is the commit its
-        line number belongs to) or "remove" (a comment, by id). Returns the draft as it now stands."""
+        line number belongs to), "edit" (a comment's text, by id) or "remove" (a comment, by id). Returns the draft as it
+        now stands."""
         n, op = number(args), args.get("op")
         if op == "body":
             body = args.get("body")
@@ -921,8 +922,19 @@ def setup(grovy):
         elif op == "remove":
             cid = args.get("id")
             fn = lambda d: d.__setitem__("comments", [c for c in d["comments"] if c.get("id") != cid])
+        elif op == "edit":   # a comment's text, by id: its place (lines, side, commit) stays
+            cid, text = args.get("id"), args.get("body")
+            if not isinstance(text, str) or not text.strip() or len(text) > BODY_MAX:
+                raise BadRequest("a comment needs some text")
+
+            def fn(d):
+                for c in d["comments"]:
+                    if c.get("id") == cid:
+                        c["body"] = text
+                        return
+                raise Conflict("that comment is gone (sent, removed or posted since you looked)")
         else:
-            raise BadRequest("op must be body, add or remove")
+            raise BadRequest("op must be body, add, edit or remove")
         return {"draft_review": change_draft(key(r, n), fn)}
 
     def feedback_text(r, n, body, comments, stale):

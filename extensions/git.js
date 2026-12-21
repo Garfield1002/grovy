@@ -552,19 +552,21 @@ button.gref { cursor:pointer; background:none; }
   }
   function highlight(text, grammar) { const t = tokensOf(text, grammar); return t ? toNodes(t) : [text]; }
   // The same tokens cut into lines (a comment or string that spans lines is one span per line, same classes; a nested
-  // token's classes add to its parent's), for grovy.highlight: [[node, ...] per line], so a caller can lay them out as rows.
+  // token stays nested inside its parent's span, as in toNodes: the stylesheet gives the innermost token its colour, where
+  // the classes of all of them on one span would leave the later rule to win, e.g. a tag's colour over its attribute's),
+  // for grovy.highlight: [[node, ...] per line], so a caller can lay them out as rows.
   function toLines(tokens) {
     const lines = [[]];
-    const walk = (x, cls) => {
+    const walk = (x, around) => {   // around: the classes of the tokens that hold x, outermost first
       if (typeof x === "string") {
         x.split("\n").forEach((part, i) => {
           if (i) lines.push([]);
-          if (part) lines[lines.length - 1].push(cls ? h("span", {class: cls}, part) : part);
+          if (part) lines[lines.length - 1].push(around.reduceRight((inner, cls) => h("span", {class: cls}, inner), part));
         });
-      } else if (Array.isArray(x)) x.forEach(y => walk(y, cls));
-      else walk(x.content, (cls ? cls + " " : "") + "token " + x.type + (x.alias ? " " + [].concat(x.alias).join(" ") : ""));
+      } else if (Array.isArray(x)) x.forEach(y => walk(y, around));
+      else walk(x.content, around.concat("token " + x.type + (x.alias ? " " + [].concat(x.alias).join(" ") : "")));
     };
-    walk(tokens, "");
+    walk(tokens, []);
     return lines;
   }
   grovy.highlighter((path, text) => { const t = tokensOf(text, langFor(path)); return t && toLines(t); });

@@ -454,17 +454,19 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     const tabUrl = location.origin + location.pathname + "#/pr/" + encodeURIComponent(p.repo.full) + "/" + number +
       (mach ? "/" + encodeURIComponent(mach) : "");
     const fsIcon = () => { fsBtn.textContent = grovy.paneFull(null) ? "⤡" : "⤢"; };   // (Esc leaves full screen without telling us)
-    const fsBtn = h("button", {class: "gh-btn", title: "Full screen (Esc leaves it)", onmouseover: fsIcon, onfocus: fsIcon,
+    const fsBtn = h("button", {class: "gh-btn", title: "Full screen (Esc leaves it)", "aria-label": "Full screen", onmouseover: fsIcon, onfocus: fsIcon,
       onclick: () => { fsBtn.textContent = grovy.paneFull() ? "⤡" : "⤢"; }}, grovy.paneFull(null) ? "⤡" : "⤢");
     let spl = wantSplit && canSplit();
     const splitBtn = h("button", {class: "gh-btn", title: "Show the diff side by side, or in one column", onclick: () => {
+      // the switch redraws every file, which would throw away a comment being written (and what "More lines" waits for)
+      if (diffBox.querySelector("textarea")) return say("Add or cancel the comment you're writing first, then switch the layout.", "bad");
       wantSplit = !wantSplit; spl = wantSplit && canSplit();
       try { localStorage.setItem(SPLIT_KEY, wantSplit ? "1" : "0"); } catch (e) { /* kept for this page only */ }
       splitBtn.textContent = wantSplit ? "Unified" : "Split";
       painted.forEach(repaint => repaint());
     }}, wantSplit ? "Unified" : "Split");
     const head = h("div", {class: "gh-head"}, h("div", {class: "gh-tools" + (alone ? " alone" : "")}, splitBtn, ...(alone ? [] : [fsBtn,
-      h("a", {class: "gh-btn", href: tabUrl, target: "_blank", rel: "noopener", title: "Open in a new tab"}, "↗")])),
+      h("a", {class: "gh-btn", href: tabUrl, target: "_blank", rel: "noopener", title: "Open in a new tab", "aria-label": "Open in a new tab"}, "↗")])),
       h("h2", {}, prGlyph(p), "#" + p.number + " " + p.title),
       h("div", {class: "gh-meta"}, stateChip, reviewChip(p.review), checkChip(p.check_counts),
         p.repo.slug + " · " + (p.author || "?") + " · ", h("code", {}, (p.fork ? p.fork + ":" : "") + (p.head || "?")),
@@ -558,12 +560,36 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
     summary.addEventListener("input", () => { clearTimeout(bodyTimer); bodyTimer = setTimeout(saveBody, 600); });
     summary.addEventListener("blur", () => { if (bodyTimer) saveBody(); });
     const stale = () => [...new Set(draft.comments.map(c => c.commit).filter(c => c && c !== p.head_sha))];
-    function drawDraft() {
-      lineComments.replaceChildren(...draft.comments.map(c => h("div", {class: "gh-cmt mine"},
-        open ? h("button", {class: "x", "aria-label": "Remove", onclick: () =>
+    // A draft comment, where it is listed or sits under its line: with ✎ to edit it in place (and ✕ in the list). While
+    // one is being edited, `editing` holds its text, so a redraw (Claude adding a comment, say) keeps what was typed.
+    let editing = null;   // {id, text, fresh, where}
+    const redrawComments = () => { drawDraft(); drawDiffMarks(); };
+    function mineNode(c, who, body, where) {   // where: "list" (the review box) or "line" (under its line)
+      if (editing && editing.id === c.id && editing.where === where) {   // (one box at a time: not in both places)
+        const t = h("textarea", {class: "gh-text"});
+        t.value = editing.text;
+        t.addEventListener("input", () => { editing.text = t.value; });
+        if (editing.fresh) { editing.fresh = false; setTimeout(() => t.focus(), 0); }
+        return h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, who), t, h("div", {class: "gh-btns"},
+          h("button", {class: "gh-btn pri", onclick: async e => {
+            if (!editing.text.trim()) return say("A comment needs some text.", "bad");
+            e.target.disabled = true;
+            try { await op({op: "edit", id: c.id, body: editing.text.trim()}); editing = null; redrawComments(); }
+            catch (err) { e.target.disabled = false; say(err.message, "bad"); }
+          }}, "Save"),
+          h("button", {class: "gh-btn", onclick: () => { editing = null; redrawComments(); }}, "Cancel")));
+      }
+      return h("div", {class: "gh-cmt mine"},
+        open && where === "list" ? h("button", {class: "x", "aria-label": "Remove", onclick: () =>
           op({op: "remove", id: c.id}).catch(e => say(e.message, "bad"))}, "✕") : null,
-        h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · " + c.path + ":" + lines(c) +
-          (c.side === "LEFT" ? " (old)" : "") + (c.commit && c.commit !== p.head_sha ? " · on " + short(c.commit) : "")), c.body)));
+        open ? h("button", {class: "x", "aria-label": "Edit", title: "Edit", onclick: () => {
+          editing = {id: c.id, text: c.body, fresh: true, where}; redrawComments();
+        }}, "✎") : null,
+        h("span", {class: "who"}, who), body);
+    }
+    function drawDraft() {
+      lineComments.replaceChildren(...draft.comments.map(c => mineNode(c, (c.by === "claude" ? "Claude" : "You") + " · " + c.path + ":" + lines(c) +
+          (c.side === "LEFT" ? " (old)" : "") + (c.commit && c.commit !== p.head_sha ? " · on " + short(c.commit) : ""), c.body, "list")));
       const old = stale();
       staleBox.replaceChildren(...(old.length ? [h("p", {class: "gh-warn"}, "Some comments were written on " +
         old.map(short).join(", ") + "; the PR is now at " + short(p.head_sha) + ", so their lines may have moved. " +
@@ -595,10 +621,11 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       const n = draft.comments.length;
       if (!draft.body.trim() && !n) return say("Nothing to send yet: write a summary or comment on a line first.", "bad");
       say("Sending…");
+      const withSummary = !!summary.value.trim();
       try {
         const r = await call("send", Object.assign({number}, ctx, {head: p.head_sha, version: draft.version, body: summary.value, session: to}));
         takeDraft(r.draft_review);
-        say(`Sent to ${to}: ${r.sent} line comment${r.sent === 1 ? "" : "s"} and the summary.`, "ok");
+        say(`Sent to ${to}: ` + [r.sent ? `${r.sent} line comment${r.sent === 1 ? "" : "s"}` : "", withSummary ? "the summary" : ""].filter(Boolean).join(" and ") + ".", "ok");
       } catch (e) {
         // a computer whose grovy started before "send" existed knows no such route: say what to do, not just "not found"
         const m = /not found$/i.test(e.message) ? e.message + " — that computer's grovy needs a restart to get Send to Claude." : e.message;
@@ -675,12 +702,13 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         const own = draft.comments.filter(c => c.path + ":" + c.side + ":" + c.line === k && (!c.commit || c.commit === p.head_sha));
         marks.replaceChildren(...(others.get(k) || []).map(c => h("div", {class: "gh-cmt"},
           h("span", {class: "who"}, (c.author || "?") + (c.start_line ? " · lines " + lines(c) : "")), ghText(c.body))),
-          ...own.map(c => h("div", {class: "gh-cmt mine"}, h("span", {class: "who"}, (c.by === "claude" ? "Claude" : "You") + " · draft" + (c.start_line ? " · lines " + lines(c) : "")), ghText(c.body))));
+          ...own.map(c => mineNode(c, (c.by === "claude" ? "Claude" : "You") + " · draft" + (c.start_line ? " · lines " + lines(c) : ""), ghText(c.body), "line")));
         marks.parentNode.hidden = !marks.parentNode.querySelector(".gh-cmt, textarea");
       }
     }
     // A comment box under cell c (its end line); `start`: its first line, for a comment over several lines; `carry`: text
-    // already typed. "More lines" waits for a tap on another line of the same file side and widens the comment to it.
+    // already typed. "More lines" waits for a tap on another line of the same side of the same hunk and widens the comment
+    // to it; its hint sits in the comment box (the banner at the top of the pane would scroll the diff away).
     let extend = null;
     const lines = c => c.start_line ? c.start_line + "–" + c.line : String(c.line);
     function composer(c, start, carry) {
@@ -688,20 +716,24 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       const ranged = start != null && start < c.line;
       const t = h("textarea", {class: "gh-text", placeholder: "Comment on " + c.path + ":" + lines({line: c.line, start_line: ranged && start})});
       if (carry) t.value = carry;
-      const box = h("div", {}, t, h("div", {class: "gh-btns"},
+      const hint = note("Tap the other end of the comment: a line on the same side of the same hunk.");
+      hint.hidden = true;
+      const done = () => { if (extend && extend.box === box) extend = null; box.remove(); drawDiffMarks(); };   // (not another box's wait)
+      const box = h("div", {}, t, hint, h("div", {class: "gh-btns"},
         h("button", {class: "gh-btn pri", onclick: async e => {
           if (!t.value.trim()) return;
           e.target.disabled = true;
           try {
             await op({op: "add", commit: p.head_sha, comment: Object.assign({path: c.path, line: c.line, side: c.side, body: t.value.trim()},
               ranged ? {start_line: start} : {})});
-            extend = null; box.remove(); drawDiffMarks();
+            done();
           } catch (err) { e.target.disabled = false; say(err.message, "bad"); }
         }}, "Add to review"),
         h("button", {class: "gh-btn", title: "Tap another line to include it (or drag over the line numbers)", onclick: () => {
-          extend = {c, start: ranged ? start : c.line, box, t}; say("Tap the other end of the comment, on the same side of the same file.");
+          if (extend) extend.hint.hidden = true;   // only one box waits at a time
+          extend = {c, start: ranged ? start : c.line, box, t, hint}; hint.hidden = false;
         }}, "More lines"),
-        h("button", {class: "gh-btn", onclick: () => { extend = null; box.remove(); drawDiffMarks(); }}, "Cancel")));
+        h("button", {class: "gh-btn", onclick: done}, "Cancel")));
       c.under.hidden = false;
       c.under.append(box);
       t.focus();
@@ -740,11 +772,12 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         if (!tappable) return;
         const e = extend;
         if (e && e.c.path === c.path && e.c.side === c.side && e.c.hunk === c.hunk) {
-          extend = null; say("");
+          extend = null;
           const end = c.line >= e.c.line ? c : e.c, text = e.t.value;
           e.box.remove(); drawDiffMarks();
           return composer(end, Math.min(e.start, c.line), text);
         }
+        if (e) { e.hint.hidden = true; extend = null; }   // a tap elsewhere (another hunk, side or file): not the other end, so no longer waiting for one
         composer(c);
       };
       // Dragging over the line numbers with the mouse: the lines between where it went down and where it comes up, on
@@ -1021,13 +1054,14 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (retry && /still running/.test(e && e.message)) setTimeout(() => { if (me === badgeSeq) loadBadge(fresh, false); }, 5000);
     }
   }
-  // the tab ↗ opens: #/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE], the PR full screen (a bad one is ignored)
+  // the tab ↗ opens: #/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE], the PR full screen (a bad one is ignored). Only where there
+  // is room for a side pane: a phone's pane is a sheet closed by tapping its backdrop, and a full pane has no backdrop (nor ✕ or Esc).
   grovy.on("route", () => {
     const m = location.hash.match(/^#\/pr\/([^/]+)\/(\d+)(?:\/([^/]+))?$/);
     let repo = "", machine = "";
     alone = false;
     try { repo = m ? decodeURIComponent(m[1]) : ""; machine = m && m[3] ? decodeURIComponent(m[3]) : ""; } catch (e) { return; }
-    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo) && /^[\w-]{0,16}$/.test(machine)) { alone = true; openPR(machine ? {repo, machine} : {repo}, m[2], {full: true}); }
+    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo) && /^[\w-]{0,16}$/.test(machine)) { alone = true; openPR(machine ? {repo, machine} : {repo}, m[2], {full: canSplit()}); }
   });
   grovy.on("route", () => {
     badgeSeq++; lastState = null; showBadge(null); loadBadge(false);

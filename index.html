@@ -3585,7 +3585,10 @@ window.grovy = Object.freeze({
   highlighter: fn => { highlighterFn = fnArg(fn, "grovy.highlighter"); },
   highlight(path, text) {
     if (!highlighterFn) return null;
-    try { const r = highlighterFn(String(path), String(text)); return Array.isArray(r) ? r : null; } catch (e) { return null; }
+    try {   // lines of strings and nodes, or nothing: a caller clones what it is given, so a wrong shape must not reach it
+      const r = highlighterFn(String(path), String(text));
+      return Array.isArray(r) && r.every(l => Array.isArray(l) && l.every(n => typeof n === "string" || n instanceof Node)) ? r : null;
+    } catch (e) { return null; }
   },
   // a searchable, sortable list for picking one item; returns the node to drop in a sheet (see pickList above for opts)
   picker(opts) {

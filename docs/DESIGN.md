@@ -1293,9 +1293,15 @@ review session, opens its PR.
   posts): with a mouse, pressing on a line number and dragging to another line of the same side and hunk shades the lines
   and opens the comment box on the last one (a press and release on one line is the ordinary single-line tap); the box's
   *More lines* button does the same by touch (the next tap on the same side of the same hunk widens it, keeping the
-  text). The range shows as `lines a–b` on the comment, which sits under its last line. `grovy x github comment` still
+  text; a tap anywhere else gives up waiting and opens an ordinary box there; its hint sits in the box, since the banner
+  at the top of the pane would scroll the diff away). Switching Unified/Split redraws every file, so it is refused while a
+  comment box is open. The range shows as `lines a–b` on the comment, which sits under its last line. `grovy x github comment` still
   takes one line. Your own PR offers
   Comment only (GitHub refuses the rest), and Merge shows only with write access.
+* **Editing a draft comment.** Each draft comment (in the review box and under its line) has ✎: the text becomes a box
+  in place with Save / Cancel (`POST draft`, `op: "edit"`, by id; the comment keeps its lines, side, commit and author, and
+  the draft gets a new version). An edit refused because the comment is gone (sent or removed meanwhile) says so. What is
+  typed is kept in the page while a redraw happens (Claude adding a comment), and the box shows in one place at a time.
 * **Send to Claude.** *Send to Claude* in the review box (beside Approve / Comment / Request changes) sends the draft to a
   session instead of GitHub: `POST send` types it to the session the pane was opened from (`ctx.session`; with none, one
   button per review session of the PR, and a note if there are none), by `Api.send`, so the phone's rules apply (queued
@@ -1307,6 +1313,11 @@ review session, opens its PR.
   also be posted to GitHub by accident; the summary stays, and a comment added meanwhile stays too. The comments are
   taken out of the draft (a new version) before the message is typed and put back if that fails, so a second send of
   the same version (another tab, a retry) is refused instead of typing the feedback twice; the page then reloads the draft.
+  Limitation: `Api.send` answering 200 means the message is *queued*, not typed. If it is then cancelled or fails (the
+  session ended, a permission opened while it was typed), the comments are only in that prompt, no longer in the draft.
+  The message carries a comment's text whoever wrote it, Claude's review session included (the draft shows who, and the
+  user reads it before sending); a comment by a review session that read a hostile PR is therefore the user's own words
+  to the session that receives it.
 * **Claude reviews; the user posts.** *Ask Claude to review* starts a fresh review session each time (an issue owned by
   the plugin, `grovy.start_issue`): the PR's head and base are fetched into the user's own clone of that repository
   (`refs/grovy/pr/N`, `refs/grovy/pr/N-base`; a trusted folder, with the user's git config, like Overleaf; hooks off),
@@ -1361,7 +1372,9 @@ review session, opens its PR.
   link must be http(s), unknown tags and `Vec<T>` stay literal text, and code is never touched. Nothing is parsed as HTML.
 * **Full screen and its own tab.** The PR header has ⤢ (`grovy.paneFull()`: the pane covers the whole window; Esc leaves
   it before the next Esc closes it, and a redrawn pane stays as it was) and ↗, a link to `#/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE]`:
-  a new tab loads grovy, and the extension's `route` handler opens that PR full screen (`{pane:true, full:true}`), with no
+  a new tab loads grovy, and the extension's `route` handler opens that PR full screen (`{pane:true, full:true}`; under
+  1000px, where a phone's pane is a sheet closed by its backdrop and a full one would have nothing to close it, as an
+  ordinary pane), with no
   session behind it (so Send to Claude offers the PR's review sessions only). That pane is *pinned*
   (`{pinned:true}`): no ✕, Esc leaves it be, and ⤢ and ↗ are not drawn, as there is nothing to close, shrink or open again. The hash is checked (a repository shaped
   `host/owner/name`) and anything else is ignored. Both buttons are hidden below 1000px (on a phone the pane is a sheet).
@@ -1369,7 +1382,9 @@ review session, opens its PR.
   through `grovy.highlighter`; none without it, or for an unknown type, a file over 192 KB or a line over 5000 characters). The old
   side (context and removed lines) and the new side (context and added lines) are each tokenised as one text, so a
   string or comment over several lines is right; a file's hunks are joined as if adjacent, so a string left open across
-  the gap between two hunks can bleed into the next. Rows are square (`border-radius:0 !important`): a theme's
+  the gap between two hunks can bleed into the next. A token inside another (an attribute's value in a tag) stays a
+  nested span, as in the file pane, so the innermost token's colour wins; one span carrying both classes would take
+  whichever rule the stylesheet lists last. Rows are square (`border-radius:0 !important`): a theme's
   universal radius would otherwise cut the red and green bars into pieces.
   The diff's CSS classes are `gh-add` / `gh-del`, never a bare `a` or `d`: core styles `.a` (an assistant message, with
   margins), which put a gap around every added line.
