@@ -601,6 +601,11 @@ const flash = find(opened[opened.length - 1][opened[opened.length - 1].length - 
 console.log(JSON.stringify(flash ? text(flash) : null));""")
         self.assertIn("needs a restart", r)
 
+    def test_the_banner_keeps_clear_of_the_close_button(self):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            css = f.read()
+        self.assertRegex(css, r"@media \(min-width:1000px\) \{ \.gh-flash \{ margin-right:40px; \}")   # where the ✕ is drawn
+
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             self.assertIn('id="slot-header"', f.read())

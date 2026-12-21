@@ -306,8 +306,12 @@ class TestGithubRoutes(GithubCase):
         self.assertEqual(r["draft_review"]["body"], "Mostly fine.")   # the summary stays
         self.wait_pasted(1)
         text = "".join(t for n, t in self.pasted if n == "a")
-        self.assertEqual(text, "Review feedback on PR #7 (acme/widget), for you to address:\n\nSummary:\nMostly fine.\n\n"
-                               "Line comments:\n1. app.py:3-5 (new side)\n   extract\n   this\n2. b.py:2 (old side)\n   dead code")
+        self.assertEqual(text, "About #7:\n\n"
+                               'This is a general comment about the PR (entered in the "Summary of your review" text box).\n\n'
+                               "Mostly fine.\n\n"
+                               "- `app.py:3-5` (new side)\n  extract\n  this\n"
+                               "- `b.py:2` (old side)\n  dead code")
+        self.assertNotIn("review", text.replace("Summary of your review", ""))   # nothing that sounds like posted GitHub reviews
         self.assertFalse([c for c in self.calls() if c["argv"][0] == "api"])   # nothing went to GitHub
 
     def test_a_second_send_of_the_same_draft_is_refused_and_a_failed_one_puts_the_comments_back(self):

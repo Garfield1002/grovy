@@ -32,6 +32,8 @@ grovy.extension("github", grovy => {
 .gh-meta a, .gh-flash a { color:var(--acc); }
 .gh-flash { border-radius:10px; padding:8px 10px; margin:0 0 10px; font-size:13.5px; overflow-wrap:anywhere; white-space:pre-wrap;
   border:1px solid var(--line); background:var(--card); }
+/* on a wide screen the pane's ✕ sits in the top right corner, where the banner is: keep clear of it (not in a pinned pane, which has none) */
+@media (min-width:1000px) { .gh-flash { margin-right:40px; } #sheet.pinned .gh-flash { margin-right:0; } }
 .gh-flash.ok { border-color:var(--ok); } .gh-flash.bad { border-color:var(--bad); }
 .gh-box { border:1px solid var(--line); border-radius:10px; background:var(--card); padding:8px 10px; margin:0 0 10px; }
 .gh-box > summary { font-size:13.5px; font-weight:650; cursor:pointer; }
