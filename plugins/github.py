@@ -977,6 +977,12 @@ def setup(grovy):
         body, comments = got["body"], got["comments"]
         stale = any(c.get("commit") and c.get("commit") != sha for c in comments)
         try:
+            if ((grovy.session(to) or {}).get("session") or {}).get("state") == "exited":   # an ended session picks the conversation up again
+                code, res = grovy.resume(to)
+                if code != 200:
+                    e = GhError(f"{to} has ended and could not be resumed: {res}")
+                    e.status = 409
+                    raise e
             code, res = grovy.send(to, feedback_text(r, n, body, comments, stale))
             if code != 200:
                 e = GhError(res if isinstance(res, str) else f"the session didn't take it ({code})")

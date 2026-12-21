@@ -139,6 +139,12 @@ class Api:
         with self._host.store.lock:
             return code, copy.deepcopy(res)
 
+    def resume(self, session):
+        """Restart an ended session's Claude conversation, as ⋯ → Resume does. Returns (status, message); 409: it can't be
+        resumed (still running, or nothing to resume)."""
+        self._alive("resume")
+        return self._host.store.resume(session)
+
     def stop_if_quiet(self, session, seconds, why="stopped while idle"):
         """Stop a session (its conversation stays resumable) only if, at this moment, it is idle or in error, has no
         background work, no request waiting for an answer and no prompt in flight, and has been quiet for `seconds`.

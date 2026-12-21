@@ -35,6 +35,7 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
                                             resume: a saved conversation id of that folder; like: a session whose model,
                                             "ask before tools" and backend it keeps; kind: "sdk" (headless Claude, the
                                             default) or "tui" (its terminal UI), instead of like's; (status, message)
+    grovy.resume(session)                   restart an ended session's conversation (⋯ → Resume); (status, message)
     grovy.stop_if_quiet(session, seconds)   stop a session only if it is idle/error, has no background work, no pending
                                             request or prompt, and was quiet for `seconds`; (status, message)
     grovy.extension_on(name)                whether a page extension is switched on in ⚙ → Extensions

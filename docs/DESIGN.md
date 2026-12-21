@@ -1313,6 +1313,8 @@ review session, opens its PR.
   also be posted to GitHub by accident; the summary stays, and a comment added meanwhile stays too. The comments are
   taken out of the draft (a new version) before the message is typed and put back if that fails, so a second send of
   the same version (another tab, a retry) is refused instead of typing the feedback twice; the page then reloads the draft.
+  If that session has ended (`exited`), `send` first resumes it (`Api.resume`, as ⋯ → Resume does) and then queues the
+  message, which is typed once the restarted Claude is idle; if it can't be resumed the answer is 409 and the comments go back.
   Limitation: `Api.send` answering 200 means the message is *queued*, not typed. If it is then cancelled or fails (the
   session ended, a permission opened while it was typed), the comments are only in that prompt, no longer in the draft.
   The message carries a comment's text whoever wrote it, Claude's review session included (the draft shows who, and the

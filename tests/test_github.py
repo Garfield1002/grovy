@@ -342,6 +342,22 @@ class TestGithubRoutes(GithubCase):
         self.wait_pasted(1)
         self.assertEqual(len([1 for n, t in self.pasted if n == "a"]), 1)   # typed once
 
+    def test_sending_to_an_ended_session_resumes_it_first_and_a_failed_resume_keeps_the_comments(self):
+        d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 5, "body": "x"})
+        args = dict(repo="acme/widget", number=7, head=HEAD, version=d["version"], session="a")
+        self.store._set("a", "exited", "test")
+        with mock.patch.object(self.store, "resume", return_value=(409, "nothing to resume")) as res:
+            code, r = self.call("POST", "send", **args)
+        self.assertEqual(code, 409)
+        self.assertIn("could not be resumed", r["error"])
+        res.assert_called_once_with("a")
+        self.assertEqual(len(self.draft(op="body", body="s")["comments"]), 1)   # not lost
+        args["version"] = self.draft(op="body", body="s")["version"]
+        with mock.patch.object(self.store, "resume", return_value=(200, "resumed a")) as res:
+            self.ok("POST", "send", **args)
+        res.assert_called_once_with("a")
+        self.assertEqual([p["session"] for p in self.store.prompts if "About #7" in p["text"]], ["a"])   # queued for it
+
     def test_two_sends_at_once_type_the_feedback_once(self):
         d = self.draft(op="add", commit=HEAD, comment={"path": "app.py", "line": 5, "body": "x"})
         args = dict(repo="acme/widget", number=7, head=HEAD, version=d["version"], session="a")
