@@ -346,6 +346,21 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   const canSplit = () => typeof matchMedia === "function" && matchMedia("(min-width: 1000px)").matches;
   let wantSplit = false;
   try { wantSplit = localStorage.getItem(SPLIT_KEY) === "1"; } catch (e) { /* no storage: unified */ }
+  // The files a reviewer folded away, per PR: {"repo#N": {path: fingerprint of that file's diff when it was folded}}.
+  // A fold holds only while the file's diff is the one that was folded (a new commit that touches it shows it open
+  // again, since it is not what was reviewed); the oldest PRs go past 40.
+  const FOLD_KEY = "grovy-github-folded";
+  const FOLD_PRS = 40;
+  const foldsRead = () => { try { const v = JSON.parse(localStorage.getItem(FOLD_KEY)); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; } catch (e) { return {}; } };
+  const fingerprint = f => { let x = 5381; for (const l of f.lines) for (const c of l.k + l.text + "\n") x = ((x * 33) ^ c.charCodeAt(0)) >>> 0; return x.toString(36) + "." + f.lines.length; };
+  function foldSet(pr, path, fp) {   // fp: null opens it again
+    const all = foldsRead(), mine = all[pr] && typeof all[pr] === "object" ? all[pr] : {};
+    if (fp) mine[path] = fp; else delete mine[path];
+    delete all[pr];
+    if (Object.keys(mine).length) all[pr] = mine;   // re-added last: the most recently used
+    for (const k of Object.keys(all).slice(0, -FOLD_PRS)) delete all[k];
+    try { localStorage.setItem(FOLD_KEY, JSON.stringify(all)); } catch (e) { /* kept for this page only */ }
+  }
   // A path as git prints it on a ---/+++ line or after "rename to": the tab git adds after a name with a space removed,
   // and its C-style quoting ("a/\303\251.txt") undone.
   function gitPath(t) {
@@ -853,9 +868,16 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
         d.replaceChildren(title, drawFile(f));
         drawDiffMarks();
       };
-      d.addEventListener("toggle", () => { if (d.open && d.children.length <= 1) { paint(); painted.add(paint); } });
+      const fp = fingerprint(f), pr = ctx.repo.toLowerCase() + "#" + number;
+      let was;   // what the page set or the reviewer last chose: a "toggle" that differs is the reviewer's
+      d.addEventListener("toggle", () => {
+        if (d.open && d.children.length <= 1) { paint(); painted.add(paint); }
+        if (d.open !== was) { was = d.open; foldSet(pr, f.path, d.open ? null : fp); }
+      });
       const marked = [...others.keys(), ...draft.comments.map(c => c.path + ":")].some(k => k.startsWith(f.path + ":"));
-      if (marked || f.lines.length < 80) d.open = true;
+      const folded = ((foldsRead()[pr] || {})[f.path]) === fp;   // folded before, and unchanged since
+      d.open = !folded && (marked || f.lines.length < 80);
+      was = d.open;
       return d;
     }
     async function loadDiff() {

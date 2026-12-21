@@ -1302,6 +1302,11 @@ review session, opens its PR.
   in place with Save / Cancel (`POST draft`, `op: "edit"`, by id; the comment keeps its lines, side, commit and author, and
   the draft gets a new version). An edit refused because the comment is gone (sent or removed meanwhile) says so. What is
   typed is kept in the page while a redraw happens (Claude adding a comment), and the box shows in one place at a time.
+* **Folded files.** A file the reviewer folds stays folded when the PR is opened again (`localStorage` `grovy-github-folded`:
+  `{"repo#N": {path: fingerprint}}`, the 40 most recently used PRs). The fingerprint is a hash of that file's diff lines, so a
+  fold holds only while the file is what was folded: a commit that changes it shows it open again (a commit that doesn't
+  touch it leaves the fold). Only the reviewer's own toggles are stored (the page's defaults, open when it has comments or
+  under 80 lines, are not), and a fold wins over those defaults. Unfolding forgets it. Per browser, not per machine.
 * **Send to Claude.** *Send to Claude* in the review box (beside Approve / Comment / Request changes) sends the draft to a
   session instead of GitHub: `POST send` types it to the session the pane was opened from (`ctx.session`; with none, one
   button per review session of the PR, and a note if there are none), by `Api.send`, so the phone's rules apply (queued

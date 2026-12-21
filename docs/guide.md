@@ -161,7 +161,7 @@ plan and tap Quote to put it in the Reject box.
   (`gh`), logged in once with `gh auth login`; grovy never sees your token.
   When the session's branch has a PR (also one opened from your fork), a small `#123` badge beside "idle" shows its
   state — draft, open, merge conflicts, failing checks, merged or closed — and tapping it opens that PR here (Ctrl- or ⌘-click opens it on GitHub instead).
-  A session remembers an open PR: switch to another session and back and it is still open. On a computer, a PR can go full screen (⤢) or open in a tab of its own (↗; its **Send to Claude** still goes to the session you opened it from), and its diff can be **Split** side by side; it is
+  A session remembers an open PR: switch to another session and back and it is still open. On a computer, a PR can go full screen (⤢) or open in a tab of its own (↗; its **Send to Claude** still goes to the session you opened it from), and its diff can be **Split** side by side; files you fold stay folded until a new commit changes them; it is
   coloured by language. A draft PR has **Ready for review** instead of Merge. Descriptions and comments are shown formatted, including
   collapsible sections.
 - **Links and colours:** web links in replies stand out, long addresses are shortened to their site, and colour

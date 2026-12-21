@@ -456,6 +456,21 @@ console.log(JSON.stringify(cmt.map(text)));""" % json.dumps(self.DIFF)))
         self.assertNotIn("<!--", r[0])   # the bot's hidden markers are dropped, as in the conversation
         self.assertIn("**Major** fix this", r[0])
 
+    def test_a_folded_file_stays_folded_until_its_diff_changes(self):
+        other = self.DIFF.replace("+z = 4", "+z = 5")   # a later commit touches the file
+        r = self.run_js(self.diff_of(r"""
+const store = {}; globalThis.localStorage = {getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};
+const fileOf = async diff => { await openWith({diff: {diff}}); const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+  return find(root, n => n.attrs.class === "gh-file")[0]; };
+const first = await fileOf(%s), initial = first.open;
+first.open = false; first.ls.toggle();                  // the reviewer folds it
+const again = await fileOf(%s), unchanged = again.open;
+const changed = (await fileOf(%s)).open;                // the file's diff is not the one that was folded
+const reopened = await fileOf(%s); reopened.open = true; reopened.ls.toggle();   // unfolded by the reviewer: forgotten
+const forgotten = (await fileOf(%s)).open;
+console.log(JSON.stringify({initial, unchanged, changed, forgotten, keys: Object.keys(store)}));""" % ((json.dumps(self.DIFF),) * 2 + (json.dumps(other),) + (json.dumps(self.DIFF),) * 2)))
+        self.assertEqual(r, {"initial": True, "unchanged": False, "changed": True, "forgotten": True, "keys": ["grovy-github-folded"]})
+
     def test_diff_rows_stay_square_whatever_the_theme(self):   # a theme's `* { border-radius !important }` cut the bars up
         with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
             self.assertRegex(f.read(), r"\.gh-diff :is\(\.gh-ln[^{]*\{[^}]*border-radius:0 !important")
