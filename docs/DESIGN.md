@@ -82,6 +82,11 @@ would also receive the cookie. Only browse services there that you trust.
 host name. That defeats DNS rebinding, where a malicious page reaches the daemon through its own domain name. To use
 another name, such as a MagicDNS name, add it to `GROVY_HOSTS` (comma-separated). Hook ingestion is **never** on the network: it uses a Unix socket with mode 0600 in the state directory.
 
+**Compression:** text answers (the page, JSON, scripts, SVG) of `GZIP_MIN` bytes or more are gzipped in `Http._send` when
+the browser's `Accept-Encoding` allows it, with `Vary: Accept-Encoding`; the compressed index page is kept until a file
+it is made from changes. The event stream, downloads and pictures are sent as they are, and so are smaller answers,
+`POST /api/login-link` (the token) among them. A hub's requests to its peers don't ask for gzip.
+
 "Add to Home Screen" on the phone gives it an app-like icon.
 
 ## HTTPS (optional)
