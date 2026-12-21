@@ -1299,11 +1299,10 @@ review session, opens its PR.
 * **Send to Claude.** *Send to Claude* in the review box (beside Approve / Comment / Request changes) sends the draft to a
   session instead of GitHub: `POST send` types it to the session the pane was opened from (`ctx.session`; with none, one
   button per review session of the PR, and a note if there are none), by `Api.send`, so the phone's rules apply (queued
-  while Claude is busy, never forced). The message starts "About #N:" (the number only: no title or repository, a PR's text is untrusted), says where each
-  part was written and never calls it a "review" (Claude took them for comments already posted on GitHub and went looking
-  for them): the summary under "This is a general comment about the PR (entered in the "Summary of your review" text
-  box)", then each line comment as a bullet, `` `path:START-END` (new|old side) `` and its text indented under it, with
-  no code excerpt, and a line saying so when comments were written on an older commit. As with posting, only the version the page
+  while Claude is busy, never forced). The message starts "About #N:" (the number only: no title or repository, a PR's text is untrusted), then the
+  summary exactly as typed, then each line comment as a bullet, `` `path:START-END` (new|old side) `` with its text
+  indented under it and no code excerpt. It never says "review" (Claude took the comments for ones already posted on
+  GitHub and went looking for them). A line warns when comments were written on an older commit. As with posting, only the version the page
   showed (and the summary on screen) is sent, at once (no confirm: it only types into the user's own session). The comments sent leave the draft, so they can't
   also be posted to GitHub by accident; the summary stays, and a comment added meanwhile stays too. The comments are
   taken out of the draft (a new version) before the message is typed and put back if that fails, so a second send of

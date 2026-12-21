@@ -926,12 +926,11 @@ def setup(grovy):
         return {"draft_review": change_draft(key(r, n), fn)}
 
     def feedback_text(r, n, body, comments, stale):
-        """The draft as a message to Claude. It says where each part was written (the summary box, a diff line) and not
+        """The draft as a message to Claude: the summary as typed, then each line comment as a bullet. It never says
         "review": Claude must not take them for comments already posted on GitHub and go looking for them there."""
         out = [f"About #{n}:", ""]
         if body.strip():
-            out += ['This is a general comment about the PR (entered in the "Summary of your review" text box).', "",
-                    body.strip(), ""]
+            out += [body.strip(), ""]
         for c in comments:
             out.append(f"- `{c['path']}:{span(c)}` ({'old' if c['side'] == 'LEFT' else 'new'} side)")
             out += ["  " + x for x in c["body"].strip().split("\n")]
