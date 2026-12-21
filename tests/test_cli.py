@@ -1641,7 +1641,7 @@ class TestModel(unittest.TestCase):
     def test_default_is_saved_and_validated(self):
         self.assertIsNone(claude.default_model())
         self.assertEqual(claude.model_info()["model"], None)
-        self.assertIn("claude-opus-5-5", [c["id"] for c in claude.model_info()["choices"]])
+        self.assertIn("claude-opus-5-6", [c["id"] for c in claude.model_info()["choices"]])
         self.assertEqual(claude.set_default_model("claude-opus-5-5")[0], 200)
         self.assertEqual(claude.default_model(), "claude-opus-5-5")
         for bad in ("-x", "--dangerously-skip-permissions", "a b", "x;y", 5, "a" * 101):

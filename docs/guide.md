@@ -38,7 +38,7 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
 - **Model, effort and permissions (SDK sessions):** ⋯ → Model and permissions changes the model (from the next
   message), the effort and the permission mode (default, accept edits, plan, auto) of a running session; a quiet line above the
   message box always shows its mode, model and effort.
-- **Model:** ⚙ → Model picks the Claude model new sessions start with (Opus 5.5, Sonnet 5.5, … or any name `claude
+- **Model:** ⚙ → Model picks the Claude model new sessions start with (Opus 5.6, Sonnet 5.6, … or any name `claude
   --model` takes), or leaves it to your Claude Code settings. *New session* can pick another for one session. A
   running session switches on ⋯ → Update session.
 - **Updating a session:** after `grovy update`, ⋯ → Update session gives a running session the newest grovy

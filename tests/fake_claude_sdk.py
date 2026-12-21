@@ -92,7 +92,7 @@ def ctl_reply(m):
     elif sub == "cancel_async_message":
         body = {"cancelled": HELD.pop(req["message_uuid"], None) is not None}
     elif sub == "set_model":
-        body = {"model": next(x["resolvedModel"] for x in MODELS if x["value"] == req["model"])}
+        body = {"model": next((x["resolvedModel"] for x in MODELS if x["value"] == req["model"]), req["model"])}
     elif sub == "set_permission_mode":
         body = {"mode": req["mode"]}
     else:

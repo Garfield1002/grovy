@@ -724,6 +724,17 @@ class TestSdkCommandsAndSettings(SdkCase):
         self.assertEqual(self.store.sessions[self.NAME]["meta"]["model"], "Sonnet 5.5")
         self.assertEqual(self.settings()[1]["model"], "claude-sonnet-5-5")
 
+    def test_a_model_this_claude_code_does_not_list_is_offered_by_its_full_id(self):
+        self.up()
+        models = self.settings()[1]["models"]
+        self.assertEqual([m["name"] for m in models if m["value"] == "claude-opus-5-6"], ["Opus 5.6"])
+        self.assertNotIn("claude-haiku-5-5", [m["value"] for m in models])   # claude lists it as "haiku": not twice
+        code, d = self.store.sdk_set(self.NAME, {"model": "claude-opus-5-6"})
+        self.assertEqual((code, d["model"]), (200, "claude-opus-5-6"), d)
+        self.assertEqual(self.sent("set_model")[-1]["model"], "claude-opus-5-6")
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["meta"]["model"] == "Opus 5.6"), self.diag())
+        self.assertEqual(self.store.sdk_set(self.NAME, {"model": "nonesuch"})[0], 400)
+
     def test_commands_claude_lists_are_sent_and_the_others_refused_with_the_grovy_way(self):
         self.up()
         for ok in ("/context", "/model sonnet", "/my-skill do it"):
@@ -781,7 +792,8 @@ class TestSdkCommandsAndSettings(SdkCase):
         self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["meta"].get("effort")), self.diag())   # (a hook says it, after init)
         code, d = self.settings()
         self.assertEqual(code, 200)
-        self.assertEqual([m["value"] for m in d["models"]], ["haiku", "sonnet"])   # no "default": it is not the launch model
+        self.assertEqual([m["value"] for m in d["models"]][-2:], ["haiku", "sonnet"])   # no "default": it is not the launch model
+        self.assertNotIn("default", [m["value"] for m in d["models"]])
         self.assertEqual((d["model"], d["mode"], d["effort"]), ("claude-haiku-5-5", "default", "high"))
         self.assertEqual(d["efforts"], ["low", "medium", "high"])
         self.assertEqual(d["modes"], ["default", "acceptEdits", "plan"])   # haiku has no auto mode

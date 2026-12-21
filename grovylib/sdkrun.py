@@ -211,7 +211,7 @@ class Runner:
         self.cmd_turn = False        # that prompt was /clear or /compact: SessionStart ends it like a Stop
         self.note_due = False        # an issue's note is to go with the next UserPromptSubmit (after each SessionStart)
         # The status line:
-        self.models = {}             # resolved model id -> display name (from initialize)
+        self.models = dict(claude.MODELS)   # resolved model id -> display name (then from initialize)
         self.model_id = None
         self.effort = None
         self.fast = False
