@@ -92,6 +92,7 @@
                                         built-in command's output in a web session is "CommandResult": data.text)
                                         and detail.permissions the requests waiting on you
      grovy.on("route", session)         another session (or the home screen) was opened
+     grovy.on("beforeroute", session)   just before it: grovy.session is still the session being left and its sheet still open
      grovy.on("send", text)             return new text to send instead, or false to keep it from being sent
                                         (answer at once: an async hook stops the send)
      grovy.on("quote", (block, {text, who, from})) a selection is being quoted: block is the "> Claude:\n> …" text, from the

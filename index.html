@@ -3370,6 +3370,7 @@ function focusSheet() {
 // ---------------------------------------------------------------- routing + live updates
 function go(hash) { location.hash = hash; }
 function route() {
+  emit("beforeroute", view);   // still the old view, its sheet still open: an extension may note what it showed
   let hash = location.hash;
   try { hash = decodeURIComponent(hash); } catch (e) {}   // a notification's link encodes a peer's "pc:NAME"
   const m = hash.match(/^#\/s\/((?:[a-z0-9][a-z0-9_-]{0,15}:)?[A-Za-z0-9_-]+)$/);
@@ -3428,7 +3429,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], beforeroute: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like

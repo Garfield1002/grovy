@@ -1583,3 +1583,12 @@ class TestPinnedPane(unittest.TestCase):
         self.assertRegex(src, r"#sheet\.pinned #sclose \{ display:none; \}")
         self.assertRegex(src, r'if \(sheetOpen\(\)\) \{ e\.preventDefault\(\); if \(\$\("sheet"\)\.classList\.contains\("pinned"\)\) return;')
         self.assertIn('"pinned"', re.search(r"function closeSheet\(\).*", src).group(0))   # and it is let go when the sheet closes
+
+
+class TestBeforeRoute(unittest.TestCase):
+    def test_the_old_view_is_announced_before_its_sheet_is_closed(self):
+        src = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        self.assertIn("beforeroute: []", src)
+        body = re.search(r"^function route\(\) \{.*?^\}", src, re.S | re.M).group(0)
+        self.assertLess(body.index('emit("beforeroute"'), body.index("closeSheet()"))
+        self.assertLess(body.index('emit("beforeroute"'), body.index("view = m ? m[1] : null"))

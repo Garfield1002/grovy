@@ -680,6 +680,99 @@ console.log(JSON.stringify({before, shown, sent: sent.filter(s => s.path.endsWit
         self.assertEqual(r["after"][0][0], 0)         # back to the plain comment, with the new text
         self.assertIn("better words", r["after"][0][1])
 
+    def test_a_tab_opened_from_a_session_can_send_to_it(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "hi", version: "v1", comments: []};
+answer = p => p.startsWith("/api/x/github/pr?") ? payload({draft_review: saved}) : p.endsWith("/send") ? {sent: 0, draft_review: saved} : {};
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const via = async hash => {
+  location.hash = hash; opened.length = 0; sent.length = 0; route(); await flush(); await flush();
+  const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+  const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+  if (btn) { btn.attrs.onclick(); await flush(); await flush(); }
+  return {button: !!btn, pr: sent.filter(s => s.path.includes("/pr?")).length, to: sent.filter(s => s.path.endsWith("/send")).map(s => s.body.session)};
+};
+session = null;   // the tab has no session of its own
+console.log(JSON.stringify({without: await via("#/pr/github.com%2Facme%2Fwidget/7"),
+  withIt: await via("#/pr/github.com%2Facme%2Fwidget/7?session=tarmac_server"),
+  remote: await via("#/pr/github.com%2Facme%2Fwidget/7/pc?session=pc%3Atarmac_server"),
+  bad: await via("#/pr/github.com%2Facme%2Fwidget/7?session=%0A")}));""")
+        self.assertFalse(r["without"]["button"])   # nowhere to send to
+        self.assertEqual(r["withIt"]["to"], ["tarmac_server"])
+        self.assertEqual(r["remote"]["to"], ["pc:tarmac_server"])
+        self.assertFalse(r["bad"]["button"])       # a session name that isn't one is dropped, the PR still opens
+        self.assertEqual(r["bad"]["pr"], 1)
+
+    def test_a_session_remembers_its_open_pr_pane_across_a_switch(self):
+        r = self.run_js(self.PANE + r"""
+await openWith({});                                   // session "a": its PR pane is open
+const prs = () => sent.filter(s => s.path.includes("/pr?")).length;
+const leave = () => on.beforeroute.forEach(f => f());
+const root = () => opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const out = {};
+sent.length = 0; leave(); session = "b"; route(); await flush(); await flush();   // to another session: nothing of b's to open
+out.b = prs();
+sent.length = 0; leave(); session = "a"; route(); await flush(); await flush();   // and back: a's PR opens again
+out.back = prs();
+root().isConnected = false;                           // closed before leaving: forgotten
+leave(); session = "b"; route(); await flush(); await flush();
+sent.length = 0; leave(); session = "a"; route(); await flush(); await flush();
+out.afterClose = prs();
+console.log(JSON.stringify(out));""")
+        self.assertEqual((r["b"], r["back"], r["afterClose"]), (0, 1, 0))
+
+    def test_a_pr_link_with_a_bad_machine_is_ignored(self):
+        r = self.run_js(self.PANE + r"""
+answer = p => p.startsWith("/api/x/github/pr?") ? payload({}) : {};
+location.hash = "#/pr/github.com%2Facme%2Fwidget/7/%0A"; opened.length = 0; route(); await flush();
+console.log(JSON.stringify(opened.length));""")
+        self.assertEqual(r, 0)
+
+    def test_no_diff_element_has_a_bare_a_or_d_class_core_styles_them(self):   # `.a { margin:6px 0 4px }` split the green bars
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); globalThis.localStorage = {getItem: () => null, setItem() {}};
+const {root, file} = await openDiff({diff: {diff: %s}});
+const classes = () => [...new Set(find(file, n => true).flatMap(n => (n.attrs.class || "").split(/\s+/)).filter(Boolean))];
+const unified = classes();
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+console.log(JSON.stringify({unified, split: classes()}));""" % json.dumps(self.DIFF)))
+        for layout in ("unified", "split"):
+            self.assertNotIn("a", r[layout])
+            self.assertNotIn("d", r[layout])
+            self.assertIn("gh-add", r[layout])
+            self.assertIn("gh-del", r[layout])
+
+    def test_split_rows_show_each_sides_own_line_number_and_comment_rows_fill_the_grid(self):
+        diff = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,3 @@\n+n\n a\n b\n"
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); globalThis.localStorage = {getItem: () => null, setItem() {}};
+const {root, file} = await openDiff({diff: {diff: %s}});
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+const rows = find(file, n => n.attrs.class === "gh-sr" && n.kids.some(k => /\bn\b/.test(k.attrs.class || ""))).map(r => r.kids.map(text));
+const unders = find(file, n => n.attrs.class === "gh-sr-under").map(n => n.kids.map(k => k.attrs.class));
+console.log(JSON.stringify({rows, unders: unders.length, first: unders[1]}));""" % json.dumps(diff)))
+        self.assertEqual(r["rows"], [["", "", "1", "n"], ["1", "a", "2", "a"], ["2", "b", "3", "b"]])   # a context line: old number left, new right
+        self.assertEqual(r["unders"], 3)   # a comment row is always one whole grid row, whichever side is open
+        self.assertEqual(r["first"], ["gh-under l", "gh-under r"])
+
+    def test_the_pane_in_the_app_links_to_a_tab_of_its_own(self):
+        r = self.run_js(self.PANE + r"""
+await openWith({});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const link = find(root, n => n.tag === "a" && n.attrs.title === "Open in a new tab");
+console.log(JSON.stringify({href: link.attrs.href, fs: !!find(root, n => n.tag === "button" && /Full screen/.test(n.attrs.title || ""))}));""")
+        self.assertEqual(r, {"href": "http://x/#/pr/github.com%2Facme%2Fwidget/7?session=a", "fs": True})   # and the session it was opened from
+
+    def test_the_pane_tools_keep_clear_of_the_close_button_and_centre_their_icons(self):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            css = f.read()
+        tools = re.search(r"\.gh-tools \{([^}]*)\}", css).group(1)
+        self.assertRegex(tools, r"margin:0 40px 0 8px")   # the ✕ sits in the pane's top right corner
+        btn = re.search(r"\.gh-tools \.gh-btn \{([^}]*)\}", css).group(1)
+        self.assertIn("inline-flex", btn)       # a link and a button, centred the same way
+        self.assertIn("align-items:center", btn)
+
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             self.assertIn('id="slot-header"', f.read())

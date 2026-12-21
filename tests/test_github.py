@@ -916,7 +916,7 @@ class TestGithubExtensionRoutes(unittest.TestCase):
             routes = dict((p, m) for m, p in re.findall(r'@grovy\.route\("(GET|POST)", "(\w+)"\)', f.read()))
         with open(os.path.join(ROOT, "extensions", "github.js")) as f:
             js = f.read()
-        used = [("GET", p) for p in re.findall(r'\bget\("(\w+)"', js)] + \
+        used = [("GET", p) for p in re.findall(r'(?<![.\w])get\("(\w+)"', js)] + \
                [("POST", p) for p in re.findall(r'\bcall\("(\w+)"', js)]
         self.assertTrue(used)
         for method, path in used:

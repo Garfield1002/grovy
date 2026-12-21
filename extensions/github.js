@@ -163,11 +163,13 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
 
   // A pane that loads: its "Loading…" node stands for it. If that node is gone by the time the answer comes (the user
   // closed the pane or opened something else), the answer is dropped instead of popping up over whatever is there.
+  let shown = null;   // the PR pane last drawn: {root, ctx, number} (open while root is still in the page)
   let alone = false;   // this page is a tab opened by ↗: the PR is all there is (full screen, nothing to close)
-  const paneOpts = full => full ? {pane: true, full: true, pinned: true} : {pane: true};   // (no `full`: the pane stays as it was)
-  function loading(title, full) {
+  // o: {full, pinned}; with neither the pane stays as it was (a redraw of a full screen pane stays full)
+  const paneOpts = (o = {}) => Object.assign({pane: true}, o.full ? {full: true} : {}, o.pinned ? {pinned: true} : {});
+  function loading(title, o) {
     const n = note("Loading…");
-    grovy.sheet(paneOpts(full), title, n);
+    grovy.sheet(paneOpts(o), title, n);
     return n;
   }
   const show = (marker, ...nodes) => { if (marker.isConnected) grovy.sheet({pane: true}, ...nodes); };
@@ -391,9 +393,9 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
   // ---- one pull request
   async function openPR(ctx, number, opts = {}) {
     const title = h("h2", {}, "#" + number);
-    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet(paneOpts(opts.full), title, note("The GitHub plugin isn't available."),
+    if (offM(grovy.machineOf(ctx.session) || ctx.machine)) return grovy.sheet(paneOpts(opts), title, note("The GitHub plugin isn't available."),
       ext(opts.url, "Open on GitHub") || "");
-    const marker = loading(title, opts.full);
+    const marker = loading(title, opts);
     let p;
     try { p = await get("pr", Object.assign({number}, ctx)); }
     catch (e) { return show(marker, title, note(offMsg(e, grovy.machineOf(ctx.session) || ctx.machine), "gh-warn"), ext(opts.url, "Open on GitHub") || ""); }
@@ -452,7 +454,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       : p.draft ? chip("draft") : chip("open", "ok");
     // full screen, or the same PR in a tab of its own (the link is read back by the route handler below)
     const tabUrl = location.origin + location.pathname + "#/pr/" + encodeURIComponent(p.repo.full) + "/" + number +
-      (mach ? "/" + encodeURIComponent(mach) : "");
+      (mach ? "/" + encodeURIComponent(mach) : "") + (ctx.session ? "?session=" + encodeURIComponent(ctx.session) : "");   // (the session it came from: "Send to Claude" goes there)
     const fsIcon = () => { fsBtn.textContent = grovy.paneFull(null) ? "⤡" : "⤢"; };   // (Esc leaves full screen without telling us)
     const fsBtn = h("button", {class: "gh-btn", title: "Full screen (Esc leaves it)", "aria-label": "Full screen", onmouseover: fsIcon, onfocus: fsIcon,
       onclick: () => { fsBtn.textContent = grovy.paneFull() ? "⤡" : "⤢"; }}, grovy.paneFull(null) ? "⤡" : "⤢");
@@ -875,6 +877,7 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       diffBox, h("div", {class: "gh-btns"}, h("button", {class: "gh-btn", onclick: () => reload()}, "Refresh"),
         h("button", {class: "gh-btn", onclick: openInbox}, "All pull requests")));
     grovy.sheet({pane: true}, root);
+    shown = {root, ctx, number};
     const target = focus === "review" ? reviewBox : focus === "merge" ? mergeBox : null;
     if (target) target.scrollIntoView({block: "start"});   // no focus: on a phone it would pop the keyboard over it
     else if (focus) {   // say why the box isn't there
@@ -1054,14 +1057,36 @@ a.ghpr, span.ghpr { color:var(--acc); cursor:pointer; text-decoration:underline 
       if (retry && /still running/.test(e && e.message)) setTimeout(() => { if (me === badgeSeq) loadBadge(fresh, false); }, 5000);
     }
   }
-  // the tab ↗ opens: #/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE], the PR full screen (a bad one is ignored). Only where there
-  // is room for a side pane: a phone's pane is a sheet closed by tapping its backdrop, and a full pane has no backdrop (nor ✕ or Esc).
+  // the tab ↗ opens: #/pr/HOST%2FOWNER%2FNAME/NUMBER[/MACHINE][?session=NAME], the PR full screen (a bad one is ignored).
+  // Only where there is room for a side pane: a phone's pane is a sheet closed by tapping its backdrop, and a pinned pane
+  // has no backdrop (nor ✕ or Esc). The session is the one the PR was opened from: Send to Claude goes to it.
   grovy.on("route", () => {
-    const m = location.hash.match(/^#\/pr\/([^/]+)\/(\d+)(?:\/([^/]+))?$/);
-    let repo = "", machine = "";
+    const m = location.hash.match(/^#\/pr\/([^/?]+)\/(\d+)(?:\/([^/?]+))?(?:\?(.*))?$/);
+    let repo = "", machine = "", session = "";
     alone = false;
-    try { repo = m ? decodeURIComponent(m[1]) : ""; machine = m && m[3] ? decodeURIComponent(m[3]) : ""; } catch (e) { return; }
-    if (m && /^[\w.-]+(\/[\w.-]+){2}$/.test(repo) && /^[\w-]{0,16}$/.test(machine)) { alone = true; openPR(machine ? {repo, machine} : {repo}, m[2], {full: canSplit()}); }
+    try {
+      repo = m ? decodeURIComponent(m[1]) : ""; machine = m && m[3] ? decodeURIComponent(m[3]) : "";
+      session = m && m[4] ? new URLSearchParams(m[4]).get("session") || "" : "";
+    } catch (e) { return; }
+    if (!m || !/^[\w.-]+(\/[\w.-]+){2}$/.test(repo) || !/^[\w-]{0,16}$/.test(machine)) return;
+    alone = true;
+    const ctx = Object.assign({repo}, machine ? {machine} : {}, /^(?:[\w-]{1,16}:)?[\w-]{1,64}$/.test(session) ? {session} : {});
+    openPR(ctx, m[2], {full: canSplit(), pinned: canSplit()});
+  });
+  // A session remembers its PR pane: leaving it (to another session, or home) with the pane open, and coming back, opens it
+  // again, full screen or not as it was. A pane closed before leaving is forgotten. (In this page only: a reload forgets.)
+  const memory = new Map();   // session -> {ctx, number, full}
+  grovy.on("beforeroute", () => {   // the pane is still there: the page closes it next
+    const s = grovy.session;
+    if (!s) return;
+    if (shown && shown.root.isConnected) memory.set(s, {ctx: shown.ctx, number: shown.number, full: grovy.paneFull(null)});
+    else memory.delete(s);
+  });
+  grovy.on("route", () => {
+    const m = grovy.session && memory.get(grovy.session);
+    if (!m) return;
+    memory.delete(grovy.session);
+    openPR(m.ctx, m.number, {full: m.full});
   });
   grovy.on("route", () => {
     badgeSeq++; lastState = null; showBadge(null); loadBadge(false);
