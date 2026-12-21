@@ -1750,7 +1750,10 @@ fingerprints each event and prompt (ids alone don't do: live cards and prompts c
 and answers with the changed ones in `events`/`prompts`, all their ids in order in `delta`, and the new `tag`;
 everything else is always sent whole. The fingerprints of the last 64 answers are kept in memory: after a daemon
 restart, or for a tag it no longer knows, the answer is whole. Without `have` the answer is as it always was. The page
-merges into the answer it held when it asked (`fetchDetail`), and asks for everything if a part is missing. For another
+merges into the answer it held when it asked (`fetchDetail`), and asks for everything if a part is missing, then no
+longer sends a tag for that session until the event stream reconnects (a hub still running older code forwards `have`
+to a newer peer and mixes up the prompt ids; without this each refresh would fetch twice until it restarts). Answers of
+over 2000 items (only a misbehaving peer's) are always whole, so they can't fill the memory. For another
 machine's session the hub does this itself, after its rewrite: `have` isn't forwarded and a peer's `tag`/`delta` are
 dropped, so the phone's link is spared, not the one between the machines.
 

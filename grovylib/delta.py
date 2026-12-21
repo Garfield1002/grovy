@@ -11,6 +11,7 @@ import threading
 
 LISTS = ("events", "prompts")
 KEEP = 64   # answers remembered (their fingerprints only), over all sessions and phones; a forgotten one is sent whole
+ITEMS_MAX = 2000   # above any session of grovy's own (600 events, 30 prompts): a peer's endless list isn't remembered
 
 _lock = threading.Lock()
 _seen = collections.OrderedDict()   # (session name, tag) -> {list: {id: fingerprint}}, least recently used first
@@ -24,7 +25,9 @@ def _prints(items):
 
 def answer(detail, have):
     """The session `detail` for a page holding the answer tagged `have`: whole, plus its `tag`, if that one isn't known
-    ("" when the page has none yet). Else `events` and `prompts` hold only what changed, and `delta` all their ids."""
+    ("" when the page has none yet; no tag for a list too long to remember). Else `events` and `prompts` hold only what changed, and `delta` all their ids."""
+    if sum(len(detail[k]) for k in LISTS) > ITEMS_MAX:
+        return detail
     prints = {k: _prints(detail[k]) for k in LISTS}
     if None in prints.values():
         return detail

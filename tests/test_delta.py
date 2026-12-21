@@ -44,6 +44,13 @@ class TestDelta(unittest.TestCase):
             self.assertIn("delta", delta.answer(detail([(1, "a")]), first))
         self.assertEqual(len(delta._seen), delta.KEEP)
 
+    def test_an_endless_list_is_not_remembered(self):
+        """Review: the cache was bounded in answers, not in size, so a peer's 16 MB lists could keep gigabytes."""
+        d = detail([(i, "") for i in range(delta.ITEMS_MAX + 1)])
+        self.assertEqual(delta.answer(d, ""), d)
+        self.assertEqual(len(delta._seen), 0)
+        self.assertGreater(delta.ITEMS_MAX, store.HISTORY + 30)   # a real session always fits
+
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestPageMerge(unittest.TestCase):
@@ -80,6 +87,37 @@ answers = [full(), {tag: "t2", events: [], prompts: [], delta: {events: [1, 9], 
 await fetchDetail("a");
 eq(ids(await fetchDetail("a")), "1a,2b,3c");
 eq(asked[2], "/api/sessions/a?have=");
+""")
+
+    def test_an_older_hub_before_a_newer_peer_costs_one_extra_request_not_one_each_time(self):
+        """Review: such a hub prefixes the ids in `prompts` but not in `delta`, so no merge ever fitted."""
+        self.run_js("""
+const whole = t => ({tag: t, events: [E(1, "a")], prompts: [E("pc:p", "q")]});
+answers = [whole("t1"), {tag: "t2", events: [], prompts: [], delta: {events: [1], prompts: ["p"]}}, whole("t2"), whole("t3"), whole("t4")];
+for (let n = 0; n < 4; n++) eq((await fetchDetail("pc:a")).prompts, [E("pc:p", "q")]);
+const u = "/api/sessions/pc%3Aa?have=";
+eq(asked, [u, u + "t1", u, u, u]);
+unfit.clear();   // the stream reconnected: the hub may be up to date now
+answers = [{tag: "t5", events: [E(1, "b")], prompts: [], delta: {events: [1], prompts: ["pc:p"]}}];
+eq(ids(await fetchDetail("pc:a")), "1b");
+eq(asked[5], u + "t4");
+""")
+
+    def test_what_the_page_does_with_an_answer_leaves_the_held_one_alone(self):
+        self.run_js(self.FULL + """
+answers = [full(), {tag: "t2", events: [], prompts: [], delta: {events: [1, 2, 3], prompts: ["p"]}}];
+const d = await fetchDetail("a");
+d.events = [E(0, "older")].concat(d.events);   // as renderDetail does
+eq(ids(await fetchDetail("a")), "1a,2b,3c");
+""")
+
+    def test_a_failed_refetch_recovers(self):
+        self.run_js(self.FULL + """
+answers = [full(), {tag: "t2", events: [], prompts: [], delta: {events: [9], prompts: []}}, () => { throw new Error("down"); }, full()];
+await fetchDetail("a");
+let failed = ""; try { await fetchDetail("a"); } catch (e) { failed = e.message; }
+eq(failed, "down");
+eq(ids(await fetchDetail("a")), "1a,2b,3c");
 """)
 
     def test_an_older_daemon_sends_no_tag(self):
