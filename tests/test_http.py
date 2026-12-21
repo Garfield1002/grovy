@@ -76,8 +76,11 @@ class TestHttp(unittest.TestCase):
         import gzip
         old = self.httpd.page
         self.addCleanup(setattr, self.httpd, "page", old)
-        first = self.httpd.gzipped(old[0])
-        self.assertIs(self.httpd.gzipped(old[0]), first)
+        self.httpd.page_gz = (None, b"")
+        with mock.patch.object(grovyd.gzip, "compress", wraps=gzip.compress) as made:
+            for _ in range(3):
+                self.assertEqual(self.req("/", headers={"Accept-Encoding": "gzip"})[2]["Content-Encoding"], "gzip")
+        self.assertEqual(made.call_count, 1)
         new = b"<p>new</p>" * 500
         self.httpd.page = (new, old[1])
         self.assertEqual(gzip.decompress(self.httpd.gzipped(new)), new)
