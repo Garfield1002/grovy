@@ -240,6 +240,27 @@ class TestPeerLink(PeerLink):
         self.assertEqual(self.get("/api/sessions/mac:a")[0], 404)       # no such machine
         self.assertEqual(self.get("/api/sessions/pc:..%2Fx")[0], 404)   # not a session name
 
+    def test_have_is_answered_by_the_hub(self):
+        """A peer's session sends the phone only what changed too: the hub works it out, on the rewritten answer."""
+        asked, real = [], peers.Peer.call
+        with mock.patch.object(peers.Peer, "call", lambda p, m, path, *a, **k: asked.append(path) or real(p, m, path, *a, **k)):
+            full = self.get("/api/sessions/pc:a?have=")[1]
+            self.peer.ingest("a", ev("UserPromptSubmit", prompt="busy"))
+            self.peer.enqueue("a", "later")
+            d = self.get("/api/sessions/pc%3Aa?have=" + full["tag"])[1]
+        self.assertFalse([p for p in asked if "have" in p])
+        self.assertEqual([e["data"].get("prompt") for e in d["events"]], ["busy"])
+        self.assertEqual(d["delta"]["events"], [e["id"] for e in full["events"]] + [d["events"][0]["id"]])
+        self.assertEqual(d["delta"]["prompts"], [p["id"] for p in d["prompts"]])
+        self.assertTrue(d["prompts"][0]["id"].startswith("pc:"))
+        self.assertEqual({"tag", "delta"} & set(self.get("/api/sessions/pc:a")[1]), set())
+
+    def test_a_peers_own_delta_fields_are_dropped(self):
+        d = peers.rewrite_detail("pc", {"session": {"name": "a"}, "tag": "t", "delta": {"events": [1]}})
+        self.assertEqual({"tag", "delta"} & set(d), set())
+        self.assertEqual(peers.Peers.query("have=t&peer=pc&x=1"), "?x=1")
+        self.assertEqual(peers.Peers.query("have=t", plugin=True), "?have=t")   # a plugin's own param
+
     def test_token_never_reaches_the_phone(self):
         for path in ("/api/sessions", "/api/sessions/pc:a", "/api/pages"):
             self.assertNotIn(PEER_TOKEN.encode(), self.req(path)[1])

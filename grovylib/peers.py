@@ -806,6 +806,8 @@ def rewrite_detail(peer, d):
     d["pages"] = {join(peer, k): v for k, v in ((k, rewrite_page(peer, v)) for k, v in pg.items() if is_id(k))
                   if v is not None}
     d["side"] = [_side(q) for q in _list(d.get("side")) if isinstance(q, dict) and is_id(q.get("id"))]   # the page iterates it
+    d.pop("tag", None)   # delta.py's, only ever this hub's own
+    d.pop("delta", None)
     d.pop("now", None)   # timestamps are the peer's; the phone keeps the hub's clock (clocks assumed in sync)
     return d
 
@@ -1010,8 +1012,9 @@ class Peers:
 
     @staticmethod
     def query(query, session=None, plugin=False):
-        """The query as the peer gets it: without `peer=` (ours), except for a plugin route, whose own `peer` is its."""
-        q = [(k, v) for k, v in parse_qsl(query or "", keep_blank_values=True) if plugin or k != "peer"]
+        """The query as the peer gets it: without `peer=` and `have=` (ours: the hub itself works out what changed,
+        delta.py), except for a plugin route, whose own params are its."""
+        q = [(k, v) for k, v in parse_qsl(query or "", keep_blank_values=True) if plugin or k not in ("peer", "have")]
         if session is not None:
             q = [(k, session if k == "session" else v) for k, v in q]
         return ("?" + urlencode(q)) if q else ""

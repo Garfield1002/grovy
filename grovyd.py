@@ -29,7 +29,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, client, core, info, notify, pages, peers, plugins, settings, tls, trunk
+from grovylib import appearance, client, core, delta, info, notify, pages, peers, plugins, settings, tls, trunk
 
 TRUNK_ONLY = core.trunk_only()   # a gateway to other machines' sessions: none of its own (grovylib/trunk.py)
 GRAFT = core.graft() and not TRUNK_ONLY   # managed from its trunk (docs/setup.md): a role, read once
@@ -668,6 +668,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             got = store.peers.handle_get(path, url.query, self.headers.get("X-Grovy") == "1",
                                          self.headers.get("X-Grovy-Machine") or None)
             if got:
+                if got[0] == "json" and got[1] == 200 and re.fullmatch(r"/api/sessions/[^/]+", path):
+                    got = ("json", 200, self._changes(got[2], url.query))
                 return self._peer_reply(got)
         named = self._unproxied(path, parse_qs(url.query).get("peer", [""])[0])   # a machine named and not proxied above:
         if named:   # never run it here instead
@@ -806,8 +808,14 @@ class Http(http.server.BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/sessions/([^/]+)", path)
         if m and core.valid_name(m.group(1)):
             d = store.detail(m.group(1))
-            return self._send(200, d) if d else self._err(404, "unknown session")
+            return self._send(200, self._changes(d, url.query)) if d else self._err(404, "unknown session")
         self._err(404, "not found")
+
+    @staticmethod
+    def _changes(detail, query):
+        """A session's detail, cut to what changed when the page says what it holds (?have=TAG, grovylib/delta.py)."""
+        have = parse_qs(query, keep_blank_values=True).get("have")
+        return delta.answer(detail, have[0]) if have else detail
 
     def do_POST(self):
         if not self._host_ok():

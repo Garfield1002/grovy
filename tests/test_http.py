@@ -53,6 +53,31 @@ class TestHttp(unittest.TestCase):
                 self.assertEqual(code, want, (body, raw))
         self.assertEqual(kinds, ["sdk", "sdk", "tui", "sdk"])
 
+    def test_session_have_gets_only_what_changed(self):
+        """?have=TAG: changed items, all ids in order, and a new tag; whole without a known tag, untouched without have."""
+        st = self.store
+        st.ingest("a", ev("UserPromptSubmit", prompt="one"))
+        st.live_update("a", "card", {"type": "stats", "items": []})
+        get = lambda q="": json.loads(self.req("/api/sessions/a" + q)[1])
+        plain = get()
+        self.assertEqual({"tag", "delta"} & set(plain), set())
+        full = get("?have=")
+        self.assertNotIn("delta", full)
+        self.assertEqual((full["events"], full["prompts"]), (plain["events"], plain["prompts"]))
+        same = get("?have=" + full["tag"])
+        self.assertEqual((same["events"], same["prompts"], same["tag"]), ([], [], full["tag"]))
+        self.assertEqual(same["delta"]["events"], [e["id"] for e in full["events"]])
+        self.assertEqual(same["session"]["name"], "a")
+        st.live_update("a", "card", {"type": "stats", "items": [{"label": "x", "value": "1"}]})   # same id, in place
+        d = get("?have=" + full["tag"])
+        self.assertEqual([(e["type"], e["data"]["rev"]) for e in d["events"]], [("Live", 2)])
+        self.assertEqual(d["delta"]["events"], same["delta"]["events"])
+        self.assertNotEqual(d["tag"], full["tag"])
+        for unknown in ("nope", "%00", full["tag"] + "x"):
+            whole = get("?have=" + unknown)
+            self.assertNotIn("delta", whole)
+            self.assertEqual(whole["events"], get()["events"])
+
     def test_login_cookie_is_lax_not_strict(self):
         """Regression: scanning the setup QR (or opening the link from any other app) is an externally-initiated
         navigation, and a SameSite=Strict cookie is withheld on it. The browser followed the /?token= redirect to

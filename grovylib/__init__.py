@@ -39,6 +39,7 @@ Command line:
 
 Daemon state (Store, in store.py, is assembled from one class per feature; all share self.lock):
   store.py       sessions, events, history, what the browser is sent
+  delta.py       sending the open session's page only the events and prompts that changed (?have=TAG)
   states.py      session states and their timing rules
   tasks.py       background work a session left running
   perms.py       permission requests and questions: waiting for the user's decision, never guessing one

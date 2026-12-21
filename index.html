@@ -1602,12 +1602,33 @@ function cached(key, make) {
   return cache.get(key);
 }
 
+// The open session's answer is large and mostly the same each time, so the page says which one it holds (?have=TAG) and
+// gets only the events and prompts that changed (grovylib/delta.py). An older daemon ignores that and sends everything.
+let held = null;   // the last answer: {name, tag, events, prompts}
+function mergeDetail(had, d) {   // the whole answer again, or null when a part is missing (then ask for all of it)
+  const out = Object.assign({}, d);
+  for (const k of ["events", "prompts"]) {
+    const by = new Map(had[k].concat(d[k]).map(x => [x.id, x]));
+    if (!d.delta[k].every(id => by.has(id))) return null;
+    out[k] = d.delta[k].map(id => by.get(id));
+  }
+  delete out.delta;
+  return out;
+}
+async function fetchDetail(name) {
+  const url = "/api/sessions/" + encodeURIComponent(name) + "?have=";
+  const had = held && held.name === name ? held : null;   // what this request builds on: `held` may change meanwhile
+  let d = await api(url + (had ? encodeURIComponent(had.tag) : ""));
+  if (d.delta) d = had && mergeDetail(had, d) || await api(url);
+  held = d.tag && !d.delta ? {name, tag: d.tag, events: d.events, prompts: d.prompts} : null;
+  return d;
+}
 let renderSeq = 0;
 async function renderDetail(name) {
   document.body.classList.remove("home");
   const seq = ++renderSeq;   // overlapping refreshes: only the newest response may paint
   let d;
-  try { d = await api("/api/sessions/" + encodeURIComponent(name)); }
+  try { d = await fetchDetail(name); }
   catch (e) { if (view === name && seq === renderSeq) main.replaceChildren(h("div", {class: "empty"}, e.message)); return; }
   if (view !== name || seq !== renderSeq) return;
   const s = d.session; cur = s;

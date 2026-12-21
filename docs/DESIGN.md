@@ -1744,6 +1744,16 @@ offers don't survive a daemon restart. Because the daemon runs as the user and s
 user's own code) chose, this adds no read reach beyond what the session already had; the login is what keeps it off
 the LAN. Without the plugin (`GROVY_PLUGINS=0`, or a user `share.py` that replaces it) there is no `share` verb.
 
+**Sending only what changed.** A session's answer is often 200-470 KB and is fetched again on every live event, so the
+page asks `GET /api/sessions/NAME?have=TAG`, TAG naming the answer it holds (empty: none yet). `grovylib/delta.py`
+fingerprints each event and prompt (ids alone don't do: live cards and prompts change in place, old steps are trimmed)
+and answers with the changed ones in `events`/`prompts`, all their ids in order in `delta`, and the new `tag`;
+everything else is always sent whole. The fingerprints of the last 64 answers are kept in memory: after a daemon
+restart, or for a tag it no longer knows, the answer is whole. Without `have` the answer is as it always was. The page
+merges into the answer it held when it asked (`fetchDetail`), and asks for everything if a part is missing. For another
+machine's session the hub does this itself, after its rewrite: `have` isn't forwarded and a peer's `tag`/`delta` are
+dropped, so the phone's link is spared, not the one between the machines.
+
 **Live widgets (from scripts).** A long command Claude runs (training, a build, a batch job) can show cards in the
 chat *while it runs*, between your message and Claude's reply, and update them in place. Sessions get grovy's folder
 appended to `PYTHONPATH` (after any entries of your own), so a script can `import grovy`:
