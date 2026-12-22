@@ -40,6 +40,56 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(h["X-Frame-Options"], "DENY")
         self.assertNotIn("Access-Control-Allow-Origin", h)
 
+    def test_gzip_when_the_browser_takes_it(self):
+        import gzip
+        code, plain, h = self.req("/")   # urllib asks for identity
+        self.assertIsNone(h["Content-Encoding"])
+        self.assertEqual(h["Vary"], "Accept-Encoding")
+        code, packed, h = self.req("/", headers={"Accept-Encoding": "gzip, deflate"})
+        self.assertEqual((code, h["Content-Encoding"], h["Vary"]), (200, "gzip", "Accept-Encoding"))
+        self.assertEqual(int(h["Content-Length"]), len(packed))
+        self.assertLess(len(packed), len(plain) / 2)
+        self.assertEqual(gzip.decompress(packed), plain)
+        for refused in ("gzip;q=0", "gzip; q=0.0, *", "br", ""):
+            self.assertEqual(self.req("/", headers={"Accept-Encoding": refused})[1], plain, refused)
+
+    def test_gzip_json_but_not_small_answers_or_pictures(self):
+        import gzip
+        gz = {"Accept-Encoding": "gzip"}
+        with mock.patch.object(self.store, "list_sessions", lambda: [{"name": "é" * 3000}]):
+            code, body, h = self.req("/api/sessions", headers=gz)
+        self.assertEqual(h["Content-Encoding"], "gzip")
+        self.assertEqual(json.loads(gzip.decompress(body))["sessions"], [{"name": "é" * 3000}])
+        code, body, h = self.req("/api/nothing-here", headers=gz)
+        self.assertEqual((code, h["Content-Encoding"], h["Vary"]), (404, None, None))
+        self.assertIn("error", json.loads(body))
+        png = next(n for n, c in grovyd.ASSETS.items() if c == "image/png")
+        self.assertIsNone(self.req("/assets/" + png, headers=gz)[2]["Content-Encoding"])
+        self.httpd.token = "s3cret"
+        try:   # the token is never compressed
+            code, body, h = self.req("/api/login-link", {}, headers={**gz, "Cookie": "grovy_token=s3cret"})
+            self.assertEqual((json.loads(body)["token"], h["Content-Encoding"]), ("s3cret", None))
+        finally:
+            self.httpd.token = ""
+
+    def test_gzipped_index_is_kept_until_the_page_changes(self):
+        import gzip
+        old = self.httpd.page
+        self.addCleanup(setattr, self.httpd, "page", old)
+        self.httpd.page_gz = (None, b"")
+        with mock.patch.object(grovyd.gzip, "compress", wraps=gzip.compress) as made:
+            for _ in range(3):
+                self.assertEqual(self.req("/", headers={"Accept-Encoding": "gzip"})[2]["Content-Encoding"], "gzip")
+        self.assertEqual(made.call_count, 1)
+        new = b"<p>new</p>" * 500
+        self.httpd.page = (new, old[1])
+        self.assertEqual(gzip.decompress(self.httpd.gzipped(new)), new)
+
+    def test_takes_gzip(self):
+        for header, want in (("gzip", True), ("GZIP;q=0.5", True), ("br, *", True), ("*;q=0", False), ("gzip;q=0, *", False),
+                             ("*;q=0, gzip", True), ("gzip;q=x", False), ("identity", False), (None, False)):
+            self.assertEqual(grovyd.takes_gzip(header), want, header)
+
     def test_new_session_kind_is_sdk_unless_told(self):
         """POST /api/sessions: no `kind` is an SDK session, "tui" a terminal one, anything else a 400."""
         kinds = []
