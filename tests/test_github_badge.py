@@ -3,6 +3,8 @@ badge in extensions/github.js. Uses the fake gh and the local repositories of te
 from _base import *  # noqa: F401,F403
 from _base import ev  # noqa: F401
 
+import pathlib
+
 import test_github as tg
 from test_github import gitc
 
@@ -230,12 +232,12 @@ class El { constructor(tag, attrs = {}) { this.tag = tag; this.attrs = {...attrs
   append(...ks) { for (const k of ks) if (k != null) this.kids.push(k); }
   replaceChildren(...ks) { this.kids = []; this.append(...ks); }
   setAttribute(k, v) { this.attrs[k] = v; } removeAttribute(k) { delete this.attrs[k]; }
-  addEventListener() {} scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
+  addEventListener(n, f) { (this.ls ||= {})[n] = f; } cloneNode() { const e = new El(this.tag, this.attrs); e.kids = this.kids.map(k => typeof k === "string" ? k : k.cloneNode()); return e; } querySelector() { return null; } get classList() { const t = this; return { toggle(c, on) { const cs = new Set((t.attrs.class || "").split(/\s+/).filter(Boolean)); (on ?? !cs.has(c)) ? cs.add(c) : cs.delete(c); t.attrs.class = [...cs].join(" "); } }; } get children() { return this.kids; } scrollIntoView() {} focus() {} after(n) { this.after_ = n; } remove() {}
   get parentNode() { return this; } get selectedOptions() { return [{textContent: "squash and merge"}]; } }
 const docListeners = {};
 globalThis.document = {createElementNS: (ns, t) => new El(t), createElement: t => new El(t),
   addEventListener: (n, f) => { (docListeners[n] ||= []).push(f); }};
-globalThis.window = globalThis; globalThis.addEventListener = () => {}; globalThis.location = {hash: ""};
+globalThis.window = globalThis; globalThis.addEventListener = () => {}; globalThis.location = {hash: "", origin: "http://x", pathname: "/"};
 const h = (tag, attrs, ...kids) => { const e = new El(tag, attrs || {}); e.append(...kids.flat().filter(k => k !== false)); return e; };
 const slots = {header: new El("div"), composer: new El("div")}, on = {}, calls = [], opened = [], timers = new Map();   // timers: setInterval stand-ins
 let timerId = 0;
@@ -429,6 +431,362 @@ const box = btn.after_, asked = !!box, before = calls.filter(c => c.includes("/r
 box.kids.find(k => k.attrs && k.attrs.class === "gh-btns").kids[0].attrs.onclick(); await flush(); await flush();
 console.log(JSON.stringify({asked, before, after: calls.filter(c => c.includes("/ready")).length}));""")
         self.assertEqual(r, {"asked": True, "before": 0, "after": 1})
+
+    DIFF = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,3 @@\n x = 1\n-y = 2\n+y = 3\n+z = 4\n"
+
+    def diff_of(self, extra):   # the opened PR's file nodes' rows: every El of the first file's diff box
+        return self.PANE + r"""
+const find = (n, f, out = []) => { if (n instanceof El) { if (f(n)) out.push(n); n.kids.forEach(k => find(k, f, out)); } return out; };
+const openDiff = async extra => {
+  await openWith(extra);
+  const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+  const file = find(root, n => n.attrs.class === "gh-file")[0];
+  file.open = true; file.ls.toggle();
+  return {root, file};
+};
+""" + extra
+
+    def test_inline_comments_are_rendered_like_the_rest_of_the_conversation(self):
+        r = self.run_js(self.diff_of(r"""
+const body = "<!-- coderabbit-ai-generated -->**Major** fix this";
+const {file} = await openDiff({diff: {diff: %s}, inline: [{path: "f.py", line: 3, side: "RIGHT", author: "bot", body}]});
+const cmt = find(file, n => /gh-cmt/.test(n.attrs.class || ""));
+console.log(JSON.stringify(cmt.map(text)));""" % json.dumps(self.DIFF)))
+        self.assertEqual(len(r), 1)
+        self.assertNotIn("<!--", r[0])   # the bot's hidden markers are dropped, as in the conversation
+        self.assertIn("**Major** fix this", r[0])
+
+    def test_a_folded_file_stays_folded_until_its_diff_changes(self):
+        other = self.DIFF.replace("+z = 4", "+z = 5")   # a later commit touches the file
+        r = self.run_js(self.diff_of(r"""
+const store = {}; globalThis.localStorage = {getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};
+const fileOf = async diff => { await openWith({diff: {diff}}); const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+  return find(root, n => n.attrs.class === "gh-file")[0]; };
+const first = await fileOf(%s), initial = first.open;
+first.open = false; first.ls.toggle();                  // the reviewer folds it
+const again = await fileOf(%s), unchanged = again.open;
+const changed = (await fileOf(%s)).open;                // the file's diff is not the one that was folded
+const reopened = await fileOf(%s); reopened.open = true; reopened.ls.toggle();   // unfolded by the reviewer: forgotten
+const forgotten = (await fileOf(%s)).open;
+console.log(JSON.stringify({initial, unchanged, changed, forgotten, keys: Object.keys(store)}));""" % ((json.dumps(self.DIFF),) * 2 + (json.dumps(other),) + (json.dumps(self.DIFF),) * 2)))
+        self.assertEqual(r, {"initial": True, "unchanged": False, "changed": True, "forgotten": True, "keys": ["grovy-github-folded"]})
+
+    def test_diff_rows_stay_square_whatever_the_theme(self):   # a theme's `* { border-radius !important }` cut the bars up
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"\.gh-diff :is\(\.gh-ln[^{]*\{[^}]*border-radius:0 !important")
+
+    def test_the_extension_is_valid_javascript(self):   # its CSS sits in a template literal: a stray backtick breaks it all
+        if shutil.which("node"):
+            out = subprocess.run(["node", "--check", os.path.join(ROOT, "extensions", "github.js")], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_a_pr_link_opens_that_pr_full_screen_and_the_pane_links_back_to_it(self):
+        r = self.run_js(self.PANE + r"""
+answer = p => p.startsWith("/api/x/github/pr?") ? payload({}) : {};
+globalThis.matchMedia = () => ({matches: true});   // a wide screen
+location.hash = "#/pr/github.com%2Facme%2Fwidget/7"; calls.length = 0; opened.length = 0;
+route(); await flush(); await flush();
+const first = opened[0][0], url = sent.filter(s => s.path.includes("/pr?")).map(s => s.path);
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const link = find2(root, n => n.tag === "a" && n.attrs.title === "Open in a new tab");
+const fs = find2(root, n => n.tag === "button" && /Full screen/.test(n.attrs.title || "")), split = find2(root, n => n.tag === "button" && /side by side/.test(n.attrs.title || ""));
+location.hash = "#/pr/not%20a%20repo/7"; opened.length = 0; route(); await flush();
+const bad = opened.length;
+location.hash = "#/pr/github.com%2Facme%2Fwidget/9/pc"; sent.length = 0; route(); await flush();
+const machine = sent.filter(s => s.path.includes("/pr?"))[0].opts;
+globalThis.matchMedia = () => ({matches: false});   // a phone: its pane is a sheet closed by its backdrop, never full screen
+location.hash = "#/pr/github.com%2Facme%2Fwidget/7"; opened.length = 0; route(); await flush();
+const phone = opened[0][0];
+console.log(JSON.stringify({first, url, link: !!link, fs: !!fs, split: !!split, bad, machine, phone}));
+function find2(n, f) { return n instanceof El ? (f(n) ? n : n.kids.map(k => find2(k, f)).find(Boolean)) : null; }""")
+        self.assertEqual(r["first"], {"pane": True, "full": True, "pinned": True})   # nothing closes it: it is the whole page
+        self.assertIn("repo=github.com%2Facme%2Fwidget", r["url"][0])
+        self.assertEqual((r["link"], r["fs"], r["split"]), (False, False, True))   # in its own tab: no second tab, no full-screen toggle
+        self.assertEqual(r["bad"], 0)   # not a repository: nothing opens
+        self.assertEqual(r["machine"], {"machine": "pc"})
+        self.assertEqual(r["phone"], {"pane": True})   # no ✕, Esc or backdrop strip would be left to close a full pane
+
+    def test_the_diff_is_coloured_per_side_and_by_file_name(self):
+        r = self.run_js(self.diff_of(r"""
+const asked = [];
+grovy.highlight = (path, text) => { asked.push([path, text]); return text.split("\n").map(t => [h("span", {class: "token kw"}, t.slice(0, 1)), t.slice(1)]); };
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = find(file, n => /gh-ln/.test(n.attrs.class || "") && !/\bh\b/.test(n.attrs.class));
+console.log(JSON.stringify({asked, rows: rows.map(r => text(r.kids[2])), spans: rows.map(r => find(r, n => n.attrs.class === "token kw").length)}));""" % json.dumps(self.DIFF)))
+        # one text per side: the old file's lines (context + removed), then the new one's (context + added)
+        self.assertEqual(r["asked"], [["f.py", "x = 1\ny = 2"], ["f.py", "x = 1\ny = 3\nz = 4"]])
+        self.assertEqual(r["rows"], [" x = 1", "-y = 2", "+y = 3", "+z = 4"])   # the +/- sign is kept, the text is the colour spans'
+        self.assertEqual(r["spans"], [1, 1, 1, 1])
+
+    def test_split_layout_pairs_removed_with_added_lines_and_is_remembered(self):
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); const store = {};
+globalThis.localStorage = {getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};
+const {root, file} = await openDiff({diff: {diff: %s}});
+const flat = () => find(file, n => n.attrs.class === "gh-sr" && n.kids.length > 1 && n.kids.some(k => /\bn\b/.test(k.attrs.class || "")))
+  .map(r => r.kids.map(text));
+const before = find(file, n => /gh-diff/.test(n.attrs.class)).map(n => n.attrs.class);
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+console.log(JSON.stringify({before, after: find(file, n => /gh-diff/.test(n.attrs.class)).map(n => n.attrs.class), rows: flat(), store}));""" % json.dumps(self.DIFF)))
+        self.assertEqual(r["before"], ["gh-diff"])
+        self.assertEqual(r["after"], ["gh-diff split"])
+        self.assertEqual(r["rows"], [["1", "x = 1", "1", "x = 1"], ["2", "y = 2", "2", "y = 3"], ["", "", "3", "z = 4"]])
+        self.assertEqual(r["store"], {"grovy-github-split": "1"})
+
+    TWO_HUNKS = ("diff --git a/g.py b/g.py\n--- a/g.py\n+++ b/g.py\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n"
+                 "@@ -20,2 +20,2 @@\n c\n-d\n+D\n")
+
+    DRAG = r"""
+const drafted = [];
+const catchDrafts = () => { const prev = answer;   // (after the PR is opened: that sets its own answers)
+  answer = (p, b, o) => { if (p.includes("/draft")) { drafted.push(b); return {draft_review: {body: "", comments: [], version: "v" + drafted.length}}; } return prev(p, b, o); }; };
+const ev = (extra = {}) => Object.assign({button: 0, buttons: 1, preventDefault() {}}, extra);
+const rowsOf = file => find(file, n => /\bgh-ln\b/.test(n.attrs.class || "") && !/\bh\b/.test(n.attrs.class));
+const gutter = (row, i) => row.kids[i];
+const boxOf = file => find(file, n => n.tag === "textarea")[0];
+"""
+
+    def test_dragging_over_the_line_numbers_comments_on_a_range(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}}); catchDrafts();
+const rows = rowsOf(file);                                   // ` x = 1`, `-y = 2`, `+y = 3`, `+z = 4`
+gutter(rows[2], 1).attrs.onmousedown(ev());                  // down on the new line 2 ...
+rows[1].attrs.onmouseover(ev());                             // ... over a removed line (another side: ignored) ...
+rows[3].attrs.onmouseover(ev());                             // ... up on the new line 3
+const during = rows.map(r => /\bsel\b/.test(r.attrs.class));
+rows[3].attrs.onmouseup(ev());
+const t = boxOf(file);
+t.value = "both of these";
+const btn = find(file, n => n.tag === "button" && text(n) === "Add to review")[0];
+await btn.attrs.onclick({target: {}}); await flush();
+console.log(JSON.stringify({during, after: rows.map(r => /\bsel\b/.test(r.attrs.class)), placeholder: t.attrs.placeholder, sent: drafted}));""" % json.dumps(self.DIFF)))
+        self.assertEqual(r["during"], [False, False, True, True])   # the lines being covered, only on that side
+        self.assertEqual(r["after"], [False] * 4)
+        self.assertEqual(r["placeholder"], "Comment on f.py:2–3")
+        self.assertEqual(r["sent"][0]["comment"], {"path": "f.py", "line": 3, "side": "RIGHT", "body": "both of these", "start_line": 2})
+
+    def test_a_plain_click_and_a_drag_inside_one_hunk(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = rowsOf(file);                                   // a, -b, +B | c, -d, +D
+gutter(rows[2], 1).attrs.onmousedown(ev());
+rows[5].attrs.onmouseover(ev());                             // the second hunk: not part of the range
+const covered = rows.map(r => /\bsel\b/.test(r.attrs.class));
+rows[5].attrs.onmouseup(ev());                               // up in another hunk: still the one line of the first
+const single = boxOf(file);
+gutter(rows[4], 0).attrs.onmousedown(ev()); rows[4].attrs.onmouseup(ev());   // down and up on one line: no range
+console.log(JSON.stringify({covered, placeholder: single && single.attrs.placeholder, boxes: find(file, n => n.tag === "textarea").length}));""" % json.dumps(self.TWO_HUNKS)))
+        self.assertEqual(r["covered"], [False, False, True, False, False, False])
+        self.assertEqual(r["boxes"], 0)   # a plain click is the line's own click handler's job
+
+    def test_more_lines_widens_the_comment_to_the_next_tapped_line_keeping_the_text(self):
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {file} = await openDiff({diff: {diff: %s}});
+const rows = rowsOf(file);
+rows[2].attrs.onclick();                                     // tap a line: a comment box for it
+const first = boxOf(file); first.value = "typed so far";
+find(file, n => n.tag === "button" && text(n) === "More lines")[0].attrs.onclick();
+rows[3].attrs.onclick();                                     // tap the line after it
+const second = find(file, n => n.tag === "textarea");
+console.log(JSON.stringify({n: second.length, placeholder: second[second.length - 1].attrs.placeholder, value: second[second.length - 1].value}));""" % json.dumps(self.DIFF)))
+        self.assertEqual((r["placeholder"], r["value"]), ("Comment on f.py:2–3", "typed so far"))
+
+    def test_the_more_lines_hint_is_in_the_comment_box_and_a_tap_elsewhere_ends_the_wait(self):
+        """The hint used the banner at the top of the pane, which scrolled the diff away from the line being commented;
+        a tap in another hunk left the box waiting (and opened a second one)."""
+        r = self.run_js(self.diff_of(self.DRAG + r"""
+const {root, file} = await openDiff({diff: {diff: %s}});
+const rows = rowsOf(file);                                   // a, -b, +B | c, -d, +D
+rows[2].attrs.onclick();
+const hint = () => find(file, n => n.tag === "p" && /Tap the other end/.test(text(n)))[0];
+const before = hint().hidden;
+find(file, n => n.tag === "button" && text(n) === "More lines")[0].attrs.onclick();
+const waiting = !hint().hidden, banner = find(root, n => /gh-flash/.test(n.attrs.class || "")).length;
+rows[5].attrs.onclick();                                     // a line of the other hunk: not the other end
+console.log(JSON.stringify({before, waiting, banner, after: hint().hidden, boxes: find(file, n => n.tag === "textarea").length}));""" % json.dumps(self.TWO_HUNKS)))
+        self.assertEqual((r["before"], r["waiting"], r["after"]), (True, True, True))
+        self.assertEqual(r["banner"], 0)   # nothing in the pane's banner
+        self.assertEqual(r["boxes"], 2)    # an ordinary box on that line, beside the first
+
+    def test_the_layout_switch_is_refused_while_a_comment_box_is_open(self):
+        """Switching redraws every file: the comment being written would be lost."""
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); const store = {};
+globalThis.localStorage = {getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};
+const {root, file} = await openDiff({diff: {diff: %s}});
+const diffBox = find(root, n => n.kids.includes(file))[0];
+diffBox.querySelector = s => s === "textarea" ? {} : null;   // a comment box is open
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+console.log(JSON.stringify({classes: find(file, n => /gh-diff/.test(n.attrs.class)).map(n => n.attrs.class), store,
+  said: find(root, n => /gh-flash/.test(n.attrs.class || "")).map(text)}));""" % json.dumps(self.DIFF)))
+        self.assertEqual(r["classes"], ["gh-diff"])
+        self.assertEqual(r["store"], {})
+        self.assertEqual(len(r["said"]), 1)
+
+    def test_the_sent_message_names_only_what_was_sent(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "", version: "v1", comments: [{id: "c1", path: "f.py", line: 3, side: "RIGHT", body: "y", commit: "a".repeat(40), by: "you"}]};
+await openWith({draft_review: saved});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+const prev = answer;
+answer = (p, b) => p.endsWith("/send") ? {sent: 1, draft_review: {body: "", version: "v2", comments: []}} : prev(p, b);
+btn.attrs.onclick(); await flush(); await flush();
+console.log(JSON.stringify(text(find(root, n => /gh-flash/.test(n.attrs.class || "")))));""")
+        self.assertEqual(r, "Sent to a: 1 line comment.")   # no summary was written: it doesn't say one was sent
+
+    def test_send_to_claude_sends_the_shown_draft_to_the_session_at_once(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "Mostly fine.", version: "v1", comments: [{id: "c1", path: "f.py", line: 3, start_line: 2, side: "RIGHT", body: "y", commit: "a".repeat(40), by: "you"}]};
+await openWith({draft_review: saved});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+answer = (p, b) => p.endsWith("/send") ? {sent: 1, draft_review: {body: "Mostly fine.", version: "v2", comments: []}} : answer(p, b);
+sent.length = 0;
+btn.attrs.onclick(); await flush(); await flush();
+console.log(JSON.stringify({asked: !!btn.after_, body: sent.filter(s => s.path.endsWith("/send")).map(s => s.body)}));""")
+        self.assertFalse(r["asked"])   # no confirm: it acts at once
+        self.assertEqual(len(r["body"]), 1)
+        self.assertEqual({k: r["body"][0][k] for k in ("number", "session", "version", "body")},
+                         {"number": 7, "session": "a", "version": "v1", "body": "Mostly fine."})
+
+    def test_send_to_claude_on_a_grovy_without_the_route_says_to_restart_it(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "s", version: "v1", comments: []};
+await openWith({draft_review: saved});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+const prev = answer;
+answer = (p, b, o) => { if (p.endsWith("/send")) throw new Error("fedora: not found"); return prev(p, b, o); };
+opened.length = 0;
+btn.attrs.onclick(); await flush(); await flush(); await flush();
+const flash = find(opened[opened.length - 1][opened[opened.length - 1].length - 1], n => /gh-flash/.test(n.attrs.class || ""));
+console.log(JSON.stringify(flash ? text(flash) : null));""")
+        self.assertIn("needs a restart", r)
+
+    def test_the_banner_keeps_clear_of_the_close_button(self):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            css = f.read()
+        self.assertRegex(css, r"@media \(min-width:1000px\) \{ \.gh-flash \{ margin-right:40px; \}")   # where the ✕ is drawn
+
+    def test_a_draft_comment_is_edited_in_place_and_saved(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "", version: "v1", comments: [{id: "c1", path: "f.py", line: 3, side: "RIGHT", body: "first words", commit: "a".repeat(40), by: "you"}]};
+await openWith({draft_review: saved});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f, out = []) => { if (n instanceof El) { if (f(n)) out.push(n); n.kids.forEach(k => find(k, f, out)); } return out; };
+const mineBoxes = () => find(root, n => /gh-cmt mine/.test(n.attrs.class || ""));
+const before = mineBoxes().map(b => find(b, n => n.tag === "textarea").length);
+find(root, n => n.attrs["aria-label"] === "Edit")[0].attrs.onclick();
+const editor = find(mineBoxes()[0], n => n.tag === "textarea")[0];
+const shown = editor.value;
+editor.value = "better words"; editor.ls.input();
+answer = (p, b) => p.endsWith("/draft") ? {draft_review: {body: "", version: "v2", comments: [Object.assign({}, saved.comments[0], {body: b.body})]}} : answer(p, b);
+sent.length = 0;
+await find(root, n => n.tag === "button" && text(n) === "Save")[0].attrs.onclick({target: {}}); await flush();
+console.log(JSON.stringify({before, shown, sent: sent.filter(s => s.path.endsWith("/draft")).map(s => [s.body.op, s.body.id, s.body.body]),
+  after: mineBoxes().map(b => [find(b, n => n.tag === "textarea").length, text(b)])}));""")
+        self.assertEqual(r["before"], [0])
+        self.assertEqual(r["shown"], "first words")   # the editor opens with the comment's text
+        self.assertEqual(r["sent"], [["edit", "c1", "better words"]])
+        self.assertEqual(r["after"][0][0], 0)         # back to the plain comment, with the new text
+        self.assertIn("better words", r["after"][0][1])
+
+    def test_a_tab_opened_from_a_session_can_send_to_it(self):
+        r = self.run_js(self.PANE + r"""
+const saved = {body: "hi", version: "v1", comments: []};
+answer = p => p.startsWith("/api/x/github/pr?") ? payload({draft_review: saved}) : p.endsWith("/send") ? {sent: 0, draft_review: saved} : {};
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const via = async hash => {
+  location.hash = hash; opened.length = 0; sent.length = 0; route(); await flush(); await flush();
+  const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+  const btn = find(root, n => n.tag === "button" && text(n) === "Send to Claude");
+  if (btn) { btn.attrs.onclick(); await flush(); await flush(); }
+  return {button: !!btn, pr: sent.filter(s => s.path.includes("/pr?")).length, to: sent.filter(s => s.path.endsWith("/send")).map(s => s.body.session)};
+};
+session = null;   // the tab has no session of its own
+console.log(JSON.stringify({without: await via("#/pr/github.com%2Facme%2Fwidget/7"),
+  withIt: await via("#/pr/github.com%2Facme%2Fwidget/7?session=tarmac_server"),
+  remote: await via("#/pr/github.com%2Facme%2Fwidget/7/pc?session=pc%3Atarmac_server"),
+  bad: await via("#/pr/github.com%2Facme%2Fwidget/7?session=%0A")}));""")
+        self.assertFalse(r["without"]["button"])   # nowhere to send to
+        self.assertEqual(r["withIt"]["to"], ["tarmac_server"])
+        self.assertEqual(r["remote"]["to"], ["pc:tarmac_server"])
+        self.assertFalse(r["bad"]["button"])       # a session name that isn't one is dropped, the PR still opens
+        self.assertEqual(r["bad"]["pr"], 1)
+
+    def test_a_session_remembers_its_open_pr_pane_across_a_switch(self):
+        r = self.run_js(self.PANE + r"""
+await openWith({});                                   // session "a": its PR pane is open
+const prs = () => sent.filter(s => s.path.includes("/pr?")).length;
+const leave = () => on.beforeroute.forEach(f => f());
+const root = () => opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const out = {};
+sent.length = 0; leave(); session = "b"; route(); await flush(); await flush();   // to another session: nothing of b's to open
+out.b = prs();
+sent.length = 0; leave(); session = "a"; route(); await flush(); await flush();   // and back: a's PR opens again
+out.back = prs();
+root().isConnected = false;                           // closed before leaving: forgotten
+leave(); session = "b"; route(); await flush(); await flush();
+sent.length = 0; leave(); session = "a"; route(); await flush(); await flush();
+out.afterClose = prs();
+console.log(JSON.stringify(out));""")
+        self.assertEqual((r["b"], r["back"], r["afterClose"]), (0, 1, 0))
+
+    def test_a_pr_link_with_a_bad_machine_is_ignored(self):
+        r = self.run_js(self.PANE + r"""
+answer = p => p.startsWith("/api/x/github/pr?") ? payload({}) : {};
+location.hash = "#/pr/github.com%2Facme%2Fwidget/7/%0A"; opened.length = 0; route(); await flush();
+console.log(JSON.stringify(opened.length));""")
+        self.assertEqual(r, 0)
+
+    def test_no_diff_element_has_a_bare_a_or_d_class_core_styles_them(self):   # `.a { margin:6px 0 4px }` split the green bars
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); globalThis.localStorage = {getItem: () => null, setItem() {}};
+const {root, file} = await openDiff({diff: {diff: %s}});
+const classes = () => [...new Set(find(file, n => true).flatMap(n => (n.attrs.class || "").split(/\s+/)).filter(Boolean))];
+const unified = classes();
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+console.log(JSON.stringify({unified, split: classes()}));""" % json.dumps(self.DIFF)))
+        for layout in ("unified", "split"):
+            self.assertNotIn("a", r[layout])
+            self.assertNotIn("d", r[layout])
+            self.assertIn("gh-add", r[layout])
+            self.assertIn("gh-del", r[layout])
+
+    def test_split_rows_show_each_sides_own_line_number_and_comment_rows_fill_the_grid(self):
+        diff = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,3 @@\n+n\n a\n b\n"
+        r = self.run_js(self.diff_of(r"""
+globalThis.matchMedia = () => ({matches: true}); globalThis.localStorage = {getItem: () => null, setItem() {}};
+const {root, file} = await openDiff({diff: {diff: %s}});
+find(root, n => n.tag === "button" && text(n) === "Split")[0].attrs.onclick();
+const rows = find(file, n => n.attrs.class === "gh-sr" && n.kids.some(k => /\bn\b/.test(k.attrs.class || ""))).map(r => r.kids.map(text));
+const unders = find(file, n => n.attrs.class === "gh-sr-under").map(n => n.kids.map(k => k.attrs.class));
+console.log(JSON.stringify({rows, unders: unders.length, first: unders[1]}));""" % json.dumps(diff)))
+        self.assertEqual(r["rows"], [["", "", "1", "n"], ["1", "a", "2", "a"], ["2", "b", "3", "b"]])   # a context line: old number left, new right
+        self.assertEqual(r["unders"], 3)   # a comment row is always one whole grid row, whichever side is open
+        self.assertEqual(r["first"], ["gh-under l", "gh-under r"])
+
+    def test_the_pane_in_the_app_links_to_a_tab_of_its_own(self):
+        r = self.run_js(self.PANE + r"""
+await openWith({});
+const root = opened[opened.length - 1][opened[opened.length - 1].length - 1];
+const find = (n, f) => n instanceof El ? (f(n) ? n : n.kids.map(k => find(k, f)).find(Boolean)) : null;
+const link = find(root, n => n.tag === "a" && n.attrs.title === "Open in a new tab");
+console.log(JSON.stringify({href: link.attrs.href, fs: !!find(root, n => n.tag === "button" && /Full screen/.test(n.attrs.title || ""))}));""")
+        self.assertEqual(r, {"href": "http://x/#/pr/github.com%2Facme%2Fwidget/7?session=a", "fs": True})   # and the session it was opened from
+
+    def test_the_pane_tools_keep_clear_of_the_close_button_and_centre_their_icons(self):
+        with open(os.path.join(ROOT, "extensions", "github.js"), encoding="utf-8") as f:
+            css = f.read()
+        tools = re.search(r"\.gh-tools \{([^}]*)\}", css).group(1)
+        self.assertRegex(tools, r"margin:0 40px 0 8px")   # the ✕ sits in the pane's top right corner
+        btn = re.search(r"\.gh-tools \.gh-btn \{([^}]*)\}", css).group(1)
+        self.assertIn("inline-flex", btn)       # a link and a button, centred the same way
+        self.assertIn("align-items:center", btn)
 
     def test_the_slot_exists(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
@@ -690,6 +1048,45 @@ console.log(JSON.stringify({one, two: {warns: warns(), asked: sent.map(s => (s.o
         self.assertEqual(r["one"], {"rows": 1, "warns": []})   # one machine: no page-side cut (the route has 30 s)
         self.assertEqual(sorted(r["two"]["asked"]), ["nas", "pc"])   # not "offline": asked
         self.assertEqual(sorted(r["two"]["warns"]), ["nas: no answer", "pc: no answer"])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestGrovyHighlight(unittest.TestCase):
+    """The git extension's grovy.highlight, with the real Prism: lines of nodes, and multi-line tokens cut per line."""
+
+    def run_js(self, body):
+        src = lambda n: pathlib.Path(ROOT, "extensions", n).read_text(encoding="utf-8")
+        js = ("globalThis.window = globalThis; window.matchMedia = () => ({matches: false, addEventListener() {}}); const h = (tag, attrs, ...kids) => ({tag, class: (attrs || {}).class, kids: kids.flat()}); let hl;\n"
+              "const grovy = new Proxy({h, css() {}, slot: () => ({append() {}}), highlighter: f => { hl = f; }, extension: (n, f) => f(grovy)}, {get: (t, k) => k in t ? t[k] : () => {}});\n"
+              + src("prism.js") + "\nglobalThis.document = {addEventListener() {}, createElement: () => ({})};\n" + src("git.js") + "\n"
+              "const flat = n => typeof n === 'string' ? n : [n.class, n.kids.map(flat)];\n" + body)
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_lines_and_languages(self):
+        r = self.run_js(r"""
+const py = hl("a.py", "x = 1  # c\n\"\"\"doc\nmore\"\"\"\ny");
+console.log(JSON.stringify({n: py.length, first: py[0].map(flat), doc: [py[1].map(flat), py[2].map(flat)],
+  none: hl("a.unknownext", "x"), big: hl("a.py", "x".repeat(6000))}));""")
+        self.assertEqual(r["n"], 4)   # one array per line of the text
+        self.assertTrue(any(isinstance(x, list) and "number" in x[0] for x in r["first"]))
+        self.assertTrue(any(isinstance(x, list) and "comment" in x[0] for x in r["first"]))
+        # a string spanning lines: each of its lines is a span of its own, same classes
+        self.assertIn("string", r["doc"][0][0][0])
+        self.assertIn("string", r["doc"][1][0][0])
+        self.assertIsNone(r["none"])   # no grammar: plain
+        self.assertIsNone(r["big"])    # a line past the cap: plain
+
+    def test_a_nested_token_stays_inside_its_parents_span(self):
+        """The stylesheet picks a span's colour from its classes, the later rule winning: an attribute value carrying its
+        tag's class too (as one span) was coloured as the tag, not as a string."""
+        r = self.run_js(r"""
+const classes = [], all = n => { if (typeof n !== "string") { classes.push(n.class.split(" ")); n.kids.forEach(all); } };
+hl("a.html", '<a href="x">')[0].forEach(all);
+console.log(JSON.stringify(classes));""")
+        self.assertTrue(any("attr-value" in c and "tag" not in c for c in r))   # its own span, inside the tag's
+        self.assertFalse(any("attr-value" in c and "tag" in c for c in r))
 
 
 if __name__ == "__main__":

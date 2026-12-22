@@ -452,6 +452,11 @@ def lines_in(diff):
     return out
 
 
+def span(c):
+    """A comment's lines as text: "12", or "12-15" for one over several lines."""
+    return f"{c['start_line']}-{c['line']}" if c.get("start_line") else str(c["line"])
+
+
 def login(a):
     return a.get("login") if isinstance(a, dict) else None
 
@@ -465,14 +470,22 @@ def clean_comments(comments, by=None):
         if not isinstance(c, dict):
             raise BadRequest("each comment is an object")
         path, line, side, body = c.get("path"), c.get("line"), c.get("side", "RIGHT"), c.get("body")
+        if isinstance(path, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+            raise BadRequest("a file whose name has a control character can't be commented on from here")   # it would reach Claude's prompt
         if not isinstance(path, str) or not path or len(path) > 1000 or not isinstance(line, int) \
                 or isinstance(line, bool) or line < 1 or side not in ("RIGHT", "LEFT") \
                 or not isinstance(body, str) or not body.strip() or len(body) > BODY_MAX:
             raise BadRequest("a comment needs path, line, side (RIGHT or LEFT) and some text")
         cid = c.get("id") if isinstance(c.get("id"), str) and re.fullmatch(r"[a-z0-9]{1,12}", c.get("id")) else \
             os.urandom(4).hex()
-        out.append({"id": cid, "path": path, "line": line, "side": side, "body": body,
-                    "by": c.get("by") if c.get("by") in ("you", "claude") else (by or "you")})
+        # a comment over several lines: start_line..line on one side of the file (GitHub's start_line, start_side)
+        start = c.get("start_line")
+        if start is not None and (not isinstance(start, int) or isinstance(start, bool) or not 1 <= start < line
+                                  or c.get("start_side", side) != side):
+            raise BadRequest("start_line must be an earlier line of the same side as line")
+        out.append(dict({"id": cid, "path": path, "line": line, "side": side, "body": body,
+                         "by": c.get("by") if c.get("by") in ("you", "claude") else (by or "you")},
+                        **({"start_line": start, "start_side": side} if start is not None else {})))
     return out
 
 
@@ -841,7 +854,8 @@ def setup(grovy):
                 "comments": [{"author": login(c.get("author")), "body": (c.get("body") or "")[:BODY_MAX],
                               "at": c.get("createdAt")} for c in comments[-COMMENTS_MAX:] if isinstance(c, dict)],
                 "more_comments": max(0, len(comments) - COMMENTS_MAX),
-                "inline": [{"path": c.get("path"), "line": c.get("line"), "side": c.get("side") or "RIGHT",
+                "inline": [{"path": c.get("path"), "line": c.get("line"), "start_line": c.get("start_line"),
+                            "side": c.get("side") or "RIGHT",
                             "author": login(c.get("user")), "body": (c.get("body") or "")[:BODY_MAX],
                             "at": c.get("created_at"), "reply": c.get("in_reply_to_id") is not None}
                            for c in (inline if isinstance(inline, list) else [])[:INLINE_MAX]
@@ -887,7 +901,8 @@ def setup(grovy):
     @lambda fn: answer(fn, light=True)
     def draft(r, args):
         """One change to the draft review: op "body" (the summary), "add" (a line comment; `commit` is the commit its
-        line number belongs to) or "remove" (a comment, by id). Returns the draft as it now stands."""
+        line number belongs to), "edit" (a comment's text, by id) or "remove" (a comment, by id). Returns the draft as it
+        now stands."""
         n, op = number(args), args.get("op")
         if op == "body":
             body = args.get("body")
@@ -907,9 +922,77 @@ def setup(grovy):
         elif op == "remove":
             cid = args.get("id")
             fn = lambda d: d.__setitem__("comments", [c for c in d["comments"] if c.get("id") != cid])
+        elif op == "edit":   # a comment's text, by id: its place (lines, side, commit) stays
+            cid, text = args.get("id"), args.get("body")
+            if not isinstance(text, str) or not text.strip() or len(text) > BODY_MAX:
+                raise BadRequest("a comment needs some text")
+
+            def fn(d):
+                for c in d["comments"]:
+                    if c.get("id") == cid:
+                        c["body"] = text
+                        return
+                raise Conflict("that comment is gone (sent, removed or posted since you looked)")
         else:
-            raise BadRequest("op must be body, add or remove")
+            raise BadRequest("op must be body, add, edit or remove")
         return {"draft_review": change_draft(key(r, n), fn)}
+
+    def feedback_text(r, n, body, comments, stale):
+        """The draft as a message to Claude: the summary as typed, then each line comment as a bullet. It never says
+        "review": Claude must not take them for comments already posted on GitHub and go looking for them there."""
+        out = [f"About #{n}:", ""]
+        if body.strip():
+            out += [body.strip(), ""]
+        for c in comments:
+            out.append(f"- `{c['path']}:{span(c)}` ({'old' if c['side'] == 'LEFT' else 'new'} side)")
+            out += ["  " + x for x in c["body"].strip().split("\n")]
+        if stale:
+            out += ["", "Some comments were written on an older commit than the PR's current head: their line numbers "
+                        "may have moved."]
+        return "\n".join(out)
+
+    @grovy.route("POST", "send")
+    @lambda fn: answer(fn, light=True)
+    def send(r, args):
+        """Send the draft review to a session (`session`) as a message, with the phone's own sending rules (queued while
+        Claude is busy). What is sent is the stored draft, and only if it is the version the page showed; the comments
+        sent leave the draft (the summary stays), so they can't also be posted to GitHub by accident. They are taken out
+        before the message goes (a second send of the same version is refused, not sent twice) and put back if it fails."""
+        n, sha, to = number(args), head(args), args.get("session")
+        if not isinstance(to, str) or not to:
+            raise BadRequest("session: the session to send to")
+        k = key(r, n)
+        got = {}
+
+        def claim(d):   # under the lock, in one step with taking the comments out: a second send of this version finds it changed
+            if args.get("version") != (d.get("version") or 0):
+                raise Conflict("the draft changed since you looked (Claude may have added to it): check it, then send")
+            if args.get("body") is not None and args.get("body") != (d.get("body") or ""):
+                raise Conflict("the draft changed since you looked: the summary saved isn't the one on your screen")
+            if not (d.get("body") or "").strip() and not d["comments"]:
+                raise BadRequest("nothing to send: write a summary or comment on a line first")
+            got["body"], got["comments"] = d.get("body") or "", d["comments"]
+            d["comments"] = []
+        change_draft(k, claim)
+        body, comments = got["body"], got["comments"]
+        stale = any(c.get("commit") and c.get("commit") != sha for c in comments)
+        try:
+            if ((grovy.session(to) or {}).get("session") or {}).get("state") == "exited":   # an ended session picks the conversation up again
+                code, res = grovy.resume(to)
+                if code != 200:
+                    e = GhError(f"{to} has ended and could not be resumed: {res}")
+                    e.status = 409
+                    raise e
+            code, res = grovy.send(to, feedback_text(r, n, body, comments, stale))
+            if code != 200:
+                e = GhError(res if isinstance(res, str) else f"the session didn't take it ({code})")
+                e.status = code if code in (400, 404, 409, 413) else 502
+                raise e
+        except BaseException:   # not sent: the comments go back (ahead of any added meanwhile)
+            ids = {c["id"] for c in comments}
+            change_draft(k, lambda d: d.__setitem__("comments", comments + [c for c in d["comments"] if c.get("id") not in ids]))
+            raise
+        return {"sent": len(comments), "draft_review": read_draft(k)}
 
     @grovy.route("POST", "review")
     @answer
@@ -937,7 +1020,7 @@ def setup(grovy):
         # The REST endpoint, not `gh pr review`: it takes the commit the user was shown (commit_id) and the line
         # comments. The JSON goes in on stdin (--input -), so no field of it is read as a gh flag or an @file.
         payload = {"event": event, "body": body, "commit_id": sha,
-                   "comments": [{"path": c["path"], "line": c["line"], "side": c["side"], "body": c["body"]}
+                   "comments": [{k: c[k] for k in ("path", "line", "side", "body", "start_line", "start_side") if k in c}
                                 for c in comments]}
         res = gh(None, "api", "--method", "POST", "--hostname", r["host"],
                  f"repos/{r['owner']}/{r['name']}/pulls/{n}/reviews", "--input", "-", stdin=json.dumps(payload))
@@ -1189,7 +1272,7 @@ def setup(grovy):
             lines = [f"Draft review of #{n} ({len(d['comments'])} line comment(s)):", "",
                      "Summary: " + (d["body"].strip() or "(none yet)")]
             for c in d["comments"]:
-                lines.append(f"[{c['id']}] {c['path']}:{c['line']}{' (old)' if c['side'] == 'LEFT' else ''} "
+                lines.append(f"[{c['id']}] {c['path']}:{span(c)}{' (old)' if c['side'] == 'LEFT' else ''} "
                              f"({c['by']}): {c['body']}")
             return "\n".join(lines)
 

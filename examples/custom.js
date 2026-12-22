@@ -29,6 +29,13 @@
      grovy.sheet(...nodes), grovy.closeSheet()   open your own dialog (a leading {pane:true} makes a tall reading
                                         pane for long content — on a wide screen a side panel on the right that the
                                         conversation sits beside, rather than a modal; near-full-height on a phone)
+     grovy.paneFull(on)                 take the open reading pane full screen (on: true/false; none: toggle; null: just
+                                        read) -> whether it is full now; {pane:true, full:true} opens one that way. Esc leaves
+                                        it; add pinned:true for a page built around the pane: no ✕, and Esc leaves it be
+                                        (keep it for a wide screen: a full pane on a phone has nothing to close it)
+     grovy.highlighter(fn)              supply syntax colours (the git extension does): fn(path, text) -> one array of
+                                        nodes (strings and elements) per line of text, or null for a file it can't colour
+     grovy.highlight(path, text)        what the highlighter says (null: plain text)
      grovy.picker({items, title, …})    a searchable, sortable list for picking one item, to drop in a sheet;
                                         returns the node. title(x) is the main line, sub(x) the dimmed one (both
                                         strings); recent(x) a number (bigger = newer) adds a Recent ⇄ A–Z toggle
@@ -85,6 +92,7 @@
                                         built-in command's output in a web session is "CommandResult": data.text)
                                         and detail.permissions the requests waiting on you
      grovy.on("route", session)         another session (or the home screen) was opened
+     grovy.on("beforeroute", session)   just before it: grovy.session is still the session being left and its sheet still open
      grovy.on("send", text)             return new text to send instead, or false to keep it from being sent
                                         (answer at once: an async hook stops the send)
      grovy.on("quote", (block, {text, who, from})) a selection is being quoted: block is the "> Claude:\n> …" text, from the

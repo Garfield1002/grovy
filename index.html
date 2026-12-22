@@ -279,6 +279,10 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
   body.paneopen header { right:var(--pane-w); }
   body.paneopen #err { right:calc(var(--pane-w) + 12px); }
 }
+/* a pane taken full screen (grovy.paneFull): the whole window, on any width */
+#sheet.pane.full { padding:0; }
+#sheet.pinned #sclose { display:none; }   /* a pane the page is built around (a PR in a tab of its own): nothing closes it */
+#sheet.pane.full .panel { position:fixed; inset:0; z-index:1; width:100%; max-width:none; height:100%; max-height:100%; margin:0; border-radius:0; border-width:0; animation:none; }
 @keyframes slidein { from { opacity:0; transform:translateX(28px) } to { opacity:1; transform:none } }
 .item { display:flex; align-items:center; gap:12px; width:100%; text-align:left; border:0; background:none;
   padding:12px 4px; min-height:52px; border-bottom:1px solid var(--line); font-size:16px; }
@@ -693,6 +697,7 @@ const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit",
 const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
 const machineSections = [];   // grovy.machineSettings()
+let highlighterFn = null;
 let machineOpener = null;   // grovy.openMachine: set by extensions/machines.js
 let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
 const machineHas = (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
@@ -2510,10 +2515,14 @@ function openSheet(...kids) { let opts = {};
   if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (!sheetOpen()) sheetReturn = document.activeElement;
   $("sheetbody").replaceChildren(...kids.flat().filter(k => k != null && k !== false));
+  const was = $("sheet").classList, keep = sheetOpen() && was.contains("pane");   // a redrawn pane stays as wide (and as pinned) as it was
+  const stay = c => keep && was.contains(c);
   $("sheet").classList.toggle("pane", !!opts.pane); $("sheet").classList.remove("hidden");
+  $("sheet").classList.toggle("full", !!opts.pane && (opts.full !== undefined ? !!opts.full : stay("full")));
+  $("sheet").classList.toggle("pinned", !!opts.pane && (opts.pinned !== undefined ? !!opts.pinned : stay("pinned")));
   document.body.classList.toggle("paneopen", !!opts.pane);
   focusSheet(); }
-function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane"); document.body.classList.remove("paneopen"); $("sheetbody").replaceChildren();
+function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane", "full", "pinned"); document.body.classList.remove("paneopen"); $("sheetbody").replaceChildren();
   if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (was && sheetReturn && sheetReturn.isConnected && sheetReturn !== document.body) sheetReturn.focus({preventScroll: true});
   sheetReturn = null; }
@@ -3263,6 +3272,9 @@ function ctxTitle(el) {
   if (el.classList.contains("pagecard")) return (el.querySelector("b") || {}).textContent || "page";
   return "";
 }
+// Does a right-click on `own` (an element with a menu) get grovy's menu? A modal sheet blocks everything outside it, but
+// a wide-screen side pane leaves the conversation beside it live, so there the menus work everywhere.
+function ctxReaches(own) { return !sheetOpen() || $("sheet").contains(own) || (paneSheetOpen() && wide.matches); }
 document.addEventListener("contextmenu", e => {
   if (e.shiftKey) return;   // Shift+right-click: always the browser's own
   if (e.pointerType ? e.pointerType !== "mouse" : !finePointer.matches) return;   // a long press on a touch screen: not ours
@@ -3276,7 +3288,7 @@ document.addEventListener("contextmenu", e => {
     return;
   }
   let own = t; while (own && !own._ctx) own = own.parentElement;
-  if (own && (!sheetOpen() || $("sheet").contains(own))) {
+  if (own && ctxReaches(own)) {
     const link = t.closest("a[href]"), img = t.closest("img");
     if (link && link !== own && own.contains(link)) return;           // a link in a reply: open it, copy its address
     if (img && !link && own.contains(img)) return;                    // a picture in a reply: save it
@@ -3350,7 +3362,7 @@ document.addEventListener("keydown", e => {
   if (combos.includes("Alt+S")) { e.preventDefault(); if (!e.repeat && !sheetOpen()) newSession(); return; }
   const a = document.activeElement;
   if (e.key === "Escape") {
-    if (sheetOpen()) { e.preventDefault(); return closeSheet(); }
+    if (sheetOpen()) { e.preventDefault(); if ($("sheet").classList.contains("pinned")) return; return $("sheet").classList.contains("full") ? $("sheet").classList.remove("full") : closeSheet(); }   // a full-screen pane first shrinks back
     if (viewing) { e.preventDefault(); return $("vclose").click(); }
     return;
   }
@@ -3385,6 +3397,7 @@ function focusSheet() {
 // ---------------------------------------------------------------- routing + live updates
 function go(hash) { location.hash = hash; }
 function route() {
+  emit("beforeroute", view);   // still the old view, its sheet still open: an extension may note what it showed
   let hash = location.hash;
   try { hash = decodeURIComponent(hash); } catch (e) {}   // a notification's link encodes a peer's "pc:NAME"
   const m = hash.match(/^#\/s\/((?:[a-z0-9][a-z0-9_-]{0,15}:)?[A-Za-z0-9_-]+)$/);
@@ -3443,7 +3456,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], beforeroute: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3591,7 +3604,20 @@ window.grovy = Object.freeze({
   onOpenMachine: fn => { machineOpener = fnArg(fn, "grovy.onOpenMachine"); },
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
-  sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead
+  sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead ({pane:true, full:true}: full screen; add pinned:true: no ✕ and Esc doesn't close it)
+  // take the open reading pane full screen or back (no argument: toggle); returns whether it is full now. Esc shrinks it first.
+  // (paneFull(null) only reads it.)
+  paneFull(on) { const c = $("sheet").classList; if (!paneSheetOpen()) return false; if (on !== null) c.toggle("full", on === undefined ? !c.contains("full") : !!on); return c.contains("full"); },
+  // syntax highlighting, supplied by one extension (git) and used by others (github's diff). highlight(path, text) -> one
+  // array of nodes (strings and spans) per line of `text`, or null when the file's language is unknown or it is too big.
+  highlighter: fn => { highlighterFn = fnArg(fn, "grovy.highlighter"); },
+  highlight(path, text) {
+    if (!highlighterFn) return null;
+    try {   // lines of strings and nodes, or nothing: a caller clones what it is given, so a wrong shape must not reach it
+      const r = highlighterFn(String(path), String(text));
+      return Array.isArray(r) && r.every(l => Array.isArray(l) && l.every(n => typeof n === "string" || n instanceof Node)) ? r : null;
+    } catch (e) { return null; }
+  },
   // a searchable, sortable list for picking one item; returns the node to drop in a sheet (see pickList above for opts)
   picker(opts) {
     if (!opts || !Array.isArray(opts.items)) throw new Error("grovy.picker: opts.items must be an array");
