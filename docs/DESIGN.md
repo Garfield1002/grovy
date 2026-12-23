@@ -892,8 +892,8 @@ and reloads.
   * If it's open in a plain terminal, only a fork is offered, so there's never a second writer. grovy detects that from
     Claude Code's own `~/.claude/sessions/<pid>.json` (undocumented; best effort, checked against `/proc` start
     times).
-* **Session page.** The ⋯ menu is grouped under headers: *Conversation* (*Search this conversation*, *Pages* when
-  Claude has published any, and extensions such as *Git* and *Document notes*) and *Session* (*Update session* when it is out of date, *Pin session* / *Unpin session*,
+* **Session page.** The ⋯ menu is grouped under headers: *Update available* (*Update session*, only when it is out of date), *Conversation* (*Search this conversation*, *Pages* when
+  Claude has published any, and extensions such as *Git* and *Document notes*) and *Session* (*Pin session* / *Unpin session*,
   *Rename*, *Stop session*
   — or *Resume session* once it has ended — and *Remove from list* always (on a running session it asks, then
   stops and forgets it: `forget` with `stop: true`, refused for issues before anything is stopped, and the
@@ -911,9 +911,8 @@ and reloads.
   loaded for as long as it runs, so any change to those files, even a comment, makes it out of date. The rest of the
   fingerprint comes from the daemon's own memory, so after new code restart the daemon *before* updating sessions, or
   one may be offered Update twice. The fingerprint is taken before the launch, and a rename carries it over. `outdated` is
-  shown as a "!" in a yellow circle on the session's card, and next to ⋯ when it is open (there it is a button that
-  does the same as the menu item; hidden beside a pane on a screen under 1280px, where it would push ⋯ under the pane)
-  and on a folded folder that holds one. Sessions
+  shown as a "!" in a yellow circle on the session's card, on a folded folder that holds one, and as
+  a badge on ⋯ when it is open (the menu item has it too). Sessions
   started before the fingerprint existed count as out of date. Hook changes
   apply right away, but the per-session settings file (status line, hook list) is only read when Claude starts.
   It runs only when nothing would be cut off (idle, no background task, no open request, no message being sent).

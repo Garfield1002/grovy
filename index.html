@@ -49,12 +49,6 @@ header h1 { flex:1 1 auto; min-width:min(4.5em, 34vw); }
 #ptext { overflow:hidden; text-overflow:ellipsis; min-width:0; }
 /* phones: no status pill (the header has no room; the state shows in the conversation and the message box) */
 @media (max-width: 600px) { #pill { display:none; } }
-/* the "!" button must not push ⋯ off a narrow phone: everything closes up, and the name gives way first */
-@media (max-width: 430px) {
-  header:has(#update:not(.hidden)) { gap:3px; }
-  header:has(#update:not(.hidden)) h1 { min-width:2.5em; }
-  header #update { min-width:28px; padding:0; }
-}
 /* grovy.slot("header"): extensions' buttons beside the status pill */
 #slot-header { display:flex; gap:6px; align-items:center; flex:none; }
 body.home #slot-header { display:none; }
@@ -104,8 +98,10 @@ main { flex:1; width:100%; max-width:760px; margin:0 auto; padding:6px 14px 12px
 .sess .badge, .fold .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
 .upd { flex:none; display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; border-radius:50%;
   background:#f7c92b; color:#2b2200; font:800 13px/1 var(--sans); }   /* "!": out of date, see needsUpdate */
-#update:disabled { opacity:.4; }
-#update .upd { display:flex; margin:auto; }   /* centred like the icons beside it, not on the text baseline */
+/* on the ⋯ button's top right corner, like the badge on an app's icon */
+#menu { position:relative; }
+#menu .upd { position:absolute; top:3px; right:1px; width:15px; height:15px; font-size:11px; box-shadow:0 0 0 2px var(--bg); pointer-events:none; }
+.item .upd { margin-left:8px; vertical-align:-3px; }
 .fold { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; color:var(--mut); font:inherit;
   font-size:13px; font-weight:650; text-align:left; padding:14px 8px 4px; cursor:pointer; }
 .fold .n { font-weight:600; }
@@ -290,8 +286,6 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
   body.paneopen header { right:var(--pane-w); }
   body.paneopen #err { right:calc(var(--pane-w) + 12px); }
 }
-/* little room left beside a pane: the "!" would push ⋯ (which has Update session too) under it */
-@media (min-width: 1000px) and (max-width: 1279px) { body.paneopen #update { display:none; } }
 /* a pane taken full screen (grovy.paneFull): the whole window, on any width */
 #sheet.pane.full { padding:0; }
 #sheet.pinned #sclose { display:none; }   /* a pane the page is built around (a PR in a tab of its own): nothing closes it */
@@ -523,9 +517,10 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   header::before { content:""; position:absolute; inset:0 0 -16px; z-index:-1; pointer-events:none;
     background:linear-gradient(var(--bg) 55%, transparent); }
   body.home header::before, body:has(#goalbar:not(.hidden)) header::before { display:none; }
-  #live, #menu, #update, #steps { margin-top:6px; background:var(--card); border:1px solid var(--line); border-radius:99px; }
+  #live, #menu, #steps { margin-top:6px; background:var(--card); border:1px solid var(--line); border-radius:99px; }
   #slot-header { margin-top:6px; }
-  #live { padding:3px 10px; } #menu, #update, #steps { min-height:32px; min-width:36px; font-size:18px; }
+  #live { padding:3px 10px; } #menu, #steps { min-height:32px; min-width:36px; font-size:18px; }
+  #menu .upd { top:-5px; right:-4px; }
   body.home #live { margin-left:auto; }
   #steps[data-level="all"] { background:var(--code); }
   main { padding-top:12px; }
@@ -611,8 +606,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
     stroke-width="2" stroke-linecap="round"><path id="stepsicon" d="M4 12h16"/></svg></button>
   <button id="find" class="hbtn hidden" aria-label="Run a command" title="Run a command (Ctrl/⌘+K)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/></svg></button>
   <button id="gear" class="hbtn hidden" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
-  <button id="update" class="hbtn hidden" aria-label="Update session" title="Out of date: tap to restart it with the latest grovy and settings"><span class="upd" aria-hidden="true">!</span></button>
-  <button id="menu" class="hbtn hidden" aria-label="Menu">⋯</button>
+  <button id="menu" class="hbtn hidden" aria-label="Menu">⋯<span id="menuupd" class="upd hidden" aria-hidden="true">!</span></button>
 </header>
 <div id="goalbar" class="hidden"></div>
 <nav id="side" aria-label="Sessions"><div class="sh"><a href="#/" aria-label="All sessions and pages"><span class="logo" aria-hidden="true"></span>grovy</a>
@@ -1051,8 +1045,12 @@ function marksOf(s) {
   return out;
 }
 // Started with an older grovy, or other settings, than a start now would give (the daemon's `outdated`): the "!" on its card, the one
-// next to ⋯ (a button) and the menu's Update session item all go by this.
+// on ⋯ and the menu's Update session item all go by this.
 const needsUpdate = s => !!s && s.state !== "exited" && !!s.outdated;
+function badgeMenu(on) {
+  $("menuupd").classList.toggle("hidden", !on);
+  $("menu").setAttribute("aria-label", on ? "Menu (update available)" : "Menu");
+}
 // group: what an extension's grovy.sessionGroup said (name, tag), if anything; dir: the folder header it sits under, if
 // grouped by folder (not repeated on the card)
 function sessCard(s, nested, group, dir) {
@@ -1669,7 +1667,7 @@ async function renderDetail(name) {
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
   $("ptext").replaceChildren(LABEL[s.state] || s.state, ...(bgn ? [" · ", runMark(bgn)] : []));
   $("pill").title = $("ptext").textContent;   // the full state when a narrow header cuts the text short (the pill is hidden on a phone)
-  $("update").classList.toggle("hidden", !needsUpdate(s));
+  badgeMenu(needsUpdate(s));
   renderTasks(s, bgn);
   renderGoal(s);
 
@@ -2578,7 +2576,7 @@ $("title").onclick = () => { if (view) switcher(); };
 // (below) turns a descriptor into a menu button; the palette searches their text. Things you start (New session, and
 // extensions' grovy.menu(…, {where:"new"}) items) sit on the ＋ button; grovy's own settings sit on the cog (⚙). The
 // order headers are grouped under, across every ⋯ and right-click menu; unlisted sections follow, first-seen.
-const MENU_ORDER = ["New", "Conversation", "Session", "grovy", "More"];
+const MENU_ORDER = ["Update available", "New", "Conversation", "Session", "grovy", "More"];
 const MOD = /Mac|iP(hone|ad|od)/.test(navigator.platform || "") ? "⌘" : "Ctrl+";
 const itemNode = c => ctxEntry(c).node;
 // Show a stored combo ("Ctrl+K", "Alt+ArrowUp") the way this platform writes it: ⌘⌥⇧ with no "+" on a Mac (where
@@ -2616,7 +2614,7 @@ function sessionCmds(name, s) {
     open && {label: "Search this conversation", section: C, run: searchSheet},
     open && Object.keys(pages).length && {label: "Pages", section: C,
       sub: Object.keys(pages).length + " published by Claude", run: () => pagesSheet(name)},
-    needsUpdate(s) && {label: "Update session", section: S,
+    needsUpdate(s) && {label: "Update session", section: "Update available", mark: true,
       sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
     {label: isSessionPinned(name) ? "Unpin session" : "Pin session", section: S,
       sub: isSessionPinned(name) ? "" : "Keep it at the top of the list",
@@ -2756,15 +2754,16 @@ function extensionsSheet() {   // the switches save at once (for every device); 
   pending();
 }
 $("menu").onclick = () => { if (view) sessionMenu(); };   // the home screen has the cog and the search instead
-$("update").onclick = () => { if (view) updateSession(view); };
 $("gear").onclick = $("sgear").onclick = settingsSheet;
 $("find").onclick = $("sfind").onclick = () => palette();
+const updating = new Set();   // names whose restart is on its way: a second one would offer to cut the starting session off
 async function updateSession(name) {   // the server decides whether it's safe; forcing is a separate, explicit tap
+  if (updating.has(name)) return say(`"${name}" is already updating.`);
   if (!await ask(`Update "${name}"? Claude restarts with the latest grovy and resumes the same conversation.`, "Update")) return;
-  const post = async force => {   // (a second tap meanwhile would be told "not now: starting" and offer to cut it off)
-    $("update").disabled = true;
+  const post = async force => {
+    updating.add(name);
     try { return await api(`/api/sessions/${encodeURIComponent(name)}/restart`, {force}); }
-    finally { $("update").disabled = false; }
+    finally { updating.delete(name); }
   };
   try { await post(false); }
   catch (e) {
@@ -3266,7 +3265,7 @@ function ctxEntry(e) {   // -> {section, node}
   if (!e) return null;
   if (e instanceof Node) return {node: e};
   if (e.node !== undefined) return e;
-  const kb = keyHint(e), text = [e.label, e.sub ? h("div", {class: "sub"}, e.sub) : null];
+  const kb = keyHint(e), text = [e.label, e.mark ? h("span", {class: "upd", "aria-hidden": "true"}, "!") : null, e.sub ? h("div", {class: "sub"}, e.sub) : null];
   return {section: e.section, node: h("button", {class: "item" + (e.danger ? " danger" : "") + (kb.length ? " haskey" : ""),
     ...(e.disabled ? {disabled: ""} : {}), onclick: () => { try { e.run(); } catch (err) { showError(err); } }},
     ...(kb.length ? [h("div", {style: "flex:1;min-width:0"}, ...text), ...kb] : text))};
@@ -3430,7 +3429,7 @@ function route() {
   view = m ? m[1] : null; lastEventId = 0; cur = null; first = true; stuck = true; lastTool = ""; cache.clear();
   older = []; noMore = false; closeSheet(); $("quick").replaceChildren(); canStop = false;
   for (const id of ["add", "find", "gear"]) $(id).classList.toggle("hidden", !!view);
-  $("menu").classList.toggle("hidden", !view); $("update").classList.add("hidden");   // (the last session's "!" must not follow you to the next)
+  $("menu").classList.toggle("hidden", !view); badgeMenu(false);   // (the last session's "!" must not follow you to the next)
   $("steps").classList.toggle("hidden", !view); turns = []; turnOpen.clear(); $("says").textContent = "";
   $("title").classList.toggle("tap", !!view); $("resume").classList.add("hidden");
   $("back").classList.toggle("hidden", !view);
