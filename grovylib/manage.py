@@ -53,13 +53,17 @@ class SessionLifecycle:
     """Start, resume, rename, restart, stop and forget sessions; reconcile with tmux: part of Store."""
 
     # ------------------------------------------------------------ lifecycle (phone)
-    def conversations(self, path):
+    def conversations(self, path, profile=None):
         """Past conversations in a trusted folder, each marked with where it's currently open, if anywhere."""
         if not isinstance(path, str) or path not in self.lifecycle.trusted_projects():
             return 400, "pick one of the listed folders"
-        convs = self.lifecycle.conversations(path)
+        try:
+            home = accounts.directory(profile)
+        except ValueError as exc:
+            return 400, str(exc)
+        convs = projects.conversations(path, home=home) if profile else self.lifecycle.conversations(path)
         live_ccs = self._live_ccs_conversations()
-        live_any = self.lifecycle.live_conversations()
+        live_any = projects.live_conversations(home) if profile else self.lifecycle.live_conversations()
         for c in convs:
             c["open_in"] = ("grovy:" + live_ccs[c["id"]]) if c["id"] in live_ccs else \
                 ("terminal" if c["id"] in live_any else None)
@@ -71,9 +75,10 @@ class SessionLifecycle:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk", profile=None):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk", profile=None, copy_to=None):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
+        With copy_to, start an independent copy in that alias (empty string selects the default).
         With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
         kind "sdk" (the default; every way of starting a session gives it unless told "tui"): claude runs headless under grovy's
         runner (sdkrun.py) instead of its terminal UI. Either way the folder must already be trusted: that is the consent
@@ -91,15 +96,29 @@ class SessionLifecycle:
             if not isinstance(model, str) or not claude.MODEL_RE.fullmatch(model):
                 return 400, "not a model name"
             extra += ["--model", model]
-        if profile is not None and (profile not in accounts.profiles() or resume is not None):
-            return 400, "choose a known account for a fresh conversation"
+        if profile is not None and profile not in accounts.profiles():
+            return 400, "unknown Claude account"
+        if copy_to is not None and (resume is None or copy_to == (profile or "") or
+                                    (copy_to != "" and copy_to not in accounts.profiles())):
+            return 400, "choose another Claude account for the copy"
         if resume is not None:
-            if not isinstance(resume, str) or resume not in {c["id"] for c in self.lifecycle.conversations(path)}:
+            code, convs = self.conversations(path, profile)
+            if code != 200:
+                return code, convs
+            conv = next((c for c in convs if c["id"] == resume), None)
+            if not conv:
                 return 400, "unknown conversation for this folder"
-            live_ccs = self._live_ccs_conversations()
-            if resume in live_ccs:
-                return 409, f"already open in session {live_ccs[resume]}"
-            if resume in self.lifecycle.live_conversations() and fork is not True:
+            opened = conv["open_in"]
+            if copy_to is not None:
+                try:
+                    resume = projects.copy_conversation(path, resume, accounts.directory(profile),
+                                                        accounts.directory(copy_to or None))
+                except (OSError, ValueError) as e:
+                    return 409, f"could not copy conversation: {e}"
+                profile, fork = copy_to or None, False
+            elif opened and opened.startswith("grovy:"):
+                return 409, f"already open in session {opened[6:]}"
+            elif opened and fork is not True:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
         try:
@@ -284,9 +303,9 @@ class SessionLifecycle:
             was, self.aliases = self.aliases, {a: n for n, v in reg.items() for a in (v.get("aliases") or [])}
             for name in set(reg) | set(live) | set(self.sessions):
                 s = self._session(name)
-                s["profile"] = reg.get(name, {}).get("profile")
                 s["kind"] = sessions.kind_of(reg.get(name) or s)   # a session predating the SDK backend is "tui"
                 if name in reg:
+                    s["profile"] = reg[name].get("profile")
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")
                     s["start_cwd"] = reg[name].get("cwd")   # where it was started: `cwd` follows Claude's `cd`
                     s["claude_session_id"] = s.get("claude_session_id") or reg[name].get("claude_session_id")

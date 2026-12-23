@@ -72,9 +72,9 @@ def start_session(name, cwd, extra_args=(), kind="tui", profile=None):
         raise ValueError(f"{claude.claude_cmd()!r} not found on PATH (set GROVY_CLAUDE)")
     if kind not in ("tui", "sdk"):
         raise ValueError(f"unknown session kind {kind!r}")
-    profile_env = []
+    home = accounts.directory(profile)
+    argv_prefix = []
     if profile is not None:
-        profile_env = ["-e", "CLAUDE_CONFIG_DIR=" + accounts.directory(profile)]
         argv_prefix = ["env", *(arg for key in accounts.OVERRIDES for arg in ("-u", key))]
     settings = claude.hook_settings(name, kind=kind)
     # The ⚙ → Model default is added here, not remembered in the registry's args: a resume or Update then starts with
@@ -91,7 +91,7 @@ def start_session(name, cwd, extra_args=(), kind="tui", profile=None):
                      "-e", f"PYTHONPATH={claude.session_pythonpath()}",
                      *(["-e", f"GROVY_WIDGETS={core.env('WIDGETS')}"] if core.env("WIDGETS") is not None else []),
                      *(["-e", f"GROVY_HOME={core.home_env()}"] if core.home_env() else []),
-                     *profile_env, "--", *(argv_prefix if profile_env else []), *argv)
+                     "-e", "CLAUDE_CONFIG_DIR=" + home, "--", *argv_prefix, *argv)
     pane = r.stdout.strip()
     try:
         tmuxctl.tmux("set-option", "-t", "=" + tmuxctl.tmux_name(name) + ":", "@grovy_state", core.state_dir())
@@ -110,9 +110,9 @@ def start_session(name, cwd, extra_args=(), kind="tui", profile=None):
         args = [a for a in claude.split_resume(args)[0] if a != "--fork-session"]   # the session's own flags (e.g. permission mode), not which conversation
         reg[name] = {"name": name, "cwd": cwd, "created": prev.get("created", time.time()),
                      "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
-                     **({"profile": profile} if profile else {}),
                      "config": claude.session_fingerprint(name, kind),
                      **({"kind": "sdk"} if kind == "sdk" else {}),
+                     **({"profile": profile} if profile else {}),
                      "args": args if args or "args" not in prev else prev["args"]}
     client.notify_daemon({"type": "refresh"})
     return pane

@@ -193,9 +193,9 @@ def claude_home():
     return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 
 
-def _project_dir(folder):
+def _project_dir(folder, home=None):
     """Where Claude files `folder`'s transcripts: projects/<path with non-alphanumerics as '-'>."""
-    return os.path.join(claude_home(), "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder)))
+    return os.path.join(home or claude_home(), "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder)))
 
 
 def project_mtime(folder):
@@ -278,12 +278,12 @@ def _belongs(cwd, folder):
     return not os.path.exists(cwd)
 
 
-def conversations(folder, limit=50):
+def conversations(folder, limit=50, home=None):
     """Saved Claude conversations started in `folder`, newest first. Claude stores them under
     projects/<folder with non-alphanumerics as '-'>/<id>.jsonl; each one's own cwd is verified too."""
     import glob
     folder = os.path.realpath(folder)
-    d = _project_dir(folder)
+    d = _project_dir(folder, home)
     out = []
     for p in glob.glob(os.path.join(glob.escape(d), "*.jsonl")):
         if not UUID_RE.match(os.path.basename(p)[:-6]):
@@ -297,12 +297,12 @@ def conversations(folder, limit=50):
     return sorted(out, key=lambda c: -c["mtime"])[:limit]
 
 
-def live_conversations():
+def live_conversations(home=None):
     """{conversation id: pid} of running claude processes. Best effort: reads Claude Code's own
     (undocumented) ~/.claude/sessions/<pid>.json and requires the pid to be alive with the same start time."""
     import glob
     out = {}
-    for f in glob.glob(os.path.join(glob.escape(claude_home()), "sessions", "*.json")):
+    for f in glob.glob(os.path.join(glob.escape(home or claude_home()), "sessions", "*.json")):
         try:
             with open(f) as fh:
                 d = json.load(fh)
@@ -313,3 +313,30 @@ def live_conversations():
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             continue
     return out
+
+
+def copy_conversation(folder, sid, source, destination):
+    """Fork a validated conversation into another Claude home, keeping its original cwd and message IDs."""
+    import uuid
+    from pathlib import Path
+    if not UUID_RE.fullmatch(sid):
+        raise ValueError("invalid conversation id")
+    src = Path(_project_dir(folder, source)) / (sid + ".jsonl")
+    new_id = str(uuid.uuid4())
+    dst = Path(_project_dir(folder, destination)) / (new_id + ".jsonl")
+    dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with src.open(encoding="utf-8") as reader, dst.open("x", encoding="utf-8") as writer:
+        try:
+            os.fchmod(writer.fileno(), 0o600)
+            for line in reader:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if isinstance(row, dict) and "sessionId" in row:
+                    row["sessionId"] = new_id
+                writer.write(json.dumps(row) + "\n")
+            writer.flush()
+        except Exception:
+            dst.unlink(missing_ok=True)
+            raise
+    return new_id

@@ -727,7 +727,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         if m and core.valid_name(m.group(1)):
             return self._send(*_res(*store.issue_status(m.group(1))))
         if path == "/api/conversations":
-            code, res = store.conversations(parse_qs(url.query).get("path", [""])[0])
+            params = parse_qs(url.query)
+            code, res = store.conversations(params.get("path", [""])[0], params.get("profile", [None])[0])
             return self._send(code, {"conversations": res} if code == 200 else {"error": res})
         m = re.fullmatch(r"/api/(attachments|images)/([^/]+)/([^/]+)", path)
         if m:   # thumbnails and image widgets; only images, never rendered as anything else
@@ -798,7 +799,7 @@ class Http(http.server.BaseHTTPRequestHandler):
                     return self._send(200, {"commands": commands.sdk_commands(sdkrun.info(m.group(1))["commands"])})
                 except RuntimeError as e:
                     return self._err(409, str(e))
-            return self._send(200, {"commands": commands.commands_for(s.get("cwd"))}) if s else self._err(404, "unknown session")
+            return self._send(200, {"commands": commands.commands_for(s.get("cwd"), s.get("profile"))}) if s else self._err(404, "unknown session")
         m = re.fullmatch(r"/api/sessions/([^/]+)/settings", path)   # an SDK session's model, effort, permission mode
         if m and core.valid_name(m.group(1)):
             code, res = store.sdk_settings(m.group(1))
@@ -1049,7 +1050,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/sessions":
             return wrap(*store.create(body.get("name"), body.get("path"), body.get("ask"),
                                       body.get("resume"), body.get("fork"), body.get("model"),
-                                      "sdk" if body.get("kind") is None else body.get("kind"), profile=body.get("profile")))
+                                      "sdk" if body.get("kind") is None else body.get("kind"), profile=body.get("profile"),
+                                      copy_to=body.get("copy_to")))
         if path == "/api/model":   # ⚙ → Model: what new sessions start with
             return claude.set_default_model(body.get("model"))
         if path == "/api/config":

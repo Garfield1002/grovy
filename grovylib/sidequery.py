@@ -75,9 +75,7 @@ def run(transcript, question, timeout=TIMEOUT, profile=None):
     home = accounts.directory(profile) if profile else None
     base = os.path.realpath(tempfile.mkdtemp(prefix="grovy-side-"))   # throwaway cwd (realpath: matches what claude sees)
     sid = str(uuid.uuid4())   # a fresh session id, so the live session is never resumed or forked
-    proj = _project_dir(base)
-    if home:
-        proj = os.path.join(home, "projects", os.path.basename(proj))
+    proj = projects._project_dir(base, home)
     try:
         os.makedirs(proj, exist_ok=True)
         try:

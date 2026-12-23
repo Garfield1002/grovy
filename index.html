@@ -2939,12 +2939,13 @@ async function newSession(state = {}) {
     h("option", {value: ""}, "Default" + (machine && minfo.model === undefined ? "" : ": " + (minfo.model ? modelName(minfo.model, minfo.choices) : "Claude Code's"))),
     ...minfo.choices.map(c => h("option", {value: c.id}, c.label)));
   model.value = state.model && [...model.options].some(o => o.value === state.model) ? state.model : "";
+  const aliases = ["", ...(minfo.profiles || [])];
+  const accountLabel = p => p ? "~/.claude-" + p : "Default Claude login";
   const profile = h("select", {class: "field", "aria-label": "Claude account"},
-    h("option", {value: ""}, "Default Claude login"),
-    ...(minfo.profiles || []).map(p => h("option", {value: p}, p)));
-  if (state.profile && minfo.profiles?.includes(state.profile)) profile.value = state.profile;
-  profile.onchange = () => { convs.hidden = !!profile.value; };
-  profile.onchange();
+    aliases.map(p => h("option", {value: p}, accountLabel(p))));
+  if (state.profile && !aliases.includes(state.profile)) return say("Claude account unavailable. Reopen New session.");
+  profile.value = state.profile || "";
+  profile.onchange = () => { if (picked) loadConvs(); };
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
   let convsOpen = !!state.convsOpen;   // the conversations' fold: "‹ Back" from a preview brings it back as it was
@@ -2955,7 +2956,7 @@ async function newSession(state = {}) {
     const mine = ++convsSeq;
     convs.replaceChildren();
     let cs = [];
-    try { cs = (await api("/api/conversations?path=" + encodeURIComponent(picked) + (on ? "&" + on : ""))).conversations; } catch (e) { cs = []; }
+    try { cs = (await api("/api/conversations?path=" + encodeURIComponent(picked) + (profile.value ? "&profile=" + encodeURIComponent(profile.value) : "") + (on ? "&" + on : ""))).conversations; } catch (e) { cs = []; }
     if (mine !== convsSeq) return;
     // folded, and below the Start button: a long list never pushes it off screen, and its late arrival moves nothing above it
     const fold = h("details", convsOpen ? {open: ""} : {}, h("summary", {class: "lbl", style: "cursor:pointer"}, `Continue a conversation (${cs.length})`),
@@ -3020,16 +3021,17 @@ async function newSession(state = {}) {
     nm.value = st.auto || !st.name ? unique(c.title || base(st.picked)) : st.name;
     const ask2 = h("input", {type: "checkbox"}); ask2.checked = st.ask;
     const msg = h("div", {class: "note"});
-    const start = async fork => {
+    const start = async (fork, copyTo) => {
       const fail = t => { msg.className = "errline"; msg.textContent = t; };
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(nm.value)) return fail("Name: letters, digits, - and _ only.");
       if (taken.has(nm.value)) return fail(`A session named "${nm.value}" already exists: pick another name.`);
       msg.className = "note"; msg.textContent = fork ? "Forking…" : "Starting Claude…";
-      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
+      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.profile ? {profile: st.profile} : {}), ...(copyTo !== undefined ? {copy_to: copyTo} : {}), ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
       catch (e) { fail(e.message); }
     };
     const inCcs = c.open_in && c.open_in.startsWith("grovy:"), inTerm = c.open_in === "terminal";
     const openName = inCcs ? c.open_in.slice("grovy:".length) : "";
+    const destinations = aliases.filter(p => p !== (st.profile || ""));
     const actions = inCcs
       ? [h("button", {class: "btn allow", onclick: () => { closeSheet(); go("#/s/" + openName); }}, "Open session " + openName)]
       : inTerm ? [h("button", {class: "btn allow", onclick: () => start(true)}, "Fork a copy")]
@@ -3044,8 +3046,10 @@ async function newSession(state = {}) {
       c.first ? h("div", {class: "lbl"}, "First message") : null, c.first ? h("div", {class: "u", style: "margin:0 0 12px auto"}, c.first) : null,
       c.last ? h("div", {class: "lbl"}, "Claude's last reply") : null,
       c.last ? h("div", {class: "a", style: "max-height:30vh;overflow-y:auto;border:1px solid var(--line);border-radius:12px;padding:8px 12px;margin-bottom:12px"}, md(c.last)) : null,
-      ...(inCcs ? [] : [h("div", {class: "lbl"}, "Session name"), nm, h("label", {class: "toggle"}, ask2, "Ask before running tools")]),
-      msg, h("div", {class: "row"}, ...actions));
+      ...(inCcs && !destinations.length ? [] : [h("div", {class: "lbl"}, "Session name"), nm, h("label", {class: "toggle"}, ask2, "Ask before running tools")]),
+      msg, h("div", {class: "row"}, ...actions),
+      ...destinations.map(p => h("button", {class: "item", onclick: () => start(false, p)},
+        "Copy and continue in " + accountLabel(p))));
   }
 }
 // Extensions' grovy.newSessionStep(fn): fn(folder, {machine, done, back}) runs once a folder is picked in New session.

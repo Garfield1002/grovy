@@ -186,7 +186,7 @@ class TestCommands(StoreCase):
 
     def test_slash_command_lookup_is_not_under_the_store_lock(self):
         seen = []
-        with mock.patch.object(commands, "commands_for", side_effect=lambda cwd: seen.append(self.store.lock._is_owned()) or []):
+        with mock.patch.object(commands, "commands_for", side_effect=lambda cwd, profile: seen.append(self.store.lock._is_owned()) or []):
             self.store.enqueue("a", "/nope")
         self.assertEqual(seen, [False])
 
