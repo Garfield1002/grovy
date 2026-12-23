@@ -142,5 +142,9 @@ Put scratch files in your scratchpad, not the repo.
   `setMode` or claude drops to `default`. Local built-ins (`/context`, `/usage`, `/model X`...) answer in `result.result` with no
   `UserPromptSubmit`. Messages sent mid-turn merge at the next tool boundary. `set_model` with null resets to the account default,
   not the launch model; an invalid `effortLevel` is answered success and ignored; fast mode can't be enabled.
+- With background agents alive, headless claude doesn't repeat `session_state_changed running` per turn; `system/init` comes with
+  every turn and command (not for a prompt merged mid-turn). It doesn't wait for StopFailure's answer. After a usage-limit `StopFailure`, further agents' failure notifications may be only filed:
+  `UserPromptSubmit`, then `result` with `num_turns` 0, `origin.kind` `task-notification` and no Stop (2.1.346). To reproduce for free: point
+  `ANTHROPIC_BASE_URL` at a local server answering 429 with `anthropic-ratelimit-unified-*` headers.
 - A `--settings` file's `autoMode` block (`environment`/`allow`, prose, `"$defaults"` keeps the built-ins) reaches the
   auto-mode classifier: check with `claude --settings FILE auto-mode config`.
