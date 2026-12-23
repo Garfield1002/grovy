@@ -736,11 +736,15 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/projects":
             # each folder with a rough "last worked on" time, so the picker can offer a most-recent sort
             # ?main=1 (asked by a page whose Worktrees extension chooses a worktree after its repo): main checkouts only
-            only_main = parse_qs(url.query).get("main") == ["1"]
-            trusted = store.lifecycle.trusted_projects()
+            # ?profile=NAME: for that Claude account (its own trusted folders too)
+            params = parse_qs(url.query)
+            only_main = params.get("main") == ["1"]
+            code, trusted, home = store.folders(params.get("profile", [None])[0])
+            if code != 200:
+                return self._err(code, trusted)
             have = {os.path.realpath(p) for p in trusted}
             # a worktree is hidden only when its main checkout is listed too (else it is the only way in)
-            return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p)}
+            return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p, home)}
                                                  for p in trusted
                                                  if not (only_main and projects.main_of_worktree(p) in have)]})
         if path == "/api/projects/new":   # where ⋯ → New project makes them
@@ -1080,10 +1084,13 @@ class Http(http.server.BaseHTTPRequestHandler):
             # a logged-in, same-origin POST (JSON, so a cross-site page can't even send it) gets the token back.
             return 200, {"token": self.server.token or ""}
         if path == "/api/sessions":
-            return wrap(*store.create(body.get("name"), body.get("path"), body.get("ask"),
-                                      body.get("resume"), body.get("fork"), body.get("model"),
-                                      "sdk" if body.get("kind") is None else body.get("kind"), profile=body.get("profile"),
-                                      copy_to=body.get("copy_to")))
+            code, res = store.create(body.get("name"), body.get("path"), body.get("ask"),
+                                     body.get("resume"), body.get("fork"), body.get("model"),
+                                     "sdk" if body.get("kind") is None else body.get("kind"), profile=body.get("profile"),
+                                     copy_to=body.get("copy_to"), trust=body.get("trust"))
+            if code == 428:   # the page asks, and sends it again with trust: true
+                return code, {"error": res, "code": "untrusted"}
+            return wrap(code, res)
         if path == "/api/model":   # ⚙ → Model: what new sessions start with
             return claude.set_default_model(body.get("model"))
         if path == "/api/config":

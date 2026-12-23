@@ -16,15 +16,15 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
 
 ## Sessions
 
-**Using multiple Claude accounts.** Grovy uses Claude Code's own folders. The default is
-`~/.claude` (or your existing `CLAUDE_CONFIG_DIR`). To add `~/.claude-work`, run
-`grovy account work` or `CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude auth login`.
-The picker lists existing `~/.claude-ALIAS` directories, including ones that still need sign-in.
-In **New session**, choose the account and project. A session remembers its account on resume.
-To transfer a conversation, select the source account, expand **Continue a conversation**,
-pick the conversation and choose **Copy and continue** for the other account. This starts a new
-session with a copy of the saved transcript. The original stays in place. Files, credentials,
-and settings stay where they are. Both accounts use the same list of trusted folders.
+**Using several Claude accounts.** Sign in to another account with `grovy account work` (any name). It lives in
+`~/.claude-work`, with its own settings, conversations and MCP servers. Your usual Claude login isn't touched.
+Then pick the account in **New session**; the session keeps it when you resume or update it.
+
+- Each account has its own trusted folders. The first time you use one in a folder, grovy asks before starting there.
+- To move a conversation, pick its account and folder, open it under **Continue a conversation**, and choose **Copy and
+  continue in…**. The original stays where it is.
+- Issues and new projects always use your usual login.
+- A new account's first Terminal session may show Claude's welcome questions: answer them with `grovy attach NAME`.
 
 - **The list:** every session with live status (working, idle, needs you), context used, and the last activity.
 - **Start, resume, rename, stop:** ＋ starts something — a session in any trusted folder (or continue or fork a past

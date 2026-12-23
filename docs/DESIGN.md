@@ -869,6 +869,29 @@ same environment; exec closes the sockets (non-inheritable) and the new daemon c
 start. Sessions are untouched; events in the ~1s gap are lost, as with any restart. The page waits for the new daemon
 and reloads.
 
+**Claude accounts** (`grovylib/accounts.py`). An account is a Claude configuration directory, `~/.claude-NAME`; `grovy
+account NAME` makes it and runs `claude auth login` there. Listed are the ones holding a `.claude.json` or
+`.credentials.json` (other tools have a `~/.claude-something` too), never a symlink.
+* **The environment.** An account's session gets `CLAUDE_CONFIG_DIR`, and what would override its login is removed
+  (`OVERRIDES`: API keys and tokens, `ANTHROPIC_BASE_URL`, the Bedrock/Vertex/Foundry switches). A default session gets no
+  `CLAUDE_CONFIG_DIR`: with it set, even to `~/.claude`, Claude reads `$CLAUDE_CONFIG_DIR/.claude.json` instead of
+  `~/.claude.json` (verified, 2.1.357), so it would lose its trusted folders and MCP servers and ask its first-run
+  questions. If grovy itself, or else the tmux server, runs with
+  the variable set, a default session gets that value (and it is recorded).
+* **Kept for a resume.** The registry records `profile`, or else `config_dir` (null: none was set), so a resume looks for
+  the conversation where it was saved, whatever the environment of the process resuming it. `grovy new` with
+  `CLAUDE_CONFIG_DIR=~/.claude-NAME` records the account. Update refuses (stopping nothing) when the account is gone.
+* **Trust is per account** (`projects.config_file`). New session offers an account the default one's folders as well as its
+  own; `create` answers 428 with `code: "untrusted"` when the account that will run doesn't trust the folder, the page asks,
+  and the same request with `trust: true` records it in that account's `.claude.json` and starts. Any other folder is a 400,
+  with or without `trust`. The question names what the yes covers: the whole repository, for a folder inside one. Any
+  change in the sheet takes the question away. A start that then fails leaves the folder trusted.
+* **Copying a conversation** (`copy_to`, "" for the default account) writes it to the other account under a new id, leaving
+  out lines that don't parse (the original may be open). A start that fails removes the copy. Files the transcript only
+  points to (subagents' transcripts, saved tool output) aren't copied.
+* **Limits.** Issues and new projects use the default account. Rewind and plugins' `start_session(like=)` keep the
+  session's account, but not a `CLAUDE_CONFIG_DIR` that isn't an account's.
+
 **Sessions from the phone.** The **＋** → *New session*:
 * **Folders.** Pick one from a list (never a typed path) of folders where Claude won't stop at the workspace-trust
   dialog, which would hold back every hook. Verified rule (Claude Code 2.1.325): a plain folder inherits trust from a

@@ -77,7 +77,7 @@ def grovy_cmd():
     return [sys.executable, os.path.join(core.HERE, "grovy.py")]
 
 
-SESSION_ENV_VERSION = 2   # bump when start_session changes the environment (1: PYTHONPATH, 2: CLAUDE_CONFIG_DIR)
+SESSION_ENV_VERSION = 1   # bump when start_session's environment changes (1: PYTHONPATH), so sessions show Update
 
 
 def auto_mode_hints():
@@ -138,7 +138,8 @@ def session_settings(name):
 
 # The grovylib modules an SDK session's runner loads by the time claude is launched and keeps for as long as it runs (a
 # TUI session's hooks load the code afresh each time). tests/test_sdk.py checks the list against what really gets loaded.
-RUNNER_MODULES = ("claude", "client", "core", "hook", "issues", "projects", "sdkrun", "sessions", "states", "tmuxctl")
+RUNNER_MODULES = ("accounts", "claude", "client", "core", "hook", "issues", "projects", "sdkrun", "sessions", "states",
+                  "tmuxctl")
 _runner_code = (None, None)   # (the files' stat signature, their hash): the reconcile loop asks every few seconds
 
 

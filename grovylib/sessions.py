@@ -55,9 +55,21 @@ def kind_of(entry):
     return "sdk" if isinstance(entry, dict) and entry.get("kind") == "sdk" else "tui"
 
 
-def start_session(name, cwd, extra_args=(), kind="tui", profile=None):
+FROM_ENV = object()
+
+
+def _tmux_config_dir():
+    """The CLAUDE_CONFIG_DIR a new session would inherit from the tmux server's own environment, or None."""
+    r = tmuxctl.tmux("show-environment", "-g", "CLAUDE_CONFIG_DIR", check=False)
+    key, _, value = str(r.stdout).strip().partition("=")
+    return value if r.returncode == 0 and key == "CLAUDE_CONFIG_DIR" and value else None
+
+
+def start_session(name, cwd, extra_args=(), kind="tui", profile=None, config_dir=FROM_ENV):
     """Create the tmux session running claude (kind "tui") or its SDK runner (kind "sdk": `grovy sdk-run`, which
-    starts claude headless and drives it over its stream protocol). Returns pane id. Never touches other sessions."""
+    starts claude headless and drives it over its stream protocol). Returns pane id. Never touches other sessions.
+    profile: a Claude account (accounts.py). Without one, config_dir is the CLAUDE_CONFIG_DIR it runs with (None: none,
+    Claude's default; by default this process's own, else tmux's). Either is recorded, so a resume finds the conversation again."""
     if not core.valid_name(name):
         raise ValueError(f"invalid session name {name!r} (use letters, digits, - and _, max 32)")
     cwd = os.path.realpath(os.path.expanduser(cwd))
@@ -72,10 +84,10 @@ def start_session(name, cwd, extra_args=(), kind="tui", profile=None):
         raise ValueError(f"{claude.claude_cmd()!r} not found on PATH (set GROVY_CLAUDE)")
     if kind not in ("tui", "sdk"):
         raise ValueError(f"unknown session kind {kind!r}")
-    home = accounts.directory(profile)
-    argv_prefix = []
     if profile is not None:
-        argv_prefix = ["env", *(arg for key in accounts.OVERRIDES for arg in ("-u", key))]
+        config_dir = accounts.directory(profile)
+    elif config_dir is FROM_ENV:
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or _tmux_config_dir()
     settings = claude.hook_settings(name, kind=kind)
     # Before the launch: if grovy's code changes meanwhile, the session is offered an Update it may not need, rather than
     # recorded as running code it never loaded. (And nothing that can fail belongs between the launch and the registry.)
@@ -94,7 +106,8 @@ def start_session(name, cwd, extra_args=(), kind="tui", profile=None):
                      "-e", f"PYTHONPATH={claude.session_pythonpath()}",
                      *(["-e", f"GROVY_WIDGETS={core.env('WIDGETS')}"] if core.env("WIDGETS") is not None else []),
                      *(["-e", f"GROVY_HOME={core.home_env()}"] if core.home_env() else []),
-                     "-e", "CLAUDE_CONFIG_DIR=" + home, "--", *argv_prefix, *argv)
+                     *(["-e", f"CLAUDE_CONFIG_DIR={config_dir}"] if config_dir else []),   # never ~/.claude for "default": see accounts.py
+                     "--", *accounts.env_prefix(profile, config_dir), *argv)
     pane = r.stdout.strip()
     try:
         tmuxctl.tmux("set-option", "-t", "=" + tmuxctl.tmux_name(name) + ":", "@grovy_state", core.state_dir())
@@ -115,7 +128,7 @@ def start_session(name, cwd, extra_args=(), kind="tui", profile=None):
                      "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
                      "config": config,
                      **({"kind": "sdk"} if kind == "sdk" else {}),
-                     **({"profile": profile} if profile else {}),
+                     **({"profile": profile} if profile else {"config_dir": config_dir}),
                      "args": args if args or "args" not in prev else prev["args"]}
     client.notify_daemon({"type": "refresh"})
     return pane
@@ -135,6 +148,10 @@ def check_started(name, cwd, extra_args, wait=2.0, kind="tui"):
         cmd = " ".join(claude._shquote(a) for a in [claude.claude_cmd(), *claude.model_args(extra_args), *extra_args])
         if kind == "sdk":   # the runner prints claude's own error to the pane, which is gone: run it again by hand
             cmd = " ".join(claude._shquote(a) for a in claude.grovy_cmd() + ["sdk-run", name, "--", *extra_args])
+        profile = (registry().get(name) or {}).get("profile")
+        if profile:
+            cmd = " ".join(claude._shquote(a) for a in [*accounts.env_prefix(profile),
+                                                        "CLAUDE_CONFIG_DIR=" + accounts.directory(profile)]) + " " + cmd
         raise RuntimeError(f"claude exited immediately; to see why run: cd {claude._shquote(cwd)} && {cmd}")
 
 
@@ -210,10 +227,15 @@ def resume_session(name, fresh=False):
     sid = reg.get("claude_session_id")
     note = ""
     profile = reg.get("profile")
-    base = accounts.directory(profile) if profile is not None else None
+    if profile is not None:
+        where, base = {"profile": profile}, accounts.directory(profile)
+    elif "config_dir" in reg:   # what it was started with, whatever this process's CLAUDE_CONFIG_DIR is
+        where, base = {"config_dir": reg["config_dir"]}, reg["config_dir"] or os.path.expanduser("~/.claude")
+    else:   # from before it was recorded
+        where, base = {}, None
     if not fresh and (not sid or not (transcript_exists(sid, base) if base else transcript_exists(sid))):
         fresh, note = True, " (previous conversation was never saved: started a new one)"
     extra = list(reg.get("args") or []) + ([] if fresh else ["--resume", sid])
-    start_session(name, reg["cwd"], extra, kind_of(reg), **({"profile": profile} if profile else {}))
+    start_session(name, reg["cwd"], extra, kind_of(reg), **where)
     check_started(name, reg["cwd"], extra, kind=kind_of(reg))
     return f"resumed {name}" + (" with a new conversation" if fresh else f" (conversation {sid})") + note

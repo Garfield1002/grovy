@@ -1,7 +1,8 @@
 """Start, resume, rename, restart, stop and forget sessions; reconcile with tmux."""
+import os
 import sys
 
-from . import accounts, claude, commands, core, newproject, projects, sessions, states
+from . import accounts, claude, commands, core, newproject, projects, sessions, states, tmuxctl
 
 
 OOM_TRIES = 3         # reconcile passes that try to shield one session's Claude from the OOM killer before giving up
@@ -12,8 +13,8 @@ class Lifecycle:
     """tmux/claude side effects for phone-initiated lifecycle actions (swappable in tests)."""
 
     @staticmethod
-    def trusted_projects():
-        return projects.trusted_projects()
+    def trusted_projects(home=None):
+        return projects.trusted_projects(*([home] if home else []))
 
     @staticmethod
     def start(name, path, extra, kind="tui", profile=None):
@@ -21,8 +22,8 @@ class Lifecycle:
         sessions.check_started(name, path, extra, kind=kind)
 
     @staticmethod
-    def trust_folder(path):
-        projects.trust_folder(path)
+    def trust_folder(path, home=None):
+        projects.trust_folder(path, home)
 
     @staticmethod
     def accept_trust(name, path):
@@ -53,32 +54,50 @@ class SessionLifecycle:
     """Start, resume, rename, restart, stop and forget sessions; reconcile with tmux: part of Store."""
 
     # ------------------------------------------------------------ lifecycle (phone)
-    def conversations(self, path, profile=None):
-        """Past conversations in a trusted folder, each marked with where it's currently open, if anywhere."""
-        if not isinstance(path, str) or path not in self.lifecycle.trusted_projects():
-            return 400, "pick one of the listed folders"
+    def _trusted_by(self, profile):
+        """The folders this Claude account (None: the default) trusts. Each account has its own list. ValueError."""
+        return self.lifecycle.trusted_projects(*([accounts.directory(profile)] if profile is not None else []))
+
+    def folders(self, profile=None):
+        """What New session offers: (200, folders, the account's Claude home or None), or (400, why, None). For an
+        account also the default one's folders: `create` asks before starting in one it doesn't trust itself."""
         try:
-            home = accounts.directory(profile)
-        except ValueError as exc:
-            return 400, str(exc)
+            got = set(self._trusted_by(None)) | (set(self._trusted_by(profile)) if profile is not None else set())
+            return 200, sorted(got), accounts.directory(profile) if profile is not None else None
+        except ValueError as e:
+            return 400, str(e), None
+
+    def conversations(self, path, profile=None):
+        """Past conversations in a listed folder, each marked with where it's currently open, if anywhere."""
+        code, listed, home = self.folders(profile)
+        if code != 200:
+            return code, listed
+        if not isinstance(path, str) or path not in listed:
+            return 400, "pick one of the listed folders"
         convs = projects.conversations(path, home=home) if profile else self.lifecycle.conversations(path)
-        live_ccs = self._live_ccs_conversations()
+        live_ccs = self._live_ccs_conversations(profile)
         live_any = projects.live_conversations(home) if profile else self.lifecycle.live_conversations()
         for c in convs:
             c["open_in"] = ("grovy:" + live_ccs[c["id"]]) if c["id"] in live_ccs else \
                 ("terminal" if c["id"] in live_any else None)
         return 200, convs
 
-    def _live_ccs_conversations(self):
+    def _live_ccs_conversations(self, profile=None):
+        """{conversation id: session} of this account's running sessions (two accounts may hold the same id: a folder
+        copied by hand)."""
         live = self.tmux_live()
         with self.lock:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
-                    if n in live and s.get("claude_session_id") and s.get("state") != "exited"}
+                    if n in live and s.get("claude_session_id") and s.get("state") != "exited"
+                    and (s.get("profile") or None) == (profile or None)}
 
-    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk", profile=None, copy_to=None):
+    def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk", profile=None, copy_to=None,
+               trust=False):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
-        With copy_to, start an independent copy in that alias (empty string selects the default).
+        profile: the Claude account (None: the default). With copy_to, start an independent copy of the conversation in
+        that account (empty string: the default). Trust is per account: in a folder the account doesn't trust, nothing
+        starts (428) unless trust is True, the user's explicit yes for this folder and account, which is recorded.
         With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
         kind "sdk" (the default; every way of starting a session gives it unless told "tui"): claude runs headless under grovy's
         runner (sdkrun.py) instead of its terminal UI. Either way the folder must already be trusted: that is the consent
@@ -87,7 +106,10 @@ class SessionLifecycle:
             return 400, "kind must be tui or sdk"
         if not core.valid_name(name):
             return 400, "name: letters, digits, - and _ (max 32)"
-        if not isinstance(path, str) or path not in self.lifecycle.trusted_projects():
+        code, listed, _ = self.folders(profile)
+        if code != 200:
+            return code, listed
+        if not isinstance(path, str) or path not in listed:
             return 400, "pick one of the listed folders"
         if sessions.name_in_use(sessions.registry(), name):
             return 409, f"the name {name} is taken (by a session or a renamed session's old name)"
@@ -96,11 +118,15 @@ class SessionLifecycle:
             if not isinstance(model, str) or not claude.MODEL_RE.fullmatch(model):
                 return 400, "not a model name"
             extra += ["--model", model]
-        if profile is not None and profile not in accounts.profiles():
-            return 400, "unknown Claude account"
-        if copy_to is not None and (resume is None or copy_to == (profile or "") or
-                                    (copy_to != "" and copy_to not in accounts.profiles())):
+        if copy_to is not None and (resume is None or copy_to == (profile or "")):
             return 400, "choose another Claude account for the copy"
+        target = profile if copy_to is None else None if copy_to == "" else copy_to   # the account it will run as
+        try:
+            # (the list holds the folders the account knows of; one it never opened may be trusted through its parent)
+            need_trust = path not in self._trusted_by(target) and not projects.folder_trusted(
+                path, *([accounts.directory(target)] if target else []))
+        except ValueError as e:
+            return 400, str(e)
         if resume is not None:
             code, convs = self.conversations(path, profile)
             if code != 200:
@@ -110,27 +136,51 @@ class SessionLifecycle:
                 return 400, "unknown conversation for this folder"
             opened = conv["open_in"]
             if copy_to is not None:
-                try:
-                    resume = projects.copy_conversation(path, resume, accounts.directory(profile),
-                                                        accounts.directory(copy_to or None))
-                except (OSError, ValueError) as e:
-                    return 409, f"could not copy conversation: {e}"
-                profile, fork = copy_to or None, False
+                fork = False
             elif opened and opened.startswith("grovy:"):
                 return 409, f"already open in session {opened[6:]}"
             elif opened and fork is not True:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
+        if need_trust and trust is not True:
+            who = f"The Claude account {target!r}" if target else "The default Claude account"
+            root = projects.trust_root(path)
+            return 428, (f"{who} doesn't trust {root} yet" + (f" (the repository {path} is in)" if root != os.path.realpath(path) else "")
+                         + ". Trusted, Claude runs its hooks and MCP servers.")
+        if need_trust:   # before claude starts: it rewrites this file at start-up. A failed start leaves it trusted.
+            try:
+                self.lifecycle.trust_folder(path, *([accounts.directory(target)] if target else []))
+            except (OSError, ValueError, RuntimeError) as e:
+                return 409, f"couldn't trust the folder: {e}"
+        copy = None
+        if copy_to is not None:
+            try:
+                copy = projects.copy_conversation(path, resume, accounts.directory(profile), accounts.directory(target))
+            except (OSError, ValueError) as e:
+                return 409, f"couldn't copy the conversation: {e}"
+            resume = copy.stem
+        if resume is not None:
             extra += ["--resume", resume] + (["--fork-session"] if fork is True else [])
         try:
-            self.lifecycle.start(name, path, extra, kind=kind, **({"profile": profile} if profile else {}))
+            self.lifecycle.start(name, path, extra, kind=kind, **({"profile": target} if target else {}))
         except (ValueError, RuntimeError) as e:
             # claude can die after the registry entry was written ("exited immediately"): the name was free above, so
             # whatever is held under it is this failed start, and it must not stay in the list, blocking the name.
             # (forget refuses a session that is still running, so a session of someone else's is never touched.)
             self.forget(name)
+            self._drop_copy(copy, name)
             return 409, str(e)
         self.reconcile()
         return 200, "started"
+
+    def _drop_copy(self, copy, name):
+        """No session came of a conversation's copy: leave no stray one behind (but never one a session still uses)."""
+        try:
+            # (asked by name too: a session that couldn't be tagged isn't in tmux_live(), but runs)
+            if copy is not None and name not in self.tmux_live() and tmuxctl.tmux(
+                    "has-session", "-t", "=" + tmuxctl.tmux_name(name), check=False).returncode != 0:
+                copy.unlink(missing_ok=True)
+        except (OSError, RuntimeError) as e:
+            print(f"grovyd: a conversation's copy was left behind: {e}", file=sys.stderr)
 
     def resume(self, name):
         try:
@@ -197,6 +247,11 @@ class SessionLifecycle:
                 return 404, "unknown session"
             if s["state"] == "exited":
                 return 409, "the session has ended: use Resume"
+            if s.get("profile"):   # gone: a resume would fail, so don't stop it
+                try:
+                    accounts.directory(s["profile"])
+                except ValueError as e:
+                    return 409, f"not now: {e}"
             busy = [why for why, cond in (
                 (f"Claude is {states.LABELS.get(s['state'], s['state'])}", s["state"] not in ("idle", "error")),
                 (f"{s.get('background')} background task(s) are running", s.get("background")),

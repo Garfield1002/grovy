@@ -15,7 +15,7 @@ If `$GROVY_SESSION` (or `$CCS_SESSION`, for sessions started before the rename f
 - **Never** kill your own tmux session (`grovy-$GROVY_SESSION`), the daemon's (`grovyd`), or any session you
   didn't create. Never run `tmux kill-server` on the default server.
 - `grovy.py hook NAME` runs for **every** hook event of every session, with the code as it is on disk the moment
-  you save. It loads `grovy.py`, `grovylib/hook.py` and what that imports (`core`, `client`, `claude`, `projects`,
+  you save. It loads `grovy.py`, `grovylib/hook.py` and what that imports (`core`, `client`, `claude`, `accounts`, `projects`,
   `sessions`, `tmuxctl`, `scriptlib`, `issues`, `states`). A syntax error there makes all hooks fail. That fails safe (permissions fall back
   to the terminal dialog), but the phone goes blind. Run `python3 -c "import grovy; from grovylib import hook"` right
   after editing any of them.

@@ -400,7 +400,7 @@ class TestLifecycle(StoreCase):
                                     os.path.join(dev, "known"): {"hasTrustDialogAccepted": False},
                                     os.path.join(dev, "okrepo"): {"hasTrustDialogAccepted": True},
                                     os.path.join(home, "other", "untrusted"): {"hasTrustDialogAccepted": False}}}, f)
-        with mock.patch.dict(os.environ, {"HOME": home, "TMPDIR": "/nonexistent-tmp"}):
+        with mock.patch.dict(os.environ, {"HOME": home, "TMPDIR": "/nonexistent-tmp", "CLAUDE_CONFIG_DIR": ""}):
             got = projects.trusted_projects()
         rp = os.path.realpath
         self.assertIn(rp(dev), got)

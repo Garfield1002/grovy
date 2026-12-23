@@ -511,6 +511,74 @@ addEventListener("load", () => { document.body.style.background = bad.length ? "
 
 @slow
 @unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
+class TestAccountSheetBrowser(unittest.TestCase):
+    """New session with a second Claude account, in a real browser: each account's folders, and starting in one it
+    doesn't trust asks first, for exactly what was asked about."""
+    STUB = """<script>
+window.posts = [];
+window.fetch = async (u, o) => {
+  u = String(u); let d = {sessions: [], now: 0, peers: [], pages: [], events: [], prompts: [], permissions: [], commands: []}, status = 200;
+  if (u.startsWith("/api/projects")) d = {projects: ["/p/app", ...(u.includes("profile=work") ? ["/p/only-work"] : [])].map(path => ({path, recent: 1}))};
+  else if (u.startsWith("/api/model")) d = {model: null, choices: [], profiles: ["work"]};
+  else if (u.startsWith("/api/conversations")) d = {conversations: [{id: "c1", title: "Old talk", messages: 2, mtime: 1, open_in: null, first: "hi"}]};
+  else if (u === "/api/sessions" && o && o.method === "POST") { const b = JSON.parse(o.body); posts.push(b);
+    if (!b.trust) { status = 428; d = {error: "The Claude account 'work' doesn't trust /p/app yet.", code: "untrusted"}; } }
+  return {ok: status === 200, status, headers: new Headers({"content-type": "application/json"}), json: async () => d, text: async () => JSON.stringify(d)}; };
+window.EventSource = function () { this.close = () => {}; };
+</script>"""
+    CHECK = """<body style="margin:0"><pre id=out></pre><script>
+const frames = [360, 390, 1100].map(w => { const f = document.createElement("iframe"); f.width = w; f.height = 844;
+  f.srcdoc = PAGE; f.w = w; document.body.append(f); return f; });
+const bad = [], step = fn => addEventListener("load", () => { for (const f of frames) {   // promises settle between listeners
+  try { const r = fn(f.contentWindow, f.contentDocument, f.w); if (r) bad.push(f.w + ": " + r); } catch (e) { bad.push(f.w + ": " + e); } } });
+const btn = (d, t) => [...d.querySelectorAll("#sheetbody button")].find(b => b.textContent.startsWith(t));
+const need = (d, t) => { const b = btn(d, t); if (!b) throw "no button: " + t; return b; };
+const account = (w, d, v) => { const s = d.querySelector('[aria-label="Claude account"]'); s.value = v; s.dispatchEvent(new w.Event("change")); };
+const nameBox = d => d.querySelector('#sheetbody input[placeholder^="name"]');
+step(w => { w.eval("newSession()"); });
+step((w, d) => btn(d, "only-work") ? "another account's folder is offered" : account(w, d, "work"));
+step((w, d) => { need(d, "only-work").click(); });
+step((w, d) => need(d, "Start fresh").disabled ? "can't start" : account(w, d, ""));
+step((w, d) => need(d, "Start fresh").disabled ? account(w, d, "work") : "kept a folder this account doesn't offer");
+step((w, d) => { need(d, "app").click(); });
+step((w, d) => { need(d, "Start fresh").click(); });
+step((w, d) => { need(d, "Trust it and start"); if (w.posts.length !== 1 || w.posts[0].trust) return "posted " + JSON.stringify(w.posts);
+  const n = nameBox(d); n.value = "other"; n.dispatchEvent(new w.Event("input"));
+  if (btn(d, "Trust it")) return "the question outlived a change"; need(d, "Start fresh").click(); });
+step((w, d) => { need(d, "Trust it and start"); d.querySelector("#sheetbody .toggle input").click();
+  if (btn(d, "Trust it")) return "the question outlived Ask before running tools"; need(d, "Start fresh").click(); });
+step((w, d) => { need(d, "Trust it and start"); if (!w.posts.at(-1).ask) return "ask not sent"; need(d, "SDK").click();
+  if (btn(d, "Trust it")) return "the question outlived Runs as"; });
+step((w, d) => { need(d, "Old talk").click(); });
+step((w, d) => { need(d, "Continue").click(); });
+step((w, d, width) => { const r = need(d, "Trust it and start").getBoundingClientRect(); if (r.right > width || r.width < 40) return "button off screen"; });
+if (location.hash !== "#asked") {
+  step((w, d) => { need(d, "Trust it and start").click(); });
+  step((w, d) => { const b = w.posts.at(-1); return b.trust === true && b.profile === "work" && b.path === "/p/app" && b.resume === "c1" && b.ask === true && w.posts.length === 5 ? "" : JSON.stringify(w.posts); });
+}
+addEventListener("load", () => { document.body.style.background = bad.length ? "#f00" : "#0f0"; document.getElementById("out").textContent = bad.join("\\n"); });
+</script></body>"""
+
+    def test_account_sheet(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        page = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        page = page.replace("<head>", "<head>" + self.STUB, 1).replace("</style>", "*{animation:none!important}</style>", 1)
+        html, png = os.path.join(d, "acc.html"), os.path.join(d, "acc.png")
+        with open(html, "w", encoding="utf-8") as f:
+            f.write("<!doctype html><meta charset=utf-8>" + self.CHECK.replace("PAGE", json.dumps(page).replace("</", "<\\/").replace("<!--", "<\\!--"), 1))
+        os.makedirs(os.path.join(d, "profile"))
+        subprocess.run(["firefox", "--headless", "--no-remote", "--profile", os.path.join(d, "profile"),
+                        "--window-size=1900,900", "--screenshot", png, "file://" + html + os.environ.get("SHOT_HASH", "")],
+                       capture_output=True, timeout=120)
+        self.assertTrue(os.path.exists(png), "firefox made no screenshot")
+        if os.environ.get("KEEP_SHOT"):
+            shutil.copy(png, os.environ["KEEP_SHOT"])
+        r, g, b = _png_first_pixel(png)
+        self.assertTrue(g > 200 and r < 60, f"checks failed (pixel {r},{g},{b}): open {html} in a browser to see which")
+
+
+@slow
+@unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
 class TestPaletteBrowser(unittest.TestCase):
     """The command palette (tests/palette_check.js) in a real browser: Ctrl+K opens it, typing filters the commands,
     the keyboard moves and runs them. The menu reorganization that added it put New session/issue/project on the ＋

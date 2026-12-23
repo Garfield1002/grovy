@@ -169,11 +169,12 @@ class Api:
         """Start a session in `folder` (one of trusted_projects()), as ＋ → New session does. resume: the id of a saved
         conversation of that folder to continue (it must be in the folder's Claude project dir). like: another session
         whose model and "ask before running tools" it keeps (other permission modes are not carried over: the new
-        session asks nothing it wasn't asked to, never less) and its backend. kind: "sdk" or "tui" (headless
+        session asks nothing it wasn't asked to, never less) , its backend and its Claude account. kind: "sdk" or "tui" (headless
         claude, or its terminal UI); default: like's, else "sdk". (status, message)"""
         self._alive("start_session")
         from . import sessions   # here, not at the top: a trunk-only daemon loads plugins but no session module
-        args = (sessions.registry().get(like) or {}).get("args") if like else None
+        entry = (sessions.registry().get(like) or {}) if like else {}
+        args = entry.get("args")
         args = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
 
         def flag(f):
@@ -181,7 +182,8 @@ class Api:
         if kind is None:
             kind = sessions.kind_of(sessions.registry().get(like)) if like else "sdk"
         return self._host.store.create(name, folder, flag("--permission-mode") == "default", resume=resume,
-                                       model=flag("--model"), kind=kind)
+                                       model=flag("--model"), kind=kind,
+                                       **({"profile": entry["profile"]} if entry.get("profile") else {}))
 
     def setting(self, key):
         """The value of one of this machine's settings (grovylib/settings.py: e.g. "idle.minutes"), the same one

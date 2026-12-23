@@ -13,6 +13,7 @@ Shared:
 
 Claude sessions (used by the CLI and the daemon):
   claude.py      how a session's Claude starts: command line, --settings file (hooks, status line), instructions
+  accounts.py    Claude accounts (~/.claude-NAME): sign-in, and the environment a session of one gets
   sessions.py    the registry (sessions.json); start, resume, rename, stop
   tmuxctl.py     tmux, and typing into Claude safely
   projects.py    Claude's own files: trusted folders, past conversations

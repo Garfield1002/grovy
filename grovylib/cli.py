@@ -156,7 +156,8 @@ def cmd_new(a):
                     core.die("not started")
         if need_trust:   # before the runner starts: claude rewrites ~/.claude.json at start-up and would race this.
             projects.trust_folder(a.path)   # A refused start leaves it trusted: you said to (--trust or yes).
-        sessions.start_session(a.name, a.path, extra, kind)
+        profile = accounts.from_environment()
+        sessions.start_session(a.name, a.path, extra, kind, **({"profile": profile} if profile else {}))
         sessions.check_started(a.name, a.path, extra, kind=kind)
     except (ValueError, RuntimeError) as e:
         core.die(str(e))
@@ -417,7 +418,7 @@ def cmd_tail(a):
 def build_parser():
     p = argparse.ArgumentParser(prog="grovy", description="Minimal Claude Code session manager")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("account", help="sign in to a named Claude profile for New session")
+    s = sub.add_parser("account", help="sign in to another Claude account, for New session")
     s.add_argument("profile")
     s.add_argument("--email", help="prefill the Claude sign-in page")
     s.set_defaults(fn=accounts.login)

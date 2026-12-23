@@ -103,6 +103,12 @@ class TestHttp(unittest.TestCase):
                 self.assertEqual(code, want, (body, raw))
         self.assertEqual(kinds, ["sdk", "sdk", "tui", "sdk"])
 
+    def test_an_untrusted_folder_is_answered_with_a_code_the_page_can_ask_about(self):
+        with mock.patch.object(self.store, "create", return_value=(428, "not trusted")) as create:
+            code, raw, _ = self.req("/api/sessions", {"name": "x", "path": "/ok", "profile": "work", "trust": True}, {"X-Grovy": "1"})
+        self.assertEqual((code, json.loads(raw)), (428, {"error": "not trusted", "code": "untrusted"}))
+        self.assertIs(create.call_args.kwargs["trust"], True)
+
     def test_session_have_gets_only_what_changed(self):
         """?have=TAG: changed items, all ids in order, and a new tag; whole without a known tag, untouched without have."""
         st = self.store

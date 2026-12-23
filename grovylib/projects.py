@@ -8,9 +8,16 @@ import time
 from . import core
 
 
-def _claude_projects():
+def config_file(home=None):
+    """The .claude.json Claude reads: inside its configuration directory when it is told one (`home`, an account's, or
+    CLAUDE_CONFIG_DIR), else ~/.claude.json, next to ~/.claude and not in it (verified, 2.1.357)."""
+    home = home or os.environ.get("CLAUDE_CONFIG_DIR")
+    return os.path.join(home, ".claude.json") if home else os.path.expanduser("~/.claude.json")
+
+
+def _claude_projects(home=None):
     try:
-        with open(os.path.expanduser("~/.claude.json")) as f:
+        with open(config_file(home)) as f:
             p = json.load(f).get("projects", {})
         return p if isinstance(p, dict) else {}
     except (OSError, ValueError, AttributeError):
@@ -114,9 +121,9 @@ def main_of_worktree(path):
     return _main_repo(os.path.realpath(path))
 
 
-def _trusted_roots():
-    """The realpaths of the folders the user has accepted Claude's workspace-trust dialog for."""
-    return {os.path.realpath(k) for k, v in _claude_projects().items()
+def _trusted_roots(home=None):
+    """The realpaths of the folders the user has accepted Claude's workspace-trust dialog for (each account its own)."""
+    return {os.path.realpath(k) for k, v in _claude_projects(home).items()
             if isinstance(v, dict) and v.get("hasTrustDialogAccepted")}
 
 
@@ -132,20 +139,25 @@ def _trusted(path, explicit):
     return any(path == r or path.startswith(r.rstrip("/") + "/") for r in explicit)
 
 
-def folder_trusted(path):
+def trust_root(path):
+    """What trusting `path` trusts: its git root (a repo is its own trust boundary), else the folder itself."""
+    path = os.path.realpath(path)
+    return _git_root(path) or path
+
+
+def folder_trusted(path, home=None):
     """Would Claude start in `path` without stopping at the workspace-trust dialog? (rule: _trusted)"""
-    return _trusted(os.path.realpath(path), _trusted_roots())
+    return _trusted(os.path.realpath(path), _trusted_roots(home))
 
 
-def trust_folder(path):
-    """Record in ~/.claude.json that the workspace-trust dialog was accepted for `path` (its git root: a repo is its own
+def trust_folder(path, home=None):
+    """Record in Claude's .claude.json (config_file: `home` is an account's) that the workspace-trust dialog was accepted for `path` (its git root: a repo is its own
     trust boundary), as accepting it does. Only ever called with the user's explicit say-so (the CLI's --trust or
-    its question, New project's trust). Reads the file whole and replaces it atomically, leaving every other key as it
+    its question, New project's trust, New session's for another account). Reads the file whole and replaces it atomically, leaving every other key as it
     was. ponytail: not locked against Claude writing the file at the same moment (a write of its in that instant is
     lost); trust is only ever added, never removed."""
-    path = os.path.realpath(path)
-    path = _git_root(path) or path
-    f = os.path.realpath(os.path.expanduser("~/.claude.json"))   # (a symlink to a dotfiles repo stays one)
+    path = trust_root(path)
+    f = os.path.realpath(config_file(home))   # (a symlink to a dotfiles repo stays one)
     try:
         with open(f) as fh:
             data = json.load(fh)
@@ -164,12 +176,12 @@ def trust_folder(path):
     os.chmod(f, mode)
 
 
-def trusted_projects():
+def trusted_projects(home=None):
     """Folders a phone may start a session in: ones Claude won't stop at the workspace-trust dialog (which would hold
     back every hook), per the _trusted rule. Candidates are Claude's known projects plus git repos directly inside a
     trusted folder."""
-    projects = _claude_projects()
-    explicit = _trusted_roots()
+    projects = _claude_projects(home)
+    explicit = _trusted_roots(home)
     cands = {os.path.realpath(k) for k in projects}
     for r in explicit:
         cands.update(_linked_worktrees(r))
@@ -198,13 +210,13 @@ def _project_dir(folder, home=None):
     return os.path.join(home or claude_home(), "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder)))
 
 
-def project_mtime(folder):
+def project_mtime(folder, home=None):
     """A rough 'last worked on' time for a trusted folder, for a 'most recent' sort in the pickers: the
     newest Claude transcript started there (a stat each, no parsing), else the folder's own mtime, else 0."""
     import glob
     best = 0.0
     try:
-        for p in glob.glob(os.path.join(glob.escape(_project_dir(folder)), "*.jsonl")):
+        for p in glob.glob(os.path.join(glob.escape(_project_dir(folder, home)), "*.jsonl")):
             try:
                 best = max(best, os.stat(p).st_mtime)
             except OSError:
@@ -316,7 +328,9 @@ def live_conversations(home=None):
 
 
 def copy_conversation(folder, sid, source, destination):
-    """Fork a validated conversation into another Claude home, keeping its original cwd and message IDs."""
+    """Copy a conversation of `folder` from one Claude home to another under a new id, keeping its cwd and message ids.
+    Lines that don't parse (half-written ones: the conversation may be open) are left out. Returns the copy's Path; its
+    stem is the new id."""
     import uuid
     from pathlib import Path
     if not UUID_RE.fullmatch(sid):
@@ -325,18 +339,22 @@ def copy_conversation(folder, sid, source, destination):
     new_id = str(uuid.uuid4())
     dst = Path(_project_dir(folder, destination)) / (new_id + ".jsonl")
     dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with src.open(encoding="utf-8") as reader, dst.open("x", encoding="utf-8") as writer:
+    with src.open(encoding="utf-8", errors="replace") as reader, dst.open("x", encoding="utf-8") as writer:
         try:
             os.fchmod(writer.fileno(), 0o600)
             for line in reader:
-                if not line.strip():
+                try:
+                    row = json.loads(line)
+                except ValueError:
                     continue
-                row = json.loads(line)
-                if isinstance(row, dict) and "sessionId" in row:
-                    row["sessionId"] = new_id
+                if not isinstance(row, dict):
+                    continue
+                for k in ("sessionId", "session_id"):   # (Claude writes both)
+                    if row.get(k):
+                        row[k] = new_id
                 writer.write(json.dumps(row) + "\n")
             writer.flush()
         except Exception:
             dst.unlink(missing_ok=True)
             raise
-    return new_id
+    return dst

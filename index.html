@@ -2973,7 +2973,8 @@ async function newSession(state = {}) {
     // an extension's folder step (worktrees) offers a repository's linked worktrees itself: hide them from this list,
     // (the graft's own list applies it: its linked worktrees are reached through the step, which runs for any machine)
     const main = ext.steps.length && (!machine || machineHas(machine, "worktrees") === true) ? "main=1" : "";   // a graft not known to have the plugin has no step to reach them (an older one would refuse the parameter)
-    const qs = [on, main].filter(Boolean).join("&");
+    const acct = state.profile ? "profile=" + encodeURIComponent(state.profile) : "";
+    const qs = [on, main, acct].filter(Boolean).join("&");
     folders = (await api("/api/projects" + (qs ? "?" + qs : ""))).projects
       .map(f => typeof f === "string" ? {path: f, recent: 0} : f);   // an older peer sends bare paths
   } catch (e) {
@@ -2982,6 +2983,7 @@ async function newSession(state = {}) {
   }
   const full = n => (machine ? machine + ":" : "") + n;
   let picked = state.picked || null;
+  if (state.listed && !folders.some(f => f.path === picked)) picked = null;   // the account chosen now doesn't offer it
   const unique = b => { b = b.replace(/[^A-Za-z0-9_-]/g, "-").replace(/^[-_]+/, "").slice(0, 28) || "s";
     let n = b, i = 2; while (taken.has(n)) n = b + "-" + i++; return n; };
   const name = h("input", {class: "field", placeholder: "name (letters, digits, - _)", autocapitalize: "off", autocorrect: "off"});
@@ -3006,7 +3008,8 @@ async function newSession(state = {}) {
     aliases.map(p => h("option", {value: p}, accountLabel(p))));
   if (state.profile && !aliases.includes(state.profile)) return say("Claude account unavailable. Reopen New session.");
   profile.value = state.profile || "";
-  profile.onchange = () => { if (picked) loadConvs(); };
+  // each account trusts its own folders: draw the sheet again with that account's
+  profile.onchange = () => newSession({...keep(), listed: folders.some(f => f.path === picked)});
   const go_ = h("button", {class: "btn allow", disabled: ""}, "Start fresh");
   const note = h("div", {class: "note"});
   let convsOpen = !!state.convsOpen;   // the conversations' fold: "‹ Back" from a preview brings it back as it was
@@ -3029,7 +3032,7 @@ async function newSession(state = {}) {
     if (cs.length) convs.replaceChildren(fold);
   };
   const startNote = h("div", {class: "note", style: "margin-top:8px"});   // names a worktree chosen outside the list
-  let shut = !!state.shut;   // a place was chosen already: the folder list stays folded away
+  let shut = !!state.shut && !!picked;   // a place was chosen already: the folder list stays folded away
   const showStart = () => { startNote.textContent = !shut && picked && !folders.some(f => f.path === picked) ? "Starting in " + picked : ""; };
   showStart();
   const folderPick = pickList({
@@ -3044,7 +3047,7 @@ async function newSession(state = {}) {
       const shown = await folderStep(f, keep(), machine);
       if (ext.steps.length) note.textContent = "";
       if (shown) return;
-      picked = f.path; showStart(); if (!name.value || name.dataset.auto) { name.value = unique(base(f.path)); name.dataset.auto = "1"; }
+      note.textContent = ""; picked = f.path; showStart(); if (!name.value || name.dataset.auto) { name.value = unique(base(f.path)); name.dataset.auto = "1"; }
       valid(); loadConvs();
     }});
   const folderBox = h("div", {});
@@ -3052,24 +3055,34 @@ async function newSession(state = {}) {
     folderBox.append(h("div", {class: "note", style: "overflow-wrap:anywhere"}, picked),
       h("button", {class: "more", onclick: () => { shut = false; showStart(); folderBox.replaceChildren(folderPick); }}, "Change folder…"));
   } else folderBox.append(folderPick);
-  name.oninput = () => { delete name.dataset.auto; valid(); };
+  name.oninput = () => { delete name.dataset.auto; note.textContent = ""; valid(); };
+  // Start a session. An account that doesn't trust the folder yet: ask, then send the very same request with your yes
+  // (any change in the sheet takes the question away: the yes is for what was shown when it was asked).
+  ask.onchange = model.onchange = () => { note.textContent = ""; };
+  const begin = async (body, box, failed) => {
+    try { await api("/api/sessions", body); closeSheet(); go("#/s/" + body.name); }
+    catch (e) {
+      box.className = "errline"; box.textContent = e.message;
+      if (e.code === "untrusted" && !body.trust) box.append(h("div", {class: "row"}, h("button", {class: "btn allow", onclick: () => {
+        box.className = "note"; box.textContent = "Starting Claude…"; begin({...body, trust: true}, box, failed); }}, "Trust it and start")));
+      if (failed) failed();
+    }
+  };
   go_.onclick = async () => {
-    go_.disabled = true; note.textContent = "Starting Claude…";
-    try { await api("/api/sessions", {name: full(name.value), path: picked, ask: ask.checked, ...(profile.value ? {profile: profile.value} : {}), ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})});
-          closeSheet(); go("#/s/" + full(name.value)); }
-    catch (e) { note.className = "errline"; note.textContent = e.message; valid(); }
+    go_.disabled = true; note.className = "note"; note.textContent = "Starting Claude…";
+    await begin({name: full(name.value), path: picked, ask: ask.checked, ...(profile.value ? {profile: profile.value} : {}), ...(canSdk ? {kind} : {}), ...(model.value ? {model: model.value} : {})}, note, valid);
   };
   valid(); if (picked) loadConvs();
   const pick = m => { if (m !== machine) newSession({ask: ask.checked, model: model.value, machine: m, kind: canSdk ? kind : state.kind}); };
   const kindBtns = [["sdk", "SDK", "Headless Claude, in the web UI only"], ["tui", "Terminal", "Claude Code's terminal UI: grovy attach opens it"]].map(([k, label, tip]) =>
-    h("button", {class: "btn" + (k === kind ? " sel" : ""), title: tip, onclick: ev => { kind = k; kindBtns.forEach(b => b.classList.toggle("sel", b === ev.currentTarget)); kindNote.textContent = tip; }}, label));
+    h("button", {class: "btn" + (k === kind ? " sel" : ""), title: tip, onclick: ev => { kind = k; note.textContent = ""; kindBtns.forEach(b => b.classList.toggle("sel", b === ev.currentTarget)); kindNote.textContent = tip; }}, label));
   const kindNote = h("div", {class: "note"}, kind === "sdk" ? "Headless Claude, in the web UI only" : "Claude Code's terminal UI: grovy attach opens it");
   const where = [...problemNodes(problems), ...(machines.length ? [h("div", {class: "lbl"}, "Machine"), h("div", {class: "machines"},
     trunkOnly ? null : h("button", {class: "btn" + (machine ? "" : " sel"), onclick: () => pick(null)}, host),
     machines.map(m => h("button", {class: "btn" + (m.name === machine ? " sel" : ""), onclick: () => pick(m.name)},
       m.name + (m.state === "online" ? "" : " (offline)"))))] : [])];
   openSheet(h("h2", {}, "New session"), ...where, state.err ? h("div", {class: "errline"}, state.err) : null,
-    h("div", {class: "lbl"}, "Folder (ones Claude already trusts)"), folderBox,
+    h("div", {class: "lbl"}, profile.value ? "Folder" : "Folder (ones Claude already trusts)"), folderBox,
     startNote,
     h("div", {class: "lbl"}, "Name"), name, h("div", {class: "lbl"}, "Model"), model,
     ...(minfo.profiles?.length ? [h("div", {class: "lbl"}, "Claude account"), profile] : []),
@@ -3082,13 +3095,13 @@ async function newSession(state = {}) {
     nm.value = st.auto || !st.name ? unique(c.title || base(st.picked)) : st.name;
     const ask2 = h("input", {type: "checkbox"}); ask2.checked = st.ask;
     const msg = h("div", {class: "note"});
+    nm.oninput = ask2.onchange = () => { msg.textContent = ""; };
     const start = async (fork, copyTo) => {
       const fail = t => { msg.className = "errline"; msg.textContent = t; };
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(nm.value)) return fail("Name: letters, digits, - and _ only.");
       if (taken.has(nm.value)) return fail(`A session named "${nm.value}" already exists: pick another name.`);
       msg.className = "note"; msg.textContent = fork ? "Forking…" : "Starting Claude…";
-      try { await api("/api/sessions", {name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.profile ? {profile: st.profile} : {}), ...(copyTo !== undefined ? {copy_to: copyTo} : {}), ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}); closeSheet(); go("#/s/" + full(nm.value)); }
-      catch (e) { fail(e.message); }
+      await begin({name: full(nm.value), path: st.picked, ask: ask2.checked, resume: c.id, fork, ...(st.profile ? {profile: st.profile} : {}), ...(copyTo !== undefined ? {copy_to: copyTo} : {}), ...(canSdk ? {kind: st.kind} : {}), ...(st.model ? {model: st.model} : {})}, msg);
     };
     const inCcs = c.open_in && c.open_in.startsWith("grovy:"), inTerm = c.open_in === "terminal";
     const openName = inCcs ? c.open_in.slice("grovy:".length) : "";
