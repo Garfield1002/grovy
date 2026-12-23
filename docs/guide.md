@@ -41,8 +41,9 @@ in the list. In an SDK session, **fast mode** can't be switched on, and a few te
 - **Model:** ⚙ → Model picks the Claude model new sessions start with (Opus 5.6, Sonnet 5.6, … or any name `claude
   --model` takes), or leaves it to your Claude Code settings. *New session* can pick another for one session. A
   running session switches on ⋯ → Update session.
-- **Updating a session:** after `grovy update`, sessions still on the old version show an *update* badge in the list
-  and a dot on ⋯. ⋯ → Update session gives one the newest grovy (Claude restarts and resumes the same conversation).
+- **Updating a session:** after `grovy update`, sessions still on the old version show a yellow **!** in the list and
+  next to ⋯. Tap the one next to ⋯ (or ⋯ → Update session) to give a session the newest grovy (Claude restarts and
+  resumes the same conversation).
   Some features below need it on older sessions.
 - **Up to date?** grovy checks GitHub once a day for a newer release and shows it under ⚙ ("Update available", or
   "Check for updates" to look now). To update, run `grovy update`. Turn the check off with `GROVY_UPDATE_CHECK=off`,

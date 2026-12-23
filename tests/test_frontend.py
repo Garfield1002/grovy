@@ -206,30 +206,26 @@ class TestTaskNotification(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestUpdateBadge(unittest.TestCase):
-    """An out-of-date session shows it: a badge on its card, a dot on ⋯ when it is open. An ended one gets Resume."""
+    """An out-of-date session shows it: a "!" on its card (and next to ⋯, by the same needsUpdate). An ended one
+    gets Resume."""
 
-    def test_card_badge_and_menu_dot(self):
+    def test_card_badge(self):
         with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
             src = f.read()
         fns = "".join(re.search(rx, src, re.S | re.M).group(0) + "\n" for rx in (
-            r"^const needsUpdate = .*?;$", r"^function markMenu\(.*?^\}", r"^function sessCard\(.*?^\}"))
+            r"^const needsUpdate = .*?;$", r"^function sessCard\(.*?^\}"))
         js = """
 const h = (t, a, ...c) => ({t, cls: a.class, c}), sv = h, LABEL = {}, view = null;
 const nameNode = n => [n], isSessionPinned = () => false, marksOf = () => [], ago = () => "", cardWhere = () => [], dotClass = () => "dot";
-const menu = {attrs: {}, set: new Set(), setAttribute(k, v) { this.attrs[k] = v; },
-              classList: {toggle: (c, on) => on ? menu.set.add(c) : menu.set.delete(c)}}, $ = () => menu;
 """ + fns + """
 const has = n => !!n && typeof n === "object" && (n.cls === "upd" || (n.c || []).some(has));
 const out = [];
-for (const s of [{state: "idle", outdated: true}, {state: "idle", outdated: false}, {state: "exited", outdated: true}, null]) {
-  markMenu(s);
-  out.push([s ? has(sessCard({name: "a", ...s})) : null, menu.set.has("upd"), menu.attrs["aria-label"]]);
-}
+for (const s of [{state: "idle", outdated: true}, {state: "idle", outdated: false}, {state: "exited", outdated: true}])
+  out.push([has(sessCard({name: "a", ...s})), needsUpdate(s)]);
 console.log(JSON.stringify(out));"""
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(json.loads(out.stdout), [[True, True, "Menu (session update available)"], [False, False, "Menu"],
-                                                  [False, False, "Menu"], [None, False, "Menu"]])
+        self.assertEqual(json.loads(out.stdout), [[True, True], [False, False], [False, False]])
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

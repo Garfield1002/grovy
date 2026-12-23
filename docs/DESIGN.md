@@ -909,7 +909,8 @@ and reloads.
   when the session environment changes) in the registry, and the reconcile loop compares it (`outdated`). An SDK
   session's also covers its runner's code (`claude.RUNNER_MODULES`, hashed from disk): the runner keeps the modules it
   loaded for as long as it runs, so any change to those files, even a comment, makes it out of date. `outdated` is
-  shown as an *update* badge on the session's card, and a dot on ⋯ when it is open. Sessions
+  shown as a "!" in a yellow circle on the session's card, and next to ⋯ when it is open (there it is a button that
+  does the same as the menu item). Sessions
   started before the fingerprint existed count as out of date. Hook changes
   apply right away, but the per-session settings file (status line, hook list) is only read when Claude starts.
   It runs only when nothing would be cut off (idle, no background task, no open request, no message being sent).

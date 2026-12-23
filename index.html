@@ -96,7 +96,8 @@ main { flex:1; width:100%; max-width:760px; margin:0 auto; padding:6px 14px 12px
 .machines { display:flex; gap:8px; flex-wrap:wrap; margin:0 0 12px; }
 .machines .btn.sel { outline:2px solid var(--acc); }
 .sess .badge, .fold .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
-.sess .upd { flex:none; font-size:11px; font-weight:650; color:var(--acc); border:1px solid currentColor; border-radius:99px; padding:0 7px; }
+.upd { flex:none; display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; border-radius:50%;
+  background:#f7c92b; color:#2b2200; font:800 13px/1 var(--sans); }   /* "!": out of date, see needsUpdate */
 .fold { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; color:var(--mut); font:inherit;
   font-size:13px; font-weight:650; text-align:left; padding:14px 8px 4px; cursor:pointer; }
 .fold .n { font-weight:600; }
@@ -330,8 +331,6 @@ mark { background:color-mix(in srgb, var(--warn) 35%, transparent); color:inheri
 #title.tap { cursor:pointer; } #title.tap::after { content:" ▾"; font-size:13px; color:var(--mut); }
 .hbtn { border:0; background:none; font-size:22px; line-height:1; min-width:40px; min-height:40px; padding:0 6px; color:var(--fg); }
 .hbtn svg { display:block; margin:auto; }
-#menu.upd { position:relative; }   /* the open session is out of date: ⋯ → Update session */
-#menu.upd::after { content:""; position:absolute; top:3px; right:3px; width:9px; height:9px; border-radius:50%; background:var(--acc); }
 :is(#add, #find, #gear) svg { width:24px; height:24px; }   /* ＋, ⚡, ⚙: one size, one stroke */
 .earlier { display:block; margin:6px auto 10px; border:1px solid var(--line); background:var(--card); border-radius:99px;
   padding:6px 16px; font-size:14px; min-height:36px; }
@@ -513,9 +512,9 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   header::before { content:""; position:absolute; inset:0 0 -16px; z-index:-1; pointer-events:none;
     background:linear-gradient(var(--bg) 55%, transparent); }
   body.home header::before, body:has(#goalbar:not(.hidden)) header::before { display:none; }
-  #live, #menu, #steps { margin-top:6px; background:var(--card); border:1px solid var(--line); border-radius:99px; }
+  #live, #menu, #update, #steps { margin-top:6px; background:var(--card); border:1px solid var(--line); border-radius:99px; }
   #slot-header { margin-top:6px; }
-  #live { padding:3px 10px; } #menu, #steps { min-height:32px; min-width:36px; font-size:18px; }
+  #live { padding:3px 10px; } #menu, #update, #steps { min-height:32px; min-width:36px; font-size:18px; }
   body.home #live { margin-left:auto; }
   #steps[data-level="all"] { background:var(--code); }
   main { padding-top:12px; }
@@ -601,6 +600,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
     stroke-width="2" stroke-linecap="round"><path id="stepsicon" d="M4 12h16"/></svg></button>
   <button id="find" class="hbtn hidden" aria-label="Run a command" title="Run a command (Ctrl/⌘+K)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/></svg></button>
   <button id="gear" class="hbtn hidden" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+  <button id="update" class="hbtn hidden" aria-label="Update session" title="This session runs an older grovy: tap to update it"><span class="upd" aria-hidden="true">!</span></button>
   <button id="menu" class="hbtn hidden" aria-label="Menu">⋯</button>
 </header>
 <div id="goalbar" class="hidden"></div>
@@ -1037,15 +1037,9 @@ function marksOf(s) {
   }
   return out;
 }
-// Started with an older grovy than a start now would give (the daemon's `outdated`): the card's "update" badge, the dot
-// on ⋯ and its Update session item all go by this.
+// Started with an older grovy than a start now would give (the daemon's `outdated`): the "!" on its card, the one
+// next to ⋯ (a button) and the menu's Update session item all go by this.
 const needsUpdate = s => !!s && s.state !== "exited" && !!s.outdated;
-function markMenu(s) {
-  const on = needsUpdate(s);
-  $("menu").classList.toggle("upd", on);
-  $("menu").setAttribute("aria-label", on ? "Menu (session update available)" : "Menu");
-  $("menu").title = on ? "Session update available" : "";
-}
 // group: what an extension's grovy.sessionGroup said (name, tag), if anything; dir: the folder header it sits under, if
 // grouped by folder (not repeated on the card)
 function sessCard(s, nested, group, dir) {
@@ -1062,7 +1056,7 @@ function sessCard(s, nested, group, dir) {
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
         ...marksOf(s),
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
-        needsUpdate(s) ? h("span", {class: "upd", title: "Runs an older grovy: ⋯ → Update session"}, "update") : null,
+        needsUpdate(s) ? h("span", {class: "upd", role: "img", "aria-label": "Update available", title: "Runs an older grovy: ⋯ → Update session"}, "!") : null,
         h("span", {class: "when"}, ago(s.last_event))),
       h("div", {class: "sub"}, ...cardWhere(s, group, dir), LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
@@ -1662,7 +1656,7 @@ async function renderDetail(name) {
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
   $("ptext").replaceChildren(LABEL[s.state] || s.state, ...(bgn ? [" · ", runMark(bgn)] : []));
   $("pill").title = $("ptext").textContent;   // the full state when a narrow header cuts the text short (the pill is hidden on a phone)
-  markMenu(s);
+  $("update").classList.toggle("hidden", !needsUpdate(s));
   renderTasks(s, bgn);
   renderGoal(s);
 
@@ -2749,6 +2743,7 @@ function extensionsSheet() {   // the switches save at once (for every device); 
   pending();
 }
 $("menu").onclick = () => { if (view) sessionMenu(); };   // the home screen has the cog and the search instead
+$("update").onclick = () => { if (view) updateSession(view); };
 $("gear").onclick = $("sgear").onclick = settingsSheet;
 $("find").onclick = $("sfind").onclick = () => palette();
 async function updateSession(name) {   // the server decides whether it's safe; forcing is a separate, explicit tap
@@ -3418,7 +3413,7 @@ function route() {
   view = m ? m[1] : null; lastEventId = 0; cur = null; first = true; stuck = true; lastTool = ""; cache.clear();
   older = []; noMore = false; closeSheet(); $("quick").replaceChildren(); canStop = false;
   for (const id of ["add", "find", "gear"]) $(id).classList.toggle("hidden", !!view);
-  $("menu").classList.toggle("hidden", !view); markMenu(null);   // (the last session's dot must not follow you to the next)
+  $("menu").classList.toggle("hidden", !view); $("update").classList.add("hidden");   // (the last session's "!" must not follow you to the next)
   $("steps").classList.toggle("hidden", !view); turns = []; turnOpen.clear(); $("says").textContent = "";
   $("title").classList.toggle("tap", !!view); $("resume").classList.add("hidden");
   $("back").classList.toggle("hidden", !view);
