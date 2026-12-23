@@ -1981,10 +1981,25 @@ result frame is a confirmation: when a `result` arrives that no Stop/StopFailure
 us, whose SessionStart is their end) preceded in this turn, the runner sends `{"type":"turn_ended", reason: interrupted |
 command | ended, result, ...}` and `Store.turn_ended` sets a *working* session idle (and confirms an injected prompt: a built-in
 command like `/context` fires no UserPromptSubmit; its answer is `result`, kept for later use). It sends nothing when a Stop
-came first, and nothing when a prompt was written after the turn began (`session_state_changed running` not seen yet: the
-result belongs to the turn before), so a late result can never turn a new turn idle. Needs
-`CLAUDE_CODE_SDK_READS_SESSION_STATE=1` (set by the runner) for those frames; without them nothing is ever sent
-(the state then stays as it was: never guessed).
+came first (unless the turn was interrupted after it: a Stop hook of the user's had sent Claude on working), and nothing when
+a prompt was written that Claude hasn't taken up yet (no `system/init`, UserPromptSubmit or `running` since: the result
+belongs to the turn before), so a late result can never turn a new turn idle. Needs
+`CLAUDE_CODE_SDK_READS_SESSION_STATE=1` (set by the runner) for the `running` frames; without them
+`system/init` and UserPromptSubmit still say it.
+*With background agents* (verified 2.1.346, 2.1.354) claude stays `running` while an agent lives and doesn't say it again per
+turn. So the "a Stop came" flag is set as the Stop frame is read (claude doesn't wait for StopFailure's answer, its result can
+overtake it) and cleared by the result, and `system/init` (sent for each turn, local commands included, but not for a prompt
+merged mid-turn, and only at the end of `/compact`) also says that a prompt was taken up. Otherwise one Stop would hide the
+end of every later turn that has none (`/context`, an interrupt, the case below), leaving the session `working` for good.
+*Usage limit.* A background agent that hits the limit fails, and its notification starts a turn, which fails too
+(`StopFailure`, `error: rate_limit`: the session shows the error). For the agents that fail after it, claude may only file the
+notification: UserPromptSubmit, then an empty result with `num_turns` 0, no model call and no Stop. `Store.turn_ended` then
+shows again how the last turn ended (`s["settled"]`: `error`, "failed: rate_limit"), since nothing new happened (the unread
+plugin still marks it). Such a result carries `origin.kind` `task-notification`, which the runner forwards: it is never the
+receipt of a prompt, and if one was handed over meanwhile the session stays `working`, as claude reads that prompt next. A
+command handed over just as a notification's turn ends with a Stop finds the session `idle`: its result still counts.
+A terminal session gets no result frame, so there a filed notification can leave it `working` until Claude's `idle_prompt`
+notification, if one comes.
 
 **Status line.** Claude runs no status line headless. The runner sends the daemon the `statusline` message `grovy statusline`
 sends (`hook.STATUS_FIELDS`): the model (the resolved id from `system/init`, shown by its display name from the `initialize`
