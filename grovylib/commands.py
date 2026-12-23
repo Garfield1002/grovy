@@ -3,7 +3,7 @@ import json
 import os
 import re
 
-from . import core
+from . import core, projects
 
 
 CMD_RE = re.compile(r"/([A-Za-z0-9][\w:.-]*)(?:\s|$)")
@@ -193,14 +193,14 @@ def _plugin_commands(home, cwd, add):
             continue
 
 
-def commands_for(cwd):
+def commands_for(cwd, home=None):
     """Skills and custom commands Claude Code would offer in this project, plus /clear and /compact.
-    Cached briefly; read from the same places Claude Code reads them."""
-    hit = _cmd_cache.get(cwd)
+    Cached briefly; read from the same places Claude Code reads them (home: the session's, see accounts.py)."""
+    home = projects.claude_home(home)
+    hit = _cmd_cache.get((cwd, home))
     if hit and core.now() - hit[0] < 30:
         return hit[1]
     import glob
-    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
     found = {n: {"name": n, "description": d, "source": "bundled"} for n, d in BUNDLED_SKILLS.items()}
 
     def add(name, desc, source):
@@ -227,5 +227,5 @@ def commands_for(cwd):
             meta.get("description") or first, "synced")
     _plugin_commands(home, cwd, add)  # invoked as plugin:name
     out = BUILTIN_COMMANDS + sorted(found.values(), key=lambda c: c["name"])
-    _cmd_cache[cwd] = (core.now(), out)
+    _cmd_cache[cwd, home] = (core.now(), out)
     return out

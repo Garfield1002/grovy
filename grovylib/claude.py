@@ -7,7 +7,7 @@ import shlex
 import threading
 import sys
 
-from . import core, projects
+from . import accounts, core, projects
 
 
 # Events the adapter forwards. Anything else is ignored (exit 0, no output).
@@ -61,7 +61,7 @@ def set_default_model(model):
 
 
 def model_info():
-    return {"model": default_model(), "choices": [{"id": i, "label": label} for i, label in MODELS]}
+    return {"profiles": accounts.profiles(), "model": default_model(), "choices": [{"id": i, "label": label} for i, label in MODELS]}
 
 
 def model_args(extra_args):
@@ -138,7 +138,8 @@ def session_settings(name):
 
 # The grovylib modules an SDK session's runner loads by the time claude is launched and keeps for as long as it runs (a
 # TUI session's hooks load the code afresh each time). tests/test_sdk.py checks the list against what really gets loaded.
-RUNNER_MODULES = ("claude", "client", "core", "hook", "issues", "projects", "sdkrun", "sessions", "states", "tmuxctl")
+RUNNER_MODULES = ("accounts", "claude", "client", "core", "hook", "issues", "projects", "sdkrun", "sessions", "states",
+                  "tmuxctl")
 _runner_code = (None, None)   # (the files' stat signature, their hash): the reconcile loop asks every few seconds
 
 

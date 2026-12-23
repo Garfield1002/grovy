@@ -368,6 +368,11 @@ LOGIN_PAGE = (b"<!doctype html><meta name=viewport content='width=device-width,i
 LOGIN_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
 
 
+def untrusted_body(why):
+    """A 428's body: the page asks, naming the folder a yes trusts, and sends that folder back as `trust`."""
+    return {"error": str(why), "code": "untrusted", "folder": getattr(why, "folder", "")}
+
+
 def _res(code, res, key=None):
     """(code, JSON body) for a Store answer: the result (under `key` if given) when it worked, else {"error": ...}."""
     if code != 200:
@@ -736,11 +741,15 @@ class Http(http.server.BaseHTTPRequestHandler):
         if path == "/api/projects":
             # each folder with a rough "last worked on" time, so the picker can offer a most-recent sort
             # ?main=1 (asked by a page whose Worktrees extension chooses a worktree after its repo): main checkouts only
-            only_main = parse_qs(url.query).get("main") == ["1"]
-            trusted = store.lifecycle.trusted_projects()
+            # ?profile=NAME: for that Claude account (its own trusted folders too)
+            params = parse_qs(url.query)
+            only_main = params.get("main") == ["1"]
+            code, trusted, home = store.folders(params.get("profile", [None])[0])
+            if code != 200:
+                return self._err(code, trusted)
             have = {os.path.realpath(p) for p in trusted}
             # a worktree is hidden only when its main checkout is listed too (else it is the only way in)
-            return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p)}
+            return self._send(200, {"projects": [{"path": p, "recent": projects.project_mtime(p, home)}
                                                  for p in trusted
                                                  if not (only_main and projects.main_of_worktree(p) in have)]})
         if path == "/api/projects/new":   # where ⋯ → New project makes them
@@ -753,7 +762,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         if m and core.valid_name(m.group(1)):
             return self._send(*_res(*store.issue_status(m.group(1))))
         if path == "/api/conversations":
-            code, res = store.conversations(parse_qs(url.query).get("path", [""])[0])
+            params = parse_qs(url.query)
+            code, res = store.conversations(params.get("path", [""])[0], params.get("profile", [None])[0])
             return self._send(code, {"conversations": res} if code == 200 else {"error": res})
         m = re.fullmatch(r"/api/(attachments|images)/([^/]+)/([^/]+)", path)
         if m:   # thumbnails and image widgets; only images, never rendered as anything else
@@ -824,7 +834,7 @@ class Http(http.server.BaseHTTPRequestHandler):
                     return self._send(200, {"commands": commands.sdk_commands(sdkrun.info(m.group(1))["commands"])})
                 except RuntimeError as e:
                     return self._err(409, str(e))
-            return self._send(200, {"commands": commands.commands_for(s.get("cwd"))}) if s else self._err(404, "unknown session")
+            return self._send(200, {"commands": commands.commands_for(s.get("cwd"), s.get("home"))}) if s else self._err(404, "unknown session")
         m = re.fullmatch(r"/api/sessions/([^/]+)/settings", path)   # an SDK session's model, effort, permission mode
         if m and core.valid_name(m.group(1)):
             code, res = store.sdk_settings(m.group(1))
@@ -1079,9 +1089,13 @@ class Http(http.server.BaseHTTPRequestHandler):
             # a logged-in, same-origin POST (JSON, so a cross-site page can't even send it) gets the token back.
             return 200, {"token": self.server.token or ""}
         if path == "/api/sessions":
-            return wrap(*store.create(body.get("name"), body.get("path"), body.get("ask"),
-                                      body.get("resume"), body.get("fork"), body.get("model"),
-                                      "sdk" if body.get("kind") is None else body.get("kind")))
+            code, res = store.create(body.get("name"), body.get("path"), body.get("ask"),
+                                     body.get("resume"), body.get("fork"), body.get("model"),
+                                     "sdk" if body.get("kind") is None else body.get("kind"), profile=body.get("profile"),
+                                     copy_to=body.get("copy_to"), trust=body.get("trust"))
+            if code == 428:   # the page asks, and sends it again with trust: folder
+                return code, untrusted_body(res)
+            return wrap(code, res)
         if path == "/api/model":   # ⚙ → Model: what new sessions start with
             return claude.set_default_model(body.get("model"))
         if path == "/api/config":
@@ -1125,11 +1139,17 @@ class Http(http.server.BaseHTTPRequestHandler):
             return wrap(*store.rename(m.group(1), body.get("name")))
         m = re.fullmatch(r"/api/sessions/([^/]+)/restart", path)
         if m and core.valid_name(m.group(1)):
-            return wrap(*store.restart(m.group(1), force=body.get("force") is True))
+            code, res = store.restart(m.group(1), force=body.get("force") is True,
+                                      **({"trust": body["trust"]} if isinstance(body.get("trust"), str) else {}))
+            return (code, untrusted_body(res)) if code == 428 else wrap(code, res)
         m = re.fullmatch(r"/api/sessions/([^/]+)/forget", path)
         if m and core.valid_name(m.group(1)):
             return wrap(*store.forget(m.group(1), stop=body.get("stop") is True))
-        m = re.fullmatch(r"/api/sessions/([^/]+)/(resume|kill|interrupt)", path)
+        m = re.fullmatch(r"/api/sessions/([^/]+)/resume", path)
+        if m and core.valid_name(m.group(1)):
+            code, res = store.resume(m.group(1), **({"trust": body["trust"]} if isinstance(body.get("trust"), str) else {}))
+            return (code, untrusted_body(res)) if code == 428 else wrap(code, res)
+        m = re.fullmatch(r"/api/sessions/([^/]+)/(kill|interrupt)", path)
         if m and core.valid_name(m.group(1)):
             return wrap(*getattr(store, m.group(2))(m.group(1)))
         m = re.fullmatch(r"/api/pages/([^/]+)/share", path)
@@ -1433,6 +1453,9 @@ def serve(bind, port):
             return 1
         except (OSError, ValueError):
             os.unlink(sp)
+    if not TRUNK_ONLY:   # (only once it is the one daemon: this is written down for the CLI)
+        from grovylib import accounts   # here, not at the top: a trunk-only daemon loads no session module
+        accounts.adopt_default()
     old = os.umask(0o177)
     sock = SockServer(sp, SockHandler)
     os.umask(old)

@@ -740,7 +740,7 @@ def rewrite_summary(peer, s):
         s[k] = s[k] if isinstance(s.get(k), int) and not isinstance(s.get(k), bool) and s[k] >= 0 else 0
     s["kind"] = "sdk" if s.get("kind") == "sdk" else "tui"   # (an older peer sends none: a terminal session)
     s["last_event"] = _num(s.get("last_event"))
-    for k in ("cwd", "last_error", "claude_session_id"):
+    for k in ("cwd", "last_error", "claude_session_id", "profile"):
         s[k] = _str(s.get(k))
     s["activity"] = _str(s.get("activity")) or ""
     for k in ("accepts_input", "can_force", "outdated"):
@@ -1036,10 +1036,12 @@ class Peers:
                 log(f"{p.name}: unexpected answer to {method} {path.split('?')[0]}: {e!r}")
                 return 502, {"error": f"{p.name} answered something unexpected"}
         elif code != 200:
-            err, why = obj.get("error"), obj.get("code")
+            err, why, folder = obj.get("error"), obj.get("code"), obj.get("folder")
             obj = {"error": f"{p.name}: {err}" if isinstance(err, str) else f"{p.name} answered HTTP {code}"}
             if isinstance(why, str) and re.fullmatch(r"[a-z0-9-]{1,32}", why):   # e.g. "no-plugin": a word, never prose
                 obj["code"] = why
+                if why == "untrusted":   # what a yes would trust there; sent back as it is
+                    obj["folder"] = _str(folder) or ""
         return code, obj
 
     def handle_get(self, path, query, xgrovy=False, machine=None):

@@ -95,7 +95,8 @@ grovy.extension("worktrees", grovy => {
       go.disabled = true; note.className = "note"; note.textContent = "Making the worktree…";
       try {
         const r = await api("create", {path: info.repo, name: name.value, base: exists() ? undefined : baseSel.value}, ctx.machine);
-        if (r.problems.length) grovy.say(`${r.copied} file${r.copied === 1 ? "" : "s"} copied from .worktreeinclude; not copied: ${r.problems.join("; ")}`);
+        if (r.problems.length && !await grovy.ask(   // read first: New session draws over it, and closing it would cancel that
+          `${r.copied} file${r.copied === 1 ? "" : "s"} copied from .worktreeinclude; not copied: ${r.problems.join("; ")}`, "Continue")) return;
         ctx.done(r.path);
       } catch (e) { note.className = "errline"; note.textContent = e.message; check(); }
     };

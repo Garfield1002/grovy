@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import cleanup, client, completion, core, hook, install, projects, remote, scriptlib, sessions, setupflow, tmuxctl, tui, update
+from . import accounts, cleanup, client, completion, core, hook, install, projects, remote, scriptlib, sessions, setupflow, tmuxctl, tui, update
 
 
 # The STATE column on a terminal: what it means for you, at a glance. Ready (green), busy (cyan), wants you (bold
@@ -139,6 +139,7 @@ def cmd_new(a):
     if a.tui and a.sdk:
         core.die("--tui and --sdk are opposites: pick one")
     kind = "tui" if a.tui else "sdk"
+    accounts.use_default()
     a.path = os.path.realpath(os.path.expanduser(a.path))   # as start_session resolves it: the trust check must see the same folder
     try:
         extra = [x for x in args if x != "--"][:20]
@@ -156,7 +157,8 @@ def cmd_new(a):
                     core.die("not started")
         if need_trust:   # before the runner starts: claude rewrites ~/.claude.json at start-up and would race this.
             projects.trust_folder(a.path)   # A refused start leaves it trusted: you said to (--trust or yes).
-        sessions.start_session(a.name, a.path, extra, kind)
+        profile = accounts.from_environment()
+        sessions.start_session(a.name, a.path, extra, kind, **({"profile": profile} if profile else {}))
         sessions.check_started(a.name, a.path, extra, kind=kind)
     except (ValueError, RuntimeError) as e:
         core.die(str(e))
@@ -170,7 +172,7 @@ def cmd_new(a):
 
 def cmd_resume(a):
     try:
-        tui.done(sessions.resume_session(a.name, a.fresh))
+        tui.done(sessions.resume_session(a.name, a.fresh, **({"trust": True} if a.trust else {})))
     except (ValueError, RuntimeError) as e:
         core.die(str(e))
     return 0
@@ -417,6 +419,10 @@ def cmd_tail(a):
 def build_parser():
     p = argparse.ArgumentParser(prog="grovy", description="Minimal Claude Code session manager")
     sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("account", help="sign in to another Claude account, for New session")
+    s.add_argument("profile")
+    s.add_argument("--email", help="prefill the Claude sign-in page")
+    s.set_defaults(fn=accounts.login)
     s = sub.add_parser("new", help="start Claude in a new tmux session: headless, for the web UI (--sdk, the default), "
                        "or its terminal UI (--tui)")
     s.add_argument("--tui", action="store_true", help="Claude Code's terminal UI, which `grovy attach` opens")
@@ -442,6 +448,7 @@ def build_parser():
     s.set_defaults(fn=cmd_rename)
     s = sub.add_parser("resume", help="restart an exited session, resuming its Claude conversation")
     s.add_argument("name"), s.add_argument("--fresh", action="store_true", help="start a new conversation")
+    s.add_argument("--trust", action="store_true", help="trust the session's folder if its Claude account doesn't yet")
     s.set_defaults(fn=cmd_resume)
     s = sub.add_parser("logs", help="print recent tmux scrollback")
     s.add_argument("name"), s.add_argument("-n", "--lines", type=int, default=200)

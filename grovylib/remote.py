@@ -132,7 +132,7 @@ def _run(a):
     if kind == "trunk":
         argv = {"attach": ["attach", name], "logs": ["logs", name, "-n", str(getattr(a, "lines", 200))],
                 "kill": ["kill", name], "forget": ["forget", name],
-                "resume": ["resume", name, *(["--fresh"] if getattr(a, "fresh", False) else [])],
+                "resume": ["resume", name, *(f for f in ("--fresh", "--trust") if getattr(a, f[2:], False))],
                 "rename": ["rename", name, getattr(a, "new", "")],
                 "new": ["new", *(f for f in NEW_FLAGS if getattr(a, f[2:], False)), name, getattr(a, "path", ""),
                         *getattr(a, "claude_args", [])]}[a.cmd]
@@ -155,6 +155,8 @@ def _run(a):
     if a.cmd == "resume":
         if a.fresh:
             core.die("--fresh works on the machine itself only (the API resumes the conversation)")
+        if getattr(a, "trust", False):
+            core.die("--trust works on the machine itself only: resume it there, or in the browser, which asks")
         tui.done(terminal.clean(_call(peer, "POST", f"{q}/resume", {}).get("ok") or f"resumed {machine}:{name}", line=True))
         return 0
     if a.cmd == "rename":

@@ -169,11 +169,12 @@ class Api:
         """Start a session in `folder` (one of trusted_projects()), as ＋ → New session does. resume: the id of a saved
         conversation of that folder to continue (it must be in the folder's Claude project dir). like: another session
         whose model and "ask before running tools" it keeps (other permission modes are not carried over: the new
-        session asks nothing it wasn't asked to, never less) and its backend. kind: "sdk" or "tui" (headless
+        session asks nothing it wasn't asked to, never less) , its backend and its Claude account. kind: "sdk" or "tui" (headless
         claude, or its terminal UI); default: like's, else "sdk". (status, message)"""
         self._alive("start_session")
         from . import sessions   # here, not at the top: a trunk-only daemon loads plugins but no session module
-        args = (sessions.registry().get(like) or {}).get("args") if like else None
+        entry = (sessions.registry().get(like) or {}) if like else {}
+        args = entry.get("args")
         args = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
 
         def flag(f):
@@ -181,7 +182,8 @@ class Api:
         if kind is None:
             kind = sessions.kind_of(sessions.registry().get(like)) if like else "sdk"
         return self._host.store.create(name, folder, flag("--permission-mode") == "default", resume=resume,
-                                       model=flag("--model"), kind=kind)
+                                       model=flag("--model"), kind=kind,
+                                       **({"profile": entry["profile"]} if entry.get("profile") else {}))
 
     def setting(self, key):
         """The value of one of this machine's settings (grovylib/settings.py: e.g. "idle.minutes"), the same one
@@ -202,11 +204,12 @@ class Api:
         self._alive("extension_on")
         return name not in appearance.extensions_off()
 
-    def trusted_projects(self):
+    def trusted_projects(self, any_account=False):
         """Folders a session may start in (the ones Claude won't stop at the workspace-trust dialog), as ＋ New
-        session needs them: main checkouts and linked worktrees of trusted repos alike. A list of paths."""
+        session needs them: main checkouts and linked worktrees of trusted repos alike. A list of paths. any_account: also the ones only
+        another Claude account trusts (New session asks, or not, for the account picked there)."""
         self._alive("trusted_projects")
-        return list(self._host.store.lifecycle.trusted_projects())
+        return self._host.store.all_folders() if any_account else list(self._host.store.lifecycle.trusted_projects())
 
     def config_dir(self):
         """The folder of the user's own grovy files (~/.config/grovy, or what GROVY_CONFIG_DIR points to)."""

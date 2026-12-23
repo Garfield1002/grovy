@@ -523,7 +523,7 @@ class TestRemove(WorktreesCase):
 class TestTrust(WorktreesCase):
     """A linked worktree of a trusted repo is trusted (Claude Code 2.1.332), and nothing that merely looks like one."""
     def trust(self, *paths):
-        p = mock.patch.object(projects, "_claude_projects", lambda: {x: {"hasTrustDialogAccepted": True} for x in paths})
+        p = mock.patch.object(projects, "_claude_projects", lambda home=None: {x: {"hasTrustDialogAccepted": True} for x in paths})
         p.start()
         self.addCleanup(p.stop)
 

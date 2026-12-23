@@ -603,6 +603,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
         tx = s.pop("tx", None)   # where the transcript is read: the daemon's business; what it says of the turn:
         s["steps_more"] = (tx or {}).get("more", 0)   # earlier steps of this turn the page no longer has
         s["running"] = steps.running(tx) if tx and s.get("state") == "working" else []   # calls written, not answered
+        s.pop("home", None)   # its Claude's configuration directory (accounts.py)
         s.pop("transcript", None)   # the conversation's path (for side questions): also the daemon's business
         s.pop("injecting", None)   # which prompt is being typed right now: internal to the delivery gate
         mine = [p for p in self.prompts if p["session"] == name]

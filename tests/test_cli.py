@@ -1754,7 +1754,7 @@ class TestNewBackend(unittest.TestCase):
         self.home = tempfile.mkdtemp(dir=TMP)
         self.proj = os.path.join(self.home, "proj")
         os.makedirs(os.path.join(self.proj, ".git"))
-        env = mock.patch.dict(os.environ, {"HOME": self.home})
+        env = mock.patch.dict(os.environ, {"HOME": self.home, "CLAUDE_CONFIG_DIR": ""})   # Claude's default: ~/.claude.json
         env.start()
         self.addCleanup(env.stop)
         self.started = []

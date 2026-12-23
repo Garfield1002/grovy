@@ -186,7 +186,7 @@ class TestCommands(StoreCase):
 
     def test_slash_command_lookup_is_not_under_the_store_lock(self):
         seen = []
-        with mock.patch.object(commands, "commands_for", side_effect=lambda cwd: seen.append(self.store.lock._is_owned()) or []):
+        with mock.patch.object(commands, "commands_for", side_effect=lambda cwd, profile: seen.append(self.store.lock._is_owned()) or []):
             self.store.enqueue("a", "/nope")
         self.assertEqual(seen, [False])
 
@@ -400,7 +400,7 @@ class TestLifecycle(StoreCase):
                                     os.path.join(dev, "known"): {"hasTrustDialogAccepted": False},
                                     os.path.join(dev, "okrepo"): {"hasTrustDialogAccepted": True},
                                     os.path.join(home, "other", "untrusted"): {"hasTrustDialogAccepted": False}}}, f)
-        with mock.patch.dict(os.environ, {"HOME": home, "TMPDIR": "/nonexistent-tmp"}):
+        with mock.patch.dict(os.environ, {"HOME": home, "TMPDIR": "/nonexistent-tmp", "CLAUDE_CONFIG_DIR": ""}):
             got = projects.trusted_projects()
         rp = os.path.realpath
         self.assertIn(rp(dev), got)
