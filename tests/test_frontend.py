@@ -205,6 +205,30 @@ class TestTaskNotification(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestUpdateBadge(unittest.TestCase):
+    """An out-of-date session shows it: a "!" on its card (and on ⋯, by the same needsUpdate). An ended one
+    gets Resume."""
+
+    def test_card_badge(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            src = f.read()
+        fns = "".join(re.search(rx, src, re.S | re.M).group(0) + "\n" for rx in (
+            r"^const needsUpdate = .*?;$", r"^function sessCard\(.*?^\}"))
+        js = """
+const h = (t, a, ...c) => ({t, cls: a.class, c}), sv = h, LABEL = {}, view = null;
+const nameNode = n => [n], isSessionPinned = () => false, marksOf = () => [], ago = () => "", cardWhere = () => [], dotClass = () => "dot";
+""" + fns + """
+const has = n => !!n && typeof n === "object" && (n.cls === "upd" || (n.c || []).some(has));
+const out = [];
+for (const s of [{state: "idle", outdated: true}, {state: "idle", outdated: false}, {state: "exited", outdated: true}])
+  out.push([has(sessCard({name: "a", ...s})), needsUpdate(s)]);
+console.log(JSON.stringify(out));"""
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), [[True, True], [False, False], [False, False]])
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
 class TestMachineAddressing(unittest.TestCase):
     """index.html api() names a machine for a plugin route in an X-Grovy-Machine header (a plugin's own `peer` stays
     theirs) and for grovy's own routes with peer=; isNoPlugin() also reads a bare "not found" from an api-0 graft."""
@@ -428,6 +452,61 @@ window.EventSource = function () { this.close = () => {}; };
         r, g, b = _png_first_pixel(png)
         self.assertTrue(g > 200 and r < 60, f"checks failed (pixel {r},{g},{b}): open {html} in a browser to see which")
 
+
+
+@slow
+@unittest.skipUnless(shutil.which("firefox"), "firefox not installed")
+class TestMenuBadgeBrowser(unittest.TestCase):
+    """The "!" on ⋯ in a real browser, in phone-width frames: on the button's top right corner, for an outdated session
+    only; the menu's Update session asks, then posts once; and it doesn't follow you out of the chat."""
+    STUB = """<script>
+window.sess = {name: "a-long-session-name-here", cwd: "/p", state: "idle", outdated: true, last_event: 0, tasks: [], meta: {}};
+window.posts = 0;
+window.fetch = async (u, o) => {
+  if (String(u).includes("/restart")) { posts++; return new Promise(() => {}); }
+  const d = {sessions: [sess], session: sess, now: 0, peers: [], machines: [], pages: [], events: [], prompts: [], permissions: [], commands: []};
+  return {ok: true, status: 200, headers: new Headers({"content-type": "application/json"}), json: async () => d,
+          text: async () => JSON.stringify(d)}; };
+window.EventSource = function () { this.close = () => {}; };
+</script>"""
+    CHECK = """<body style="margin:0"><pre id=out></pre><script>
+const frames = [320, 360, 375, 390].map(w => { const f = document.createElement("iframe"); f.width = w; f.height = 500;
+  f.srcdoc = PAGE; f.w = w; document.body.append(f); return f; });
+const bad = [], step = fn => addEventListener("load", () => { for (const f of frames) {   // promises settle between listeners
+  try { const r = fn(f.contentWindow, f.contentDocument, f.w); if (r) bad.push(f.w + ": " + r); } catch (e) { bad.push(f.w + ": " + e); } } });
+const shown = d => !d.getElementById("menuupd").classList.contains("hidden");
+step((w, d) => { w.eval('location.hash = "#/s/" + sess.name; route(); renderDetail(view)');
+  for (let i = 0; i < 2; i++) { const s = d.createElement("span"); s.style.cssText = "width:36px;height:36px"; d.getElementById("slot-header").append(s); } });
+step((w, d, width) => { w.document.getElementById("live").classList.toggle("on", width < 360);
+  const r = d.getElementById("menu").getBoundingClientRect(), b = d.getElementById("menuupd").getBoundingClientRect();
+  return !shown(d) ? "no badge" : b.right > width ? "badge off screen: " + b.right
+    : b.left < r.left + r.width / 2 || b.bottom > r.top + r.height / 2 ? "badge not on the top right corner" : ""; });
+const tapUpdate = d => { d.getElementById("menu").click(); const first = d.querySelector("#sheetbody .item");
+  if (!/^Update session/.test(first.textContent)) throw "not the first item: " + first.textContent; first.click(); };
+step((w, d) => { tapUpdate(d); const b = d.querySelector("#sheetbody .btn.allow"); if (!b) return "didn't ask"; b.click(); });
+step((w, d) => { tapUpdate(d); return w.posts !== 1 ? "posts: " + w.posts : d.querySelector("#sheetbody .btn.allow")
+  && !d.getElementById("sheet").classList.contains("hidden") ? "asked again while updating" : ""; });
+step((w, d) => { w.eval('sess.outdated = false; renderDetail(view)'); });
+step((w, d) => { const r = shown(d) ? "still there once updated" : ""; w.eval('sess.outdated = true; renderDetail(view)'); return r; });
+step((w, d) => { const r = shown(d) ? "" : "not back"; w.eval('location.hash = "#/"; route()'); return r || (shown(d) ? "followed out of the chat" : ""); });
+addEventListener("load", () => { document.body.style.background = bad.length ? "#f00" : "#0f0"; document.getElementById("out").textContent = bad.join("\\n"); });
+</script></body>"""
+
+    def test_badge(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        page = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        page = page.replace("<head>", "<head>" + self.STUB, 1).replace("</style>", "*{animation:none!important}</style>", 1)
+        html, png = os.path.join(d, "upd.html"), os.path.join(d, "upd.png")
+        with open(html, "w", encoding="utf-8") as f:
+            f.write("<!doctype html><meta charset=utf-8>" + self.CHECK.replace("PAGE", json.dumps(page).replace("</", "<\\/").replace("<!--", "<\\!--"), 1))
+        os.makedirs(os.path.join(d, "profile"))
+        subprocess.run(["firefox", "--headless", "--no-remote", "--profile", os.path.join(d, "profile"),
+                        "--window-size=1600,600", "--screenshot", png, "file://" + html], capture_output=True, timeout=120)
+        self.assertTrue(os.path.exists(png), "firefox made no screenshot")
+        if os.environ.get("KEEP_SHOT"):
+            shutil.copy(png, os.environ["KEEP_SHOT"])
+        r, g, b = _png_first_pixel(png)
+        self.assertTrue(g > 200 and r < 60, f"checks failed (pixel {r},{g},{b}): open {html} in a browser to see which")
 
 
 @slow

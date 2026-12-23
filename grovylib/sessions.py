@@ -73,6 +73,9 @@ def start_session(name, cwd, extra_args=(), kind="tui"):
     if kind not in ("tui", "sdk"):
         raise ValueError(f"unknown session kind {kind!r}")
     settings = claude.hook_settings(name, kind=kind)
+    # Before the launch: if grovy's code changes meanwhile, the session is offered an Update it may not need, rather than
+    # recorded as running code it never loaded. (And nothing that can fail belongs between the launch and the registry.)
+    config = claude.session_fingerprint(name, kind)
     # The ⚙ → Model default is added here, not remembered in the registry's args: a resume or Update then starts with
     # whatever it is at that moment. A session's own --model (picked in New session) is remembered and wins.
     if kind == "sdk":   # the runner builds claude's command line itself (and the same --model rule); see sdkrun.claude_argv
@@ -106,7 +109,7 @@ def start_session(name, cwd, extra_args=(), kind="tui"):
         args = [a for a in claude.split_resume(args)[0] if a != "--fork-session"]   # the session's own flags (e.g. permission mode), not which conversation
         reg[name] = {"name": name, "cwd": cwd, "created": prev.get("created", time.time()),
                      "started": time.time(), "claude_session_id": prev.get("claude_session_id"),
-                     "config": claude.session_fingerprint(name, kind),
+                     "config": config,
                      **({"kind": "sdk"} if kind == "sdk" else {}),
                      "args": args if args or "args" not in prev else prev["args"]}
     client.notify_daemon({"type": "refresh"})
@@ -173,6 +176,8 @@ def rename_session(old, new):
                 pass
         entry = reg.pop(old)
         entry["name"] = new
+        if entry.get("config") == claude.session_fingerprint(old, kind_of(entry)):   # it covers the name (in the hook
+            entry["config"] = claude.session_fingerprint(new, kind_of(entry))        # commands): still up to date
         entry["aliases"] = sorted((set(entry.get("aliases") or []) | {old}) - {new})
         reg[new] = entry
     kind = kind_of(entry)
