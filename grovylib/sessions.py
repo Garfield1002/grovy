@@ -6,7 +6,7 @@ import shutil
 import time
 from contextlib import contextmanager
 
-from . import accounts, claude, client, core, tmuxctl
+from . import accounts, claude, client, core, projects, tmuxctl
 
 
 # sessions.json: {name: {name, cwd, created, claude_session_id}}; shared by CLI, hook and daemon,
@@ -58,18 +58,11 @@ def kind_of(entry):
 FROM_ENV = object()
 
 
-def _tmux_config_dir():
-    """The CLAUDE_CONFIG_DIR a new session would inherit from the tmux server's own environment, or None."""
-    r = tmuxctl.tmux("show-environment", "-g", "CLAUDE_CONFIG_DIR", check=False)
-    key, _, value = str(r.stdout).strip().partition("=")
-    return value if r.returncode == 0 and key == "CLAUDE_CONFIG_DIR" and value else None
-
-
 def start_session(name, cwd, extra_args=(), kind="tui", profile=None, config_dir=FROM_ENV):
     """Create the tmux session running claude (kind "tui") or its SDK runner (kind "sdk": `grovy sdk-run`, which
     starts claude headless and drives it over its stream protocol). Returns pane id. Never touches other sessions.
     profile: a Claude account (accounts.py). Without one, config_dir is the CLAUDE_CONFIG_DIR it runs with (None: none,
-    Claude's default; by default this process's own, else tmux's). Either is recorded, so a resume finds the conversation again."""
+    Claude's default; by default this process's own). Either is recorded, so a resume finds the conversation again."""
     if not core.valid_name(name):
         raise ValueError(f"invalid session name {name!r} (use letters, digits, - and _, max 32)")
     cwd = os.path.realpath(os.path.expanduser(cwd))
@@ -87,7 +80,7 @@ def start_session(name, cwd, extra_args=(), kind="tui", profile=None, config_dir
     if profile is not None:
         config_dir = accounts.directory(profile)
     elif config_dir is FROM_ENV:
-        config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or _tmux_config_dir()
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or None
     settings = claude.hook_settings(name, kind=kind)
     # Before the launch: if grovy's code changes meanwhile, the session is offered an Update it may not need, rather than
     # recorded as running code it never loaded. (And nothing that can fail belongs between the launch and the registry.)
@@ -132,6 +125,42 @@ def start_session(name, cwd, extra_args=(), kind="tui", profile=None, config_dir
                      "args": args if args or "args" not in prev else prev["args"]}
     client.notify_daemon({"type": "refresh"})
     return pane
+
+
+class Untrusted(str):
+    """Why a session isn't started: the Claude it would run doesn't trust the folder. `folder` is what a yes trusts."""
+    folder = ""
+
+
+def untrusted(path, home, who):
+    """An Untrusted for starting in `path` with that home, or None when it is trusted."""
+    if projects.folder_trusted(path, home):
+        return None
+    root = projects.trust_root(path)
+    inside = f" (the repository {path} is in)" if root != os.path.realpath(path) else ""
+    why = Untrusted(f"{who} doesn't trust {root} yet{inside}. Trusted, Claude runs its hooks and MCP servers.")
+    why.folder = root
+    return why
+
+
+def who(profile):
+    return f"The Claude account {profile!r}" if profile else "The default Claude account"
+
+
+def resume_home(entry):
+    """The home a session resumes with: the one it had, whatever this process's is. ValueError: its account is gone."""
+    if entry.get("profile"):
+        accounts.directory(entry["profile"])
+    home = accounts.entry_home(entry)
+    return (accounts.default_dir() or "") if home is None else home   # (None: from before it was recorded)
+
+
+def resume_refused(entry):
+    """Why a resume must ask first, or None. Headless claude has no trust dialog, so an SDK session's folder is checked at
+    every start: the trust, or the account, may be another one by now."""
+    if kind_of(entry) != "sdk" or not os.path.isdir(entry.get("cwd") or ""):   # (no folder: start_session says so)
+        return None
+    return untrusted(entry["cwd"], resume_home(entry), who(entry.get("profile")))
 
 
 def transcript_exists(sid, base=None):
@@ -216,9 +245,10 @@ def kill_session(name):
     client.notify_daemon({"type": "refresh"})
 
 
-def resume_session(name, fresh=False):
+def resume_session(name, fresh=False, trust=None):
     """Restart an exited session with its original flags, continuing its last conversation when one
-    was saved. Returns a human-readable outcome. Raises ValueError/RuntimeError."""
+    was saved. Returns a human-readable outcome. Raises ValueError/RuntimeError; a ValueError holding an Untrusted when
+    the folder isn't trusted, unless `trust` is the folder the user said yes to (True: the CLI's --trust)."""
     reg = registry().get(name)
     if not reg:
         raise ValueError(f"unknown session {name!r}")
@@ -226,14 +256,14 @@ def resume_session(name, fresh=False):
         raise ValueError(f"{name} is already running")
     sid = reg.get("claude_session_id")
     note = ""
-    profile = reg.get("profile")
-    if profile is not None:
-        where, base = {"profile": profile}, accounts.directory(profile)
-    elif "config_dir" in reg:   # what it was started with, whatever this process's CLAUDE_CONFIG_DIR is
-        where, base = {"config_dir": reg["config_dir"]}, reg["config_dir"] or os.path.expanduser("~/.claude")
-    else:   # from before it was recorded
-        where, base = {}, None
-    if not fresh and (not sid or not (transcript_exists(sid, base) if base else transcript_exists(sid))):
+    home = resume_home(reg)
+    where = {"profile": reg["profile"]} if reg.get("profile") else {"config_dir": home or None}
+    refused = resume_refused(reg)
+    if refused:
+        if trust is not True and trust != refused.folder:
+            raise ValueError(refused)
+        projects.trust_folder(reg["cwd"], home)
+    if not fresh and (not sid or not transcript_exists(sid, projects.claude_home(home))):
         fresh, note = True, " (previous conversation was never saved: started a new one)"
     extra = list(reg.get("args") or []) + ([] if fresh else ["--resume", sid])
     start_session(name, reg["cwd"], extra, kind_of(reg), **where)

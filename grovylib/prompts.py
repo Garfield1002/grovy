@@ -41,7 +41,7 @@ class Prompts:
         if lead.startswith("/"):  # reads files (cached 30s), or asks the runner: not under the lock
             with self.lock:
                 cwd = (self.sessions.get(name) or {}).get("cwd")
-                profile = (self.sessions.get(name) or {}).get("profile")
+                home = (self.sessions.get(name) or {}).get("home")
                 sdk = (self.sessions.get(name) or {}).get("kind") == "sdk"
             if sdk:   # claude itself says which commands it has (None: its runner doesn't answer)
                 try:
@@ -49,7 +49,7 @@ class Prompts:
                 except RuntimeError:
                     pass
             else:
-                known = {c["name"] for c in commands.commands_for(cwd, profile)}
+                known = {c["name"] for c in commands.commands_for(cwd, home)}
         with self.lock:
             if name not in self.sessions:
                 return 404, "unknown session"

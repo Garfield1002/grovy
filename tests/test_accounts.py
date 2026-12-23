@@ -1,5 +1,6 @@
 """Claude accounts (grovylib/accounts.py): which configuration directory a session's Claude gets, each account's own
 trusted folders, copying a conversation between accounts."""
+import argparse
 import contextlib
 import io
 import json
@@ -9,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _base import TMP
-from grovylib import accounts, claude, cli, commands, plugins, projects, sessions, store
+from _base import TMP, grovyd
+from grovylib import accounts, claude, cli, commands, core, manage, plugins, projects, remote, sessions, sidequery, store
 
 SID = "11111111-1111-4111-8111-111111111111"
 
@@ -66,6 +67,7 @@ class Accounts(unittest.TestCase):
             return mock.Mock(returncode=1, stdout="%1")
         with mock.patch.object(sessions.tmuxctl, "tmux", tmux), \
                 mock.patch.object(sessions.tmuxctl, "tmux_alive", return_value=False), \
+                mock.patch.object(sessions.tmuxctl, "tmux_managed", return_value={}), \
                 mock.patch.object(sessions.shutil, "which", return_value="claude"), \
                 mock.patch.object(sessions.client, "notify_daemon"), mock.patch.object(sessions, "check_started"):
             yield started
@@ -95,6 +97,13 @@ class Accounts(unittest.TestCase):
         self.assertEqual(accounts.profiles(), ["work"])
         self.assertRaises(ValueError, accounts.directory, "mem")
 
+    def test_a_folder_that_cannot_be_read_is_skipped(self):
+        """Regression: ~/.claude-root, another user's, made /api/model fail."""
+        self.account("work")
+        self.account("root").chmod(0)
+        self.addCleanup(self.account("work").parent.joinpath(".claude-root").chmod, 0o700)
+        self.assertEqual(claude.model_info()["profiles"], ["work"])
+
     # ------------------------------------------------------------ what a session's Claude is given
     def test_a_default_session_gets_no_config_dir(self):
         """Regression: it got CLAUDE_CONFIG_DIR=~/.claude, with which Claude reads ~/.claude/.claude.json and not
@@ -111,6 +120,7 @@ class Accounts(unittest.TestCase):
 
     def test_an_account_session_keeps_its_account(self):
         path = self.account("work")
+        self.trust("work", self.proj)
         self.conversation(str(path))
         with self.tmux() as started:
             for kind in ("sdk", "tui"):
@@ -143,15 +153,92 @@ class Accounts(unittest.TestCase):
                             self.assertIn("(conversation", sessions.resume_session(name))
         self.assertEqual([self.config_dirs(a) for a in started], [[other], [other], [], []])
 
-    def test_tmuxs_own_config_dir_still_reaches_a_default_session(self):
-        answer = mock.Mock(returncode=0, stdout="CLAUDE_CONFIG_DIR=/x/cfg\n")
+    def test_tmuxs_config_dir_is_the_default_ones(self):
+        """Set in tmux's environment only: default sessions run with it, so trust and conversations go by it too."""
+        other = os.path.join(self.home, "other")
+        os.makedirs(other)
+        answer = mock.Mock(returncode=0, stdout=f"CLAUDE_CONFIG_DIR={other}\n")
         with self.tmux() as started:
-            fake = sessions.tmuxctl.tmux
-            with mock.patch.object(sessions.tmuxctl, "tmux",
-                                   lambda *a, **k: answer if a[0] == "show-environment" else fake(*a, **k)):
-                sessions.start_session("a", self.proj)
-        self.assertEqual(self.config_dirs(started[0]), ["/x/cfg"])
-        self.assertEqual(sessions.registry()["a"]["config_dir"], "/x/cfg")
+            with mock.patch.object(accounts.tmuxctl, "tmux", return_value=answer):
+                accounts.adopt_default()          # the daemon starts
+            self.assertFalse(projects.folder_trusted(self.proj))
+            self.assertEqual(accounts.default_dir(), other)
+            sessions.start_session("a", self.proj)
+        self.assertEqual(self.config_dirs(started[0]), [other])
+
+    def test_the_users_only_login_in_an_account_like_folder_is_the_default(self):
+        """Regression: CLAUDE_CONFIG_DIR=~/.claude-work everywhere made `grovy new` a second account's session: API key
+        and gateway removed, and its open conversation offered again."""
+        path = str(self.account("work"))
+        self.trust("work", self.proj)
+        self.conversation(path)
+        os.environ["CLAUDE_CONFIG_DIR"] = path
+        accounts.adopt_default()
+        with self.tmux() as started, mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(cli.main(["new", "s", self.proj]), 0)
+        self.assertNotIn("profile", sessions.registry()["s"])
+        self.assertNotIn("ANTHROPIC_BASE_URL", started[0])
+        with sessions.registry_locked() as reg:
+            reg["s"]["claude_session_id"] = SID
+        st = self.daemon(live={"s"})
+        st.reconcile()
+        st.sessions["s"]["state"] = "idle"
+        self.assertEqual([c["open_in"] for c in st.conversations(self.proj)[1]], ["grovy:s"])
+
+    def test_an_old_entry_resumes_in_the_default_home_not_the_shells(self):
+        work = str(self.account("work"))
+        self.conversation(work)
+        self.conversation("")
+        accounts.adopt_default()
+        with sessions.registry_locked() as reg:
+            reg["old"] = {"name": "old", "cwd": self.proj, "claude_session_id": SID, "args": []}
+        with self.tmux() as started, mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": work}):
+            self.assertIn("(conversation", sessions.resume_session("old"))
+        self.assertEqual(self.config_dirs(started[0]), [])
+        self.assertIsNone(sessions.registry()["old"]["config_dir"])
+
+    def test_resume_asks_when_the_folder_is_not_trusted_any_more(self):
+        """Regression: an SDK session resumed in a folder its account (removed, then signed in again) doesn't trust."""
+        self.conversation(str(self.account("work")))
+        entry = {"cwd": self.proj, "claude_session_id": SID, "args": [], "kind": "sdk", "profile": "work"}
+        with sessions.registry_locked() as reg:
+            reg["w"] = dict(entry, name="w")
+        st = self.daemon()
+        with self.tmux() as started:
+            code, why = st.resume("w")
+            self.assertEqual((code, why.folder), (428, self.proj))
+            self.assertEqual(st.resume("w", trust=self.home)[0], 428)
+            self.assertEqual(started, [])
+            self.assertEqual(st.resume("w", trust=why.folder)[0], 200)
+            self.assertEqual(st.resume("w")[0], 200)
+        self.assertEqual(len(started), 2)
+
+    def test_the_recorded_config_dir_is_not_removed_again(self):
+        self.assertEqual(accounts.env_prefix(None, "/x"), [])
+        self.assertEqual(accounts.env_prefix(None, None), ["env", "-u", "CLAUDE_CONFIG_DIR"])
+
+    def test_the_real_lifecycle_passes_the_account_on(self):
+        with mock.patch.object(sessions, "start_session") as start, mock.patch.object(sessions, "check_started"):
+            manage.Lifecycle.start("n", self.proj, [], kind="sdk", profile="work")
+        self.assertEqual(start.call_args.kwargs["profile"], "work")
+
+    def test_a_side_question_runs_as_the_session(self):
+        work = str(self.account("work"))
+        src = self.conversation(work)
+        with sessions.registry_locked() as reg:
+            reg["w"] = {"name": "w", "cwd": self.proj, "profile": "work"}
+            reg["c"] = {"name": "c", "cwd": self.proj, "config_dir": "/x/cfg"}
+        st = store.Store(self.home, tmux_live=lambda: {"w", "c"})
+        st.reconcile()
+        self.assertEqual((st.sessions["w"]["profile"], st.sessions["w"]["home"], st.sessions["c"]["home"]), ("work", work, "/x/cfg"))
+        self.assertNotIn("home", st.summary("w"))
+        os.makedirs(self.home + "/cfg")
+        for kw, want in (({"profile": "work"}, work), ({"home": self.home + "/cfg"}, self.home + "/cfg"), ({"home": ""}, None)):
+            with mock.patch.object(sidequery.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="yes")) as run, \
+                    mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/shell"}):
+                self.assertEqual(sidequery.run(str(src), "q", **kw), "yes")
+            self.assertEqual(run.call_args.kwargs["env"].get("CLAUDE_CONFIG_DIR"), want)
+            self.assertEqual("ANTHROPIC_API_KEY" in run.call_args.kwargs["env"], "profile" not in kw)
 
     def test_grovy_new_records_the_account_of_its_environment(self):
         path = self.account("work")
@@ -179,7 +266,7 @@ class Accounts(unittest.TestCase):
             folder.mkdir()
             (folder / (alias + ".md")).write_text("Do something")
         for alias, other in (("work", "personal"), ("personal", "work")):
-            names = [c["name"] for c in commands.commands_for(self.home, alias)]
+            names = [c["name"] for c in commands.commands_for(self.home, accounts.directory(alias))]
             self.assertIn(alias, names)
             self.assertNotIn(other, names)
 
@@ -195,19 +282,20 @@ class Accounts(unittest.TestCase):
         code, msg = st.create("n", self.proj, False, profile="work")
         self.assertEqual(code, 428)
         self.assertIn("'work'", msg)
-        for no in (None, 1, "true"):
+        self.assertEqual(msg.folder, self.proj)
+        for no in (None, True, "true", self.home):   # only the folder the question named
             self.assertEqual(st.create("n", self.proj, False, profile="work", trust=no)[0], 428)
         self.launch.assert_not_called()
         self.assertFalse(projects.folder_trusted(self.proj, str(work)))
         before = (Path(self.home) / ".claude.json").read_text()
         self.launch.side_effect = lambda *a, **k: self.assertTrue(projects.folder_trusted(self.proj, str(work)))
-        self.assertEqual(st.create("n", self.proj, False, profile="work", trust=True)[0], 200)
+        self.assertEqual(st.create("n", self.proj, False, profile="work", trust=self.proj)[0], 200)
         self.assertEqual(self.launch.call_args.kwargs["profile"], "work")
         self.assertEqual(json.loads((work / ".claude.json").read_text())["kept"], 1)
         self.assertEqual((Path(self.home) / ".claude.json").read_text(), before)
         # a yes is for a listed folder only, never a way to trust any path
-        self.assertEqual(st.create("m", only, False, profile="work", trust=True)[0], 400)
-        self.assertEqual(st.create("m", only, False, trust=True)[0], 400)
+        self.assertEqual(st.create("m", only, False, profile="work", trust=only)[0], 400)
+        self.assertEqual(st.create("m", only, False, trust=only)[0], 400)
         self.trust("work", only)
         self.assertEqual(st.folders("work")[1], sorted([self.proj, only]))
         self.assertEqual(st.folders()[1], [self.proj])
@@ -245,7 +333,7 @@ class Accounts(unittest.TestCase):
         self.assertEqual(self.copies(str(work)), [])     # asked first, nothing copied yet
         sid = SID
         for source, target in ((None, "work"), ("work", "")):
-            code, msg = st.create("n", self.proj, False, resume=sid, profile=source, copy_to=target, trust=True)
+            code, msg = st.create("n", self.proj, False, resume=sid, profile=source, copy_to=target, trust=self.proj)
             self.assertEqual(code, 200, msg)
             self.assertEqual(self.launch.call_args.kwargs.get("profile"), target or None)
             flag, new = self.launch.call_args.args[2]
@@ -259,6 +347,16 @@ class Accounts(unittest.TestCase):
         for bad in ("../bad", "nope", ["work"]):
             self.assertEqual(st.create("n", self.proj, False, resume=SID, copy_to=bad)[0], 400)
         self.assertEqual(st.create("n", self.proj, False, copy_to="work")[0], 400)
+
+    def test_a_copy_is_private_and_whole_or_not_there(self):
+        work = str(self.account("work"))
+        self.conversation(None)
+        copy = projects.copy_conversation(self.proj, SID, None, work)
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        copy.unlink()
+        with mock.patch.object(projects.json, "dumps", side_effect=OSError("disk full")):
+            self.assertRaises(OSError, projects.copy_conversation, self.proj, SID, None, work)
+        self.assertEqual(self.copies(work), [])
 
     def test_a_failed_start_leaves_no_copy(self):
         """Regression: every failed try left one more duplicate conversation in the other account."""
@@ -294,12 +392,60 @@ class Accounts(unittest.TestCase):
         self.assertEqual(self.launch.call_args.kwargs["profile"], "work")
 
     def test_update_does_not_stop_a_session_whose_account_is_gone(self):
+        with sessions.registry_locked() as reg:
+            reg["w"] = {"name": "w", "cwd": self.proj, "kind": "sdk", "profile": "gone"}
         st = self.daemon(live={"w"})
-        s = st._session("w")
-        s["state"], s["profile"] = "idle", "gone"
+        st._session("w")["state"] = "idle"
         with mock.patch.object(st.lifecycle, "kill") as kill:
             self.assertEqual(st.restart("w", force=True)[0], 409)
         kill.assert_not_called()
+
+    def test_another_accounts_folders_are_known_to_plugins_that_ask(self):
+        only = os.path.join(self.home, "only-work")
+        os.makedirs(only + "/.git")
+        self.trust("work", only)
+        api = object.__new__(plugins.Api)
+        api._host = mock.Mock(store=self.daemon())
+        with mock.patch.object(plugins.Api, "_alive"):
+            self.assertEqual(api.trusted_projects(), [self.proj])
+            self.assertEqual(api.trusted_projects(any_account=True), sorted([self.proj, only]))
+
+    def test_update_asks_before_it_stops_an_untrusted_session(self):
+        """A folder can lose its trust with no second account: `git init` makes it a trust boundary of its own."""
+        plain = os.path.join(self.home, "dev", "plain")
+        os.makedirs(plain + "/.git")
+        self.trust(None, os.path.dirname(plain))   # trusted through its parent, until the `git init`
+        with sessions.registry_locked() as reg:
+            reg["s"] = {"name": "s", "cwd": plain, "kind": "sdk", "config_dir": None}
+        st = self.daemon(live={"s"})
+        st._session("s")["state"] = "idle"
+        with mock.patch.object(st.lifecycle, "kill") as kill, mock.patch.object(st.lifecycle, "resume", return_value="resumed") as resume:
+            code, why = st.restart("s")
+            self.assertEqual((code, why.folder), (428, plain))
+            kill.assert_not_called()
+            self.assertEqual(st.restart("s", trust=why.folder)[0], 200)
+        resume.assert_called_once_with("s", trust=plain)
+
+    def test_a_refused_second_daemon_does_not_change_the_default(self):
+        Path(core.sock_path()).touch()
+        with mock.patch.object(grovyd.client, "sock_request", return_value={}), mock.patch("sys.stderr", io.StringIO()), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/other"}):
+            self.assertEqual(grovyd.serve("127.0.0.1", 0), 1)
+        self.assertFalse(os.path.exists(accounts._default_path()))
+
+    def test_resume_trust_on_another_machine(self):
+        """Regression: --trust was dropped silently. A trunk gets it over ssh; a graft's API can't, which is said."""
+        def args():
+            return argparse.Namespace(cmd="resume", name="m:x", fresh=False, trust=True)
+        with mock.patch.object(remote, "resolve", return_value=("trunk", "host")), \
+                mock.patch.object(remote, "on_trunk", return_value=0) as on:
+            remote.run(args())
+        self.assertEqual(on.call_args.args[1], ["resume", "x", "--trust"])
+        with mock.patch.object(remote, "resolve", return_value=("graft", mock.Mock())), mock.patch.object(remote, "_call") as call, \
+                mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertRaises(SystemExit, remote.run, args())
+        self.assertIn("--trust", err.getvalue())
+        call.assert_not_called()
 
     def test_registry_read_failure_keeps_profile(self):
         daemon = store.Store(self.home, tmux_live=lambda: {"a"})

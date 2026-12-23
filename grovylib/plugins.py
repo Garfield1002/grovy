@@ -204,11 +204,12 @@ class Api:
         self._alive("extension_on")
         return name not in appearance.extensions_off()
 
-    def trusted_projects(self):
+    def trusted_projects(self, any_account=False):
         """Folders a session may start in (the ones Claude won't stop at the workspace-trust dialog), as ＋ New
-        session needs them: main checkouts and linked worktrees of trusted repos alike. A list of paths."""
+        session needs them: main checkouts and linked worktrees of trusted repos alike. A list of paths. any_account: also the ones only
+        another Claude account trusts (New session asks, or not, for the account picked there)."""
         self._alive("trusted_projects")
-        return list(self._host.store.lifecycle.trusted_projects())
+        return self._host.store.all_folders() if any_account else list(self._host.store.lifecycle.trusted_projects())
 
     def config_dir(self):
         """The folder of the user's own grovy files (~/.config/grovy, or what GROVY_CONFIG_DIR points to)."""

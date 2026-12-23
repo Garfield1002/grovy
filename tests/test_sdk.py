@@ -256,7 +256,8 @@ class TestStartSession(unittest.TestCase):
         started = []
         with mock.patch.object(sessions, "start_session", lambda *a, **k: started.append(a)), \
                 mock.patch.object(sessions, "check_started", lambda *a, **k: None), \
-                mock.patch.object(tmuxctl, "tmux_alive", lambda n: False):
+                mock.patch.object(tmuxctl, "tmux_alive", lambda n: False), \
+                mock.patch.object(projects, "folder_trusted", lambda *a: True):
             sessions.resume_session("k3", fresh=True)
         self.assertEqual(started, [("k3", os.path.realpath(TMP), ["--permission-mode", "default"], "sdk")])
 

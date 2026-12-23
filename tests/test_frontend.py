@@ -522,7 +522,7 @@ window.fetch = async (u, o) => {
   else if (u.startsWith("/api/model")) d = {model: null, choices: [], profiles: ["work"]};
   else if (u.startsWith("/api/conversations")) d = {conversations: [{id: "c1", title: "Old talk", messages: 2, mtime: 1, open_in: null, first: "hi"}]};
   else if (u === "/api/sessions" && o && o.method === "POST") { const b = JSON.parse(o.body); posts.push(b);
-    if (!b.trust) { status = 428; d = {error: "The Claude account 'work' doesn't trust /p/app yet.", code: "untrusted"}; } }
+    if (!b.trust) { status = 428; d = {error: "The Claude account 'work' doesn't trust /p/app yet.", code: "untrusted", folder: "/p/app"}; } if (window.hold) await new Promise(r => { window.go = r; }); }
   return {ok: status === 200, status, headers: new Headers({"content-type": "application/json"}), json: async () => d, text: async () => JSON.stringify(d)}; };
 window.EventSource = function () { this.close = () => {}; };
 </script>"""
@@ -542,6 +542,16 @@ step((w, d) => need(d, "Start fresh").disabled ? "can't start" : account(w, d, "
 step((w, d) => need(d, "Start fresh").disabled ? account(w, d, "work") : "kept a folder this account doesn't offer");
 step((w, d) => { need(d, "app").click(); });
 step((w, d) => { need(d, "Start fresh").click(); });
+step((w, d) => { w.eval('ext.steps.push(() => new Promise(r => { window.stepDone = r; }))'); need(d, "app").click(); });   // a slow step (Worktrees)
+step((w, d) => account(w, d, ""));                                       // ...another account chosen meanwhile
+step((w, d) => { w.stepDone([w.document.createTextNode("LATE STEP")]); });
+step((w, d) => { w.eval("ext.steps.pop()"); const s = d.querySelector('[aria-label="Claude account"]');
+  if (!s || s.value !== "") return "the late step replaced the choice"; account(w, d, "work"); });
+step((w, d) => { w.hold = true; need(d, "Start fresh").click(); });   // the sheet can't change under a request
+step((w, d) => { const ask = d.querySelector("#sheetbody .toggle input"); ask.click(); if (ask.checked || btn(d, "Trust it")) return "changed under the request"; w.hold = false; w.go(); });
+step((w, d) => { need(d, "Trust it and start"); account(w, d, ""); if (btn(d, "Trust it")) return "the question outlived the account"; w.posts.length = 0; });
+step((w, d) => account(w, d, "work"));
+step((w, d) => { need(d, "Start fresh").click(); });
 step((w, d) => { need(d, "Trust it and start"); if (w.posts.length !== 1 || w.posts[0].trust) return "posted " + JSON.stringify(w.posts);
   const n = nameBox(d); n.value = "other"; n.dispatchEvent(new w.Event("input"));
   if (btn(d, "Trust it")) return "the question outlived a change"; need(d, "Start fresh").click(); });
@@ -554,7 +564,7 @@ step((w, d) => { need(d, "Continue").click(); });
 step((w, d, width) => { const r = need(d, "Trust it and start").getBoundingClientRect(); if (r.right > width || r.width < 40) return "button off screen"; });
 if (location.hash !== "#asked") {
   step((w, d) => { need(d, "Trust it and start").click(); });
-  step((w, d) => { const b = w.posts.at(-1); return b.trust === true && b.profile === "work" && b.path === "/p/app" && b.resume === "c1" && b.ask === true && w.posts.length === 5 ? "" : JSON.stringify(w.posts); });
+  step((w, d) => { const b = w.posts.at(-1); return b.trust === "/p/app" && b.profile === "work" && b.path === "/p/app" && b.resume === "c1" && b.ask === true && w.posts.length === 5 ? "" : JSON.stringify(w.posts); });
 }
 addEventListener("load", () => { document.body.style.background = bad.length ? "#f00" : "#0f0"; document.getElementById("out").textContent = bad.join("\\n"); });
 </script></body>"""

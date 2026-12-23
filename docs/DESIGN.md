@@ -873,19 +873,27 @@ and reloads.
 account NAME` makes it and runs `claude auth login` there. Listed are the ones holding a `.claude.json` or
 `.credentials.json` (other tools have a `~/.claude-something` too), never a symlink.
 * **The environment.** An account's session gets `CLAUDE_CONFIG_DIR`, and what would override its login is removed
-  (`OVERRIDES`: API keys and tokens, `ANTHROPIC_BASE_URL`, the Bedrock/Vertex/Foundry switches). A default session gets no
-  `CLAUDE_CONFIG_DIR`: with it set, even to `~/.claude`, Claude reads `$CLAUDE_CONFIG_DIR/.claude.json` instead of
-  `~/.claude.json` (verified, 2.1.357), so it would lose its trusted folders and MCP servers and ask its first-run
-  questions. If grovy itself, or else the tmux server, runs with
-  the variable set, a default session gets that value (and it is recorded).
-* **Kept for a resume.** The registry records `profile`, or else `config_dir` (null: none was set), so a resume looks for
-  the conversation where it was saved, whatever the environment of the process resuming it. `grovy new` with
-  `CLAUDE_CONFIG_DIR=~/.claude-NAME` records the account. Update refuses (stopping nothing) when the account is gone.
+  (`OVERRIDES`: API keys and tokens, `ANTHROPIC_BASE_URL`, the switches to Bedrock, Vertex and the other providers). A
+  default session gets no `CLAUDE_CONFIG_DIR`: with it set, even to `~/.claude`, Claude reads
+  `$CLAUDE_CONFIG_DIR/.claude.json` instead of `~/.claude.json` (verified, 2.1.357), so it would lose its trusted folders
+  and MCP servers and ask its first-run questions.
+* **The default, when the user has set the variable.** The daemon's own `CLAUDE_CONFIG_DIR`, else the tmux server's, read as
+  it starts (`accounts.adopt_default`): the daemon takes it on, so it checks the folders Claude will use, and writes it to
+  `$STATE/claude_home.json` for the CLI. That folder is never "another account", even when it is named `~/.claude-NAME`.
+* **A session's home** is the `CLAUDE_CONFIG_DIR` its Claude runs with ("" for none). The registry records `profile`, or else
+  `config_dir` (null: none), and `accounts.entry_home` reads it; resume, trust, side questions, slash commands and "already
+  open" go by it, whatever the environment of the process asking. An entry from before it was recorded is the default's.
+  `grovy new` with `CLAUDE_CONFIG_DIR=~/.claude-NAME` (not the default) records the account.
 * **Trust is per account** (`projects.config_file`). New session offers an account the default one's folders as well as its
-  own; `create` answers 428 with `code: "untrusted"` when the account that will run doesn't trust the folder, the page asks,
-  and the same request with `trust: true` records it in that account's `.claude.json` and starts. Any other folder is a 400,
-  with or without `trust`. The question names what the yes covers: the whole repository, for a folder inside one. Any
-  change in the sheet takes the question away. A start that then fails leaves the folder trusted.
+  own; `create` answers 428 with `code: "untrusted"` and `folder` (what a yes trusts: the whole repository, for a folder in
+  one) when the account that will run doesn't trust it. The page asks, and sends the same request with `trust` set to that
+  folder, which is recorded in that account's `.claude.json`. Any other `trust` is asked again, and a folder that isn't
+  offered is a 400 either way. The sheet is locked while a request runs, and any change in it takes the question away, so
+  a yes is always for what is shown. A start that then fails leaves the folder trusted.
+* **Resume** of an SDK session checks the trust again and asks in the same way (`grovy resume --trust` in the CLI): the
+  account may have been removed and signed in again. Update asks
+  the same way, before it stops anything; when the account is gone it is refused.
+* **The Worktrees plugin** works in a repository any of the accounts trusts; starting there is still checked as above.
 * **Copying a conversation** (`copy_to`, "" for the default account) writes it to the other account under a new id, leaving
   out lines that don't parse (the original may be open). A start that fails removes the copy. Files the transcript only
   points to (subagents' transcripts, saved tool output) aren't copied.

@@ -42,6 +42,7 @@ grovy folder, are written the same way: read plugins/git.py for a longer example
     grovy.setting(key)                      one of this machine's settings (⚙ → Machines, e.g. "idle.minutes")
     grovy.set_setting(key, value)           change it, validated as from ⚙ → Machines -> (status, body)
     grovy.trusted_projects()                 the folders a session may start in (main checkouts and worktrees), a list
+                                             (any_account=True: also those only another Claude account trusts)
     grovy.config_dir()                       the folder of your own grovy files (~/.config/grovy)
     grovy.projects()                         the projects an issue can start in: [{path, base, recent}] (runs git)
     grovy.start_issue(folder, text, start=None, name=None, note=None, kind="sdk")   start an issue of your own, like ＋ → New

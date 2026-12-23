@@ -247,7 +247,7 @@ def setup(grovy):
         if not isinstance(path, str) or not os.path.isabs(path):
             raise Fail(400, "path: the repository's folder")
         real = os.path.realpath(path)
-        trusted = {os.path.realpath(p) for p in grovy.trusted_projects()}
+        trusted = {os.path.realpath(p) for p in grovy.trusted_projects(any_account=True)}
         if real not in trusted:
             raise Fail(400, "pick one of the folders Claude already trusts")
         if not os.path.isdir(os.path.join(real, ".git")):

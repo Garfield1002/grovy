@@ -139,6 +139,7 @@ def cmd_new(a):
     if a.tui and a.sdk:
         core.die("--tui and --sdk are opposites: pick one")
     kind = "tui" if a.tui else "sdk"
+    accounts.use_default()
     a.path = os.path.realpath(os.path.expanduser(a.path))   # as start_session resolves it: the trust check must see the same folder
     try:
         extra = [x for x in args if x != "--"][:20]
@@ -171,7 +172,7 @@ def cmd_new(a):
 
 def cmd_resume(a):
     try:
-        tui.done(sessions.resume_session(a.name, a.fresh))
+        tui.done(sessions.resume_session(a.name, a.fresh, **({"trust": True} if a.trust else {})))
     except (ValueError, RuntimeError) as e:
         core.die(str(e))
     return 0
@@ -447,6 +448,7 @@ def build_parser():
     s.set_defaults(fn=cmd_rename)
     s = sub.add_parser("resume", help="restart an exited session, resuming its Claude conversation")
     s.add_argument("name"), s.add_argument("--fresh", action="store_true", help="start a new conversation")
+    s.add_argument("--trust", action="store_true", help="trust the session's folder if its Claude account doesn't yet")
     s.set_defaults(fn=cmd_resume)
     s = sub.add_parser("logs", help="print recent tmux scrollback")
     s.add_argument("name"), s.add_argument("-n", "--lines", type=int, default=200)

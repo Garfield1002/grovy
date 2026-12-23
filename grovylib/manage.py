@@ -30,8 +30,8 @@ class Lifecycle:
         newproject.accept_trust(name, path)
 
     @staticmethod
-    def resume(name):
-        return sessions.resume_session(name)
+    def resume(name, trust=None):
+        return sessions.resume_session(name, trust=trust)
 
     @staticmethod
     def conversations(path):
@@ -67,6 +67,16 @@ class SessionLifecycle:
         except ValueError as e:
             return 400, str(e), None
 
+    def all_folders(self):
+        """The folders any of the user's Claude accounts trusts."""
+        got = set(self._trusted_by(None))
+        for name in accounts.profiles():
+            try:
+                got.update(self._trusted_by(name))
+            except ValueError:   # gone just now
+                pass
+        return sorted(got)
+
     def conversations(self, path, profile=None):
         """Past conversations in a listed folder, each marked with where it's currently open, if anywhere."""
         code, listed, home = self.folders(profile)
@@ -75,29 +85,33 @@ class SessionLifecycle:
         if not isinstance(path, str) or path not in listed:
             return 400, "pick one of the listed folders"
         convs = projects.conversations(path, home=home) if profile else self.lifecycle.conversations(path)
-        live_ccs = self._live_ccs_conversations(profile)
+        live_ccs = self._live_ccs_conversations(home)
         live_any = projects.live_conversations(home) if profile else self.lifecycle.live_conversations()
         for c in convs:
             c["open_in"] = ("grovy:" + live_ccs[c["id"]]) if c["id"] in live_ccs else \
                 ("terminal" if c["id"] in live_any else None)
         return 200, convs
 
-    def _live_ccs_conversations(self, profile=None):
-        """{conversation id: session} of this account's running sessions (two accounts may hold the same id: a folder
-        copied by hand)."""
+    def _live_ccs_conversations(self, home=None):
+        """{conversation id: session} of the running sessions whose Claude files its conversations in this home's folder
+        (two folders may hold the same id, one copied by hand; an account may also be the default one's folder)."""
+        def filed(h):
+            return os.path.realpath(projects.claude_home(h))
+        here = filed(home)
         live = self.tmux_live()
         with self.lock:
             return {s["claude_session_id"]: n for n, s in self.sessions.items()
                     if n in live and s.get("claude_session_id") and s.get("state") != "exited"
-                    and (s.get("profile") or None) == (profile or None)}
+                    and filed(s.get("home")) == here}
 
     def create(self, name, path, ask, resume=None, fork=False, model=None, kind="sdk", profile=None, copy_to=None,
-               trust=False):
+               trust=None):
         """New session from the phone: only in a folder Claude already trusts (no blocking trust dialog).
         With resume=<conversation id>, continue (or, with fork, copy) a past conversation from that folder.
         profile: the Claude account (None: the default). With copy_to, start an independent copy of the conversation in
         that account (empty string: the default). Trust is per account: in a folder the account doesn't trust, nothing
-        starts (428) unless trust is True, the user's explicit yes for this folder and account, which is recorded.
+        starts (428, a sessions.Untrusted) unless trust is that answer's `folder`: the user's yes to what the question
+        named, for this account, which is recorded.
         With model, the session keeps that model (`--model`, remembered for resume/Update) over ⚙ → Model's.
         kind "sdk" (the default; every way of starting a session gives it unless told "tui"): claude runs headless under grovy's
         runner (sdkrun.py) instead of its terminal UI. Either way the folder must already be trusted: that is the consent
@@ -123,8 +137,8 @@ class SessionLifecycle:
         target = profile if copy_to is None else None if copy_to == "" else copy_to   # the account it will run as
         try:
             # (the list holds the folders the account knows of; one it never opened may be trusted through its parent)
-            need_trust = path not in self._trusted_by(target) and not projects.folder_trusted(
-                path, *([accounts.directory(target)] if target else []))
+            refused = None if path in self._trusted_by(target) else sessions.untrusted(
+                path, accounts.directory(target) if target else None, sessions.who(target))
         except ValueError as e:
             return 400, str(e)
         if resume is not None:
@@ -141,12 +155,9 @@ class SessionLifecycle:
                 return 409, f"already open in session {opened[6:]}"
             elif opened and fork is not True:
                 return 409, "this conversation is open in another terminal: fork a copy instead"
-        if need_trust and trust is not True:
-            who = f"The Claude account {target!r}" if target else "The default Claude account"
-            root = projects.trust_root(path)
-            return 428, (f"{who} doesn't trust {root} yet" + (f" (the repository {path} is in)" if root != os.path.realpath(path) else "")
-                         + ". Trusted, Claude runs its hooks and MCP servers.")
-        if need_trust:   # before claude starts: it rewrites this file at start-up. A failed start leaves it trusted.
+        if refused and trust != refused.folder:
+            return 428, refused
+        if refused:   # before claude starts: it rewrites this file at start-up. A failed start leaves it trusted.
             try:
                 self.lifecycle.trust_folder(path, *([accounts.directory(target)] if target else []))
             except (OSError, ValueError, RuntimeError) as e:
@@ -182,10 +193,13 @@ class SessionLifecycle:
         except (OSError, RuntimeError) as e:
             print(f"grovyd: a conversation's copy was left behind: {e}", file=sys.stderr)
 
-    def resume(self, name):
+    def resume(self, name, trust=None):
+        """trust: as in `create`."""
         try:
-            msg = self.lifecycle.resume(name)
+            msg = self.lifecycle.resume(name, **({"trust": trust} if trust is not None else {}))
         except (ValueError, RuntimeError) as e:
+            if e.args and isinstance(e.args[0], sessions.Untrusted):
+                return 428, e.args[0]
             return 409, str(e)
         self.reconcile()
         return 200, msg
@@ -236,22 +250,27 @@ class SessionLifecycle:
         self.publish(new)
         return 200, new
 
-    def restart(self, name, force=False):
+    def restart(self, name, force=False, trust=None):
         """"Update": stop + resume in one step, so the session picks up new grovy settings (hooks, status line).
         Without force, only when nothing can be cut off: Claude idle, no background tasks, no pending request,
         no prompt in flight. force=True is the user's explicit, one-time "update anyway": what was running is
-        cut off (the conversation itself is resumed)."""
+        cut off (the conversation itself is resumed). trust: as in `create` (428 when it must be asked)."""
+        entry = sessions.registry().get(name)
+        try:   # a resume that would be refused: don't stop it
+            refused = sessions.resume_refused(entry) if entry else None
+        except ValueError as e:
+            refused = str(e)
         with self.lock:
             s = self.sessions.get(name)
             if not s:
                 return 404, "unknown session"
             if s["state"] == "exited":
                 return 409, "the session has ended: use Resume"
-            if s.get("profile"):   # gone: a resume would fail, so don't stop it
-                try:
-                    accounts.directory(s["profile"])
-                except ValueError as e:
-                    return 409, f"not now: {e}"
+            if isinstance(refused, sessions.Untrusted):
+                if trust != refused.folder:
+                    return 428, refused
+            elif refused:
+                return 409, f"{refused}: it couldn't start again, so it was left running"
             busy = [why for why, cond in (
                 (f"Claude is {states.LABELS.get(s['state'], s['state'])}", s["state"] not in ("idle", "error")),
                 (f"{s.get('background')} background task(s) are running", s.get("background")),
@@ -267,7 +286,7 @@ class SessionLifecycle:
         except (ValueError, RuntimeError) as e:
             return 409, str(e)
         self.reconcile()
-        code, msg = self.resume(name)
+        code, msg = self.resume(name, trust)
         return (200, "updated: " + msg) if code == 200 else (code, "stopped, but resume failed: " + msg)
 
     def stop_if_quiet(self, name, quiet, why):
@@ -361,6 +380,7 @@ class SessionLifecycle:
                 s["kind"] = sessions.kind_of(reg.get(name) or s)   # a session predating the SDK backend is "tui"
                 if name in reg:
                     s["profile"] = reg[name].get("profile")
+                    s["home"] = accounts.entry_home(reg[name])
                     s["cwd"] = s.get("cwd") or reg[name].get("cwd")
                     s["start_cwd"] = reg[name].get("cwd")   # where it was started: `cwd` follows Claude's `cd`
                     s["claude_session_id"] = s.get("claude_session_id") or reg[name].get("claude_session_id")

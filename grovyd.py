@@ -368,6 +368,11 @@ LOGIN_PAGE = (b"<!doctype html><meta name=viewport content='width=device-width,i
 LOGIN_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
 
 
+def untrusted_body(why):
+    """A 428's body: the page asks, naming the folder a yes trusts, and sends that folder back as `trust`."""
+    return {"error": str(why), "code": "untrusted", "folder": getattr(why, "folder", "")}
+
+
 def _res(code, res, key=None):
     """(code, JSON body) for a Store answer: the result (under `key` if given) when it worked, else {"error": ...}."""
     if code != 200:
@@ -829,7 +834,7 @@ class Http(http.server.BaseHTTPRequestHandler):
                     return self._send(200, {"commands": commands.sdk_commands(sdkrun.info(m.group(1))["commands"])})
                 except RuntimeError as e:
                     return self._err(409, str(e))
-            return self._send(200, {"commands": commands.commands_for(s.get("cwd"), s.get("profile"))}) if s else self._err(404, "unknown session")
+            return self._send(200, {"commands": commands.commands_for(s.get("cwd"), s.get("home"))}) if s else self._err(404, "unknown session")
         m = re.fullmatch(r"/api/sessions/([^/]+)/settings", path)   # an SDK session's model, effort, permission mode
         if m and core.valid_name(m.group(1)):
             code, res = store.sdk_settings(m.group(1))
@@ -1088,8 +1093,8 @@ class Http(http.server.BaseHTTPRequestHandler):
                                      body.get("resume"), body.get("fork"), body.get("model"),
                                      "sdk" if body.get("kind") is None else body.get("kind"), profile=body.get("profile"),
                                      copy_to=body.get("copy_to"), trust=body.get("trust"))
-            if code == 428:   # the page asks, and sends it again with trust: true
-                return code, {"error": res, "code": "untrusted"}
+            if code == 428:   # the page asks, and sends it again with trust: folder
+                return code, untrusted_body(res)
             return wrap(code, res)
         if path == "/api/model":   # ⚙ → Model: what new sessions start with
             return claude.set_default_model(body.get("model"))
@@ -1134,11 +1139,17 @@ class Http(http.server.BaseHTTPRequestHandler):
             return wrap(*store.rename(m.group(1), body.get("name")))
         m = re.fullmatch(r"/api/sessions/([^/]+)/restart", path)
         if m and core.valid_name(m.group(1)):
-            return wrap(*store.restart(m.group(1), force=body.get("force") is True))
+            code, res = store.restart(m.group(1), force=body.get("force") is True,
+                                      **({"trust": body["trust"]} if isinstance(body.get("trust"), str) else {}))
+            return (code, untrusted_body(res)) if code == 428 else wrap(code, res)
         m = re.fullmatch(r"/api/sessions/([^/]+)/forget", path)
         if m and core.valid_name(m.group(1)):
             return wrap(*store.forget(m.group(1), stop=body.get("stop") is True))
-        m = re.fullmatch(r"/api/sessions/([^/]+)/(resume|kill|interrupt)", path)
+        m = re.fullmatch(r"/api/sessions/([^/]+)/resume", path)
+        if m and core.valid_name(m.group(1)):
+            code, res = store.resume(m.group(1), **({"trust": body["trust"]} if isinstance(body.get("trust"), str) else {}))
+            return (code, untrusted_body(res)) if code == 428 else wrap(code, res)
+        m = re.fullmatch(r"/api/sessions/([^/]+)/(kill|interrupt)", path)
         if m and core.valid_name(m.group(1)):
             return wrap(*getattr(store, m.group(2))(m.group(1)))
         m = re.fullmatch(r"/api/pages/([^/]+)/share", path)
@@ -1442,6 +1453,9 @@ def serve(bind, port):
             return 1
         except (OSError, ValueError):
             os.unlink(sp)
+    if not TRUNK_ONLY:   # (only once it is the one daemon: this is written down for the CLI)
+        from grovylib import accounts   # here, not at the top: a trunk-only daemon loads no session module
+        accounts.adopt_default()
     old = os.umask(0o177)
     sock = SockServer(sp, SockHandler)
     os.umask(old)

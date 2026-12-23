@@ -67,12 +67,18 @@ def _copy_transcript(src, cwd, sid, dst):
         f.write("\n".join(out) + ("\n" if out else ""))
 
 
-def run(transcript, question, timeout=TIMEOUT, profile=None):
+def run(transcript, question, timeout=TIMEOUT, profile=None, home=None):
     """Answer `question` from the conversation in `transcript` (a JSONL path), returning the answer text.
+    As the session's Claude account, or its `home` (accounts.py; None: this process's).
     Blocking (it spawns claude): call off the lock, on a worker thread. Raises RuntimeError on any failure."""
     if not transcript or not os.path.isfile(transcript):
         raise RuntimeError("no conversation to ask about yet")
-    home = accounts.directory(profile) if profile else None
+    env = None
+    if profile:
+        home = accounts.directory(profile)
+        env = accounts.environment(home)
+    elif home is not None:
+        env = accounts.home_environment(home)
     base = os.path.realpath(tempfile.mkdtemp(prefix="grovy-side-"))   # throwaway cwd (realpath: matches what claude sees)
     sid = str(uuid.uuid4())   # a fresh session id, so the live session is never resumed or forked
     proj = projects._project_dir(base, home)
@@ -90,7 +96,7 @@ def run(transcript, question, timeout=TIMEOUT, profile=None):
             # The question goes on stdin, never argv, so a question starting with "-" (e.g. "--help",
             # "--dangerously-skip-permissions") can't be read as a flag. Verified: stdin is the prompt under --resume.
             r = subprocess.run(cmd, cwd=base, input=question, capture_output=True, text=True, timeout=timeout,
-                               **({"env": accounts.environment(home)} if home else {}))
+                               **({"env": env} if env is not None else {}))
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"timed out after {timeout}s")
         except OSError as e:
@@ -139,12 +145,12 @@ class SideQueries:
             self.sidequeries.append(q)
             self._trim_side(name)
         self.publish(name)
-        threading.Thread(target=self._run_side, args=(name, q["id"], transcript, question, s.get("profile")), daemon=True).start()
+        threading.Thread(target=self._run_side, args=(name, q["id"], transcript, question, s.get("profile"), s.get("home")), daemon=True).start()
         return 200, q
 
-    def _run_side(self, name, qid, transcript, question, profile=None):
+    def _run_side(self, name, qid, transcript, question, profile=None, home=None):
         try:
-            answer, error = self.side_run(transcript, question, **({"profile": profile} if profile else {})), None
+            answer, error = self.side_run(transcript, question, **({"profile": profile} if profile else {"home": home} if home is not None else {})), None
         except Exception as e:   # the runner never kills the daemon; the question just fails
             answer, error = None, str(e)
         with self.lock:

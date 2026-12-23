@@ -3,7 +3,7 @@ import json
 import os
 import re
 
-from . import accounts, core
+from . import core, projects
 
 
 CMD_RE = re.compile(r"/([A-Za-z0-9][\w:.-]*)(?:\s|$)")
@@ -193,13 +193,10 @@ def _plugin_commands(home, cwd, add):
             continue
 
 
-def commands_for(cwd, profile=None):
+def commands_for(cwd, home=None):
     """Skills and custom commands Claude Code would offer in this project, plus /clear and /compact.
-    Cached briefly; read from the same places Claude Code reads them."""
-    try:
-        home = accounts.directory(profile)
-    except ValueError:
-        return []
+    Cached briefly; read from the same places Claude Code reads them (home: the session's, see accounts.py)."""
+    home = projects.claude_home(home)
     hit = _cmd_cache.get((cwd, home))
     if hit and core.now() - hit[0] < 30:
         return hit[1]

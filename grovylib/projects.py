@@ -9,9 +9,11 @@ from . import core
 
 
 def config_file(home=None):
-    """The .claude.json Claude reads: inside its configuration directory when it is told one (`home`, an account's, or
-    CLAUDE_CONFIG_DIR), else ~/.claude.json, next to ~/.claude and not in it (verified, 2.1.357)."""
-    home = home or os.environ.get("CLAUDE_CONFIG_DIR")
+    """The .claude.json Claude reads: inside its configuration directory when it is told one, else ~/.claude.json, next to
+    ~/.claude and not in it (verified, 2.1.357). `home`, here and below: the CLAUDE_CONFIG_DIR Claude runs with, "" for
+    none, None for this process's."""
+    if home is None:
+        home = os.environ.get("CLAUDE_CONFIG_DIR")
     return os.path.join(home, ".claude.json") if home else os.path.expanduser("~/.claude.json")
 
 
@@ -201,13 +203,15 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 _conv_cache = {}  # transcript path -> ((mtime_ns, size), info)
 
 
-def claude_home():
+def claude_home(home=None):
+    if home is not None:
+        return home or os.path.expanduser("~/.claude")
     return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 
 
 def _project_dir(folder, home=None):
     """Where Claude files `folder`'s transcripts: projects/<path with non-alphanumerics as '-'>."""
-    return os.path.join(home or claude_home(), "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder)))
+    return os.path.join(claude_home(home), "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder)))
 
 
 def project_mtime(folder, home=None):
@@ -314,7 +318,7 @@ def live_conversations(home=None):
     (undocumented) ~/.claude/sessions/<pid>.json and requires the pid to be alive with the same start time."""
     import glob
     out = {}
-    for f in glob.glob(os.path.join(glob.escape(home or claude_home()), "sessions", "*.json")):
+    for f in glob.glob(os.path.join(glob.escape(claude_home(home)), "sessions", "*.json")):
         try:
             with open(f) as fh:
                 d = json.load(fh)
