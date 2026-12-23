@@ -9,6 +9,12 @@ prompt contains   what the turn does
 "permint"         a can_use_tool request, then waits: an interrupt cancels it (control_cancel_request) and ends the turn
 "cancel"          a can_use_tool request that claude withdraws itself at once (the turn goes on for a second)
 "hang"            waits for an interrupt (result aborted_streaming, no Stop)
+"agents"          leaves background agents running: from then on claude says neither "running" nor "idle" again
+"limit"           StopFailure(rate_limit), as when the usage limit is reached; claude doesn't wait for its answer
+"limit storm"     ... and then a notification of its own is filed, slowly enough for a prompt to arrive meanwhile
+"blocked"         a Stop that a Stop hook of the user's blocks: the turn goes on (with "hang", until an interrupt)
+"<task-notif..."  with "filed" in it: what claude does with an agent's failure once the limit has stopped it: UserPromptSubmit,
+                  then an empty result, with no model turn and no Stop
 "/clear"          like claude's: new session id, SessionStart(clear) callback, empty result
 "/context"        a local command: result text only, no hooks; "/effort X" answers like claude; "/boom" is an error result
 anything else     UserPromptSubmit, Stop, result
@@ -58,7 +64,12 @@ def recv():
     return m
 
 
+AGENTS = [False]
+
+
 def state(s):
+    if AGENTS[0]:
+        return
     out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": SID})
 
 
@@ -109,6 +120,8 @@ def wait_for(rid):
         m = recv()
         if m.get("type") == "control_response" and m["response"]["request_id"] == rid:
             return m["response"].get("response")
+        if m.get("type") == "user":
+            HELD[m.get("uuid") or str(uuid.uuid4())] = m
         if m.get("type") == "control_request":
             ctl_reply(m)
 
@@ -157,6 +170,27 @@ def turn(text):
         return result("## Context Usage\n42%", num_turns=0)
     callback("UserPromptSubmit", prompt=text, effort={"level": "high"})
     init_frame()
+    if "agents" in text:
+        AGENTS[0] = True
+    if text.startswith("<task-notification>") and "filed" in text:
+        return result("", num_turns=0, origin={"kind": "task-notification"})
+    if "limit" in text:
+        N[0] += 1
+        out({"type": "control_request", "request_id": f"fake-{N[0]}", "request": {
+            "subtype": "hook_callback", "callback_id": "cb_StopFailure", "input": {
+                "session_id": SID, "transcript_path": f"/t/{SID}.jsonl", "cwd": CWD, "hook_event_name": "StopFailure",
+                "error": "rate_limit", "last_assistant_message": "You've hit your 5-hour limit"}}})
+        result("You've hit your 5-hour limit", is_error=True, terminal_reason="api_error")
+        if "storm" in text:
+            time.sleep(0.5)
+            callback("UserPromptSubmit", prompt="<task-notification>\n<task-id>y</task-id> filed by claude")
+            init_frame()
+            time.sleep(0.5)
+            result("", num_turns=0, origin={"kind": "task-notification"})
+        return
+    if "blocked" in text:
+        callback("Stop", last_assistant_message="not yet", background_tasks=[])
+        callback("PostToolUse", tool_name="Bash", tool_input={"command": "echo on"}, tool_response={"stdout": "on"})
     if "tool" in text:
         callback("PostToolUse", tool_name="Bash", tool_input={"command": "echo hi"}, tool_response={"stdout": "hi"})
     if "perm" in text and "permint" not in text:

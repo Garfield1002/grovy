@@ -88,7 +88,8 @@ class SdkCase(unittest.TestCase):
         return p
 
     def state(self):
-        return self.store.sessions[self.NAME]["state"]
+        with self.store.lock:   # a permission request sets the state a moment before its card is there
+            return self.store.sessions[self.NAME]["state"]
 
     def up(self, *extra):
         p = self.start(*extra)
@@ -124,6 +125,50 @@ class TestRunnerBeforeInit(unittest.TestCase):
             r.send = lambda obj: [s["ev"].set() for s in list(r.pending.values())]   # (what reader() does at EOF)
             with self.assertRaises(RuntimeError):
                 r.request({"subtype": "set_model", "model": "x"}, timeout=2)
+
+
+class TestTurnEnd(unittest.TestCase):
+    """The runner's turn bookkeeping, fed frames directly: what it posts to the daemon, once its hook loop runs."""
+    def setUp(self):
+        p = mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.r = sdkrun.Runner("s1", [])
+        self.r.outbox.close()
+        self.r.outbox = mock.Mock()
+        self.r.respond = mock.Mock()
+
+    def hook(self, rid, event, **kw):
+        self.r.frame({"type": "control_request", "request_id": rid, "request": {
+            "subtype": "hook_callback", "input": {"hook_event_name": event, "session_id": "c1", **kw}}})
+
+    def posted(self):
+        self.r.closing = True   # the loop returns once its queue is empty
+        self.r.hook_loop()
+        msgs = [c.args[0] for c in self.r.outbox.post.call_args_list]
+        return [m["event"]["hook_event_name"] if m["type"] == "hook" else m["reason"] for m in msgs
+                if m["type"] in ("hook", "turn_ended")]
+
+    def test_a_result_read_before_its_stopfailure_has_run_is_still_that_turns(self):
+        self.hook("1", "StopFailure", error="rate_limit")
+        self.r.frame({"type": "result", "num_turns": 1, "is_error": True, "terminal_reason": "api_error"})
+        self.r.frame({"type": "result", "num_turns": 0, "result": ""})   # the next turn, with no Stop
+        self.assertEqual(self.posted(), ["StopFailure", "command"])
+
+    def test_a_stop_claude_no_longer_waits_for_still_ends_the_turn(self):
+        self.hook("1", "Stop")
+        self.r.frame({"type": "control_cancel_request", "request_id": "1"})
+        self.r.frame({"type": "result", "num_turns": 1, "terminal_reason": "completed"})
+        self.assertEqual(self.posted(), ["Stop"])
+        self.r.respond.assert_not_called()
+
+    def test_an_automatic_compaction_after_a_typed_one_is_not_the_end(self):
+        self.r.cmd_turn = True   # /compact was sent
+        self.hook("1", "SessionStart", source="compact")
+        self.r.frame({"type": "result", "num_turns": 0, "result": ""})
+        self.hook("2", "SessionStart", source="compact")   # in a notification's turn
+        self.r.frame({"type": "result", "num_turns": 2, "result": "x"})
+        self.assertEqual(self.posted(), ["SessionStart", "SessionStart", "ended"])
 
 
 class TestRunnerArgv(unittest.TestCase):
@@ -271,6 +316,70 @@ class TestLifecycleKind(StoreCase):
         self.assertEqual((self.store.sessions["a"]["state"], self.store.sessions["a"]["activity"]), ("idle", "interrupted"))
         self.store.turn_ended("a", {"reason": "interrupted"})   # idle already: nothing
         self.assertEqual(self.store.sessions["a"]["state"], "idle")
+
+    NOTE = "<task-notification>\n<task-id>t%d</task-id> failed"
+    FILED = {"reason": "command", "result": "", "origin": "task-notification"}   # what the runner says of a filed one
+
+    def limited(self):
+        s = self.store.sessions["a"]
+        s["kind"] = "sdk"
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="x"))
+        self.store.ingest("a", ev("StopFailure", error="rate_limit"))
+        return s, lambda: (s["state"], s["activity"])
+
+    def inject(self, text):   # as the queue does for a prompt it hands over
+        p = {"id": text, "session": "a", "text": text, "status": "injected", "command": None, "created": core.now(),
+             "updated": core.now(), "error": None}
+        self.store.prompts.append(p)
+        self.store._set("a", "working", "sending")
+        return p
+
+    def test_a_notification_claude_only_files_shows_how_the_last_turn_ended(self):
+        s, shown = self.limited()
+        self.store.ingest("a", ev("UserPromptSubmit", prompt=self.NOTE % 1))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt=self.NOTE % 2))
+        self.assertEqual(s["state"], "working")
+        self.store.turn_ended("a", self.FILED)
+        self.assertEqual(shown(), ("error", "failed: rate_limit"))
+        self.assertNotIn("turn", s)
+        self.assertNotIn("settled", self.store.summary("a"))
+        self.store._set("a", "working", "allow: Bash")   # a background agent's card was answered: not a turn either
+        self.store.ingest("a", ev("UserPromptSubmit", prompt=self.NOTE % 3))
+        self.store.turn_ended("a", self.FILED)
+        self.assertEqual(shown(), ("error", "failed: rate_limit"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt=self.NOTE % 4))
+        self.store.turn_ended("a", {**self.FILED, "is_error": True})   # not merely filed
+        self.assertEqual(shown(), ("idle", "command finished"))
+
+    def test_the_users_own_turn_or_an_interrupt_replaces_the_error(self):
+        s, shown = self.limited()
+        self.store.ingest("a", ev("UserPromptSubmit", prompt=self.NOTE % 1))
+        self.store.turn_ended("a", {"reason": "interrupted", "origin": "task-notification"})
+        self.assertEqual(shown(), ("idle", "interrupted"))
+        self.store.ingest("a", ev("StopFailure", error="rate_limit"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="the user's"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt=self.NOTE % 2))
+        self.store.turn_ended("a", self.FILED)
+        self.assertEqual(shown(), ("idle", "command finished"))
+
+    def test_a_filed_notification_is_not_the_receipt_of_a_prompt(self):
+        s, _ = self.limited()
+        p = self.inject("hello")
+        self.store.ingest("a", ev("UserPromptSubmit", prompt=self.NOTE % 1))
+        self.store.turn_ended("a", self.FILED)
+        self.assertEqual((p["status"], s["state"]), ("injected", "working"))
+        self.store.ingest("a", ev("UserPromptSubmit", prompt="hello"))
+        self.assertEqual(p["status"], "submitted")
+
+    def test_a_command_handed_over_as_a_notifications_turn_ends_still_gets_its_answer(self):
+        s, shown = self.limited()
+        p = self.inject("/context")
+        self.store.ingest("a", ev("UserPromptSubmit", prompt=self.NOTE % 1))
+        self.store.ingest("a", ev("Stop", last_assistant_message="noted"))
+        self.assertEqual((p["status"], s["state"]), ("injected", "idle"))
+        self.store.turn_ended("a", {"reason": "command", "result": "42%"})
+        self.assertEqual((p["status"], shown()), ("submitted", ("idle", "command finished")))
+        self.assertEqual(self.store.events["a"][-1]["data"]["prompt"], "/context")
 
 
 class TestWhy(StoreCase):
@@ -450,6 +559,54 @@ class TestRunner(SdkCase):
         self.say("and again")   # usable afterwards
         self.assertTrue(wait(lambda: "Stop" in self.types()), self.diag())
         self.assertEqual([d["reason"] for d in ended], ["interrupted"])   # a normal turn sends no turn_ended
+
+    def notify(self, text):   # a notification of claude's own: the fake takes it as a message, the runner isn't told
+        sdkrun.command(self.NAME, {"op": "prompt", "text": "<task-notification>\n<task-id>x</task-id> " + text})
+
+    def test_agents_failing_on_the_usage_limit_do_not_leave_the_session_working(self):
+        self.up()
+        self.say("start agents")
+        self.assertTrue(wait(lambda: "Stop" in self.types() and self.state() == "idle"), self.diag())
+        self.notify("first failure: limit")   # claude tries a turn, which fails
+        self.assertTrue(wait(lambda: self.state() == "error"), self.diag())
+        for n in (1, 2):   # the others it only files: UserPromptSubmit, an empty result, no Stop
+            self.notify(f"filed {n}")
+            self.assertTrue(wait(lambda: any(f"filed {n}" in r["data"].get("prompt", "") for r in self.store.events[self.NAME])),
+                            self.diag())
+            self.assertTrue(wait(lambda: self.state() == "error", 3), self.diag())
+            self.assertEqual(self.store.sessions[self.NAME]["activity"], "failed: rate_limit")
+        self.say("continue")
+        self.assertTrue(wait(lambda: self.types().count("Stop") == 2 and self.state() == "idle"), self.diag())
+
+    def test_commands_and_interrupts_end_their_turn_while_background_agents_run(self):
+        self.up()
+        self.say("start agents")
+        self.assertTrue(wait(lambda: "Stop" in self.types() and self.state() == "idle"), self.diag())
+        self.say("/context")
+        self.assertTrue(wait(lambda: "CommandResult" in self.types() and self.state() == "idle", 3), self.diag())
+        self.say("hang on")
+        self.assertTrue(wait(lambda: self.types().count("UserPromptSubmit") == 2 and self.state() == "working"), self.diag())
+        self.assertEqual(self.store.interrupt(self.NAME), (200, "interrupted"))
+        self.assertTrue(wait(lambda: self.state() == "idle", 3), self.diag())
+
+    def test_messages_queued_during_a_storm_of_failures_go_one_at_a_time(self):
+        self.up()
+        for text in ("limit storm", "/context", "last"):
+            self.say(text)
+        self.assertTrue(wait(lambda: "Stop" in self.types()), self.diag())
+        evs = [(r["type"], r["data"].get("prompt")) for r in self.store.events[self.NAME]
+               if r["type"] in ("UserPromptSubmit", "CommandResult")]
+        self.assertEqual(evs[0], ("UserPromptSubmit", "limit storm"))
+        self.assertIn("filed by claude", evs[1][1])
+        self.assertEqual(evs[2:], [("CommandResult", "/context"), ("UserPromptSubmit", "last")])
+
+    def test_an_interrupt_after_a_stop_hook_kept_claude_going_ends_the_turn(self):
+        self.up()
+        self.say("blocked, then hang")
+        self.assertTrue(wait(lambda: "Stop" in self.types() and self.state() == "working"), self.diag())
+        self.assertEqual(self.store.interrupt(self.NAME), (200, "interrupted"))
+        self.assertTrue(wait(lambda: self.store.sessions[self.NAME]["activity"] == "interrupted", 3), self.diag())
+        self.assertEqual(self.state(), "idle")
 
     def test_a_message_claude_has_queued_can_be_withdrawn_until_it_reads_it(self):
         self.up()
@@ -1309,6 +1466,67 @@ class TestThirdReview(unittest.TestCase):
             self.assertEqual(claude.session_fingerprint("fp1", "sdk"), before)
         finally:
             os.unlink(issues.path())
+
+    def test_new_runner_code_makes_a_running_sdk_session_outdated(self):
+        """The runner keeps the code it started with, so a fix to it reaches a session only on Update session: grovy must
+        offer it. A TUI session's hooks load the code each time: nothing to update."""
+        here = tempfile.mkdtemp(dir=TMP)
+        shutil.copytree(os.path.join(core.HERE, "grovylib"), os.path.join(here, "grovylib"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        with mock.patch.object(claude, "grovy_cmd", lambda: ["grovy"]), mock.patch.object(core, "HERE", here):
+            sdk, tui_ = claude.session_fingerprint("fp1", "sdk"), claude.session_fingerprint("fp1")
+            self.assertEqual(claude.session_fingerprint("fp1", "sdk"), sdk)
+            for module in ("sdkrun", "hook"):   # its own file, and one it imports
+                with self.subTest(module), open(os.path.join(here, "grovylib", module + ".py"), "a") as f:
+                    f.write("\nFIXED = 1\n")
+                    f.flush()
+                    new = claude.session_fingerprint("fp1", "sdk")
+                    self.assertNotEqual(new, sdk)
+                    sdk = new
+            self.assertEqual(claude.session_fingerprint("fp1"), tui_)
+
+    def test_a_missing_runner_file_is_a_change_not_an_error(self):
+        """start_session and the reconcile loop ask for this: raising would break starts (and every session's flag)."""
+        before = claude.runner_code()
+        with mock.patch.object(claude, "RUNNER_MODULES", (*claude.RUNNER_MODULES, "gone")):
+            self.assertNotEqual(claude.runner_code(), before)
+        self.assertEqual(claude.runner_code(), before)
+
+    def test_code_that_changes_during_a_start_leaves_the_session_outdated(self):
+        """The runner may have loaded the old code already: record that, never code it might not run."""
+        code = ["old"]
+
+        def tmux(*args, **kw):
+            if args[0] == "new-session":
+                code[0] = "new"
+            return subprocess.CompletedProcess(args, 1 if args[0] == "has-session" else 0, "%1\n", "")
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP), "GROVY_CLAUDE": FAKE}), \
+                mock.patch.object(claude, "runner_code", lambda: code[0]), mock.patch.object(tmuxctl, "tmux", tmux), \
+                mock.patch.object(client, "notify_daemon"):
+            sessions.start_session("race1", TMP, kind="sdk")
+            self.assertNotEqual(sessions.registry()["race1"]["config"], claude.session_fingerprint("race1", "sdk"))
+
+    def test_a_rename_alone_does_not_make_a_session_outdated(self):
+        """The hook commands in the settings carry the name; the running ones keep working through the alias."""
+        done = subprocess.CompletedProcess([], 1, "", "")
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)}), \
+                mock.patch.object(tmuxctl, "tmux", lambda *a, **kw: done), \
+                mock.patch.object(tmuxctl, "tmux_managed", lambda: {}):
+            with sessions.registry_locked() as reg:
+                reg["cur"] = {"name": "cur", "cwd": TMP, "config": claude.session_fingerprint("cur")}
+                reg["old"] = {"name": "old", "cwd": TMP, "config": "older"}
+            sessions.rename_session("cur", "cur2")
+            sessions.rename_session("old", "old2")
+            self.assertEqual(sessions.registry()["cur2"]["config"], claude.session_fingerprint("cur2"))
+            self.assertEqual(sessions.registry()["old2"]["config"], "older")   # really out of date: stays so
+
+    def test_runner_modules_are_what_the_runner_loads(self):
+        out = subprocess.run([sys.executable, "-c", "import sys; from grovylib import sdkrun; "
+                              "sdkrun.claude_argv('m1', []); "   # what every start runs: it imports more
+                              "print(*sorted(m[9:] for m in sys.modules if m.startswith('grovylib.')))"],
+                             cwd=core.HERE, capture_output=True, text=True, timeout=20,
+                             env={**os.environ, "GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)})
+        self.assertEqual(tuple(out.stdout.split()), tuple(sorted(claude.RUNNER_MODULES)), out.stderr)
 
     def test_a_failing_permission_request_is_answered_with_a_deny(self):
         r = sdkrun.Runner("s1", [])

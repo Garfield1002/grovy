@@ -96,11 +96,18 @@ main { flex:1; width:100%; max-width:760px; margin:0 auto; padding:6px 14px 12px
 .machines { display:flex; gap:8px; flex-wrap:wrap; margin:0 0 12px; }
 .machines .btn.sel { outline:2px solid var(--acc); }
 .sess .badge, .fold .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
+.upd { flex:none; display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; border-radius:50%;
+  background:#f7c92b; color:#2b2200; font:800 13px/1 var(--sans); }   /* "!": out of date, see needsUpdate */
+/* on the ⋯ button's top right corner, like the badge on an app's icon */
+#menu { position:relative; }
+#menu .upd { position:absolute; top:3px; right:1px; width:15px; height:15px; font-size:11px; box-shadow:0 0 0 2px var(--bg); pointer-events:none; }
+.item .upd { margin-left:8px; vertical-align:-3px; }
 .fold { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; color:var(--mut); font:inherit;
   font-size:13px; font-weight:650; text-align:left; padding:14px 8px 4px; cursor:pointer; }
 .fold .n { font-weight:600; }
 .fold .n, .fold .badge { margin-left:auto; }
-.fold .badge + .n { margin-left:0; }
+.fold .upd { margin-left:auto; }
+.fold .badge + .upd, .fold .badge + .n, .fold .upd + .n { margin-left:0; }
 .sess.nested { padding-left:22px; border-left:2px solid var(--line); }   /* a worktree, nested under its root project */
 .empty { text-align:center; color:var(--mut); padding:48px 10px; }
 /* the grove backdrop (from grove, the same author's tmux agent manager), only on the session list */
@@ -279,6 +286,10 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
   body.paneopen header { right:var(--pane-w); }
   body.paneopen #err { right:calc(var(--pane-w) + 12px); }
 }
+/* a pane taken full screen (grovy.paneFull): the whole window, on any width */
+#sheet.pane.full { padding:0; }
+#sheet.pinned #sclose { display:none; }   /* a pane the page is built around (a PR in a tab of its own): nothing closes it */
+#sheet.pane.full .panel { position:fixed; inset:0; z-index:1; width:100%; max-width:none; height:100%; max-height:100%; margin:0; border-radius:0; border-width:0; animation:none; }
 @keyframes slidein { from { opacity:0; transform:translateX(28px) } to { opacity:1; transform:none } }
 .item { display:flex; align-items:center; gap:12px; width:100%; text-align:left; border:0; background:none;
   padding:12px 4px; min-height:52px; border-bottom:1px solid var(--line); font-size:16px; }
@@ -509,6 +520,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
   #live, #menu, #steps { margin-top:6px; background:var(--card); border:1px solid var(--line); border-radius:99px; }
   #slot-header { margin-top:6px; }
   #live { padding:3px 10px; } #menu, #steps { min-height:32px; min-width:36px; font-size:18px; }
+  #menu .upd { top:-5px; right:-4px; }
   body.home #live { margin-left:auto; }
   #steps[data-level="all"] { background:var(--code); }
   main { padding-top:12px; }
@@ -594,7 +606,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
     stroke-width="2" stroke-linecap="round"><path id="stepsicon" d="M4 12h16"/></svg></button>
   <button id="find" class="hbtn hidden" aria-label="Run a command" title="Run a command (Ctrl/⌘+K)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/></svg></button>
   <button id="gear" class="hbtn hidden" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
-  <button id="menu" class="hbtn hidden" aria-label="Menu">⋯</button>
+  <button id="menu" class="hbtn hidden" aria-label="Menu">⋯<span id="menuupd" class="upd hidden" aria-hidden="true">!</span></button>
 </header>
 <div id="goalbar" class="hidden"></div>
 <nav id="side" aria-label="Sessions"><div class="sh"><a href="#/" aria-label="All sessions and pages"><span class="logo" aria-hidden="true"></span>grovy</a>
@@ -693,6 +705,7 @@ const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit",
 const base = p => (p || "?").split("/").filter(Boolean).pop() || p;
 // Another machine's session (a peer, grovylib/peers.py) is "pc:NAME"; its ids are "pc:<hex>". Local names have no ":".
 const machineSections = [];   // grovy.machineSettings()
+let highlighterFn = null;
 let machineOpener = null;   // grovy.openMachine: set by extensions/machines.js
 let machineList = [];   // /api/sessions's `peers`, for grovy.machines()
 const machineHas = (machine, plugin) => { const m = machine == null ? null : machineList.find(x => x.name === machine);
@@ -1007,6 +1020,8 @@ function folderHeader(g, folded) {
   return h("button", {class: "fold", "data-fk": "fold:" + g.key, "aria-expanded": String(!folded), onclick: flip},
     h("span", {class: "chev"}, folded ? "▸" : "▾"), g.label,
     folded && waiting ? h("span", {class: "badge"}, waiting + " waiting") : null,
+    folded && g.entries.some(([s]) => needsUpdate(s)) ? h("span", {class: "upd", role: "img", "aria-label": "Update available",
+      title: "A session in here is out of date"}, "!") : null,
     folded ? h("span", {class: "n"}, String(g.entries.length)) : null);
 }
 function sessionNodes(sessions) {
@@ -1029,6 +1044,13 @@ function marksOf(s) {
   }
   return out;
 }
+// Started with an older grovy, or other settings, than a start now would give (the daemon's `outdated`): the "!" on its card, the one
+// on ⋯ and the menu's Update session item all go by this.
+const needsUpdate = s => !!s && s.state !== "exited" && !!s.outdated;
+function badgeMenu(on) {
+  $("menuupd").classList.toggle("hidden", !on);
+  $("menu").setAttribute("aria-label", on ? "Menu (update available)" : "Menu");
+}
 // group: what an extension's grovy.sessionGroup said (name, tag), if anything; dir: the folder header it sits under, if
 // grouped by folder (not repeated on the card)
 function sessCard(s, nested, group, dir) {
@@ -1045,6 +1067,7 @@ function sessCard(s, nested, group, dir) {
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
         ...marksOf(s),
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
+        needsUpdate(s) ? h("span", {class: "upd", role: "img", "aria-label": "Update available", title: "Out of date: ⋯ → Update session"}, "!") : null,
         h("span", {class: "when"}, ago(s.last_event))),
       h("div", {class: "sub"}, ...cardWhere(s, group, dir), LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
@@ -1602,12 +1625,39 @@ function cached(key, make) {
   return cache.get(key);
 }
 
+// The open session's answer is large and mostly the same each time, so the page says which one it holds (?have=TAG) and
+// gets only the events and prompts that changed (grovylib/delta.py). An older daemon ignores that and sends everything.
+let held = null;   // the last answer: {name, tag, events, prompts}
+const unfit = new Set();   // sessions whose changes didn't fit (a hub not restarted yet, in front of a newer peer): fetched
+                           // whole until the event stream reconnects, as it does when that hub restarts
+function mergeDetail(had, d) {   // the whole answer again, or null when a part is missing (then ask for all of it)
+  const out = Object.assign({}, d);
+  for (const k of ["events", "prompts"]) {
+    const by = new Map(had[k].concat(d[k]).map(x => [x.id, x]));
+    if (!d.delta[k].every(id => by.has(id))) return null;
+    out[k] = d.delta[k].map(id => by.get(id));
+  }
+  delete out.delta;
+  return out;
+}
+async function fetchDetail(name) {
+  const url = "/api/sessions/" + encodeURIComponent(name) + "?have=";
+  const had = held && held.name === name && !unfit.has(name) ? held : null;   // what this request builds on: `held` may change meanwhile
+  let d = await api(url + (had ? encodeURIComponent(had.tag) : ""));
+  if (d.delta) {
+    const m = had && mergeDetail(had, d);
+    if (!m) unfit.add(name);
+    d = m || await api(url);
+  }
+  held = d.tag && !d.delta ? {name, tag: d.tag, events: d.events, prompts: d.prompts} : null;
+  return d;
+}
 let renderSeq = 0;
 async function renderDetail(name) {
   document.body.classList.remove("home");
   const seq = ++renderSeq;   // overlapping refreshes: only the newest response may paint
   let d;
-  try { d = await api("/api/sessions/" + encodeURIComponent(name)); }
+  try { d = await fetchDetail(name); }
   catch (e) { if (view === name && seq === renderSeq) main.replaceChildren(h("div", {class: "empty"}, e.message)); return; }
   if (view !== name || seq !== renderSeq) return;
   const s = d.session; cur = s;
@@ -1617,6 +1667,7 @@ async function renderDetail(name) {
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
   $("ptext").replaceChildren(LABEL[s.state] || s.state, ...(bgn ? [" · ", runMark(bgn)] : []));
   $("pill").title = $("ptext").textContent;   // the full state when a narrow header cuts the text short (the pill is hidden on a phone)
+  badgeMenu(needsUpdate(s));
   renderTasks(s, bgn);
   renderGoal(s);
 
@@ -2483,10 +2534,14 @@ function openSheet(...kids) { let opts = {};
   if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (!sheetOpen()) sheetReturn = document.activeElement;
   $("sheetbody").replaceChildren(...kids.flat().filter(k => k != null && k !== false));
+  const was = $("sheet").classList, keep = sheetOpen() && was.contains("pane");   // a redrawn pane stays as wide (and as pinned) as it was
+  const stay = c => keep && was.contains(c);
   $("sheet").classList.toggle("pane", !!opts.pane); $("sheet").classList.remove("hidden");
+  $("sheet").classList.toggle("full", !!opts.pane && (opts.full !== undefined ? !!opts.full : stay("full")));
+  $("sheet").classList.toggle("pinned", !!opts.pane && (opts.pinned !== undefined ? !!opts.pinned : stay("pinned")));
   document.body.classList.toggle("paneopen", !!opts.pane);
   focusSheet(); }
-function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane"); document.body.classList.remove("paneopen"); $("sheetbody").replaceChildren();
+function closeSheet() { const was = sheetOpen(); $("sheet").classList.add("hidden"); $("sheet").classList.remove("pane", "full", "pinned"); document.body.classList.remove("paneopen"); $("sheetbody").replaceChildren();
   if (sheetDone) { const d = sheetDone; sheetDone = null; d(false); }
   if (was && sheetReturn && sheetReturn.isConnected && sheetReturn !== document.body) sheetReturn.focus({preventScroll: true});
   sheetReturn = null; }
@@ -2521,7 +2576,7 @@ $("title").onclick = () => { if (view) switcher(); };
 // (below) turns a descriptor into a menu button; the palette searches their text. Things you start (New session, and
 // extensions' grovy.menu(…, {where:"new"}) items) sit on the ＋ button; grovy's own settings sit on the cog (⚙). The
 // order headers are grouped under, across every ⋯ and right-click menu; unlisted sections follow, first-seen.
-const MENU_ORDER = ["New", "Conversation", "Session", "grovy", "More"];
+const MENU_ORDER = ["Update available", "New", "Conversation", "Session", "grovy", "More"];
 const MOD = /Mac|iP(hone|ad|od)/.test(navigator.platform || "") ? "⌘" : "Ctrl+";
 const itemNode = c => ctxEntry(c).node;
 // Show a stored combo ("Ctrl+K", "Alt+ArrowUp") the way this platform writes it: ⌘⌥⇧ with no "+" on a Mac (where
@@ -2559,12 +2614,12 @@ function sessionCmds(name, s) {
     open && {label: "Search this conversation", section: C, run: searchSheet},
     open && Object.keys(pages).length && {label: "Pages", section: C,
       sub: Object.keys(pages).length + " published by Claude", run: () => pagesSheet(name)},
+    needsUpdate(s) && {label: "Update session", section: "Update available", mark: true,
+      sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
     {label: isSessionPinned(name) ? "Unpin session" : "Pin session", section: S,
       sub: isSessionPinned(name) ? "" : "Keep it at the top of the list",
       run: () => { toggleSessionPin(name); closeSheet(); refresh(); refreshSide(true); }},
     {label: "Rename", section: S, run: () => renameSheet(name)},
-    (s.state !== "exited" && s.outdated) && {label: "Update session", section: S,
-      sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
     s.state === "exited" && {label: "Resume session", section: S, run: () => act("resume")},
     s.state !== "exited" && {label: "Stop session", section: S, danger: true, run: () =>
       ask(`Stop session "${name}"? Claude exits; the conversation can be resumed later.`, "Stop", {danger: true})
@@ -2701,9 +2756,15 @@ function extensionsSheet() {   // the switches save at once (for every device); 
 $("menu").onclick = () => { if (view) sessionMenu(); };   // the home screen has the cog and the search instead
 $("gear").onclick = $("sgear").onclick = settingsSheet;
 $("find").onclick = $("sfind").onclick = () => palette();
+const updating = new Set();   // names whose restart is on its way: a second one would offer to cut the starting session off
 async function updateSession(name) {   // the server decides whether it's safe; forcing is a separate, explicit tap
+  if (updating.has(name)) return say(`"${name}" is already updating.`);
   if (!await ask(`Update "${name}"? Claude restarts with the latest grovy and resumes the same conversation.`, "Update")) return;
-  const post = force => api(`/api/sessions/${encodeURIComponent(name)}/restart`, {force});
+  const post = async force => {
+    updating.add(name);
+    try { return await api(`/api/sessions/${encodeURIComponent(name)}/restart`, {force}); }
+    finally { updating.delete(name); }
+  };
   try { await post(false); }
   catch (e) {
     if (!/^not now: /.test(e.message)) return say(e.message);
@@ -3215,7 +3276,7 @@ function ctxEntry(e) {   // -> {section, node}
   if (!e) return null;
   if (e instanceof Node) return {node: e};
   if (e.node !== undefined) return e;
-  const kb = keyHint(e), text = [e.label, e.sub ? h("div", {class: "sub"}, e.sub) : null];
+  const kb = keyHint(e), text = [e.label, e.mark ? h("span", {class: "upd", "aria-hidden": "true"}, "!") : null, e.sub ? h("div", {class: "sub"}, e.sub) : null];
   return {section: e.section, node: h("button", {class: "item" + (e.danger ? " danger" : "") + (kb.length ? " haskey" : ""),
     ...(e.disabled ? {disabled: ""} : {}), onclick: () => { try { e.run(); } catch (err) { showError(err); } }},
     ...(kb.length ? [h("div", {style: "flex:1;min-width:0"}, ...text), ...kb] : text))};
@@ -3247,6 +3308,9 @@ function ctxTitle(el) {
   if (el.classList.contains("pagecard")) return (el.querySelector("b") || {}).textContent || "page";
   return "";
 }
+// Does a right-click on `own` (an element with a menu) get grovy's menu? A modal sheet blocks everything outside it, but
+// a wide-screen side pane leaves the conversation beside it live, so there the menus work everywhere.
+function ctxReaches(own) { return !sheetOpen() || $("sheet").contains(own) || (paneSheetOpen() && wide.matches); }
 document.addEventListener("contextmenu", e => {
   if (e.shiftKey) return;   // Shift+right-click: always the browser's own
   if (e.pointerType ? e.pointerType !== "mouse" : !finePointer.matches) return;   // a long press on a touch screen: not ours
@@ -3260,7 +3324,7 @@ document.addEventListener("contextmenu", e => {
     return;
   }
   let own = t; while (own && !own._ctx) own = own.parentElement;
-  if (own && (!sheetOpen() || $("sheet").contains(own))) {
+  if (own && ctxReaches(own)) {
     const link = t.closest("a[href]"), img = t.closest("img");
     if (link && link !== own && own.contains(link)) return;           // a link in a reply: open it, copy its address
     if (img && !link && own.contains(img)) return;                    // a picture in a reply: save it
@@ -3334,7 +3398,7 @@ document.addEventListener("keydown", e => {
   if (combos.includes("Alt+S")) { e.preventDefault(); if (!e.repeat && !sheetOpen()) newSession(); return; }
   const a = document.activeElement;
   if (e.key === "Escape") {
-    if (sheetOpen()) { e.preventDefault(); return closeSheet(); }
+    if (sheetOpen()) { e.preventDefault(); if ($("sheet").classList.contains("pinned")) return; return $("sheet").classList.contains("full") ? $("sheet").classList.remove("full") : closeSheet(); }   // a full-screen pane first shrinks back
     if (viewing) { e.preventDefault(); return $("vclose").click(); }
     return;
   }
@@ -3369,13 +3433,14 @@ function focusSheet() {
 // ---------------------------------------------------------------- routing + live updates
 function go(hash) { location.hash = hash; }
 function route() {
+  emit("beforeroute", view);   // still the old view, its sheet still open: an extension may note what it showed
   let hash = location.hash;
   try { hash = decodeURIComponent(hash); } catch (e) {}   // a notification's link encodes a peer's "pc:NAME"
   const m = hash.match(/^#\/s\/((?:[a-z0-9][a-z0-9_-]{0,15}:)?[A-Za-z0-9_-]+)$/);
   view = m ? m[1] : null; lastEventId = 0; cur = null; first = true; stuck = true; lastTool = ""; cache.clear();
   older = []; noMore = false; closeSheet(); $("quick").replaceChildren(); canStop = false;
   for (const id of ["add", "find", "gear"]) $(id).classList.toggle("hidden", !!view);
-  $("menu").classList.toggle("hidden", !view);
+  $("menu").classList.toggle("hidden", !view); badgeMenu(false);   // (the last session's "!" must not follow you to the next)
   $("steps").classList.toggle("hidden", !view); turns = []; turnOpen.clear(); $("says").textContent = "";
   $("title").classList.toggle("tap", !!view); $("resume").classList.add("hidden");
   $("back").classList.toggle("hidden", !view);
@@ -3427,7 +3492,7 @@ addEventListener("hashchange", route);
 // only window.grovy below: everything else here may change. Named extensions (grovy.extension) start at start-up, so
 // custom.js can turn a built-in one off first. A failing extension shows an error (kept until tapped) and never stops
 // grovy itself. Guide and examples: examples/custom.js.
-const ext = {menu: [], keys: [], on: {render: [], update: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
+const ext = {menu: [], keys: [], on: {render: [], update: [], beforeroute: [], route: [], send: [], remove: [], quote: [], sessions: []}, named: [], off: new Set(), steps: [], groups: [], marks: []};
 let booted = false;
 const FAILED = Symbol("failed");
 // Turned off in ⋯ → Extensions (kept by grovyd for every device, sent with the page): skipped at start-up, like
@@ -3575,7 +3640,20 @@ window.grovy = Object.freeze({
   onOpenMachine: fn => { machineOpener = fnArg(fn, "grovy.onOpenMachine"); },
   ask: (msg, ok, opts) => ask(msg, ok, opts),   // -> Promise<boolean>
   say: msg => say(msg),
-  sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead
+  sheet: (...kids) => openSheet(...kids), closeSheet,   // a leading {pane:true} opens a tall reading pane instead ({pane:true, full:true}: full screen; add pinned:true: no ✕ and Esc doesn't close it)
+  // take the open reading pane full screen or back (no argument: toggle); returns whether it is full now. Esc shrinks it first.
+  // (paneFull(null) only reads it.)
+  paneFull(on) { const c = $("sheet").classList; if (!paneSheetOpen()) return false; if (on !== null) c.toggle("full", on === undefined ? !c.contains("full") : !!on); return c.contains("full"); },
+  // syntax highlighting, supplied by one extension (git) and used by others (github's diff). highlight(path, text) -> one
+  // array of nodes (strings and spans) per line of `text`, or null when the file's language is unknown or it is too big.
+  highlighter: fn => { highlighterFn = fnArg(fn, "grovy.highlighter"); },
+  highlight(path, text) {
+    if (!highlighterFn) return null;
+    try {   // lines of strings and nodes, or nothing: a caller clones what it is given, so a wrong shape must not reach it
+      const r = highlighterFn(String(path), String(text));
+      return Array.isArray(r) && r.every(l => Array.isArray(l) && l.every(n => typeof n === "string" || n instanceof Node)) ? r : null;
+    } catch (e) { return null; }
+  },
   // a searchable, sortable list for picking one item; returns the node to drop in a sheet (see pickList above for opts)
   picker(opts) {
     if (!opts || !Array.isArray(opts.items)) throw new Error("grovy.picker: opts.items must be an array");
@@ -3716,7 +3794,7 @@ let es = null;
 function connect() {
   if (es) es.close();
   es = new EventSource("/api/events");
-  es.onopen = () => { $("live").classList.add("on"); refresh(); };
+  es.onopen = () => { unfit.clear(); $("live").classList.add("on"); refresh(); };
   es.onmessage = ev => { try { const m = JSON.parse(ev.data); if (!m.session || !view || m.session === view) refresh(); refreshSide(); } catch (e) {} };
   es.onerror = () => $("live").classList.remove("on");
 }

@@ -381,6 +381,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
                     data["sent"] = p["created"]  # when the user sent it; the event's ts is when Claude read it
             self._record(name, ev, data, sid)
         if ev == "SessionStart":
+            s.pop("settled", None)
             s["claude_session_id"] = sid
             s["last_error"] = None
             src = payload.get("source")
@@ -406,6 +407,8 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             text = core.norm(payload.get("prompt", ""))
             m = tasks.MACHINE_PROMPT.match(text)  # injected by Claude Code itself, not typed by the user
             self._steps_begin(s, payload)   # (before the state changes: it tells a new turn from one going on)
+            if not m:
+                s.pop("settled", None)
             self._set(name, "working", tasks.MACHINE_LABEL[m.group(1)] if m else "prompt: " + text[:120])
             done = tasks.MACHINE_TASK.match(text)
             if done:   # that task has finished (Claude Code's next list will agree)
@@ -424,12 +427,14 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
             msg = core.norm(payload.get("last_assistant_message") or "")
             # With background tasks Claude still accepts input, so "idle" stays truthful; the UI shows the tasks.
             self._set(name, "idle", msg[:200] or "turn finished")
+            s["settled"] = [s["state"], s["activity"]]   # how the last turn ended: shown again by turn_ended
             bg = f" ({s['background']} still running)" if s.get("background") else ""
             self._notify(name, "done", "finished: " + (msg[:80] or "turn complete") + bg)
         elif ev == "StopFailure":
             err = str(payload.get("error") or "error")
             s["last_error"] = err
             self._set(name, "error", f"failed: {err}")
+            s["settled"] = [s["state"], s["activity"]]
             self._notify(name, "error", f"error: {err}")
         elif ev == "Notification":
             nt = payload.get("notification_type")
@@ -458,27 +463,44 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     def turn_ended(self, name, d):
         """An SDK session's runner saw a turn's result frame that no Stop hook accompanied: the turn was interrupted
         (from the phone), or it was a built-in command like /context, which runs without a model and fires no hook.
+        Or Claude filed a notification without a turn: once the usage limit has stopped it, each further agent that
+        fails on the limit fires UserPromptSubmit and is only noted. The session then shows how its last turn ended
+        (the error), not that something finished.
         The result frame confirms Claude is idle again (unlike Esc in the TUI, which emits nothing, so the session is
         left "unknown" there). Only a working session changes: a result after a Stop is never sent (sdkrun.py)."""
         name = self._canon(name)
         with self.lock:
             s = self.sessions.get(name)
-            if not s or s.get("kind") != "sdk" or s["state"] not in ("working", "needs_input"):
+            if not s or s.get("kind") != "sdk":
+                return
+            reason = d.get("reason")
+            noted = d.get("origin") == "task-notification"   # Claude's own turn: never the receipt of a prompt
+            waiting = any(p["session"] == name and p["status"] == "injected" for p in self.prompts)
+            if noted and waiting:   # a prompt was handed over meanwhile: Claude reads it next, and its end will follow
+                return
+            # (idle or error with a command handed over: a notification's turn ended first, this is the command's end)
+            if s["state"] not in ("working", "needs_input") and not (
+                    waiting and reason == "command" and s["state"] in states.INPUT_STATES):
                 return
             self._expire_perms(name, "the turn ended", main_only=True)   # a request still open belonged to it (control_cancel_request)
             sent = None
             for p in self.prompts:   # a command's only receipt (no UserPromptSubmit)
                 if p["session"] == name and p["status"] == "injected":
                     p["status"], p["updated"], sent = "submitted", core.now(), p
-            reason = d.get("reason")
             text = d.get("result")
             if reason == "command" and isinstance(text, str) and text.strip():   # a local command's output: the reply
                 self._record(name, "CommandResult", {"prompt": core.clip(sent["text"], 500) if sent else None,
                                                      "text": core.clip(text, 4000), "error": d.get("is_error") is True},
                              d.get("session_id") if isinstance(d.get("session_id"), str) else None)
             self._drop_foreground_subagents(s)
-            self._set(name, "idle", "interrupted" if reason == "interrupted" else
-                      "command finished" if reason == "command" else "turn ended")
+            if noted and s.get("settled") and reason == "command" and not text and not d.get("is_error"):
+                s.pop("turn", None)   # ("command": no model turn was run)
+                self._steps_end(s)
+                self._set(name, *s["settled"])
+            else:
+                self._set(name, "idle", "interrupted" if reason == "interrupted" else
+                          "command finished" if reason == "command" else "turn ended")
+                s["settled"] = [s["state"], s["activity"]]
             self._save_state()
             self._save_prompts()
         self.publish(name)
@@ -577,6 +599,7 @@ class Store(Tasks, Permissions, Prompts, SessionLifecycle, Pages, LiveCards, Att
     # ------------------------------------------------------------ views
     def summary(self, name):
         s = dict(self.sessions[name])
+        s.pop("settled", None)
         tx = s.pop("tx", None)   # where the transcript is read: the daemon's business; what it says of the turn:
         s["steps_more"] = (tx or {}).get("more", 0)   # earlier steps of this turn the page no longer has
         s["running"] = steps.running(tx) if tx and s.get("state") == "working" else []   # calls written, not answered

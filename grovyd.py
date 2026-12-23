@@ -7,6 +7,7 @@ Two listeners:
 One RLock guards all in-memory state. Nothing here is the parent of a Claude process.
 """
 import base64
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -29,7 +30,7 @@ from collections import deque
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
-from grovylib import appearance, client, core, info, notify, pages, peers, plugins, settings, tls, trunk
+from grovylib import appearance, client, core, delta, info, notify, pages, peers, plugins, settings, tls, trunk
 
 TRUNK_ONLY = core.trunk_only()   # a gateway to other machines' sessions: none of its own (grovylib/trunk.py)
 GRAFT = core.graft() and not TRUNK_ONLY   # managed from its trunk (docs/setup.md): a role, read once
@@ -44,6 +45,7 @@ else:
 
 
 MAX_BODY = 256 * 1024
+GZIP_MIN = 1400   # bytes: a smaller answer fits in one packet anyway
 
 
 SSE_PER_CLIENT = 4  # live-update streams kept per client IP (older ones are closed)
@@ -373,6 +375,23 @@ def _res(code, res, key=None):
     return code, ({key: res} if key else res)
 
 
+def takes_gzip(header):
+    """Whether an Accept-Encoding header allows gzip. Its own entry decides over `*`; q=0 is a refusal."""
+    q = {}
+    for part in (header or "").lower().split(","):
+        name, *params = (x.strip() for x in part.split(";"))
+        weight = 1.0
+        for p in params:
+            k, _, v = p.partition("=")
+            if k.strip() == "q":
+                try:
+                    weight = float(v)
+                except ValueError:
+                    weight = 0.0
+        q[name] = weight
+    return q.get("gzip", q.get("*", 0.0)) > 0
+
+
 class Http(http.server.BaseHTTPRequestHandler):
     server_version = "grovyd"
     protocol_version = "HTTP/1.1"
@@ -388,6 +407,11 @@ class Http(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         textual = ctype.startswith("text/") or ctype.endswith(("json", "+xml", "javascript"))
         self.send_header("Content-Type", ctype + ("; charset=utf-8" if textual else ""))
+        if textual and len(body) >= GZIP_MIN:   # the phone is often on a slow link: text shrinks 3-5x
+            self.send_header("Vary", "Accept-Encoding")
+            if takes_gzip(self.headers.get("Accept-Encoding")):
+                body = self.server.gzipped(body)
+                self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         if not any(k == "Cache-Control" for k, _ in extra):
             self.send_header("Cache-Control", "no-store")
@@ -668,6 +692,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             got = store.peers.handle_get(path, url.query, self.headers.get("X-Grovy") == "1",
                                          self.headers.get("X-Grovy-Machine") or None)
             if got:
+                if got[0] == "json" and got[1] == 200 and re.fullmatch(r"/api/sessions/[^/]+", path):
+                    got = ("json", 200, self._changes(got[2], url.query))
                 return self._peer_reply(got)
         named = self._unproxied(path, parse_qs(url.query).get("peer", [""])[0])   # a machine named and not proxied above:
         if named:   # never run it here instead
@@ -807,8 +833,14 @@ class Http(http.server.BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/sessions/([^/]+)", path)
         if m and core.valid_name(m.group(1)):
             d = store.detail(m.group(1))
-            return self._send(200, d) if d else self._err(404, "unknown session")
+            return self._send(200, self._changes(d, url.query)) if d else self._err(404, "unknown session")
         self._err(404, "not found")
+
+    @staticmethod
+    def _changes(detail, query):
+        """A session's detail, cut to what changed when the page says what it holds (?have=TAG, grovylib/delta.py)."""
+        have = parse_qs(query, keep_blank_values=True).get("have")
+        return delta.answer(detail, have[0]) if have else detail
 
     def do_POST(self):
         if not self._host_ok():
@@ -1335,6 +1367,18 @@ class HttpServer(http.server.ThreadingHTTPServer):
             self._slots.release()
     index_mtime = None
     page = (b"", "default-src 'none'")   # (index.html as served, its CSP), always replaced together
+
+    page_gz = (None, b"")   # (the index it was made from, that index compressed), always replaced together
+
+    def gzipped(self, body):
+        """`body` compressed. The index page is kept, being large and the same for every load until a file changes."""
+        if body is not self.page[0]:
+            return gzip.compress(body, 6, mtime=0)
+        src, gz = self.page_gz
+        if src is not body:
+            gz = gzip.compress(body, 6, mtime=0)
+            self.page_gz = (body, gz)
+        return gz
 
     @property
     def index(self):

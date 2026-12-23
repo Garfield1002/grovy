@@ -206,7 +206,10 @@ class Runner:
         self.transcript = None
         self.claude_state = None     # the last session_state_changed: running | idle | requires_action
         # Turn bookkeeping (see on_result): a result frame with no Stop before it ends the turn by itself.
-        self.stopped = False         # a Stop/StopFailure (or /clear, /compact finishing) was handled this turn
+        # Both are about one turn, and "running" doesn't mark each: claude stays "running" as long as a background agent
+        # lives, whatever turns come and go. So a result clears `stopped`, and system/init (sent for each turn, local
+        # commands included) clears `pending_start` as "running" does.
+        self.stopped = False         # claude sent a Stop/StopFailure (or /clear, /compact finishing) this turn
         self.pending_start = False   # a prompt was written and claude hasn't said "running" for it yet
         self.cmd_turn = False        # that prompt was /clear or /compact: SessionStart ends it like a Stop
         self.note_due = False        # an issue's note is to go with the next UserPromptSubmit (after each SessionStart)
@@ -284,6 +287,7 @@ class Runner:
             req = f.get("request") if isinstance(f.get("request"), dict) else {}
             rid = f.get("request_id")
             if req.get("subtype") == "hook_callback":
+                self.note_stop(req.get("input"))
                 with self.hook_cv:
                     self.hookq.append((rid, req))
                     self.hook_cv.notify_all()
@@ -306,6 +310,7 @@ class Runner:
                 except OSError:
                     pass
         elif t == "system" and sub == "init":
+            self.pending_start = False
             self.learn(f.get("session_id"))
             self.model_id = f.get("model") or self.model_id   # (/model X, a local command, sends one: the new model)
             if "fast_mode_state" in f:
@@ -340,6 +345,18 @@ class Runner:
             self.transcript = transcript
 
     # ------------------------------------------------------------ the end of a turn
+    def note_stop(self, payload):
+        """Is this hook the end of the turn? Noted as the frame is read, not when the hook runs: claude's result may
+        be read before that, and the mark would then be left for the next turn."""
+        if not isinstance(payload, dict) or payload.get("agent_id"):
+            return
+        event, source = payload.get("hook_event_name"), payload.get("source")
+        if event in ("Stop", "StopFailure") or (event == "SessionStart" and (
+                source == "clear" or (source == "compact" and self.cmd_turn))):
+            self.stopped = True
+            if event == "SessionStart":
+                self.cmd_turn = False   # its end: a later automatic compaction is not
+
     def on_result(self, f):
         self.learn(f.get("session_id"))
         self.ctx_ev.set()   # refresh the status line (context grew)
@@ -353,16 +370,19 @@ class Runner:
         # The Stop hook (handled before claude sent this) already told the daemon. A result without one is an
         # interrupt, a built-in command, ...: the daemon is told from here, which is a confirmation, not a guess.
         # Not if a prompt was written meanwhile: this result belongs to the turn before it.
-        if self.stopped or self.pending_start:
-            return
+        stopped, self.stopped = self.stopped, False   # (this turn's: the next may end with no Stop)
         term = str(f.get("terminal_reason") or "")
+        # (Interrupted after a Stop: one of the user's Stop hooks sent Claude on working, so that Stop wasn't the end.)
+        if self.pending_start or (stopped and not term.startswith("aborted")):
+            return
+        origin = f.get("origin") if isinstance(f.get("origin"), dict) else {}   # who started the turn, if not a prompt
         reason = "interrupted" if term.startswith("aborted") else "command" if f.get("num_turns") == 0 else "ended"
         # Through hookq, behind the callbacks queued before this frame: posted from here it would overtake a PostToolUse
         # still waiting there, which would then set a finished turn "working" again.
         with self.hook_cv:
             self.hookq.append((None, {"post": {
                 "type": "turn_ended", "session": self.name, "session_id": self.sid, "reason": reason,
-                "is_error": bool(f.get("is_error")), "terminal_reason": term,
+                "is_error": bool(f.get("is_error")), "terminal_reason": term, "origin": origin.get("kind"),
                 "result": core.clip(f.get("result"), 4000) if isinstance(f.get("result"), str) else None}}))
             self.hook_cv.notify_all()
 
@@ -410,6 +430,9 @@ class Runner:
                 rid, req = self.hookq.popleft()
             if rid in self.cancelled:   # claude no longer waits for it (control_cancel_request): don't run or answer it
                 self.cancelled.discard(rid)
+                payload = req.get("input") if isinstance(req.get("input"), dict) else {}
+                if payload.get("hook_event_name") in ("Stop", "StopFailure") and not payload.get("agent_id"):
+                    self.run_hook(payload)   # ... but the turn did end, and on_result leaves saying so to this hook
                 continue
             payload = req.get("input") if isinstance(req.get("input"), dict) else {}
             if "post" in req:   # a message for the daemon that must stay in order with the callbacks (on_result)
@@ -425,12 +448,8 @@ class Runner:
         if isinstance(payload.get("effort"), dict) and payload["effort"].get("level") != self.effort:
             self.effort = payload["effort"].get("level")
             self.push_status()
-        if not payload.get("agent_id"):
-            if event in ("Stop", "StopFailure") or (event == "SessionStart" and (
-                    payload.get("source") == "clear" or (payload.get("source") == "compact" and self.cmd_turn))):
-                self.stopped = True   # (before the answer: claude's result frame follows it)
-            if event == "UserPromptSubmit":
-                self.pending_start = False
+        if event == "UserPromptSubmit" and not payload.get("agent_id"):
+            self.pending_start = False
         try:
             out = hook.handle(self.name, payload, post=self.outbox.post, ask=self.outbox.ask, context=False)
             if event == "SessionStart":
