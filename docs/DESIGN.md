@@ -908,7 +908,9 @@ and reloads.
   now would give: `start_session` records a fingerprint of the `--settings` content plus `SESSION_ENV_VERSION` (bumped
   when the session environment changes) in the registry, and the reconcile loop compares it (`outdated`). An SDK
   session's also covers its runner's code (`claude.RUNNER_MODULES`, hashed from disk): the runner keeps the modules it
-  loaded for as long as it runs, so any change to those files, even a comment, makes it out of date. `outdated` is
+  loaded for as long as it runs, so any change to those files, even a comment, makes it out of date. The rest of the
+  fingerprint comes from the daemon's own memory, so after new code restart the daemon *before* updating sessions, or
+  one may be offered Update twice. The fingerprint is taken before the launch, and a rename carries it over. `outdated` is
   shown as a "!" in a yellow circle on the session's card, and next to ⋯ when it is open (there it is a button that
   does the same as the menu item). Sessions
   started before the fingerprint existed count as out of date. Hook changes

@@ -1485,10 +1485,47 @@ class TestThirdReview(unittest.TestCase):
                     sdk = new
             self.assertEqual(claude.session_fingerprint("fp1"), tui_)
 
+    def test_a_missing_runner_file_is_a_change_not_an_error(self):
+        """start_session and the reconcile loop ask for this: raising would break starts (and every session's flag)."""
+        before = claude.runner_code()
+        with mock.patch.object(claude, "RUNNER_MODULES", (*claude.RUNNER_MODULES, "gone")):
+            self.assertNotEqual(claude.runner_code(), before)
+        self.assertEqual(claude.runner_code(), before)
+
+    def test_code_that_changes_during_a_start_leaves_the_session_outdated(self):
+        """The runner may have loaded the old code already: record that, never code it might not run."""
+        code = ["old"]
+
+        def tmux(*args, **kw):
+            if args[0] == "new-session":
+                code[0] = "new"
+            return subprocess.CompletedProcess(args, 1 if args[0] == "has-session" else 0, "%1\n", "")
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP), "GROVY_CLAUDE": FAKE}), \
+                mock.patch.object(claude, "runner_code", lambda: code[0]), mock.patch.object(tmuxctl, "tmux", tmux), \
+                mock.patch.object(client, "notify_daemon"):
+            sessions.start_session("race1", TMP, kind="sdk")
+            self.assertNotEqual(sessions.registry()["race1"]["config"], claude.session_fingerprint("race1", "sdk"))
+
+    def test_a_rename_alone_does_not_make_a_session_outdated(self):
+        """The hook commands in the settings carry the name; the running ones keep working through the alias."""
+        done = subprocess.CompletedProcess([], 1, "", "")
+        with mock.patch.dict(os.environ, {"GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)}), \
+                mock.patch.object(tmuxctl, "tmux", lambda *a, **kw: done), \
+                mock.patch.object(tmuxctl, "tmux_managed", lambda: {}):
+            with sessions.registry_locked() as reg:
+                reg["cur"] = {"name": "cur", "cwd": TMP, "config": claude.session_fingerprint("cur")}
+                reg["old"] = {"name": "old", "cwd": TMP, "config": "older"}
+            sessions.rename_session("cur", "cur2")
+            sessions.rename_session("old", "old2")
+            self.assertEqual(sessions.registry()["cur2"]["config"], claude.session_fingerprint("cur2"))
+            self.assertEqual(sessions.registry()["old2"]["config"], "older")   # really out of date: stays so
+
     def test_runner_modules_are_what_the_runner_loads(self):
         out = subprocess.run([sys.executable, "-c", "import sys; from grovylib import sdkrun; "
+                              "sdkrun.claude_argv('m1', []); "   # what every start runs: it imports more
                               "print(*sorted(m[9:] for m in sys.modules if m.startswith('grovylib.')))"],
-                             cwd=core.HERE, capture_output=True, text=True, timeout=20)
+                             cwd=core.HERE, capture_output=True, text=True, timeout=20,
+                             env={**os.environ, "GROVY_STATE_DIR": tempfile.mkdtemp(dir=TMP)})
         self.assertEqual(tuple(out.stdout.split()), tuple(sorted(claude.RUNNER_MODULES)), out.stderr)
 
     def test_a_failing_permission_request_is_answered_with_a_deny(self):

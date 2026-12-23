@@ -676,6 +676,19 @@ class TestOutdated(StoreCase):
             self.store.reconcile()
             self.assertFalse(self.store.summary("b")["outdated"])
 
+    def test_an_sdk_session_is_outdated_from_a_code_change_until_its_update(self):
+        with mock.patch.object(claude, "runner_code", lambda: "v1"):
+            reg = {"a": {"cwd": "/a", "kind": "sdk", "config": claude.session_fingerprint("a", "sdk")}}
+        with mock.patch.object(sessions, "registry", lambda: reg):
+            for code, want in (("v1", False), ("v2", True)):
+                with mock.patch.object(claude, "runner_code", lambda: code):
+                    self.store.reconcile()
+                    self.assertEqual(self.store.summary("a")["outdated"], want)
+            with mock.patch.object(claude, "runner_code", lambda: "v2"):
+                reg["a"]["config"] = claude.session_fingerprint("a", "sdk")   # what the restart records
+                self.store.reconcile()
+            self.assertFalse(self.store.summary("a")["outdated"])
+
 
 if __name__ == "__main__":
     unittest.main()

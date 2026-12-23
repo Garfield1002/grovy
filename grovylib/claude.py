@@ -136,23 +136,33 @@ def session_settings(name):
     return {"hooks": hooks, "statusLine": status, **base_settings()}
 
 
-# The grovylib modules an SDK session's runner loads when it starts and keeps for as long as it runs (a TUI session's
-# hooks load the code afresh each time). tests/test_sdk.py checks the list against what `import sdkrun` really loads.
-RUNNER_MODULES = ("claude", "client", "core", "hook", "projects", "sdkrun", "sessions", "tmuxctl")
+# The grovylib modules an SDK session's runner loads by the time claude is launched and keeps for as long as it runs (a
+# TUI session's hooks load the code afresh each time). tests/test_sdk.py checks the list against what really gets loaded.
+RUNNER_MODULES = ("claude", "client", "core", "hook", "issues", "projects", "sdkrun", "sessions", "states", "tmuxctl")
 _runner_code = (None, None)   # (the files' stat signature, their hash): the reconcile loop asks every few seconds
 
 
 def runner_code():
-    """A hash of the runner's code as it is on disk now (what a runner started now would run)."""
+    """A hash of the runner's code as it is on disk now (what a runner started now would run). Never raises: a file
+    that is missing (a pull under way, or a newer grovy that dropped it) counts as a different version of it."""
     global _runner_code
     paths = [os.path.join(core.HERE, "grovylib", m + ".py") for m in RUNNER_MODULES]
-    sig = [(p, st.st_mtime_ns, st.st_size, st.st_ino) for p in paths for st in (os.stat(p),)]
+    sig = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+            sig.append((p, st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            sig.append((p, None))
     seen, digest = _runner_code
     if seen != sig:
         h = hashlib.sha256()
         for p in paths:
-            with open(p, "rb") as f:
-                h.update(hashlib.sha256(f.read()).digest())
+            try:
+                with open(p, "rb") as f:
+                    h.update(hashlib.sha256(f.read()).digest())
+            except OSError:
+                h.update(b"missing")
         digest = h.hexdigest()
         _runner_code = (sig, digest)
     return digest
