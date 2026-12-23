@@ -49,6 +49,12 @@ header h1 { flex:1 1 auto; min-width:min(4.5em, 34vw); }
 #ptext { overflow:hidden; text-overflow:ellipsis; min-width:0; }
 /* phones: no status pill (the header has no room; the state shows in the conversation and the message box) */
 @media (max-width: 600px) { #pill { display:none; } }
+/* the "!" button must not push ⋯ off a narrow phone: everything closes up, and the name gives way first */
+@media (max-width: 430px) {
+  header:has(#update:not(.hidden)) { gap:3px; }
+  header:has(#update:not(.hidden)) h1 { min-width:2.5em; }
+  header #update { min-width:28px; padding:0; }
+}
 /* grovy.slot("header"): extensions' buttons beside the status pill */
 #slot-header { display:flex; gap:6px; align-items:center; flex:none; }
 body.home #slot-header { display:none; }
@@ -98,12 +104,14 @@ main { flex:1; width:100%; max-width:760px; margin:0 auto; padding:6px 14px 12px
 .sess .badge, .fold .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
 .upd { flex:none; display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; border-radius:50%;
   background:#f7c92b; color:#2b2200; font:800 13px/1 var(--sans); }   /* "!": out of date, see needsUpdate */
+#update:disabled { opacity:.4; }
 #update .upd { display:flex; margin:auto; }   /* centred like the icons beside it, not on the text baseline */
 .fold { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; color:var(--mut); font:inherit;
   font-size:13px; font-weight:650; text-align:left; padding:14px 8px 4px; cursor:pointer; }
 .fold .n { font-weight:600; }
 .fold .n, .fold .badge { margin-left:auto; }
-.fold .badge + .n { margin-left:0; }
+.fold .upd { margin-left:auto; }
+.fold .badge + .upd, .fold .badge + .n, .fold .upd + .n { margin-left:0; }
 .sess.nested { padding-left:22px; border-left:2px solid var(--line); }   /* a worktree, nested under its root project */
 .empty { text-align:center; color:var(--mut); padding:48px 10px; }
 /* the grove backdrop (from grove, the same author's tmux agent manager), only on the session list */
@@ -282,6 +290,8 @@ header h1, .sess .name, #sheet h2, #side .sh a, .md :is(h1, h2, h3, h4), .wt, .s
   body.paneopen header { right:var(--pane-w); }
   body.paneopen #err { right:calc(var(--pane-w) + 12px); }
 }
+/* little room left beside a pane: the "!" would push ⋯ (which has Update session too) under it */
+@media (min-width: 1000px) and (max-width: 1279px) { body.paneopen #update { display:none; } }
 /* a pane taken full screen (grovy.paneFull): the whole window, on any width */
 #sheet.pane.full { padding:0; }
 #sheet.pinned #sclose { display:none; }   /* a pane the page is built around (a PR in a tab of its own): nothing closes it */
@@ -601,7 +611,7 @@ textarea:focus-visible, input:focus-visible { outline:none; }
     stroke-width="2" stroke-linecap="round"><path id="stepsicon" d="M4 12h16"/></svg></button>
   <button id="find" class="hbtn hidden" aria-label="Run a command" title="Run a command (Ctrl/⌘+K)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3 5 13.5h6L10 21l8-10.5h-6z"/></svg></button>
   <button id="gear" class="hbtn hidden" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
-  <button id="update" class="hbtn hidden" aria-label="Update session" title="This session runs an older grovy: tap to update it"><span class="upd" aria-hidden="true">!</span></button>
+  <button id="update" class="hbtn hidden" aria-label="Update session" title="Out of date: tap to restart it with the latest grovy and settings"><span class="upd" aria-hidden="true">!</span></button>
   <button id="menu" class="hbtn hidden" aria-label="Menu">⋯</button>
 </header>
 <div id="goalbar" class="hidden"></div>
@@ -1016,6 +1026,8 @@ function folderHeader(g, folded) {
   return h("button", {class: "fold", "data-fk": "fold:" + g.key, "aria-expanded": String(!folded), onclick: flip},
     h("span", {class: "chev"}, folded ? "▸" : "▾"), g.label,
     folded && waiting ? h("span", {class: "badge"}, waiting + " waiting") : null,
+    folded && g.entries.some(([s]) => needsUpdate(s)) ? h("span", {class: "upd", role: "img", "aria-label": "Update available",
+      title: "A session in here is out of date"}, "!") : null,
     folded ? h("span", {class: "n"}, String(g.entries.length)) : null);
 }
 function sessionNodes(sessions) {
@@ -1038,7 +1050,7 @@ function marksOf(s) {
   }
   return out;
 }
-// Started with an older grovy than a start now would give (the daemon's `outdated`): the "!" on its card, the one
+// Started with an older grovy, or other settings, than a start now would give (the daemon's `outdated`): the "!" on its card, the one
 // next to ⋯ (a button) and the menu's Update session item all go by this.
 const needsUpdate = s => !!s && s.state !== "exited" && !!s.outdated;
 // group: what an extension's grovy.sessionGroup said (name, tag), if anything; dir: the folder header it sits under, if
@@ -1057,7 +1069,7 @@ function sessCard(s, nested, group, dir) {
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
         ...marksOf(s),
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
-        needsUpdate(s) ? h("span", {class: "upd", role: "img", "aria-label": "Update available", title: "Runs an older grovy: ⋯ → Update session"}, "!") : null,
+        needsUpdate(s) ? h("span", {class: "upd", role: "img", "aria-label": "Update available", title: "Out of date: ⋯ → Update session"}, "!") : null,
         h("span", {class: "when"}, ago(s.last_event))),
       h("div", {class: "sub"}, ...cardWhere(s, group, dir), LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
@@ -2749,7 +2761,11 @@ $("gear").onclick = $("sgear").onclick = settingsSheet;
 $("find").onclick = $("sfind").onclick = () => palette();
 async function updateSession(name) {   // the server decides whether it's safe; forcing is a separate, explicit tap
   if (!await ask(`Update "${name}"? Claude restarts with the latest grovy and resumes the same conversation.`, "Update")) return;
-  const post = force => api(`/api/sessions/${encodeURIComponent(name)}/restart`, {force});
+  const post = async force => {   // (a second tap meanwhile would be told "not now: starting" and offer to cut it off)
+    $("update").disabled = true;
+    try { return await api(`/api/sessions/${encodeURIComponent(name)}/restart`, {force}); }
+    finally { $("update").disabled = false; }
+  };
   try { await post(false); }
   catch (e) {
     if (!/^not now: /.test(e.message)) return say(e.message);
