@@ -96,6 +96,7 @@ main { flex:1; width:100%; max-width:760px; margin:0 auto; padding:6px 14px 12px
 .machines { display:flex; gap:8px; flex-wrap:wrap; margin:0 0 12px; }
 .machines .btn.sel { outline:2px solid var(--acc); }
 .sess .badge, .fold .badge { font-size:12px; font-weight:700; color:#fff; background:var(--warn); border-radius:99px; padding:1px 8px; }
+.sess .upd { flex:none; font-size:11px; font-weight:650; color:var(--acc); border:1px solid currentColor; border-radius:99px; padding:0 7px; }
 .fold { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; color:var(--mut); font:inherit;
   font-size:13px; font-weight:650; text-align:left; padding:14px 8px 4px; cursor:pointer; }
 .fold .n { font-weight:600; }
@@ -329,6 +330,8 @@ mark { background:color-mix(in srgb, var(--warn) 35%, transparent); color:inheri
 #title.tap { cursor:pointer; } #title.tap::after { content:" ▾"; font-size:13px; color:var(--mut); }
 .hbtn { border:0; background:none; font-size:22px; line-height:1; min-width:40px; min-height:40px; padding:0 6px; color:var(--fg); }
 .hbtn svg { display:block; margin:auto; }
+#menu.upd { position:relative; }   /* the open session is out of date: ⋯ → Update session */
+#menu.upd::after { content:""; position:absolute; top:3px; right:3px; width:9px; height:9px; border-radius:50%; background:var(--acc); }
 :is(#add, #find, #gear) svg { width:24px; height:24px; }   /* ＋, ⚡, ⚙: one size, one stroke */
 .earlier { display:block; margin:6px auto 10px; border:1px solid var(--line); background:var(--card); border-radius:99px;
   padding:6px 16px; font-size:14px; min-height:36px; }
@@ -1034,6 +1037,15 @@ function marksOf(s) {
   }
   return out;
 }
+// Started with an older grovy than a start now would give (the daemon's `outdated`): the card's "update" badge, the dot
+// on ⋯ and its Update session item all go by this.
+const needsUpdate = s => !!s && s.state !== "exited" && !!s.outdated;
+function markMenu(s) {
+  const on = needsUpdate(s);
+  $("menu").classList.toggle("upd", on);
+  $("menu").setAttribute("aria-label", on ? "Menu (session update available)" : "Menu");
+  $("menu").title = on ? "Session update available" : "";
+}
 // group: what an extension's grovy.sessionGroup said (name, tag), if anything; dir: the folder header it sits under, if
 // grouped by folder (not repeated on the card)
 function sessCard(s, nested, group, dir) {
@@ -1050,6 +1062,7 @@ function sessCard(s, nested, group, dir) {
           sv("path", {d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"})) : null,
         ...marksOf(s),
         s.pending_permissions ? h("span", {class: "badge"}, s.pending_permissions + " waiting") : null,
+        needsUpdate(s) ? h("span", {class: "upd", title: "Runs an older grovy: ⋯ → Update session"}, "update") : null,
         h("span", {class: "when"}, ago(s.last_event))),
       h("div", {class: "sub"}, ...cardWhere(s, group, dir), LABEL[s.state] || s.state, s.kind === "tui" ? " · terminal" : "",
         s.queued_prompts ? ` · ${s.queued_prompts} queued` : "", ...(s.background && s.state !== "exited" ? [" · ", runMark(s.background)] : []),
@@ -1649,6 +1662,7 @@ async function renderDetail(name) {
   $("pdot").className = "dot " + s.state + (stalled ? " stalled" : "");
   $("ptext").replaceChildren(LABEL[s.state] || s.state, ...(bgn ? [" · ", runMark(bgn)] : []));
   $("pill").title = $("ptext").textContent;   // the full state when a narrow header cuts the text short (the pill is hidden on a phone)
+  markMenu(s);
   renderTasks(s, bgn);
   renderGoal(s);
 
@@ -2595,12 +2609,12 @@ function sessionCmds(name, s) {
     open && {label: "Search this conversation", section: C, run: searchSheet},
     open && Object.keys(pages).length && {label: "Pages", section: C,
       sub: Object.keys(pages).length + " published by Claude", run: () => pagesSheet(name)},
+    needsUpdate(s) && {label: "Update session", section: S,
+      sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
     {label: isSessionPinned(name) ? "Unpin session" : "Pin session", section: S,
       sub: isSessionPinned(name) ? "" : "Keep it at the top of the list",
       run: () => { toggleSessionPin(name); closeSheet(); refresh(); refreshSide(true); }},
     {label: "Rename", section: S, run: () => renameSheet(name)},
-    (s.state !== "exited" && s.outdated) && {label: "Update session", section: S,
-      sub: "Restart Claude with the latest grovy, same conversation", run: () => updateSession(name)},
     s.state === "exited" && {label: "Resume session", section: S, run: () => act("resume")},
     s.state !== "exited" && {label: "Stop session", section: S, danger: true, run: () =>
       ask(`Stop session "${name}"? Claude exits; the conversation can be resumed later.`, "Stop", {danger: true})
@@ -3404,7 +3418,7 @@ function route() {
   view = m ? m[1] : null; lastEventId = 0; cur = null; first = true; stuck = true; lastTool = ""; cache.clear();
   older = []; noMore = false; closeSheet(); $("quick").replaceChildren(); canStop = false;
   for (const id of ["add", "find", "gear"]) $(id).classList.toggle("hidden", !!view);
-  $("menu").classList.toggle("hidden", !view);
+  $("menu").classList.toggle("hidden", !view); markMenu(null);   // (the last session's dot must not follow you to the next)
   $("steps").classList.toggle("hidden", !view); turns = []; turnOpen.clear(); $("says").textContent = "";
   $("title").classList.toggle("tap", !!view); $("resume").classList.add("hidden");
   $("back").classList.toggle("hidden", !view);

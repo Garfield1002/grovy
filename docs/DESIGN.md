@@ -906,7 +906,10 @@ and reloads.
 * **Update session** (⋯ menu, shown only when the session is out of date) restarts Claude with the latest grovy and
   resumes the same conversation. A session is out of date when what it was started with differs from what a start
   now would give: `start_session` records a fingerprint of the `--settings` content plus `SESSION_ENV_VERSION` (bumped
-  when the session environment changes) in the registry, and the reconcile loop compares it (`outdated`). Sessions
+  when the session environment changes) in the registry, and the reconcile loop compares it (`outdated`). An SDK
+  session's also covers its runner's code (`claude.RUNNER_MODULES`, hashed from disk): the runner keeps the modules it
+  loaded for as long as it runs, so any change to those files, even a comment, makes it out of date. `outdated` is
+  shown as an *update* badge on the session's card, and a dot on ⋯ when it is open. Sessions
   started before the fingerprint existed count as out of date. Hook changes
   apply right away, but the per-session settings file (status line, hook list) is only read when Claude starts.
   It runs only when nothing would be cut off (idle, no background task, no open request, no message being sent).

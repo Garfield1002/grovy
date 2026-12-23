@@ -1467,6 +1467,30 @@ class TestThirdReview(unittest.TestCase):
         finally:
             os.unlink(issues.path())
 
+    def test_new_runner_code_makes_a_running_sdk_session_outdated(self):
+        """The runner keeps the code it started with, so a fix to it reaches a session only on Update session: grovy must
+        offer it. A TUI session's hooks load the code each time: nothing to update."""
+        here = tempfile.mkdtemp(dir=TMP)
+        shutil.copytree(os.path.join(core.HERE, "grovylib"), os.path.join(here, "grovylib"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        with mock.patch.object(claude, "grovy_cmd", lambda: ["grovy"]), mock.patch.object(core, "HERE", here):
+            sdk, tui_ = claude.session_fingerprint("fp1", "sdk"), claude.session_fingerprint("fp1")
+            self.assertEqual(claude.session_fingerprint("fp1", "sdk"), sdk)
+            for module in ("sdkrun", "hook"):   # its own file, and one it imports
+                with self.subTest(module), open(os.path.join(here, "grovylib", module + ".py"), "a") as f:
+                    f.write("\nFIXED = 1\n")
+                    f.flush()
+                    new = claude.session_fingerprint("fp1", "sdk")
+                    self.assertNotEqual(new, sdk)
+                    sdk = new
+            self.assertEqual(claude.session_fingerprint("fp1"), tui_)
+
+    def test_runner_modules_are_what_the_runner_loads(self):
+        out = subprocess.run([sys.executable, "-c", "import sys; from grovylib import sdkrun; "
+                              "print(*sorted(m[9:] for m in sys.modules if m.startswith('grovylib.')))"],
+                             cwd=core.HERE, capture_output=True, text=True, timeout=20)
+        self.assertEqual(tuple(out.stdout.split()), tuple(sorted(claude.RUNNER_MODULES)), out.stderr)
+
     def test_a_failing_permission_request_is_answered_with_a_deny(self):
         r = sdkrun.Runner("s1", [])
         answers = []

@@ -136,13 +136,35 @@ def session_settings(name):
     return {"hooks": hooks, "statusLine": status, **base_settings()}
 
 
+# The grovylib modules an SDK session's runner loads when it starts and keeps for as long as it runs (a TUI session's
+# hooks load the code afresh each time). tests/test_sdk.py checks the list against what `import sdkrun` really loads.
+RUNNER_MODULES = ("claude", "client", "core", "hook", "projects", "sdkrun", "sessions", "tmuxctl")
+_runner_code = (None, None)   # (the files' stat signature, their hash): the reconcile loop asks every few seconds
+
+
+def runner_code():
+    """A hash of the runner's code as it is on disk now (what a runner started now would run)."""
+    global _runner_code
+    paths = [os.path.join(core.HERE, "grovylib", m + ".py") for m in RUNNER_MODULES]
+    sig = [(p, st.st_mtime_ns, st.st_size, st.st_ino) for p in paths for st in (os.stat(p),)]
+    seen, digest = _runner_code
+    if seen != sig:
+        h = hashlib.sha256()
+        for p in paths:
+            with open(p, "rb") as f:
+                h.update(hashlib.sha256(f.read()).digest())
+        digest = h.hexdigest()
+        _runner_code = (sig, digest)
+    return digest
+
+
 def session_fingerprint(name, kind="tui"):
-    """Identifies what a session started now would run with. Claude reads its settings only at start, so a
-    session whose recorded fingerprint differs is out of date (offer ⋯ → Update session)."""
-    import hashlib
+    """Identifies what a session started now would run with. Claude reads its settings only at start (and
+    an SDK session's runner its code), so a session whose recorded fingerprint differs is out of date (offer ⋯ → Update session)."""
     blob = {"settings": sdk_settings(name) if kind == "sdk" else session_settings(name), "env": SESSION_ENV_VERSION}
     if kind == "sdk":
         blob["kind"] = kind
+        blob["code"] = runner_code()
         # What it is told at start (--append-system-prompt) is fixed for the run. The guide is hashed as it is, not as
         # session_context renders it: that depends on the caller's PYTHONPATH, which the CLI and the daemon differ in.
         # (Not an issue's note: it isn't in the system prompt, the runner gives it as context of the first prompt.)
